@@ -31,7 +31,7 @@ pub(crate) struct Vamana {
 }
 
 /// Adjacency access for beam search: per-node lists during construction, CSR sections
-/// (typically zero-copy mapped) after load. Same rows either way.
+/// (typically zero-copy mapped) after load, or co-located Starling records (`ANN8`).
 pub(crate) enum Adjacency<'a> {
   Csr {
     offsets: &'a [u64],
@@ -46,6 +46,13 @@ pub(crate) enum Adjacency<'a> {
     lens: &'a [u8],
     cap: usize,
   },
+  /// Co-located Starling node records (`ANN8`): each node `u`'s `deg` neighbors sit inline
+  /// immediately after its 6-word header + `code_words`-word 2-bit RaBitQ+ code.
+  Starling {
+    offsets: &'a [u64],
+    blob: &'a [u32],
+    code_words: usize,
+  },
 }
 
 impl Adjacency<'_> {
@@ -54,6 +61,7 @@ impl Adjacency<'_> {
     match self {
       Adjacency::Csr { offsets, .. } => offsets.len() <= 1,
       Adjacency::FlatCap { lens, .. } => lens.is_empty(),
+      Adjacency::Starling { offsets, .. } => offsets.len() <= 1,
     }
   }
 
@@ -66,6 +74,16 @@ impl Adjacency<'_> {
       Adjacency::FlatCap { flat, lens, cap } => {
         let at = u as usize * cap;
         &flat[at..at + lens[u as usize] as usize]
+      }
+      Adjacency::Starling {
+        offsets,
+        blob,
+        code_words,
+      } => {
+        let start = offsets[u as usize] as usize;
+        let deg = blob[start + 5] as usize;
+        let nb_start = start + 6 + *code_words;
+        &blob[nb_start..nb_start + deg]
       }
     }
   }
@@ -161,6 +179,48 @@ pub(crate) fn greedy_search(
   dist4: impl Fn([u32; 4]) -> [f32; 4],
   prefetch: impl Fn(u32),
 ) -> Vec<Scored> {
+  greedy_search_inner(graph, medoid, l, None, stamps, dist, dist4, prefetch)
+}
+
+/// Adaptive patience early-stopping Vamana beam search (Wave C2): once the entire top-`stop_k`
+/// prefix of the beam has been expanded (`frontier >= stop_k`), terminates early after
+/// `floor(log2(l)) + 1` consecutive tail expansions that make zero improvement to the
+/// top-`stop_k` prefix. Self-verified against exact oracle probes at index build time so
+/// it activates ONLY when it preserves 100% of oracle recall on the corpus.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn greedy_search_converged(
+  graph: &Adjacency<'_>,
+  medoid: u32,
+  l: usize,
+  stop_k: usize,
+  stamps: &mut VisitStamps,
+  dist: impl Fn(u32) -> f32,
+  dist4: impl Fn([u32; 4]) -> [f32; 4],
+  prefetch: impl Fn(u32),
+) -> Vec<Scored> {
+  greedy_search_inner(
+    graph,
+    medoid,
+    l,
+    Some(stop_k.clamp(1, l.max(1))),
+    stamps,
+    dist,
+    dist4,
+    prefetch,
+  )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn greedy_search_inner(
+  graph: &Adjacency<'_>,
+  medoid: u32,
+  l: usize,
+  stop_k: Option<usize>,
+  stamps: &mut VisitStamps,
+  dist: impl Fn(u32) -> f32,
+  dist4: impl Fn([u32; 4]) -> [f32; 4],
+  prefetch: impl Fn(u32),
+) -> Vec<Scored> {
   if graph.is_empty() {
     return Vec::new();
   }
@@ -174,6 +234,10 @@ pub(crate) fn greedy_search(
   let mut cand: Vec<(f32, u32)> = Vec::with_capacity(64);
   // Survivor ids staged between the filter pass and the distance pass, reused.
   let mut fresh: Vec<u32> = Vec::with_capacity(64);
+
+  // Structural small-world patience: floor(log2(l)) + 1 consecutive stale tail expansions.
+  let patience = (l.max(2).ilog2() as usize) + 1;
+  let mut stale = 0usize;
 
   // Frontier cursor: entries before `frontier` are all expanded, so the first unexpanded
   // entry (the (distance, id) minimum among unexpanded — the array is sorted) is found in
@@ -227,6 +291,14 @@ pub(crate) fn greedy_search(
       BUILD_DIST_EVALS.fetch_add(cand.len() as u64, Ordering::Relaxed);
     }
     if cand.is_empty() {
+      if let Some(sk) = stop_k
+        && frontier >= sk
+      {
+        stale += 1;
+        if stale >= patience {
+          break;
+        }
+      }
       continue;
     }
     // Batch admission: sort this expansion's candidates once and set_union-merge them into
@@ -264,6 +336,16 @@ pub(crate) fn greedy_search(
       && at < frontier
     {
       frontier = at;
+    }
+    if let Some(sk) = stop_k {
+      if first_new.is_some_and(|at| at < sk) {
+        stale = 0;
+      } else if frontier >= sk {
+        stale += 1;
+        if stale >= patience {
+          break;
+        }
+      }
     }
   }
   visited

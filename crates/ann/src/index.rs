@@ -6,9 +6,11 @@ use std::path::Path;
 
 use vorpal_mem::PodColumn;
 
-use crate::qmatrix::{QuantMatrix, QuantMatrixQ4, QuantSpace};
+use crate::qmatrix::{QuantMatrix, QuantMatrixQ4, QuantMatrixRBQ2, QuantSpace, StarlingStore};
 use crate::quant::SignQuantizer;
-use crate::vamana::{Adjacency, BuildParams, Vamana, VisitStamps, greedy_search};
+use crate::vamana::{
+  Adjacency, BuildParams, Vamana, VisitStamps, greedy_search, greedy_search_converged,
+};
 use crate::{l2_sq, normalize};
 
 /// Which search tier a corpus of `n` vectors gets (§8.1's ConfigForN philosophy: data-derived,
@@ -24,6 +26,10 @@ pub enum AnnConfig {
   /// Large dense neural: Vamana beam search over 4-bit RaBitQ-rotated packed codes +
   /// BFS/community-ordered node layout (2× smaller footprint, higher page locality).
   VamanaQ4,
+  /// Large dense neural (Wave C2): Co-Located **Starling** 2-bit RaBitQ+ node records in
+  /// BFS + Louvain community order (192 B codes at dim=768, single-page node expansion,
+  /// oracle-verified adaptive patience early beam termination).
+  VamanaRBQ2,
 }
 
 impl AnnConfig {
@@ -74,6 +80,12 @@ pub(crate) const CALIBRATION_SEARCH_L: usize = 200;
 const MAGIC: u32 = 0x414E_4E36;
 /// "ANN7" — v7 (`VamanaQ4`: 4-bit RaBitQ-rotated packed codes + BFS/community-ordered layout).
 const MAGIC_V7: u32 = 0x414E_4E37;
+/// "ANN8" — v8 (`VamanaRBQ2`: Co-Located Starling 2-bit RaBitQ+ node records in
+/// BFS + Louvain community order + oracle-verified patience early beam termination).
+const MAGIC_V8: u32 = 0x414E_4E38;
+/// Header flag bit 0 (`ANN8`): adaptive patience early beam termination passed exact
+/// oracle recall verification (`recall_early >= recall_full`) on this corpus's probes.
+const FLAG_EARLY_STOP: u32 = 1 << 0;
 
 /// One calibration measurement: run the production-shaped beam search from the graph's
 /// medoid for every probe and report what fraction of the exact oracle pool it visited.
@@ -96,6 +108,41 @@ fn pool_recall<M: QuantSpace>(
       &adjacency,
       vamana.medoid,
       CALIBRATION_SEARCH_L.min(quant.len()),
+      &mut stamps,
+      |x| quant.dist_sq(x, *probe),
+      |xs| quant.dist_sq_x4(xs, *probe),
+      |x| quant.prefetch_row(x),
+    );
+    let pool: std::collections::HashSet<u32> = visited.iter().map(|&(v, _)| v).collect();
+    hits += truth.iter().filter(|t| pool.contains(*t)).count();
+    want += truth.len();
+  }
+  if want == 0 { 1.0 } else { hits as f64 / want as f64 }
+}
+
+/// Companion calibration measurement for adaptive patience early beam termination at the
+/// exact production `stop_k = l / 2` contract (`l = k * 2`).
+fn pool_recall_converged<M: QuantSpace>(
+  quant: &M,
+  vamana: &Vamana,
+  probes: &[u32],
+  oracle: &[Vec<u32>],
+) -> f64 {
+  let mut stamps = VisitStamps::new(quant.len());
+  let adjacency = Adjacency::FlatCap {
+    flat: &vamana.flat,
+    lens: &vamana.lens,
+    cap: vamana.cap,
+  };
+  let l = CALIBRATION_SEARCH_L.min(quant.len());
+  let stop_k = (l / 2).max(CALIBRATION_K.min(l));
+  let (mut hits, mut want) = (0usize, 0usize);
+  for (probe, truth) in probes.iter().zip(oracle) {
+    let visited = greedy_search_converged(
+      &adjacency,
+      vamana.medoid,
+      l,
+      stop_k,
       &mut stamps,
       |x| quant.dist_sq(x, *probe),
       |xs| quant.dist_sq_x4(xs, *probe),
@@ -140,6 +187,12 @@ pub struct AnnIndex {
   pub(crate) quant: Option<QuantMatrix>,
   /// 4-bit RaBitQ-rotated rows + scale algebra — the `VamanaQ4` tier's vector storage.
   pub(crate) quant_q4: Option<QuantMatrixQ4>,
+  /// Co-Located Starling 2-bit RaBitQ+ node records — the `VamanaRBQ2` tier's unified
+  /// storage (id + RaBitQ+ factors + 2-bit code + adjacency on one contiguous record).
+  pub(crate) starling: Option<StarlingStore>,
+  /// Whether build-time oracle probes verified `greedy_search_converged` preserves full
+  /// recall (`FLAG_EARLY_STOP` in `ANN8` header).
+  early_stop_ok: bool,
   /// Pre-prune CSLS local-neighborhood mean cosine `r_T(x)` per Vamana row (`None` on
   /// flat tiers). Mapped zero-copy on load.
   pub(crate) hubness: Option<PodColumn<f32>>,
@@ -295,6 +348,13 @@ impl AnnIndex {
       drop(vectors);
       return Self::build_vamana_q4(dim, ids, quant, None);
     }
+    if config == AnnConfig::VamanaRBQ2 {
+      let quant = QuantMatrixRBQ2::from_rows(n, dim, |i, row: &mut [f32]| {
+        row.copy_from_slice(&vectors[i * dim..(i + 1) * dim])
+      });
+      drop(vectors);
+      return Self::build_vamana_rbq2(dim, ids, quant, None);
+    }
 
     AnnIndex {
       base_stamp: 0,
@@ -306,6 +366,8 @@ impl AnnIndex {
       code_words,
       quant: None,
       quant_q4: None,
+      starling: None,
+      early_stop_ok: false,
       hubness: None,
       graph: AnnGraphStore::Flat {
         flat: Vec::new(),
@@ -314,6 +376,123 @@ impl AnnIndex {
       },
       medoid: 0,
       calibration: None,
+      ids_sorted: std::sync::OnceLock::new(),
+    }
+  }
+
+  /// Build a Co-Located **Starling** 2-bit RaBitQ+ Vamana graph (`AnnConfig::VamanaRBQ2`,
+  /// Wave C2): builds over exact 2-bit RaBitQ+ codes (192 B/row at dim=768), self-verifies
+  /// adaptive patience early beam termination against 32 brute-force oracle probes, reorders
+  /// into deterministic **BFS + optional Louvain community** order from `medoid`, and packs
+  /// each node's `(id, RaBitQ+ factors, 2-bit code, neighbor ids)` into one contiguous
+  /// Starling record for single-page graph expansions.
+  pub fn build_rows_rbq2_starling<F: Fn(usize, &mut [f32]) + Sync>(
+    dim: usize,
+    ids: Vec<u64>,
+    communities: Option<&[u32]>,
+    fill: F,
+  ) -> AnnIndex {
+    let n = ids.len();
+    let t0 = std::time::Instant::now();
+    let quant = QuantMatrixRBQ2::from_rows(n, dim, fill);
+    crate::trace(&format!("ann: quantize-rbq2 {} rows: {:?}", n, t0.elapsed()));
+    Self::build_vamana_rbq2(dim, ids, quant, communities)
+  }
+
+  fn build_vamana_rbq2(
+    dim: usize,
+    ids: Vec<u64>,
+    quant: QuantMatrixRBQ2,
+    communities: Option<&[u32]>,
+  ) -> AnnIndex {
+    let n = quant.len();
+    let probe_count = CALIBRATION_PROBES.min(n);
+    let mut rng = crate::Rng::new(BUILD_SEED ^ 0x5EED_CA11_0B5E_7B01);
+    let mut probes: Vec<u32> = Vec::with_capacity(probe_count);
+    let mut chosen = std::collections::HashSet::new();
+    while probes.len() < probe_count {
+      let candidate = rng.below(n) as u32;
+      if chosen.insert(candidate) {
+        probes.push(candidate);
+      }
+    }
+    let oracle: Vec<Vec<u32>> = {
+      use rayon::prelude::*;
+      probes
+        .par_iter()
+        .map(|&probe| {
+          let mut best: Vec<(f32, u32)> = Vec::with_capacity(CALIBRATION_K + 1);
+          for row in 0..n as u32 {
+            if row == probe {
+              continue;
+            }
+            let key = (quant.dist_sq(probe, row), row);
+            if best.len() < CALIBRATION_K {
+              let at = best.partition_point(|entry| *entry < key);
+              best.insert(at, key);
+            } else if key < *best.last().expect("k > 0") {
+              let at = best.partition_point(|entry| *entry < key);
+              best.insert(at, key);
+              best.pop();
+            }
+          }
+          best.into_iter().map(|(_, row)| row).collect()
+        })
+        .collect()
+    };
+    let t_build = std::time::Instant::now();
+    let mut vamana = Vamana::build(
+      &quant,
+      &BuildParams {
+        r: VAMANA_R,
+        l_build: VAMANA_L_BUILD,
+        alpha: VAMANA_ALPHA,
+        seed: BUILD_SEED,
+      },
+    );
+    crate::trace(&format!("ann: vamana-rbq2 graph: {:?}", t_build.elapsed()));
+    let recall_full = pool_recall(&quant, &vamana, &probes, &oracle);
+    let recall_early = pool_recall_converged(&quant, &vamana, &probes, &oracle);
+    let early_stop_ok = recall_early >= recall_full;
+    let calibration = Some((VAMANA_L_BUILD as u32, recall_full as f32));
+
+    let t_order = std::time::Instant::now();
+    let new_to_old = vamana.reorder_bfs(communities);
+    let starling = StarlingStore::build(
+      dim,
+      &ids,
+      &quant,
+      &new_to_old,
+      &vamana.flat,
+      &vamana.lens,
+      vamana.cap,
+    );
+    crate::trace(&format!(
+      "ann: vamana-rbq2 starling pack: {:?} (pool recall full={:.4} early={:.4} early_stop={early_stop_ok})",
+      t_order.elapsed(),
+      recall_full,
+      recall_early,
+    ));
+    AnnIndex {
+      base_stamp: 0,
+      dim,
+      vectors: Vec::new(),
+      ids: PodColumn::from_vec(Vec::new()),
+      config: AnnConfig::VamanaRBQ2,
+      codes: Vec::new(),
+      code_words: starling.code_words,
+      quant: None,
+      quant_q4: None,
+      starling: Some(starling),
+      early_stop_ok,
+      hubness: Some(PodColumn::from_vec(vamana.hubness)),
+      graph: AnnGraphStore::Flat {
+        flat: Vec::new(),
+        lens: Vec::new(),
+        cap: 0,
+      },
+      medoid: vamana.medoid,
+      calibration,
       ids_sorted: std::sync::OnceLock::new(),
     }
   }
@@ -410,6 +589,8 @@ impl AnnIndex {
       code_words: 0,
       quant: None,
       quant_q4: Some(ordered_quant),
+      starling: None,
+      early_stop_ok: false,
       hubness: Some(PodColumn::from_vec(vamana.hubness)),
       graph: AnnGraphStore::Flat {
         flat: vamana.flat,
@@ -523,6 +704,8 @@ impl AnnIndex {
       code_words: 0,
       quant: Some(quant),
       quant_q4: None,
+      starling: None,
+      early_stop_ok: false,
       hubness: Some(PodColumn::from_vec(vamana.hubness)),
       graph: AnnGraphStore::Flat {
         flat: vamana.flat,
@@ -538,7 +721,11 @@ impl AnnIndex {
   /// The stable id stored for `row` — generation-local node ids for tiers built by
   /// `build_ann`, whatever the caller supplied otherwise.
   pub fn row_id(&self, row: usize) -> u64 {
-    self.ids[row]
+    if let Some(starling) = &self.starling {
+      starling.row_id(row as u32)
+    } else {
+      self.ids[row]
+    }
   }
 
   /// Whether this tier carries the quantized traversal graph the live daemon overlay
@@ -551,11 +738,15 @@ impl AnnIndex {
   }
 
   pub fn len(&self) -> usize {
-    self.ids.len()
+    if let Some(starling) = &self.starling {
+      starling.len()
+    } else {
+      self.ids.len()
+    }
   }
 
   pub fn is_empty(&self) -> bool {
-    self.ids.is_empty()
+    self.len() == 0
   }
 
   pub fn config(&self) -> AnnConfig {
@@ -1031,6 +1222,52 @@ impl AnnIndex {
           .map(|(i, d)| (self.ids[i as usize], d))
           .collect();
       }
+      AnnConfig::VamanaRBQ2 => {
+        let starling = self
+          .starling
+          .as_ref()
+          .expect("vamana-rbq2 tier carries co-located starling records");
+        let query = starling.quantize_query(&q);
+        let l = (k * ann_beam_mult()).clamp(64, n);
+        let mut stamps = VisitStamps::new(n);
+        let adjacency = Adjacency::Starling {
+          offsets: &starling.offsets,
+          blob: &starling.blob,
+          code_words: starling.code_words,
+        };
+        let mut pool = if self.early_stop_ok {
+          greedy_search_converged(
+            &adjacency,
+            self.medoid,
+            l,
+            k.min(l),
+            &mut stamps,
+            |i| starling.dist_to_query(i, &query),
+            |xs| starling.dist_to_query_x4(xs, &query),
+            |i| starling.prefetch_node(i),
+          )
+        } else {
+          greedy_search(
+            &adjacency,
+            self.medoid,
+            l,
+            &mut stamps,
+            |i| starling.dist_to_query(i, &query),
+            |xs| starling.dist_to_query_x4(xs, &query),
+            |i| starling.prefetch_node(i),
+          )
+        };
+        pool.sort_by(|a, b| {
+          (a.1, a.0)
+            .partial_cmp(&(b.1, b.0))
+            .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        pool.truncate(k);
+        return pool
+          .into_iter()
+          .map(|(i, d)| (starling.row_id(i), d))
+          .collect();
+      }
     };
 
     // Exact rerank: full-precision distances decide the final order, always.
@@ -1060,10 +1297,10 @@ impl AnnIndex {
     let tmp = path.with_extension("bin.tmp");
     let file = fs::File::create(&tmp)?;
     let mut out = std::io::BufWriter::with_capacity(1 << 20, file);
-    let magic = if self.config == AnnConfig::VamanaQ4 {
-      MAGIC_V7
-    } else {
-      MAGIC
+    let magic = match self.config {
+      AnnConfig::VamanaRBQ2 => MAGIC_V8,
+      AnnConfig::VamanaQ4 => MAGIC_V7,
+      _ => MAGIC,
     };
     out.write_all(&magic.to_le_bytes())?;
     out.write_all(&(self.dim as u32).to_le_bytes())?;
@@ -1073,12 +1310,19 @@ impl AnnIndex {
       AnnConfig::FlatQuantized => 1,
       AnnConfig::Vamana => 2,
       AnnConfig::VamanaQ4 => 3,
+      AnnConfig::VamanaRBQ2 => 4,
     };
     out.write_all(&config_tag.to_le_bytes())?;
     out.write_all(&(self.code_words as u32).to_le_bytes())?;
     out.write_all(&self.medoid.to_le_bytes())?;
-    out.write_all(&0u32.to_le_bytes())?; // pad: the u64 sections that follow stay 8-aligned
-    out.write_all(&(self.graph.edge_count() as u64).to_le_bytes())?;
+    let flags: u32 = if self.early_stop_ok { FLAG_EARLY_STOP } else { 0 };
+    out.write_all(&flags.to_le_bytes())?;
+    let edge_or_blob_words: u64 = if let Some(starling) = &self.starling {
+      starling.blob.len() as u64
+    } else {
+      self.graph.edge_count() as u64
+    };
+    out.write_all(&edge_or_blob_words.to_le_bytes())?;
     out.write_all(&self.base_stamp.to_le_bytes())?; // header = 48 bytes
 
     fn write_le<T: bytemuck::Pod, W: std::io::Write, const B: usize>(
@@ -1094,6 +1338,40 @@ impl AnnIndex {
         }
         Ok(())
       }
+    }
+
+    if let Some(starling) = &self.starling {
+      write_le(&mut out, &starling.offsets, |x: &u64| x.to_le_bytes())?;
+      match &self.hubness {
+        Some(hubs) => write_le(&mut out, hubs, |x: &f32| x.to_le_bytes())?,
+        None => {
+          let zeros = vec![0.0f32; n];
+          write_le(&mut out, &zeros, |x: &f32| x.to_le_bytes())?;
+        }
+      }
+      if cfg!(target_endian = "little") {
+        out.write_all(bytemuck::cast_slice(&starling.blob))?;
+      } else {
+        let code_words = starling.code_words;
+        for u in 0..n {
+          let start = starling.offsets[u] as usize;
+          let end = starling.offsets[u + 1] as usize;
+          for &w in &starling.blob[start..start + crate::qmatrix::STARLING_HEADER_WORDS] {
+            out.write_all(&w.to_le_bytes())?;
+          }
+          let code_start = start + crate::qmatrix::STARLING_HEADER_WORDS;
+          let code_end = code_start + code_words;
+          out.write_all(bytemuck::cast_slice(&starling.blob[code_start..code_end]))?;
+          for &nb in &starling.blob[code_end..end] {
+            out.write_all(&nb.to_le_bytes())?;
+          }
+        }
+      }
+      out.flush()?;
+      drop(out);
+      #[cfg(windows)]
+      let _ = fs::remove_file(path);
+      return fs::rename(&tmp, path);
     }
 
     write_le(&mut out, &self.ids, |x: &u64| x.to_le_bytes())?;
@@ -1211,7 +1489,7 @@ impl AnnIndex {
       })
       .ok()?;
     let file_magic = u32::from_le_bytes(header[0..4].try_into().expect("4 bytes"));
-    if file_magic != MAGIC && file_magic != MAGIC_V7 {
+    if file_magic != MAGIC && file_magic != MAGIC_V7 && file_magic != MAGIC_V8 {
       return None;
     }
     Some((
@@ -1244,7 +1522,7 @@ impl AnnIndex {
         .ok_or_else(|| io::Error::other("truncated ann index"))
     };
     let file_magic = take32(0)?;
-    if file_magic != MAGIC && file_magic != MAGIC_V7 {
+    if file_magic != MAGIC && file_magic != MAGIC_V7 && file_magic != MAGIC_V8 {
       return Err(io::Error::other("bad ann index magic"));
     }
     let dim = take32(4)? as usize;
@@ -1254,10 +1532,12 @@ impl AnnIndex {
       1 => AnnConfig::FlatQuantized,
       2 => AnnConfig::Vamana,
       3 if file_magic == MAGIC_V7 => AnnConfig::VamanaQ4,
+      4 if file_magic == MAGIC_V8 => AnnConfig::VamanaRBQ2,
       other => return Err(io::Error::other(format!("bad ann config tag {other}"))),
     };
     let code_words = take32(20)? as usize;
     let medoid = take32(24)?;
+    let flags = take32(28)?;
     let edges = take64(32)? as usize;
     let base_stamp = take64(40)?;
 
@@ -1267,6 +1547,62 @@ impl AnnIndex {
       at += len;
       section
     };
+    if config == AnnConfig::VamanaRBQ2 {
+      let offsets =
+        PodColumn::from_mapped_le(&store, take((n + 1) * 8), (n + 1) * 8, u64::from_le_bytes)?;
+      let hubness = PodColumn::from_mapped_le(&store, take(n * 4), n * 4, f32::from_le_bytes)?;
+      let blob_off = take(edges * 4);
+      let blob = if cfg!(target_endian = "little") {
+        PodColumn::from_mapped_le(&store, blob_off, edges * 4, u32::from_le_bytes)?
+      } else {
+        let raw = bytes
+          .get(blob_off..blob_off + edges * 4)
+          .ok_or_else(|| io::Error::other("truncated ann8 starling blob"))?;
+        let mut decoded = Vec::with_capacity(edges);
+        for u in 0..n {
+          let start = offsets[u] as usize;
+          let end = offsets[u + 1] as usize;
+          let code_start = start + crate::qmatrix::STARLING_HEADER_WORDS;
+          let code_end = code_start + code_words;
+          for w in start..code_start {
+            let b = &raw[w * 4..w * 4 + 4];
+            decoded.push(u32::from_le_bytes(b.try_into().expect("4 bytes")));
+          }
+          for w in code_start..code_end {
+            let b = &raw[w * 4..w * 4 + 4];
+            decoded.push(u32::from_ne_bytes(b.try_into().expect("4 bytes")));
+          }
+          for w in code_end..end {
+            let b = &raw[w * 4..w * 4 + 4];
+            decoded.push(u32::from_le_bytes(b.try_into().expect("4 bytes")));
+          }
+        }
+        PodColumn::from_vec(decoded)
+      };
+      let starling = StarlingStore::from_columns(dim, offsets, blob);
+      return Ok(AnnIndex {
+        base_stamp,
+        calibration: None,
+        ids_sorted: std::sync::OnceLock::new(),
+        dim,
+        vectors: Vec::new(),
+        ids: PodColumn::from_vec(Vec::new()),
+        config,
+        codes: Vec::new(),
+        code_words: starling.code_words,
+        quant: None,
+        quant_q4: None,
+        starling: Some(starling),
+        early_stop_ok: (flags & FLAG_EARLY_STOP) != 0,
+        hubness: Some(hubness),
+        graph: AnnGraphStore::Flat {
+          flat: Vec::new(),
+          lens: Vec::new(),
+          cap: 0,
+        },
+        medoid,
+      });
+    }
     let ids = PodColumn::from_mapped_le(&store, take(n * 8), n * 8, u64::from_le_bytes)?;
     if config == AnnConfig::Vamana {
       let offsets =
@@ -1294,6 +1630,8 @@ impl AnnIndex {
         code_words: 0,
         quant: Some(QuantMatrix::from_columns(dim, scales, snorm, suffix_norm, codes)),
         quant_q4: None,
+        starling: None,
+        early_stop_ok: false,
         hubness: Some(hubness),
         graph: AnnGraphStore::Csr { offsets, targets },
         medoid,
@@ -1324,6 +1662,8 @@ impl AnnIndex {
         code_words: 0,
         quant: None,
         quant_q4: Some(QuantMatrixQ4::from_columns(dim, scales, snorm, codes)),
+        starling: None,
+        early_stop_ok: false,
         hubness: Some(hubness),
         graph: AnnGraphStore::Csr { offsets, targets },
         medoid,
@@ -1353,6 +1693,8 @@ impl AnnIndex {
       code_words,
       quant: None,
       quant_q4: None,
+      starling: None,
+      early_stop_ok: false,
       hubness: None,
       graph: AnnGraphStore::Flat {
         flat: Vec::new(),
@@ -1577,5 +1919,61 @@ mod range_scan_tests {
     assert_eq!(hits, 10, "self-query top-5 recall must be 10/10 under rotated 4-bit VamanaQ4");
     let _ = fs::remove_file(&path);
     let _ = fs::remove_file(&i8_path);
+  }
+
+  #[test]
+  fn vamana_rbq2_starling_round_trips_shrinks_and_recalls_accurately() {
+    let dim = 256;
+    let n = 600usize;
+    let rows: Vec<Vec<f32>> = (0..n).map(|i| vector_for(i as u64 + 100, dim)).collect();
+    let ids: Vec<u64> = (0..n as u64).map(|i| i * 7 + 11).collect();
+    let comms: Vec<u32> = (0..n).map(|i| (i % 9) as u32).collect();
+
+    let built = AnnIndex::build_rows_rbq2_starling(dim, ids.clone(), Some(&comms), |i, dst| {
+      dst.copy_from_slice(&rows[i]);
+    })
+    .with_base_stamp(54321);
+    assert_eq!(built.config(), AnnConfig::VamanaRBQ2);
+    assert_eq!(built.medoid, 0, "BFS reordering places medoid at row 0");
+
+    // Persistence round-trip (ANN8 zero-copy Starling mmap) + bit-identical search.
+    let path = std::env::temp_dir().join(format!("vorpal-rbq2-ann8-{}.bin", std::process::id()));
+    built.save(&path).unwrap();
+    let loaded = AnnIndex::load(&path).unwrap();
+    assert_eq!(loaded.config(), AnnConfig::VamanaRBQ2);
+    assert_eq!(loaded.base_stamp(), 54321);
+    assert_eq!(loaded.len(), n);
+    assert_eq!(loaded.early_stop_ok, built.early_stop_ok);
+    assert_eq!(AnnIndex::peek_header(&path), Some((dim, 54321)));
+
+    // Starling 2-bit RaBitQ+ file must be strictly smaller than ANN7 Q4 at the same dim & n!
+    let rbq2_bytes = fs::metadata(&path).unwrap().len();
+    let q4_path = std::env::temp_dir().join(format!("vorpal-q4-cmp-{}.bin", std::process::id()));
+    AnnIndex::build_rows_q4_ordered(dim, ids.clone(), Some(&comms), |i, dst| {
+      dst.copy_from_slice(&rows[i]);
+    })
+    .save(&q4_path)
+    .unwrap();
+    let q4_bytes = fs::metadata(&q4_path).unwrap().len();
+    assert!(
+      rbq2_bytes < q4_bytes,
+      "ANN8 Starling RBQ2 ({rbq2_bytes} B) must be smaller than ANN7 Q4 ({q4_bytes} B)"
+    );
+
+    // Exact nearest-neighbor recall over 10 queries + built vs loaded bit-identity.
+    let mut hits = 0usize;
+    for q_idx in 0..10usize {
+      let query = &rows[q_idx * 41];
+      let got_built = built.search(query, 20);
+      let got_loaded = loaded.search(query, 20);
+      assert_eq!(got_built, got_loaded, "loaded ANN8 must match in-memory Starling bit-for-bit");
+      let expected_id = ids[q_idx * 41];
+      if got_loaded.iter().take(5).any(|&(id, _)| id == expected_id) {
+        hits += 1;
+      }
+    }
+    assert_eq!(hits, 10, "self-query top-5 recall must be 10/10 under Starling 2-bit RaBitQ+");
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(&q4_path);
   }
 }

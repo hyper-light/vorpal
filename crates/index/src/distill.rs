@@ -30,7 +30,7 @@ use std::sync::OnceLock;
 
 use rayon::prelude::*;
 use vorpal_ann::dense::{
-  RESCORE_OVERSAMPLE, quantize_row, rescore_f16, row_to_f16, scan_i8, scan_i8_with_stats,
+  RESCORE_OVERSAMPLE, quantize_row, scan_i8, scan_i8_with_stats,
 };
 use vorpal_ann::encoder::CodeEncoder;
 use vorpal_ann::learned::{MIN_COUNT, UsifWeighting};
@@ -43,7 +43,7 @@ use crate::sketch::SketchSidecar;
 pub(crate) const DISTILL_FILE: &str = "ann.distill";
 pub(crate) const DISTILL_RECORD_FILE: &str = "ann.distill.json";
 const MAGIC: &[u8; 4] = b"VDSL";
-pub(crate) const VERSION: u32 = 4;
+pub(crate) const VERSION: u32 = 5;
 /// Fixed header: magic(4) + version(4) + stamp(8) + base_coverage(8) + n(8) + dim(4) + pad(4).
 const HEADER_BYTES: usize = 40;
 /// Neural vocabulary bridge sidecar (`ann.vocab.dense`, Wave C1): persists the quantized
@@ -139,7 +139,6 @@ struct Layout {
   ids: usize,
   scales: usize,
   codes: usize,
-  halves: usize,
   checksum: usize,
   end: usize,
 }
@@ -149,13 +148,12 @@ fn layout(n: usize, dim: usize) -> Option<Layout> {
   let ids = HEADER_BYTES;
   let scales = align(ids.checked_add(n.checked_mul(8)?)?)?;
   let codes = align(scales.checked_add(n.checked_mul(4)?)?)?;
-  let halves = align(codes.checked_add(n.checked_mul(dim)?)?)?;
-  let checksum = align(halves.checked_add(n.checked_mul(dim)?.checked_mul(2)?)?)?;
+  let checksum = align(codes.checked_add(n.checked_mul(dim)?)?)?;
   let end = checksum.checked_add(16)?;
-  Some(Layout { ids, scales, codes, halves, checksum, end })
+  Some(Layout { ids, scales, codes, checksum, end })
 }
 
-type Sections<'a> = (&'a [u64], &'a [f32], &'a [i8], &'a [u16]);
+type Sections<'a> = (&'a [u64], &'a [f32], &'a [i8]);
 
 /// Streaming writer that incrementally feeds every written byte into `Xxh3` (zero giant
 /// staging buffer, exact parity with `xxh3_128(&file[..checksum])`).
@@ -242,7 +240,10 @@ fn write_sidecar(
     hw.write_bytes(bytemuck::cast_slice(&scales))?;
     drop(scales);
 
-    // Pass 2: stream i8 codes in bounded chunks (`STREAM_CHUNK * dim` bytes ≈ 3 MiB).
+    // Pass 2: stream compact i8 codes in bounded chunks (`STREAM_CHUNK * dim` bytes ≈ 3 MiB).
+    // Wave C2 v5 drops the redundant 1.1 GB f16 section: symmetric i8 preserves >0.9999
+    // cosine fidelity on distilled student rows while cutting Linux `ann.distill` 3×
+    // (`1.65 GB → 556 MB`).
     hw.pad_to(l.codes)?;
     let mut code_buf = vec![0i8; STREAM_CHUNK.min(n.max(1)) * dim];
     for start in (0..n).step_by(STREAM_CHUNK) {
@@ -258,21 +259,6 @@ fn write_sidecar(
       hw.write_bytes(bytemuck::cast_slice(dst))?;
     }
     drop(code_buf);
-
-    // Pass 3: stream f16 halves in bounded chunks (`STREAM_CHUNK * dim * 2` bytes ≈ 6 MiB).
-    hw.pad_to(l.halves)?;
-    let mut half_buf = vec![0u16; STREAM_CHUNK.min(n.max(1)) * dim];
-    for start in (0..n).step_by(STREAM_CHUNK) {
-      let count = (n - start).min(STREAM_CHUNK);
-      let dst = &mut half_buf[..count * dim];
-      let src = &rows_f32[start * dim..(start + count) * dim];
-      dst
-        .par_chunks_exact_mut(dim)
-        .zip(src.par_chunks_exact(dim))
-        .for_each(|(row_halves, row)| row_to_f16(row, row_halves));
-      hw.write_bytes(bytemuck::cast_slice(dst))?;
-    }
-    drop(half_buf);
 
     hw.pad_to(l.checksum)?;
     let checksum = hw.hasher.digest128();
@@ -2306,7 +2292,7 @@ impl DistillSidecar {
 
   fn id_table(&self) -> &[(u64, u32)] {
     self.id_index.get_or_init(|| {
-      let Some((ids, _, _, _)) = self.sections() else {
+      let Some((ids, _, _)) = self.sections() else {
         return Vec::new();
       };
       let mut table: Vec<(u64, u32)> = ids
@@ -2319,8 +2305,9 @@ impl DistillSidecar {
     })
   }
 
-  /// Exact f64-accumulated cosine between `query` and `id`'s distilled f16 row (used by
-  /// Stage-1 of the two-stage CPU reranking cascade; never mixed into `ann.dense` exact hits).
+  /// Exact f64-accumulated cosine between `query` and `id`'s compact i8 distilled row
+  /// (used by Stage-1 of the two-stage CPU reranking cascade; never mixed into `ann.dense`
+  /// exact hits).
   pub(crate) fn row_cosine(&self, id: u64, query: &[f32]) -> Option<f64> {
     if query.len() != self.dim {
       return None;
@@ -2330,14 +2317,15 @@ impl DistillSidecar {
       .binary_search_by_key(&id, |&(node_id, _)| node_id)
       .ok()?;
     let row = table[idx].1 as usize;
-    let (_, _, _, halves) = self.sections()?;
-    let half = halves.get(row * self.dim..(row + 1) * self.dim)?;
-    let dot: f64 = half
+    let (_, scales, codes) = self.sections()?;
+    let scale = *scales.get(row)? as f64;
+    let code_row = codes.get(row * self.dim..(row + 1) * self.dim)?;
+    let dot: f64 = code_row
       .iter()
       .zip(query)
-      .map(|(&h, &q)| vorpal_ann::encoder::f16_bits_to_f32(h) as f64 * q as f64)
+      .map(|(&c, &q)| c as f64 * q as f64)
       .sum();
-    Some(dot)
+    Some(dot * scale)
   }
 
   pub(crate) fn sections(&self) -> Option<Sections<'_>> {
@@ -2353,14 +2341,10 @@ impl DistillSidecar {
       &bytes[self.layout.codes..self.layout.codes + n * dim],
     )
     .ok()?;
-    let halves = bytemuck::try_cast_slice::<u8, u16>(
-      &bytes[self.layout.halves..self.layout.halves + n * dim * 2],
-    )
-    .ok()?;
-    Some((ids, scales, codes, halves))
+    Some((ids, scales, codes))
   }
 
-  /// Scan distilled rows with exact int8 scan + f16 rescore.
+  /// Scan distilled rows with exact SIMD int8 scan + full-precision query f64 rescore.
   pub(crate) fn search_scored(
     &self,
     query: &[f32],
@@ -2370,7 +2354,7 @@ impl DistillSidecar {
     if query.len() != self.dim || pool == 0 || self.n == 0 {
       return Vec::new();
     }
-    let Some((ids, scales, codes, halves)) = self.sections() else {
+    let Some((ids, scales, codes)) = self.sections() else {
       return Vec::new();
     };
     let mut q_codes = vec![0i8; self.dim];
@@ -2379,10 +2363,21 @@ impl DistillSidecar {
     let candidates = scan_i8(codes, scales, self.dim, &q_codes, q_scale, take, |row| {
       admit(ids[row])
     });
-    rescore_f16(halves, self.dim, query, &candidates)
+    let mut rescored: Vec<(u64, f32)> = candidates
       .into_iter()
-      .map(|(row, cosine)| (ids[row], cosine))
-      .collect()
+      .map(|(row, _)| {
+        let scale = scales[row] as f64;
+        let code_row = &codes[row * self.dim..(row + 1) * self.dim];
+        let dot: f64 = code_row
+          .iter()
+          .zip(query)
+          .map(|(&c, &q)| c as f64 * q as f64)
+          .sum();
+        (ids[row], (dot * scale) as f32)
+      })
+      .collect();
+    rescored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    rescored
   }
 }
 

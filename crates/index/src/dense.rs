@@ -81,8 +81,9 @@ pub(crate) fn hash_surface(surface: &str) -> u64 {
 }
 
 /// Coherence stamp for the optional sub-ms dense Vamana graph (`ann.dense.graph`),
-/// binding `(kg_stamp, model_identity, dense_n, distill_n)` (v2: 4-bit RaBitQ-rotated
-/// `VamanaQ4` with BFS + Louvain community node layout).
+/// binding `(kg_stamp, model_identity, dense_n, distill_n)` (v3: Co-Located Starling
+/// 2-bit RaBitQ+ `VamanaRBQ2` with BFS + Louvain community node layout & oracle-verified
+/// patience early beam termination).
 pub(crate) fn dense_graph_stamp(
   stamp: u64,
   model_identity: u128,
@@ -90,7 +91,7 @@ pub(crate) fn dense_graph_stamp(
   distill_n: usize,
 ) -> u64 {
   let mut h = xxhash_rust::xxh3::Xxh3::new();
-  h.update(b"VDNS-GRAPH-V2");
+  h.update(b"VDNS-GRAPH-V3");
   h.update(&stamp.to_le_bytes());
   h.update(&model_identity.to_le_bytes());
   h.update(&(dense_n as u64).to_le_bytes());
@@ -98,11 +99,12 @@ pub(crate) fn dense_graph_stamp(
   h.digest()
 }
 
-/// Build and persist the optional sub-ms 4-bit RaBitQ-rotated Vamana graph (`ann.dense.graph`)
-/// with BFS + Louvain community node ordering over the combined `ann.dense` + optional
-/// `ann.distill` neural vectors whenever total rows exceed `AnnConfig::for_n`'s structural
-/// floor (> 65,536 rows). Streams f16 halves directly into `QuantMatrixQ4` (zero transient
-/// f32 matrix, 2× smaller footprint than i8 Vamana).
+/// Build and persist the optional sub-ms Co-Located Starling 2-bit RaBitQ+ Vamana graph
+/// (`ann.dense.graph`) with BFS + Louvain community node ordering over the combined
+/// `ann.dense` + optional `ann.distill` neural vectors whenever total rows exceed
+/// `AnnConfig::for_n`'s structural floor (> 65,536 rows). Streams `ann.dense` f16 halves
+/// and compact `ann.distill` v5 i8 rows directly into `QuantMatrixRBQ2` (zero transient
+/// f32 matrix, ~3× smaller footprint than i8 Vamana).
 pub(crate) fn build_graph_if_large(
   dir: &Path,
   stamp: u64,
@@ -124,7 +126,7 @@ pub(crate) fn build_graph_if_large(
   if let Ok(existing) = vorpal_ann::AnnIndex::load(&graph_path)
     && existing.base_stamp() == g_stamp
     && existing.len() == total_n
-    && existing.config() == vorpal_ann::AnnConfig::VamanaQ4
+    && existing.config() == vorpal_ann::AnnConfig::VamanaRBQ2
   {
     return Ok(());
   }
@@ -133,12 +135,12 @@ pub(crate) fn build_graph_if_large(
   let (dense_ids, _, _, _, dense_halves) = dense
     .sections()
     .ok_or_else(|| "dense graph: invalid ann.dense sections".to_string())?;
-  let distill_parts: Option<(&[u64], &[u16])> = match &dense.distill {
+  let distill_parts: Option<(&[u64], &[f32], &[i8])> = match &dense.distill {
     Some(d) => {
       let s = d
         .sections()
         .ok_or_else(|| "dense graph: invalid ann.distill sections".to_string())?;
-      Some((s.0, s.3))
+      Some(s)
     }
     None => None,
   };
@@ -148,7 +150,7 @@ pub(crate) fn build_graph_if_large(
         .map(|row| {
           let node_id = if row < dense_n {
             dense_ids[row]
-          } else if let Some((d_ids, _)) = distill_parts {
+          } else if let Some((d_ids, _, _)) = distill_parts {
             d_ids[row - dense_n]
           } else {
             u64::MAX
@@ -158,22 +160,25 @@ pub(crate) fn build_graph_if_large(
         .collect()
     });
   let row_ids: Vec<u64> = (0..total_n as u64).collect();
-  let graph = vorpal_ann::AnnIndex::build_rows_q4_ordered(
+  let graph = vorpal_ann::AnnIndex::build_rows_rbq2_starling(
     dim,
     row_ids,
     row_communities.as_deref(),
     |row, dst| {
-      let src = if row < dense_n {
-        &dense_halves[row * dim..(row + 1) * dim]
-      } else if let Some((_, dh)) = distill_parts {
+      if row < dense_n {
+        let src = &dense_halves[row * dim..(row + 1) * dim];
+        for (slot, &h) in dst.iter_mut().zip(src) {
+          *slot = vorpal_ann::encoder::f16_bits_to_f32(h);
+        }
+      } else if let Some((_, d_scales, d_codes)) = distill_parts {
         let local = row - dense_n;
-        &dh[local * dim..(local + 1) * dim]
+        let scale = d_scales[local];
+        let src = &d_codes[local * dim..(local + 1) * dim];
+        for (slot, &c) in dst.iter_mut().zip(src) {
+          *slot = (c as f32) * scale;
+        }
       } else {
         dst.fill(0.0);
-        return;
-      };
-      for (slot, &h) in dst.iter_mut().zip(src) {
-        *slot = vorpal_ann::encoder::f16_bits_to_f32(h);
       }
     },
   )
@@ -183,7 +188,7 @@ pub(crate) fn build_graph_if_large(
     .map_err(|e| format!("dense graph: save failed: {e}"))?;
   let file_bytes = fs::metadata(&graph_path).map_or(0, |m| m.len());
   vorpal_kg::phase_stamp(&format!(
-    "dense: built VamanaQ4 BFS+community graph ({total_n} rows = {dense_n} dense + {distill_n} distill, {file_bytes} bytes, {:.2}s)",
+    "dense: built Starling VamanaRBQ2 graph ({total_n} rows = {dense_n} dense + {distill_n} distill, {file_bytes} bytes, {:.2}s)",
     started.elapsed().as_secs_f64()
   ));
   Ok(())
@@ -1422,7 +1427,9 @@ impl DenseSidecar {
         && loaded.len() == total_n
         && matches!(
           loaded.config(),
-          vorpal_ann::AnnConfig::Vamana | vorpal_ann::AnnConfig::VamanaQ4
+          vorpal_ann::AnnConfig::Vamana
+            | vorpal_ann::AnnConfig::VamanaQ4
+            | vorpal_ann::AnnConfig::VamanaRBQ2
         ))
       .then_some(loaded)
     });
@@ -1622,26 +1629,39 @@ impl DenseSidecar {
       let mut seen = std::collections::HashSet::with_capacity(beam_hits.len());
       for (row_u64, _) in beam_hits {
         let row = row_u64 as usize;
-        let (node_id, half_row) = if row < self.n {
-          (ids[row], &halves[row * dim..(row + 1) * dim])
-        } else if let Some((d_ids, _, _, d_halves)) = distill_sections {
+        let (node_id, cosine) = if row < self.n {
+          let node_id = ids[row];
+          if !admit(node_id) || !seen.insert(node_id) {
+            continue;
+          }
+          let half_row = &halves[row * dim..(row + 1) * dim];
+          let dot: f64 = half_row
+            .iter()
+            .zip(query)
+            .map(|(&h, &q)| vorpal_ann::encoder::f16_bits_to_f32(h) as f64 * q as f64)
+            .sum();
+          (node_id, dot as f32)
+        } else if let Some((d_ids, d_scales, d_codes)) = distill_sections {
           let local = row - self.n;
           if local >= d_ids.len() {
             continue;
           }
-          (d_ids[local], &d_halves[local * dim..(local + 1) * dim])
+          let node_id = d_ids[local];
+          if !admit(node_id) || !seen.insert(node_id) {
+            continue;
+          }
+          let scale = d_scales[local] as f64;
+          let code_row = &d_codes[local * dim..(local + 1) * dim];
+          let dot: f64 = code_row
+            .iter()
+            .zip(query)
+            .map(|(&c, &q)| (c as f64) * scale * (q as f64))
+            .sum();
+          (node_id, dot as f32)
         } else {
           continue;
         };
-        if !admit(node_id) || !seen.insert(node_id) {
-          continue;
-        }
-        let dot: f64 = half_row
-          .iter()
-          .zip(query)
-          .map(|(&h, &q)| vorpal_ann::encoder::f16_bits_to_f32(h) as f64 * q as f64)
-          .sum();
-        scored.push((node_id, dot as f32));
+        scored.push((node_id, cosine));
       }
       if scored.len() >= pool {
         scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));

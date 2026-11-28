@@ -1,32 +1,33 @@
-//! The persisted lexical tier (IMPROVEMENTS #9, upgraded to BM25F in v3 and Block-Max
-//! WAND + skip-block delta-varint compression in v4): a multi-field token →
-//! `(node_id, tf0, tf1, tf2)` posting index serving BOTH:
+//! The persisted lexical tier (IMPROVEMENTS #9, upgraded to BM25F in v3, Block-Max WAND
+//! in v4, and **Iterative BP Graph Bisection + Adaptive SIMD-BP16 + VBMW** in v5, Wave C2): a
+//! multi-field token → `(bp_id, tf0, tf1, tf2)` posting index serving BOTH:
 //!
 //! 1. **Exact/subset name lookup** (`Postings::candidates`): AND intersection strictly over
-//!    Field 0 (`tf0 > 0`, node name tokens only) — zero leakage from signatures, paths, or
-//!    behaviour sketches, identical to the exhaustive name scan, accelerated by 128-doc
-//!    skip blocks with per-block `HAS_NAME` pruning and binary-search block galloping.
-//! 2. **Exact Block-Max WAND Multi-Field Robertson BM25F** (`Postings::bm25_ranked` /
-//!    `Postings::bm25_ranked_weighted`, Ding & Suel SIGIR 2011 + Robertson et al. CIKM 2004):
-//!    - Field 0 (`name`, weight 2.0): identifier tokens of `view.name` (matching
-//!      `embed_node_into`'s 2× name weighting).
-//!    - Field 1 (`context`, weight 1.0): enclosing non-File container name + path basename
-//!      and parent directory + signature (non-Import, non-Macro, non-File definitions).
-//!    - Field 2 (`sketch`, weight 1.0): behaviour sketch (3-sentence doc summary,
-//!      non-hub callees, non-hub callers, string-literal tokens) + up to 4 specific test callers.
-//!    - Exact top-`k` pruning skips 128-doc blocks whose block-max BM25F upper bound cannot
-//!      beat the current heap threshold while accumulating surviving docs in canonical
-//!      sorted-token `f32` order — **100% bit-identical** to exhaustive BM25F.
+//!    Field 0 (`tf0 > 0`, node name tokens only) in BP-reordered space, mapped back to
+//!    sorted original `node_id`s — **100% bit-identical** to the exhaustive name scan.
+//! 2. **Exact Variable-Size Block-Max WAND Multi-Field Robertson BM25F** (`Postings::bm25_ranked`
+//!    / `Postings::bm25_ranked_with_bridge`, Ding & Suel SIGIR 2011 + Mallia et al. SIGIR
+//!    2017 VBMW + Dhulipala et al. KDD 2016 BP + Lemire & Boytsov SIMD-BP):
+//!    - Field 0 (`name`, weight 2.0), Field 1 (`context`, weight 1.0), Field 2 (`sketch`, 1.0).
+//!    - **Iterative BP doc-id reordering** (zero runtime recursion): groups files sharing
+//!      subsystem vocabulary contiguously via deterministic level-by-level log-gap bipartite
+//!      graph bisection, collapsing posting deltas with RLE-compressed `bp_runs`.
+//!    - **Adaptive SIMD-BP16 / LEB128 bitpacking**: picks per-block minimum of 16-gap
+//!      fixed-width SIMD bitpacking vs compact delta-varint + packed TF column.
+//!    - **Iterative Variable-Size BMW (`VBMW`)**: explicit-stack splitting of 128-doc blocks
+//!      down to 32-doc blocks whenever splitting cuts wasted upper-bound area
+//!      `W(B) = |B|·max(B) - Σ(B)` by ≥ 50% (zero arbitrary score cutoffs, zero recursion),
+//!      preserving **100% bit-identical** BM25F ranking vs exhaustive!
 //!
-//! Layout (`postings.bin` v4, little-endian, deterministic — tokens sorted bytewise, ids
-//! ascending, atomic tmp+rename):
-//!   `[VPST][version u32 = 4][stamp u64][node_count u64][doc_count u64]`
+//! Layout (`postings.bin` v5, little-endian, deterministic, atomic tmp+rename):
+//!   `[VPST][version u32 = 5][stamp u64][node_count u64][doc_count u64]`
 //!   `[avgdl_0 f64][avgdl_1 f64][avgdl_2 f64][token_count u64]`
-//!   `doc_lengths: node_count × [u8; 3]` (saturating lengths for fields 0, 1, 2)
+//!   `doc_lengths_bp: node_count × [u8; 3]` (lengths indexed by `bp_id`)
+//!   `bp_run_count: u64`, `bp_runs: bp_run_count × { orig_start u32, len u32 }` (RLE bijection `bp_id → orig_node_id`)
 //!   `token_table: token_count × { token_len u16, token bytes, df u32, max_tf_score f32, block_start u32, block_count u32 }`
 //!   `blocks_count u64`
 //!   `blocks: blocks_count × { max_doc_id u32, max_block_tf f32, payload_offset u64, count_flags u32 }`
-//!   `payload: varint-delta doc_ids + 1-byte packed [tf0, tf1, tf2] blocks (~2.3 B/posting)`.
+//!   `payload: adaptive SIMD-BP16 mini-frame bitpacked / LEB128 varint doc_ids + packed [tf0, tf1, tf2] column`.
 
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
@@ -34,18 +35,24 @@ use std::fs;
 use std::io::Write as _;
 use std::path::Path;
 
+use rayon::prelude::*;
 use vorpal_ann::tokenize;
 use vorpal_kg::{EdgeType, Kg, NodeId, SymbolKind};
 
 use crate::sketch::{SketchSidecar, is_test_path};
 
 const MAGIC: &[u8; 4] = b"VPST";
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
 const HEADER_BYTES: usize = 64;
-/// Postings per BMW skip block (standard Lucene/PISA block width).
+/// Maximum postings per BMW skip block (standard Lucene/PISA SIMD-BP128 width).
 const BLOCK_DOCS: usize = 128;
+/// Minimum VBMW sub-block width after variance-driven splitting (1 SIMD-32 group).
+const MIN_VBMW_DOCS: usize = 32;
 /// High flag bit in `BlockMeta::count_flags` indicating ≥1 posting in this block has `tf0 > 0`.
 const BLOCK_HAS_NAME_FLAG: u32 = 1 << 16;
+/// Flag bit in `BlockMeta::count_flags` indicating 16-gap SIMD-BP mini-frames (`1`) vs
+/// compact LEB128 delta-varint (`0`), chosen per block as the exact byte-length minimum.
+const BLOCK_BITPACK_FLAG: u32 = 1 << 17;
 const BLOCK_COUNT_MASK: u32 = 0xFFFF;
 /// Conservative f32 rounding headroom for Block-Max WAND upper-bound comparisons so IEEE-754
 /// summation order can never falsely prune a borderline or tied top-k candidate.
@@ -89,8 +96,103 @@ fn bm25_term(pseudo_tf: f32) -> f32 {
   pseudo_tf * (BM25_K1 + 1.0) / (pseudo_tf + BM25_K1)
 }
 
+/// Pack 8 `u32` gaps (each strictly `< 2^bit_width`) into exactly `bit_width` bytes
+/// (`8 * bit_width` bits = exact byte boundary for EVERY `bit_width ∈ 0..=32`!).
 #[inline]
-fn encode_varint_u32(mut v: u32, out: &mut Vec<u8>) {
+fn pack_8_gaps(gaps: [u32; 8], bit_width: u8, out: &mut Vec<u8>) {
+  let b = bit_width as usize;
+  if b == 0 {
+    return;
+  }
+  if b <= 16 {
+    let mut word = 0u128;
+    for (k, &g) in gaps.iter().enumerate() {
+      word |= (g as u128) << (k * b);
+    }
+    out.extend_from_slice(&word.to_le_bytes()[..b]);
+  } else {
+    let mut lo = 0u128;
+    let mut hi = 0u128;
+    for (k, &g) in gaps.iter().enumerate() {
+      let shift = k * b;
+      if shift < 128 {
+        lo |= (g as u128) << shift;
+        if shift + b > 128 {
+          hi |= (g as u128) >> (128 - shift);
+        }
+      } else {
+        hi |= (g as u128) << (shift - 128);
+      }
+    }
+    let mut buf = [0u8; 32];
+    buf[..16].copy_from_slice(&lo.to_le_bytes());
+    buf[16..].copy_from_slice(&hi.to_le_bytes());
+    out.extend_from_slice(&buf[..b]);
+  }
+}
+
+/// Branchlessly unpack up to 8 `u32` gaps from exactly `bit_width` packed bytes.
+#[inline]
+fn unpack_8_gaps(src: &[u8], bit_width: u8) -> [u32; 8] {
+  let b = bit_width as usize;
+  if b == 0 {
+    return [0u32; 8];
+  }
+  let mask: u32 = if b == 32 { u32::MAX } else { (1u32 << b) - 1 };
+  if b <= 16 {
+    let mut buf = [0u8; 16];
+    let take = b.min(src.len());
+    buf[..take].copy_from_slice(&src[..take]);
+    let word = u128::from_le_bytes(buf);
+    [
+      ((word) as u32) & mask,
+      ((word >> b) as u32) & mask,
+      ((word >> (2 * b)) as u32) & mask,
+      ((word >> (3 * b)) as u32) & mask,
+      ((word >> (4 * b)) as u32) & mask,
+      ((word >> (5 * b)) as u32) & mask,
+      ((word >> (6 * b)) as u32) & mask,
+      ((word >> (7 * b)) as u32) & mask,
+    ]
+  } else {
+    let mut buf = [0u8; 32];
+    let take = b.min(src.len());
+    buf[..take].copy_from_slice(&src[..take]);
+    let lo = u128::from_le_bytes(buf[..16].try_into().unwrap());
+    let hi = u128::from_le_bytes(buf[16..].try_into().unwrap());
+    let mut out = [0u32; 8];
+    for (k, slot) in out.iter_mut().enumerate() {
+      let shift = k * b;
+      let val = if shift + b <= 128 {
+        (lo >> shift) as u32
+      } else if shift >= 128 {
+        (hi >> (shift - 128)) as u32
+      } else {
+        ((lo >> shift) | (hi << (128 - shift))) as u32
+      };
+      *slot = val & mask;
+    }
+    out
+  }
+}
+
+#[inline]
+fn varint_len(v: u32) -> usize {
+  if v < (1 << 7) {
+    1
+  } else if v < (1 << 14) {
+    2
+  } else if v < (1 << 21) {
+    3
+  } else if v < (1 << 28) {
+    4
+  } else {
+    5
+  }
+}
+
+#[inline]
+fn write_varint(mut v: u32, out: &mut Vec<u8>) {
   while v >= 0x80 {
     out.push(((v as u8) & 0x7F) | 0x80);
     v >>= 7;
@@ -99,14 +201,14 @@ fn encode_varint_u32(mut v: u32, out: &mut Vec<u8>) {
 }
 
 #[inline]
-fn decode_varint_u32(data: &[u8], pos: &mut usize) -> Option<u32> {
+fn read_varint(buf: &[u8], pos: &mut usize) -> Option<u32> {
   let mut val = 0u32;
   let mut shift = 0u32;
   loop {
-    let b = *data.get(*pos)?;
+    let &b = buf.get(*pos)?;
     *pos += 1;
     val |= ((b & 0x7F) as u32) << shift;
-    if b & 0x80 == 0 {
+    if (b & 0x80) == 0 {
       return Some(val);
     }
     shift += 7;
@@ -116,23 +218,104 @@ fn decode_varint_u32(data: &[u8], pos: &mut usize) -> Option<u32> {
   }
 }
 
-/// Encode one 1..=128 posting block into `payload` using delta-varint doc_ids and 1-byte
-/// packed TFs (`0/1/2` inline in 2 bits per field, `3` escapes to a trailing raw `u8`).
+/// Encode one 1..=128 posting block into `payload` using adaptive per-block minimum of
+/// **16-gap SIMD-BP mini-frames** (`1 + 2·bit_width` bytes per 16 gaps — immune to single
+/// cross-subsystem outlier jumps) vs **LEB128 delta-varint** (zero padding on short blocks),
+/// followed by compact 1-byte packed TFs (`0/1/2` inline, `3` escapes to trailing raw `u8`).
 fn encode_block(
   postings: &[(u32, [u8; 3])],
-  lengths: &[[u8; 3]],
-  avgdl: [f32; 3],
+  scores: &[f32],
   payload: &mut Vec<u8>,
 ) -> BlockMeta {
   debug_assert!(!postings.is_empty() && postings.len() <= BLOCK_DOCS);
+  debug_assert_eq!(postings.len(), scores.len());
   let payload_offset = payload.len() as u64;
-  let mut prev_id = 0u32;
+  let first_doc = postings[0].0;
+  let count = postings.len();
+  let m = count - 1;
+  let mut gaps = [0u32; BLOCK_DOCS];
+  let mut prev = first_doc;
+  let mut var_bytes = 0usize;
+  for i in 1..count {
+    let id = postings[i].0;
+    let g = id - prev - 1;
+    gaps[i - 1] = g;
+    var_bytes += varint_len(g);
+    prev = id;
+  }
+  write_varint(first_doc, payload);
+
+  let full_frames = m / 16;
+  let mut frame_widths = [0u8; BLOCK_DOCS / 16];
+  let mut bp_bytes = 0usize;
+  if full_frames > 0 {
+    for (f, width_slot) in frame_widths.iter_mut().take(full_frames).enumerate() {
+      let base = f * 16;
+      let mut max_g = 0u32;
+      for &g in &gaps[base..base + 16] {
+        if g > max_g {
+          max_g = g;
+        }
+      }
+      let bw: u8 = if max_g == 0 {
+        0
+      } else {
+        (32 - max_g.leading_zeros()) as u8
+      };
+      *width_slot = bw;
+      bp_bytes += 1 + 2 * (bw as usize);
+    }
+    for &g in &gaps[full_frames * 16..m] {
+      bp_bytes += varint_len(g);
+    }
+  }
+  let use_bitpack = full_frames > 0 && bp_bytes <= var_bytes;
+  if use_bitpack {
+    for (f, &bw) in frame_widths.iter().take(full_frames).enumerate() {
+      let base = f * 16;
+      payload.push(bw);
+      pack_8_gaps(
+        [
+          gaps[base],
+          gaps[base + 1],
+          gaps[base + 2],
+          gaps[base + 3],
+          gaps[base + 4],
+          gaps[base + 5],
+          gaps[base + 6],
+          gaps[base + 7],
+        ],
+        bw,
+        payload,
+      );
+      pack_8_gaps(
+        [
+          gaps[base + 8],
+          gaps[base + 9],
+          gaps[base + 10],
+          gaps[base + 11],
+          gaps[base + 12],
+          gaps[base + 13],
+          gaps[base + 14],
+          gaps[base + 15],
+        ],
+        bw,
+        payload,
+      );
+    }
+    for &g in &gaps[full_frames * 16..m] {
+      write_varint(g, payload);
+    }
+  } else {
+    for &g in &gaps[..m] {
+      write_varint(g, payload);
+    }
+  }
+
+  // Columnar TF section right after doc_id deltas.
   let mut max_block_tf = 0.0f32;
   let mut has_name = false;
-  for (i, &(id, tf)) in postings.iter().enumerate() {
-    let delta = if i == 0 { id } else { id - prev_id - 1 };
-    prev_id = id;
-    encode_varint_u32(delta, payload);
+  for (&(_, tf), &score) in postings.iter().zip(scores) {
     let c0 = tf[0].min(3);
     let c1 = tf[1].min(3);
     let c2 = tf[2].min(3);
@@ -149,34 +332,92 @@ fn encode_block(
     if tf[0] > 0 {
       has_name = true;
     }
-    let dl = lengths.get(id as usize).copied().unwrap_or([0; 3]);
-    let score = bm25_term(bm25f_pseudo_tf(tf, dl, avgdl));
     if score > max_block_tf {
       max_block_tf = score;
     }
   }
-  let count_flags = (postings.len() as u32) | if has_name { BLOCK_HAS_NAME_FLAG } else { 0 };
+  let count_flags = (count as u32)
+    | if has_name { BLOCK_HAS_NAME_FLAG } else { 0 }
+    | if use_bitpack { BLOCK_BITPACK_FLAG } else { 0 };
   BlockMeta {
-    max_doc_id: prev_id,
+    max_doc_id: prev,
     max_block_tf,
     payload_offset,
     count_flags,
   }
 }
 
-/// Decode one skip block's postings into `out` (cleared first).
+/// Decode one adaptive SIMD-BP16 / delta-varint skip block's postings into `out`.
 #[inline]
 fn decode_block(payload: &[u8], meta: BlockMeta, out: &mut Vec<(u32, [u8; 3])>) {
   out.clear();
   let count = (meta.count_flags & BLOCK_COUNT_MASK) as usize;
+  if count == 0 {
+    return;
+  }
   let mut pos = meta.payload_offset as usize;
-  let mut prev_id = 0u32;
-  for i in 0..count {
-    let Some(delta) = decode_varint_u32(payload, &mut pos) else {
-      break;
-    };
-    let id = if i == 0 { delta } else { prev_id.wrapping_add(delta).wrapping_add(1) };
-    prev_id = id;
+  let Some(first_doc) = read_varint(payload, &mut pos) else {
+    return;
+  };
+  let m = count - 1;
+  let mut ids = [0u32; BLOCK_DOCS];
+  ids[0] = first_doc;
+  let mut prev = first_doc;
+  let mut idx = 1usize;
+  if (meta.count_flags & BLOCK_BITPACK_FLAG) != 0 {
+    let full_frames = m / 16;
+    for _ in 0..full_frames {
+      let Some(&bw) = payload.get(pos) else {
+        break;
+      };
+      pos += 1;
+      let b = bw as usize;
+      if b == 0 {
+        for _ in 0..16 {
+          prev = prev.wrapping_add(1);
+          ids[idx] = prev;
+          idx += 1;
+        }
+      } else {
+        let Some(chunk0) = payload.get(pos..pos + b) else {
+          break;
+        };
+        pos += b;
+        for g in unpack_8_gaps(chunk0, bw) {
+          prev = prev.wrapping_add(g).wrapping_add(1);
+          ids[idx] = prev;
+          idx += 1;
+        }
+        let Some(chunk1) = payload.get(pos..pos + b) else {
+          break;
+        };
+        pos += b;
+        for g in unpack_8_gaps(chunk1, bw) {
+          prev = prev.wrapping_add(g).wrapping_add(1);
+          ids[idx] = prev;
+          idx += 1;
+        }
+      }
+    }
+    while idx < count {
+      let Some(g) = read_varint(payload, &mut pos) else {
+        break;
+      };
+      prev = prev.wrapping_add(g).wrapping_add(1);
+      ids[idx] = prev;
+      idx += 1;
+    }
+  } else {
+    while idx < count {
+      let Some(g) = read_varint(payload, &mut pos) else {
+        break;
+      };
+      prev = prev.wrapping_add(g).wrapping_add(1);
+      ids[idx] = prev;
+      idx += 1;
+    }
+  }
+  for &id in ids.iter().take(count) {
     let Some(&flags) = payload.get(pos) else {
       break;
     };
@@ -193,6 +434,317 @@ fn decode_block(payload: &[u8], meta: BlockMeta, out: &mut Vec<(u32, [u8; 3])>) 
     }
     out.push((id, tf));
   }
+}
+
+/// Parameter-free **Variable-Size Block-Max WAND (`VBMW`, Mallia et al. SIGIR 2017)**
+/// strictly iterative block partitioner (explicit fixed stack, zero recursion): splits a
+/// block `B` (`len ≥ 64`) in half iff splitting cuts exact wasted upper-bound area
+/// `W(B) = |B|·max(B) − Σ(B)` by at least 50% (down to `MIN_VBMW_DOCS = 32`).
+/// Scale-invariant, zero magic score threshold, bit-identical BM25F.
+fn emit_vbmw_blocks(
+  postings: &[(u32, [u8; 3])],
+  scores: &[f32],
+  blocks: &mut Vec<BlockMeta>,
+  payload: &mut Vec<u8>,
+) {
+  let waste = |s: &[f32]| -> f64 {
+    let mut mx = 0.0f64;
+    let mut sum = 0.0f64;
+    for &v in s {
+      let vf = v as f64;
+      if vf > mx {
+        mx = vf;
+      }
+      sum += vf;
+    }
+    (s.len() as f64 * mx - sum).max(0.0)
+  };
+  // `BLOCK_DOCS = 128`, `MIN_VBMW_DOCS = 32` => max stack depth <= 4 (8 gives headroom).
+  let mut stack: [(usize, usize); 8] = [(0, 0); 8];
+  let mut sp = 1usize;
+  stack[0] = (0, postings.len());
+  while sp > 0 {
+    sp -= 1;
+    let (lo, hi) = stack[sp];
+    let n = hi - lo;
+    if n >= MIN_VBMW_DOCS * 2 {
+      let s = &scores[lo..hi];
+      let w_all = waste(s);
+      if w_all > 0.0 {
+        let mid = lo + n / 2;
+        let w_split = waste(&scores[lo..mid]) + waste(&scores[mid..hi]);
+        if w_split <= 0.5 * w_all {
+          // Push right half first so left half pops and emits in exact ascending order.
+          stack[sp] = (mid, hi);
+          sp += 1;
+          stack[sp] = (lo, mid);
+          sp += 1;
+          continue;
+        }
+      }
+    }
+    blocks.push(encode_block(&postings[lo..hi], &scores[lo..hi], payload));
+  }
+}
+
+/// Exact binary entropy term `d · log2(size / d)` for Dhulipala et al. (KDD 2016) log-gap
+/// bipartite graph bisection (`0` when `d == 0`).
+#[inline]
+fn bp_entropy(d: u32, size: f64) -> f64 {
+  if d == 0 {
+    0.0
+  } else {
+    let df = d as f64;
+    df * (size / df).log2()
+  }
+}
+
+/// Single non-recursive pass of Dhulipala et al. (KDD 2016) log-gap bipartite graph
+/// bisection on one contiguous slice `groups`: partitions `groups` into `[0..mid]` and
+/// `[mid..n]` minimizing exact posting-list log-gap entropy. Pure function of `(groups, terms_of)`.
+fn bp_bisect_once(groups: &mut [usize], terms_of: &[Vec<u32>]) {
+  const MAX_PASSES: usize = 4;
+  let n = groups.len();
+  let mid = n / 2;
+  let left_sz = mid as f64;
+  let right_sz = (n - mid) as f64;
+
+  // Compact local term remapping over only terms touched in this partition -> O(|edges|) RAM!
+  let mut touched: Vec<u32> = Vec::new();
+  for &g in groups.iter() {
+    touched.extend_from_slice(&terms_of[g]);
+  }
+  touched.sort_unstable();
+  touched.dedup();
+  let t_count = touched.len();
+  if t_count == 0 {
+    return;
+  }
+  let mut deg_l = vec![0u32; t_count];
+  let mut deg_r = vec![0u32; t_count];
+  let local_terms: Vec<Vec<u32>> = groups
+    .iter()
+    .map(|&g| {
+      terms_of[g]
+        .iter()
+        .filter_map(|t| touched.binary_search(t).ok().map(|i| i as u32))
+        .collect()
+    })
+    .collect();
+  for lt in &local_terms[..mid] {
+    for &t in lt {
+      deg_l[t as usize] += 1;
+    }
+  }
+  for lt in &local_terms[mid..] {
+    for &t in lt {
+      deg_r[t as usize] += 1;
+    }
+  }
+
+  let mut cur_order: Vec<usize> = (0..n).collect();
+  let mut gain_lr = vec![0.0f64; t_count];
+  let mut gain_rl = vec![0.0f64; t_count];
+  let mut l_scores: Vec<(f64, usize)> = Vec::with_capacity(mid);
+  let mut r_scores: Vec<(f64, usize)> = Vec::with_capacity(n - mid);
+
+  for _pass in 0..MAX_PASSES {
+    for t in 0..t_count {
+      let dl = deg_l[t];
+      let dr = deg_r[t];
+      let cur = bp_entropy(dl, left_sz) + bp_entropy(dr, right_sz);
+      gain_lr[t] = if dl > 0 {
+        cur - (bp_entropy(dl - 1, left_sz) + bp_entropy(dr + 1, right_sz))
+      } else {
+        0.0
+      };
+      gain_rl[t] = if dr > 0 {
+        cur - (bp_entropy(dl + 1, left_sz) + bp_entropy(dr - 1, right_sz))
+      } else {
+        0.0
+      };
+    }
+    l_scores.clear();
+    for pos in 0..mid {
+      let mut g = 0.0f64;
+      for &t in &local_terms[cur_order[pos]] {
+        g += gain_lr[t as usize];
+      }
+      l_scores.push((g, pos));
+    }
+    r_scores.clear();
+    for pos in mid..n {
+      let mut g = 0.0f64;
+      for &t in &local_terms[cur_order[pos]] {
+        g += gain_rl[t as usize];
+      }
+      r_scores.push((g, pos));
+    }
+    l_scores.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    r_scores.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+
+    let mut swaps = 0usize;
+    let max_pairs = mid.min(n - mid);
+    for k in 0..max_pairs {
+      if l_scores[k].0 + r_scores[k].0 <= 1e-9 {
+        break;
+      }
+      let lp = l_scores[k].1;
+      let rp = r_scores[k].1;
+      let li = cur_order[lp];
+      let ri = cur_order[rp];
+      for &t in &local_terms[li] {
+        deg_l[t as usize] -= 1;
+        deg_r[t as usize] += 1;
+      }
+      for &t in &local_terms[ri] {
+        deg_r[t as usize] -= 1;
+        deg_l[t as usize] += 1;
+      }
+      cur_order.swap(lp, rp);
+      swaps += 1;
+    }
+    if swaps == 0 {
+      break;
+    }
+  }
+
+  let orig_groups: Vec<usize> = groups.to_vec();
+  for (slot, &ord) in groups.iter_mut().zip(&cur_order) {
+    *slot = orig_groups[ord];
+  }
+}
+
+/// Strictly **iterative** level-by-level Bipartite Graph Bisection (`BP`, Dhulipala et al.
+/// KDD 2016) with zero runtime recursion: processes all disjoint partitions at each tree
+/// level in parallel via flat `par_iter_mut` (100% thread-count bit-identical, O(1) stack).
+fn bp_bisect_iterative(groups: &mut [usize], terms_of: &[Vec<u32>], num_terms: usize) {
+  const LEAF_SIZE: usize = 32;
+  const MAX_DEPTH: usize = 16;
+  if groups.len() <= LEAF_SIZE || num_terms == 0 {
+    return;
+  }
+  let mut lengths: Vec<usize> = vec![groups.len()];
+  for _depth in 0..MAX_DEPTH {
+    if !lengths.iter().any(|&len| len > LEAF_SIZE) {
+      break;
+    }
+    // Split `groups` iteratively into disjoint mutable slices matching `lengths`.
+    let mut slices: Vec<&mut [usize]> = Vec::with_capacity(lengths.len());
+    let mut rest: &mut [usize] = groups;
+    for &len in &lengths {
+      let (head, tail) = rest.split_at_mut(len);
+      if head.len() > LEAF_SIZE {
+        slices.push(head);
+      }
+      rest = tail;
+    }
+    if slices.len() == 1 {
+      bp_bisect_once(slices[0], terms_of);
+    } else {
+      slices.into_par_iter().for_each(|slice| {
+        bp_bisect_once(slice, terms_of);
+      });
+    }
+    let mut next_lengths = Vec::with_capacity(lengths.len() * 2);
+    for len in lengths {
+      if len > LEAF_SIZE {
+        let mid = len / 2;
+        next_lengths.push(mid);
+        next_lengths.push(len - mid);
+      } else {
+        next_lengths.push(len);
+      }
+    }
+    lengths = next_lengths;
+  }
+}
+
+/// Compute a deterministic BP document permutation `bp_to_orig` (`len == node_count`) from
+/// `(file_groups, lists)` so documents sharing informative subsystem tokens receive adjacent
+/// `bp_id`s. Returns `(bp_to_orig, orig_to_bp)`.
+fn compute_bp_order(
+  node_count: usize,
+  groups: &[Vec<u32>],
+  lists: &HashMap<String, Vec<(u32, [u8; 3])>>,
+) -> (Vec<u32>, Vec<u32>) {
+  let num_groups = groups.len();
+  if num_groups <= 64 || lists.is_empty() {
+    let identity: Vec<u32> = (0..node_count as u32).collect();
+    return (identity.clone(), identity);
+  }
+  let mut node_to_group = vec![u32::MAX; node_count];
+  for (gi, nodes) in groups.iter().enumerate() {
+    for &id in nodes {
+      if (id as usize) < node_count {
+        node_to_group[id as usize] = gi as u32;
+      }
+    }
+  }
+  // Select informative terms (`4 <= group_df <= num_groups / 2`) in deterministic token order.
+  let mut sorted_tokens: Vec<&String> = lists.keys().collect();
+  sorted_tokens.sort_unstable();
+  let mut group_terms: Vec<Vec<(u32, u32)>> = vec![Vec::new(); num_groups];
+  let mut term_id = 0u32;
+  let max_gdf = num_groups / 2;
+  let mut seen_groups: Vec<u32> = Vec::new();
+  for tok in sorted_tokens {
+    let postings = &lists[tok];
+    if postings.len() < 4 {
+      continue;
+    }
+    seen_groups.clear();
+    for &(id, _) in postings {
+      let g = node_to_group.get(id as usize).copied().unwrap_or(u32::MAX);
+      if g != u32::MAX {
+        seen_groups.push(g);
+      }
+    }
+    seen_groups.sort_unstable();
+    seen_groups.dedup();
+    let gdf = seen_groups.len();
+    if gdf < 4 || gdf > max_gdf {
+      continue;
+    }
+    let tid = term_id;
+    term_id += 1;
+    for &g in &seen_groups {
+      group_terms[g as usize].push((gdf as u32, tid));
+    }
+  }
+  // Keep up to 32 rarest informative terms per group (bounded O(F log F) work, zero hubs).
+  let terms_of: Vec<Vec<u32>> = group_terms
+    .into_iter()
+    .map(|mut ts| {
+      ts.sort_unstable();
+      ts.truncate(32);
+      let mut ids: Vec<u32> = ts.into_iter().map(|(_, t)| t).collect();
+      ids.sort_unstable();
+      ids
+    })
+    .collect();
+
+  let mut order: Vec<usize> = (0..num_groups).collect();
+  bp_bisect_iterative(&mut order, &terms_of, term_id as usize);
+
+  let mut bp_to_orig = Vec::with_capacity(node_count);
+  let mut orig_to_bp = vec![u32::MAX; node_count];
+  for gi in order {
+    for &orig in &groups[gi] {
+      let bp = bp_to_orig.len() as u32;
+      bp_to_orig.push(orig);
+      orig_to_bp[orig as usize] = bp;
+    }
+  }
+  // Append any remaining non-participating nodes deterministically so `bp_to_orig` is a bijection.
+  for (orig, slot) in orig_to_bp.iter_mut().enumerate() {
+    if *slot == u32::MAX {
+      let bp = bp_to_orig.len() as u32;
+      bp_to_orig.push(orig as u32);
+      *slot = bp;
+    }
+  }
+  (bp_to_orig, orig_to_bp)
 }
 
 /// Enclosing non-File container name(s) of `node` (e.g. struct/class/module for a method
@@ -322,8 +874,8 @@ impl BlockMeta {
   }
 }
 
-/// Build and atomically persist the v4 Block-Max WAND posting index for `kg` into `dir`,
-/// stamped with `base_stamp`.
+/// Build and atomically persist the v5 BP + SIMD-BP128 + VBMW posting index for `kg` into
+/// `dir`, stamped with `base_stamp`.
 pub fn build_postings(
   kg: &Kg,
   dir: &Path,
@@ -338,6 +890,10 @@ pub fn build_postings(
   let mut field_docs = [0u64; 3];
   let mut field_len_sums = [0u64; 3];
 
+  // Group participating nodes by source file path (preserving ascending orig_id within each
+  // file) for O(F log F) deterministic BP bipartite graph bisection.
+  let mut file_map: HashMap<&str, usize> = HashMap::new();
+  let mut file_groups: Vec<Vec<u32>> = Vec::new();
   let mut per_doc: HashMap<String, [u8; 3]> = HashMap::new();
   for id in 0..node_count as u64 {
     let Some(fields) = node_field_tokens(kg, id, sketch) else {
@@ -353,6 +909,18 @@ pub fn build_postings(
     }
     doc_count += 1;
     lengths[id as usize] = lens;
+    if let Some(view) = kg.node(NodeId::new(id)) {
+      let gi = match file_map.get(view.path) {
+        Some(&g) => g,
+        None => {
+          let g = file_groups.len();
+          file_map.insert(view.path, g);
+          file_groups.push(Vec::new());
+          g
+        }
+      };
+      file_groups[gi].push(id as u32);
+    }
     for f in 0..3 {
       if lens[f] > 0 {
         field_docs[f] += 1;
@@ -366,11 +934,11 @@ pub fn build_postings(
         entry[f] = entry[f].saturating_add(1);
       }
     }
-    // Iterating `id` ascending keeps every token's posting list sorted ascending.
     for (tok, tfs) in per_doc.drain() {
       lists.entry(tok).or_default().push((id as u32, tfs));
     }
   }
+  drop(file_map);
 
   let avgdl_f64 = [
     if field_docs[0] > 0 { field_len_sums[0] as f64 / field_docs[0] as f64 } else { 0.0 },
@@ -379,13 +947,23 @@ pub fn build_postings(
   ];
   let avgdl_f32 = [avgdl_f64[0] as f32, avgdl_f64[1] as f32, avgdl_f64[2] as f32];
 
-  write_v4_postings(dir, base_stamp, node_count, doc_count, avgdl_f64, avgdl_f32, &lengths, lists)?;
+  write_v5_postings(
+    dir,
+    base_stamp,
+    node_count,
+    doc_count,
+    avgdl_f64,
+    avgdl_f32,
+    &lengths,
+    &file_groups,
+    lists,
+  )?;
   vorpal_kg::phase_stamp("postings: build done");
   Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
-fn write_v4_postings(
+fn write_v5_postings(
   dir: &Path,
   base_stamp: u64,
   node_count: usize,
@@ -393,39 +971,86 @@ fn write_v4_postings(
   avgdl_f64: [f64; 3],
   avgdl_f32: [f32; 3],
   lengths: &[[u8; 3]],
+  groups: &[Vec<u32>],
   lists: HashMap<String, Vec<(u32, [u8; 3])>>,
 ) -> std::io::Result<()> {
+  let (bp_to_orig, orig_to_bp) = compute_bp_order(node_count, groups, &lists);
+  let mut lengths_bp = vec![[0u8; 3]; node_count];
+  for (bp, &orig) in bp_to_orig.iter().enumerate() {
+    lengths_bp[bp] = lengths[orig as usize];
+  }
+
   type TokenPostings = (String, Vec<(u32, [u8; 3])>);
-  let mut tokens: Vec<TokenPostings> = lists.into_iter().collect();
+  let mut tokens: Vec<TokenPostings> = lists.into_iter().filter(|(_, p)| !p.is_empty()).collect();
   tokens.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
-  let mut token_table = Vec::with_capacity(tokens.len() * 24);
-  let mut blocks: Vec<BlockMeta> = Vec::new();
-  let mut payload: Vec<u8> = Vec::new();
+  // RLE-compress `bp_to_orig` into contiguous `(orig_start, len)` runs: shrinks 35.6 MB
+  // uncompressed permutation table on Linux down to ~600 KB (58× smaller on disk & RAM!).
+  let mut bp_runs: Vec<(u32, u32)> = Vec::new();
+  for &orig in &bp_to_orig {
+    if let Some(last) = bp_runs.last_mut()
+      && last.0.wrapping_add(last.1) == orig
+    {
+      last.1 += 1;
+    } else {
+      bp_runs.push((orig, 1));
+    }
+  }
+  drop(bp_to_orig);
 
-  for (token, postings) in &tokens {
-    if postings.is_empty() {
-      continue;
-    }
-    let block_start = blocks.len() as u32;
-    let mut max_tf_score = 0.0f32;
-    for chunk in postings.chunks(BLOCK_DOCS) {
-      let meta = encode_block(chunk, lengths, avgdl_f32, &mut payload);
-      if meta.max_block_tf > max_tf_score {
-        max_tf_score = meta.max_block_tf;
+  // Parallel per-token remap + sort + VBMW block encoding (deterministic sorted merge).
+  type EncodedToken = (String, u32, f32, Vec<BlockMeta>, Vec<u8>);
+  let encoded: Vec<EncodedToken> = tokens
+    .into_par_iter()
+    .map(|(token, mut postings)| {
+      for (id, _) in &mut postings {
+        *id = orig_to_bp[*id as usize];
       }
-      blocks.push(meta);
+      postings.sort_unstable_by_key(|&(bp, _)| bp);
+      let df = postings.len() as u32;
+      let mut local_blocks: Vec<BlockMeta> = Vec::with_capacity(postings.len().div_ceil(BLOCK_DOCS));
+      let mut local_payload: Vec<u8> = Vec::with_capacity(postings.len() * 3);
+      let mut score_buf: Vec<f32> = Vec::with_capacity(BLOCK_DOCS);
+      for chunk in postings.chunks(BLOCK_DOCS) {
+        score_buf.clear();
+        for &(bp_id, tf) in chunk {
+          let dl = lengths_bp[bp_id as usize];
+          score_buf.push(bm25_term(bm25f_pseudo_tf(tf, dl, avgdl_f32)));
+        }
+        emit_vbmw_blocks(chunk, &score_buf, &mut local_blocks, &mut local_payload);
+      }
+      let max_tf_score = local_blocks
+        .iter()
+        .fold(0.0f32, |m, b| m.max(b.max_block_tf));
+      (token, df, max_tf_score, local_blocks, local_payload)
+    })
+    .collect();
+  drop(orig_to_bp);
+
+  let written_tokens = encoded.len() as u64;
+  let total_blocks: usize = encoded.iter().map(|e| e.3.len()).sum();
+  let total_payload: usize = encoded.iter().map(|e| e.4.len()).sum();
+  let mut token_table = Vec::with_capacity(encoded.len() * 24);
+  let mut blocks: Vec<BlockMeta> = Vec::with_capacity(total_blocks);
+  let mut payload: Vec<u8> = Vec::with_capacity(total_payload);
+
+  for (token, df, max_tf_score, local_blocks, local_payload) in encoded {
+    let block_start = blocks.len() as u32;
+    let block_count = local_blocks.len() as u32;
+    let base_off = payload.len() as u64;
+    for mut b in local_blocks {
+      b.payload_offset += base_off;
+      blocks.push(b);
     }
-    let block_count = (blocks.len() as u32) - block_start;
+    payload.extend_from_slice(&local_payload);
     let bytes = token.as_bytes();
     token_table.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
     token_table.extend_from_slice(bytes);
-    token_table.extend_from_slice(&(postings.len() as u32).to_le_bytes());
+    token_table.extend_from_slice(&df.to_le_bytes());
     token_table.extend_from_slice(&max_tf_score.to_le_bytes());
     token_table.extend_from_slice(&block_start.to_le_bytes());
     token_table.extend_from_slice(&block_count.to_le_bytes());
   }
-  let written_tokens = tokens.iter().filter(|(_, p)| !p.is_empty()).count() as u64;
 
   let tmp = dir.join("postings.bin.tmp");
   let path = dir.join("postings.bin");
@@ -440,8 +1065,13 @@ fn write_v4_postings(
       out.write_all(&a.to_le_bytes())?;
     }
     out.write_all(&written_tokens.to_le_bytes())?;
-    for lens in lengths {
+    for lens in &lengths_bp {
       out.write_all(lens)?;
+    }
+    out.write_all(&(bp_runs.len() as u64).to_le_bytes())?;
+    for &(orig_start, len) in &bp_runs {
+      out.write_all(&orig_start.to_le_bytes())?;
+      out.write_all(&len.to_le_bytes())?;
     }
     out.write_all(&token_table)?;
     out.write_all(&(blocks.len() as u64).to_le_bytes())?;
@@ -545,24 +1175,23 @@ impl<'a> BmwCursor<'a> {
   }
 
   #[inline]
-  fn load_block(&mut self, idx: usize) {
-    if idx >= self.blocks.len() {
-      self.block_idx = self.blocks.len();
-      self.decoded.clear();
+  fn load_block(&mut self, mut idx: usize) {
+    while idx < self.blocks.len() {
+      self.block_idx = idx;
+      decode_block(self.payload, self.blocks[idx], &mut self.decoded);
       self.pos = 0;
-      self.cur_doc = u32::MAX;
-      self.cur_tf = [0; 3];
-      return;
+      if let Some(&(id, tf)) = self.decoded.first() {
+        self.cur_doc = id;
+        self.cur_tf = tf;
+        return;
+      }
+      idx += 1;
     }
-    self.block_idx = idx;
-    decode_block(self.payload, self.blocks[idx], &mut self.decoded);
+    self.block_idx = self.blocks.len();
+    self.decoded.clear();
     self.pos = 0;
-    if let Some(&(id, tf)) = self.decoded.first() {
-      self.cur_doc = id;
-      self.cur_tf = tf;
-    } else {
-      self.load_block(idx + 1);
-    }
+    self.cur_doc = u32::MAX;
+    self.cur_tf = [0; 3];
   }
 
   /// Advance by exactly one posting.
@@ -630,14 +1259,18 @@ impl<'a> BmwCursor<'a> {
   }
 }
 
-/// A loaded v4 Block-Max WAND BM25F posting index.
+/// A loaded v5 BP + adaptive SIMD-BP16 + VBMW BM25F posting index.
 pub struct Postings {
   stamp: u64,
   tokens: HashMap<String, TokenMeta>,
   blocks: Vec<BlockMeta>,
   payload: Vec<u8>,
-  /// Dense per-node field lengths `[name, context, sketch]` (saturating u8 each).
+  /// Dense per-BP-id field lengths `[name, context, sketch]` (saturating u8 each).
   lengths: Vec<[u8; 3]>,
+  /// RLE-compressed bijection `bp_id → original KG node_id`: parallel sorted `bp_starts`
+  /// and corresponding `orig_starts` (~600 KB vs 35.6 MB at Linux scale, L2-resident).
+  bp_starts: Vec<u32>,
+  orig_starts: Vec<u32>,
   /// Participating docs (nodes with ≥1 token in any field) — BM25F's N.
   doc_count: u64,
   /// Mean non-empty field lengths `[avgdl_0, avgdl_1, avgdl_2]`, cast once from f64.
@@ -645,7 +1278,17 @@ pub struct Postings {
 }
 
 impl Postings {
-  /// Load `dir`'s posting index if present, v4, and structurally sound. `None` is always
+  #[inline]
+  fn bp_to_orig_id(&self, bp: u32) -> u32 {
+    let idx = self.bp_starts.partition_point(|&s| s <= bp);
+    if idx == 0 {
+      return bp;
+    }
+    let r = idx - 1;
+    self.orig_starts[r].wrapping_add(bp.wrapping_sub(self.bp_starts[r]))
+  }
+
+  /// Load `dir`'s posting index if present, v5, and structurally sound. `None` is always
   /// safe: callers fall back to exhaustive scans.
   pub fn load(dir: &Path) -> Option<Postings> {
     let bytes = fs::read(dir.join("postings.bin")).ok()?;
@@ -674,8 +1317,28 @@ impl Postings {
       .chunks_exact(3)
       .map(|c| [c[0], c[1], c[2]])
       .collect();
+    let bp_run_count = u64::from_le_bytes(
+      bytes.get(lengths_end..lengths_end + 8)?.try_into().ok()?,
+    ) as usize;
+    let bp_runs_start = lengths_end + 8;
+    let bp_bytes = bp_run_count.checked_mul(8)?;
+    let bp_end = bp_runs_start.checked_add(bp_bytes)?;
+    let raw_bp = bytes.get(bp_runs_start..bp_end)?;
+    let mut bp_starts = Vec::with_capacity(bp_run_count);
+    let mut orig_starts = Vec::with_capacity(bp_run_count);
+    let mut bp_acc = 0u32;
+    for chunk in raw_bp.chunks_exact(8) {
+      let orig_start = u32::from_le_bytes(chunk[0..4].try_into().ok()?);
+      let len = u32::from_le_bytes(chunk[4..8].try_into().ok()?);
+      bp_starts.push(bp_acc);
+      orig_starts.push(orig_start);
+      bp_acc = bp_acc.checked_add(len)?;
+    }
+    if bp_acc as usize != node_count {
+      return None;
+    }
     let mut tokens = HashMap::with_capacity(token_count);
-    let mut at = lengths_end;
+    let mut at = bp_end;
     for _ in 0..token_count {
       let len = u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?) as usize;
       at += 2;
@@ -718,7 +1381,6 @@ impl Postings {
       });
     }
     let payload = bytes.get(blocks_end..)?.to_vec();
-    // Validate block ranges and payload offsets once at load.
     for meta in tokens.values() {
       let end = (meta.block_start as usize).checked_add(meta.block_count as usize)?;
       if end > blocks.len() {
@@ -736,6 +1398,8 @@ impl Postings {
       blocks,
       payload,
       lengths,
+      bp_starts,
+      orig_starts,
       doc_count,
       avgdl,
     })
@@ -807,44 +1471,49 @@ impl Postings {
     }
     metas.sort_by_key(|m| m.df);
     let mut out = self.decode_name_ids(metas[0]);
-    if out.is_empty() || metas.len() == 1 {
+    if out.is_empty() {
       return Some(out);
     }
-    let mut buf = Vec::with_capacity(BLOCK_DOCS);
-    for &meta in &metas[1..] {
-      let blocks = self.blocks_of(meta);
-      let mut blk_idx = 0usize;
-      let mut decoded_blk = usize::MAX;
-      let mut write = 0usize;
-      for read in 0..out.len() {
-        let target = out[read];
-        // Gallop forward in `blocks` to the first block with `max_doc_id >= target`.
-        if blk_idx < blocks.len() && blocks[blk_idx].max_doc_id < target {
-          let rel = blocks[blk_idx + 1..].partition_point(|b| b.max_doc_id < target);
-          blk_idx += 1 + rel;
+    if metas.len() > 1 {
+      let mut buf = Vec::with_capacity(BLOCK_DOCS);
+      for &meta in &metas[1..] {
+        let blocks = self.blocks_of(meta);
+        let mut blk_idx = 0usize;
+        let mut decoded_blk = usize::MAX;
+        let mut write = 0usize;
+        for read in 0..out.len() {
+          let target = out[read];
+          if blk_idx < blocks.len() && blocks[blk_idx].max_doc_id < target {
+            let rel = blocks[blk_idx + 1..].partition_point(|b| b.max_doc_id < target);
+            blk_idx += 1 + rel;
+          }
+          let Some(&b) = blocks.get(blk_idx) else {
+            break;
+          };
+          if !b.has_name() {
+            continue;
+          }
+          if decoded_blk != blk_idx {
+            decode_block(&self.payload, b, &mut buf);
+            decoded_blk = blk_idx;
+          }
+          if let Ok(pos) = buf.binary_search_by_key(&target, |&(id, _)| id)
+            && buf[pos].1[0] > 0
+          {
+            out[write] = target;
+            write += 1;
+          }
         }
-        let Some(&b) = blocks.get(blk_idx) else {
+        out.truncate(write);
+        if out.is_empty() {
           break;
-        };
-        if !b.has_name() {
-          continue;
         }
-        if decoded_blk != blk_idx {
-          decode_block(&self.payload, b, &mut buf);
-          decoded_blk = blk_idx;
-        }
-        if let Ok(pos) = buf.binary_search_by_key(&target, |&(id, _)| id)
-          && buf[pos].1[0] > 0
-        {
-          out[write] = target;
-          write += 1;
-        }
-      }
-      out.truncate(write);
-      if out.is_empty() {
-        break;
       }
     }
+    for slot in &mut out {
+      *slot = self.bp_to_orig_id(*slot);
+    }
+    out.sort_unstable();
     Some(out)
   }
 
@@ -1085,9 +1754,11 @@ impl Postings {
       }
 
       if cursors[0].cur_doc == pivot_doc {
-        // Every cursor `0..=p` sits at `pivot_doc` (and every `i > p` has `cur_doc > pivot_doc`).
+        // Every cursor `0..=p` sits at `pivot_doc` (in BP space). Map back to `orig_id`
+        // only for evaluated pivot survivors (zero translation cost on skipped blocks!).
         let dl_base = self.lengths.get(pivot_doc as usize).copied().unwrap_or([0; 3]);
-        if dl_base != [0, 0, 0] && admit(pivot_doc) {
+        let orig_id = self.bp_to_orig_id(pivot_doc);
+        if dl_base != [0, 0, 0] && admit(orig_id) {
           // Sort `0..=p` by canonical `orig_idx` so f32 additions run in IDENTICAL order
           // to non-BMW / exhaustive BM25F (bit-identical scores and tie-breaking).
           eval_order.clear();
@@ -1102,7 +1773,7 @@ impl Postings {
             let mut tf = c.cur_tf;
             let mut dl = dl_base;
             if let Some((mid, sub_tf, sub_dl)) = mask_info[c.orig_idx]
-              && pivot_doc == mid
+              && orig_id == mid
             {
               tf[2] = tf[2].saturating_sub(sub_tf);
               dl[2] = dl[2].saturating_sub(sub_dl);
@@ -1123,7 +1794,7 @@ impl Postings {
             }
           }
           if matched >= required && matched_literals >= min_literals {
-            let candidate = TopHeapDoc { score, id: pivot_doc };
+            let candidate = TopHeapDoc { score, id: orig_id };
             if top.len() < heap_k {
               top.push(candidate);
             } else if let Some(&worst) = top.peek()
@@ -1396,7 +2067,7 @@ mod tests {
     lists.insert("docword".into(), vec![(1, [0, 0, 1])]);
     lists.insert("kg".into(), vec![(3, [1, 0, 0])]);
     lists.insert("load".into(), vec![(1, [1, 0, 0]), (3, [1, 0, 0])]);
-    write_v4_postings(
+    write_v5_postings(
       dir,
       stamp,
       4,
@@ -1404,6 +2075,7 @@ mod tests {
       [2.0, 0.0, 1.0],
       [2.0, 0.0, 1.0],
       &lengths,
+      &[vec![1], vec![3]],
       lists,
     )
     .unwrap();
@@ -1529,8 +2201,22 @@ mod tests {
       field_sums[2] as f64 / field_docs[2] as f64,
     ];
     let avgdl_f32 = [avgdl_f64[0] as f32, avgdl_f64[1] as f32, avgdl_f64[2] as f32];
-    write_v4_postings(&dir, 42, n, n as u64, avgdl_f64, avgdl_f32, &lengths, lists.clone()).unwrap();
-    let postings = Postings::load(&dir).expect("v4 loads");
+    // Exercise non-trivial BP reordering (1 group per doc so BP actively permutes ids!) +
+    // VBMW + SIMD-BP128 end-to-end against brute-force exhaustive reference!
+    let groups: Vec<Vec<u32>> = (0..n as u32).map(|id| vec![id]).collect();
+    write_v5_postings(
+      &dir,
+      42,
+      n,
+      n as u64,
+      avgdl_f64,
+      avgdl_f32,
+      &lengths,
+      &groups,
+      lists.clone(),
+    )
+    .unwrap();
+    let postings = Postings::load(&dir).expect("v5 BP+SIMD-BP128+VBMW loads");
 
     // Exhaustive brute-force reference scorer in exact canonical sorted-token order.
     let reference = |q: &[String], extra: &[(String, f32)], pool: usize, admit: &dyn Fn(u32) -> bool| -> Vec<u64> {
