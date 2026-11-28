@@ -1372,7 +1372,7 @@ mod tests {
     ];
     let table = FileTable::from_rows(&rows);
     let path_of = |f: u32| rows[f as usize].0;
-    assert_eq!(table.ranges_for(path_of, &tight).ranges(), &[0..10]);
+    assert_eq!(table.ranges_for(path_of, &tight).ranges(), std::slice::from_ref(&(0..10)));
     assert!(table.ranges_for(path_of, &disjoint).is_empty());
   }
 
