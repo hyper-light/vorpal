@@ -13,6 +13,7 @@
 pub mod annfiles;
 pub mod artifact;
 mod dense;
+mod distill;
 pub mod duration;
 pub mod cochange;
 pub mod traces;
@@ -23,6 +24,7 @@ pub mod impact;
 pub mod autowarm;
 pub mod graph_predicates;
 pub mod postings;
+pub mod sketch;
 pub mod records;
 pub mod textsearch;
 pub mod chunks;
@@ -2157,11 +2159,33 @@ pub(crate) fn embed_node_into(
   row: &mut [f32],
   root: &str,
 ) {
+  embed_node_with_sketch(kg, embedder, id, row, root, None);
+}
+
+/// Embed one node with optional behaviour-sketch enrichment (Item 14). Under the lexical
+/// hashing tier the surface stays `[name, name, signature, basename]` byte-for-byte; under
+/// the learned tier (where uSIF downweights frequent prose terms) any non-empty behaviour
+/// sketch joins the pooled surface so behavioural queries hit directly in Tier 1.
+pub(crate) fn embed_node_with_sketch(
+  kg: &Kg,
+  embedder: &ActiveEmbedder,
+  id: u64,
+  row: &mut [f32],
+  root: &str,
+  sketch: Option<&sketch::SketchSidecar>,
+) {
   if let Some(view) = kg.node(NodeId::new(id)) {
     // File nodes are NAMED by their stored (canonical, absolute) path — strip the tree
     // root so only tree-relative tokens reach the vector (see `embedding_root`).
     let name = view.name.strip_prefix(root).unwrap_or(view.name);
     let basename = view.path.rsplit('/').next().unwrap_or(view.path);
+    if matches!(embedder, ActiveEmbedder::Learned(_))
+      && let Some(sk) = sketch.map(|s| s.sketch(id)).filter(|s| !s.is_empty())
+    {
+      let parts = [name, name, view.signature, basename, sk];
+      embedder.embed_node_parts(&parts, row);
+      return;
+    }
     let parts = [name, name, view.signature, basename];
     embedder.embed_node_parts(&parts, row);
   } else {
@@ -2518,8 +2542,26 @@ pub mod tune;
 /// not a derived law) — revisit under a recorded sweep if the reranker becomes a
 /// hot path.
 const ENCODER_CACHE_ROWS: usize = 4096;
+const RERANK_CACHE_FILE: &str = "ann.rerank.cache";
+const RERANK_CACHE_MAGIC: &[u8; 4] = b"VRKC";
+pub(crate) const RERANK_CACHE_VERSION: u32 = 1;
+/// Header: magic(4) + version(4) + stamp(8) + model_identity(16) + recipe_hash(8) + dim(4) + count(4) = 48B.
+const RERANK_CACHE_HEADER_BYTES: usize = 48;
 
-/// FIFO-bounded map of node id → L2-normalized candidate-surface embedding.
+fn rerank_recipe_hash(has_sidecar: bool) -> u64 {
+  let surfaces = dense::active_surface_pair();
+  let label = if has_sidecar {
+    surfaces.sidecar.label()
+  } else {
+    surfaces.rerank.label()
+  };
+  xxhash_rust::xxh3::xxh3_64(label.as_bytes())
+}
+
+/// FIFO-bounded map of node id → L2-normalized candidate-surface embedding, backed
+/// optionally by `<generation_dir>/ann.rerank.cache` (exact f32 rows, checksum-sealed,
+/// keyed by `(stamp, model_identity, recipe_hash, dim)`). Pure latency cache: identical
+/// f32 bits to fresh encoding, so persistent caching is 100% ranking- and determinism-invariant.
 #[derive(Default)]
 struct EncoderCache {
   map: HashMap<u64, Vec<f32>>,
@@ -2538,6 +2580,134 @@ impl EncoderCache {
     }
     self.order.push_back(id);
     self.map.insert(id, row);
+  }
+
+  /// Load a coherent persisted cache from `generation_dir`. Any missing, stale,
+  /// mismatched, truncated, or corrupt file silently yields an empty cache.
+  fn load(
+    generation_dir: &Path,
+    stamp: u64,
+    model_identity: u128,
+    recipe_hash: u64,
+    dim: usize,
+  ) -> EncoderCache {
+    let Ok(bytes) = fs::read(generation_dir.join(RERANK_CACHE_FILE)) else {
+      return EncoderCache::default();
+    };
+    if bytes.len() < RERANK_CACHE_HEADER_BYTES + 16 {
+      return EncoderCache::default();
+    }
+    let body_len = bytes.len() - 16;
+    let stored = u128::from_le_bytes(bytes[body_len..].try_into().expect("16B trailer"));
+    if xxhash_rust::xxh3::xxh3_128(&bytes[..body_len]) != stored {
+      return EncoderCache::default();
+    }
+    if &bytes[0..4] != RERANK_CACHE_MAGIC {
+      return EncoderCache::default();
+    }
+    let version = u32::from_le_bytes(bytes[4..8].try_into().expect("4B"));
+    let file_stamp = u64::from_le_bytes(bytes[8..16].try_into().expect("8B"));
+    let file_model = u128::from_le_bytes(bytes[16..32].try_into().expect("16B"));
+    let file_recipe = u64::from_le_bytes(bytes[32..40].try_into().expect("8B"));
+    let file_dim = u32::from_le_bytes(bytes[40..44].try_into().expect("4B")) as usize;
+    let count = u32::from_le_bytes(bytes[44..48].try_into().expect("4B")) as usize;
+    if version != RERANK_CACHE_VERSION
+      || file_stamp != stamp
+      || file_model != model_identity
+      || file_recipe != recipe_hash
+      || file_dim != dim
+      || dim == 0
+      || count > ENCODER_CACHE_ROWS
+    {
+      return EncoderCache::default();
+    }
+    let ids_bytes = match count.checked_mul(8) {
+      Some(n) => n,
+      None => return EncoderCache::default(),
+    };
+    let rows_bytes = match count.checked_mul(dim).and_then(|c| c.checked_mul(4)) {
+      Some(n) => n,
+      None => return EncoderCache::default(),
+    };
+    let Some(expected_body) = RERANK_CACHE_HEADER_BYTES
+      .checked_add(ids_bytes)
+      .and_then(|n| n.checked_add(rows_bytes))
+    else {
+      return EncoderCache::default();
+    };
+    if body_len != expected_body {
+      return EncoderCache::default();
+    }
+    let mut cache = EncoderCache {
+      map: HashMap::with_capacity(count),
+      order: std::collections::VecDeque::with_capacity(count),
+    };
+    let ids_start = RERANK_CACHE_HEADER_BYTES;
+    let rows_start = ids_start + ids_bytes;
+    for i in 0..count {
+      let id = u64::from_le_bytes(
+        bytes[ids_start + i * 8..ids_start + (i + 1) * 8]
+          .try_into()
+          .expect("8B id"),
+      );
+      let row_slice = &bytes[rows_start + i * dim * 4..rows_start + (i + 1) * dim * 4];
+      let row: Vec<f32> = row_slice
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+      if row.iter().any(|v| !v.is_finite()) {
+        return EncoderCache::default();
+      }
+      cache.insert(id, row);
+    }
+    cache
+  }
+
+  /// Atomically persist the current cache entries (`tmp.<pid>` + rename). Write errors
+  /// (e.g. read-only index directories) are ignored cleanly — caching is purely best-effort.
+  fn save(
+    &self,
+    generation_dir: &Path,
+    stamp: u64,
+    model_identity: u128,
+    recipe_hash: u64,
+    dim: usize,
+  ) {
+    if self.order.is_empty() || dim == 0 {
+      return;
+    }
+    let count = self.order.len().min(ENCODER_CACHE_ROWS);
+    let total = RERANK_CACHE_HEADER_BYTES + count * 8 + count * dim * 4 + 16;
+    let mut bytes = Vec::with_capacity(total);
+    bytes.extend_from_slice(RERANK_CACHE_MAGIC);
+    bytes.extend_from_slice(&RERANK_CACHE_VERSION.to_le_bytes());
+    bytes.extend_from_slice(&stamp.to_le_bytes());
+    bytes.extend_from_slice(&model_identity.to_le_bytes());
+    bytes.extend_from_slice(&recipe_hash.to_le_bytes());
+    bytes.extend_from_slice(&(dim as u32).to_le_bytes());
+    bytes.extend_from_slice(&(count as u32).to_le_bytes());
+    for &id in self.order.iter().take(count) {
+      bytes.extend_from_slice(&id.to_le_bytes());
+    }
+    for &id in self.order.iter().take(count) {
+      let Some(row) = self.map.get(&id) else {
+        return;
+      };
+      if row.len() != dim {
+        return;
+      }
+      for &val in row {
+        bytes.extend_from_slice(&val.to_le_bytes());
+      }
+    }
+    let checksum = xxhash_rust::xxh3::xxh3_128(&bytes);
+    bytes.extend_from_slice(&checksum.to_le_bytes());
+    let tmp = generation_dir.join(format!("{RERANK_CACHE_FILE}.tmp.{}", std::process::id()));
+    if fs::write(&tmp, &bytes).is_ok() {
+      let _ = fs::rename(&tmp, generation_dir.join(RERANK_CACHE_FILE));
+    } else {
+      let _ = fs::remove_file(&tmp);
+    }
   }
 }
 
@@ -2634,7 +2804,9 @@ fn load_dense_sidecar(
   let Some(record) = dense::fresh_record(generation_dir, stamp, encoder) else {
     return (None, false, 0);
   };
-  let Some(sidecar) = dense::DenseSidecar::load(generation_dir, stamp) else {
+  let Some(sidecar) =
+    dense::DenseSidecar::load_with_distill(generation_dir, stamp, Some(encoder), Some(&record))
+  else {
     return (None, false, 0);
   };
   let eligible = record.eligible;
@@ -2711,12 +2883,34 @@ fn ensure_dense(
     return;
   };
   if dense::fresh_record(index_dir, stamp, &encoder).is_some_and(|record| record.complete) {
+    distill::remove_if_present(index_dir);
     return;
   }
-  if let Err(reason) = dense::fill(kg, index_dir, stamp, &encoder, cap_secs) {
-    vorpal_kg::phase_stamp(&format!(
-      "dense: fill stopped ({reason}) — the committed checkpoint keeps serving"
-    ));
+  match dense::fill(kg, index_dir, stamp, &encoder, cap_secs) {
+    Ok(record) => {
+      if record.complete {
+        distill::remove_if_present(index_dir);
+      } else if record.coverage > 0 {
+        let sketch = sketch::SketchSidecar::load(index_dir, stamp);
+        if let Err(reason) = distill::build_for_partial_dense(
+          kg,
+          index_dir,
+          stamp,
+          &encoder,
+          &record,
+          sketch.as_ref(),
+        ) {
+          vorpal_kg::phase_stamp(&format!(
+            "distill: skipped ({reason}) — partial ann.dense keeps serving"
+          ));
+        }
+      }
+    }
+    Err(reason) => {
+      vorpal_kg::phase_stamp(&format!(
+        "dense: fill stopped ({reason}) — the committed checkpoint keeps serving"
+      ));
+    }
   }
 }
 
@@ -2953,10 +3147,16 @@ fn ensure_ann(
     return Ok(WarmOutcome::Cancelled);
   }
   if ann_is_fresh(index_dir, current, selection) {
+    // Ensure behaviour sketches exist before healing BM25F postings.
+    let sketch = if sketch::is_fresh(index_dir, current) {
+      sketch::SketchSidecar::load(index_dir, current)
+    } else {
+      sketch::SketchSidecar::build(&kg, index_dir, current).ok()
+    };
     // The vector tier is current, but the lexical tier heals independently (it can be
     // missing on indexes warmed by older builds, or after a partial cleanup).
     if !postings::postings_are_fresh(index_dir, current) {
-      postings::build_postings(&kg, index_dir, current)?;
+      postings::build_postings(&kg, index_dir, current, sketch.as_ref())?;
     }
     if cancelled() {
       return Ok(WarmOutcome::Cancelled);
@@ -2968,7 +3168,7 @@ fn ensure_ann(
       && let Ok(ann) = AnnIndex::load(&index_dir.join("ann.bin"))
       && let Some(embedder) = coherent_persisted_embedder(index_dir, current)
     {
-      let crossover = calibrate_semantic_cutover(&kg, &ann, &embedder);
+      let crossover = calibrate_semantic_cutover(&kg, &ann, &embedder, sketch.as_ref());
       write_ann_calibration(index_dir, current, crossover)?;
     }
     // The per-corpus BM25 gate heals independently too (pre-gate records carry no
@@ -2992,12 +3192,19 @@ fn ensure_ann(
   if cancelled() {
     return Ok(WarmOutcome::Cancelled);
   }
+  // Build (or reuse fresh) per-definition behaviour sketches once for this generation —
+  // shared by learned training, learned node embedding, BM25F postings, and holdout probes.
+  let sketch = if sketch::is_fresh(index_dir, current) {
+    sketch::SketchSidecar::load(index_dir, current)
+  } else {
+    sketch::SketchSidecar::build(&kg, index_dir, current).ok()
+  };
   // Build under the SELECTED tier. A learned selection whose corpus is below the
   // learned tier's floor falls back to lexical with the reason STATED in the persisted
   // record — never a silent zero.
   let (embedder, note) = match selection {
     SemanticTier::Lexical => (ActiveEmbedder::Lexical(LexicalEmbedder::default()), None),
-    SemanticTier::Learned => match train_learned_model(&kg, index_dir) {
+    SemanticTier::Learned => match train_learned_model(&kg, index_dir, sketch.as_ref()) {
       Ok(learned) => (ActiveEmbedder::Learned(Box::new(learned)), None),
       Err(reason) => (
         ActiveEmbedder::Lexical(LexicalEmbedder::default()),
@@ -3009,7 +3216,7 @@ fn ensure_ann(
   // grade-passed, hub-pruned edges — learned tier only. ANY problem states itself in
   // the provenance note and the build proceeds unrefined (the auto-disable law).
   let (retrofitted, retrofit_note) = match &embedder {
-    ActiveEmbedder::Learned(_) => match retrofit_learned_rows(&kg, index_dir, &embedder) {
+    ActiveEmbedder::Learned(_) => match retrofit_learned_rows(&kg, index_dir, &embedder, sketch.as_ref()) {
       Ok(rows) => (Some(rows), None),
       Err(reason) => (None, Some(format!("retrofit disabled: {reason}"))),
     },
@@ -3028,7 +3235,7 @@ fn ensure_ann(
     // Before the vector build: the retrofit scratch is swept at the next retrofit entry.
     return Ok(WarmOutcome::Cancelled);
   }
-  build_ann(&kg, index_dir, current, &embedder, retrofitted.as_ref())
+  build_ann(&kg, index_dir, current, &embedder, retrofitted.as_ref(), sketch.as_ref())
     .map_err(|err| err as Box<dyn Error>)?;
   if let Some(rows) = retrofitted {
     // The tier has consumed the refined rows; scratch is done (crash residue is
@@ -3080,7 +3287,7 @@ fn ensure_ann(
   // fallback correctness — a search whose postings are stale takes the exhaustive
   // name scan and stays exact.
   if !postings::postings_are_fresh(index_dir, current) {
-    postings::build_postings(&kg, index_dir, current)?;
+    postings::build_postings(&kg, index_dir, current, sketch.as_ref())?;
   }
   if cancelled() {
     return Ok(WarmOutcome::Cancelled);
@@ -3089,7 +3296,7 @@ fn ensure_ann(
   // Calibrate the semantic-engine crossover on the just-built tier — measured on this
   // machine over this index's rows, through the tier's own embedder.
   let ann = AnnIndex::load(&index_dir.join("ann.bin"))?;
-  let crossover = calibrate_semantic_cutover(&kg, &ann, &embedder);
+  let crossover = calibrate_semantic_cutover(&kg, &ann, &embedder, sketch.as_ref());
   write_ann_calibration(index_dir, current, crossover)?;
   // Gate the per-corpus BM25 fourth list on the now-fully-servable generation and
   // rewrite the record with the verdict (deterministic — see `ensure_bm25_gate`).
@@ -3116,7 +3323,11 @@ const LEARNED_TRAIN_SEED: u64 = 1;
 /// set), with bounded-memory resources derived from the machine and corpus probes. The
 /// training scratch lives inside the generation dir, swept before and removed after —
 /// the scratch lifecycle law.
-fn train_learned_model(kg: &Kg, index_dir: &Path) -> Result<LearnedStaticEmbedder, String> {
+fn train_learned_model(
+  kg: &Kg,
+  index_dir: &Path,
+  sketch: Option<&sketch::SketchSidecar>,
+) -> Result<LearnedStaticEmbedder, String> {
   let scratch = index_dir.join("train.scratch");
   let _ = fs::remove_dir_all(&scratch);
   fs::create_dir_all(&scratch).map_err(|e| format!("creating {}: {e}", scratch.display()))?;
@@ -3154,46 +3365,108 @@ fn train_learned_model(kg: &Kg, index_dir: &Path) -> Result<LearnedStaticEmbedde
     }
   }
   let cap: u64 = if callable_max == 0 { u64::MAX } else { callable_max };
+  let admit_doc = |kind: vorpal_kg::SymbolKind, seen_per_kind: &mut [u64]| -> bool {
+    if kind == vorpal_kg::SymbolKind::Import {
+      return false;
+    }
+    match policy {
+      TrainKindPolicy::All => true,
+      TrainKindPolicy::ExcludeMacros => kind != vorpal_kg::SymbolKind::Macro,
+      TrainKindPolicy::BalanceToCallables => {
+        let slot = kind as u8 as usize;
+        let total = kind_counts[slot];
+        if total > cap {
+          let ordinal = seen_per_kind[slot];
+          let keep = (ordinal * cap) / total != ((ordinal + 1) * cap) / total;
+          seen_per_kind[slot] += 1;
+          keep
+        } else {
+          true
+        }
+      }
+    }
+  };
   let corpus = |callback: &mut dyn FnMut(&[String])| {
     let mut seen_per_kind: Vec<u64> = vec![0; 256];
     for id in 0..kg.node_count() as u64 {
       let Some(view) = kg.node(NodeId::new(id)) else {
         continue;
       };
-      if view.kind == vorpal_kg::SymbolKind::Import {
+      if !admit_doc(view.kind, &mut seen_per_kind) {
         continue;
-      }
-      match policy {
-        TrainKindPolicy::All => {}
-        TrainKindPolicy::ExcludeMacros => {
-          if view.kind == vorpal_kg::SymbolKind::Macro {
-            continue;
-          }
-        }
-        TrainKindPolicy::BalanceToCallables => {
-          let slot = view.kind as u8 as usize;
-          let total = kind_counts[slot];
-          if total > cap {
-            // Keep the i-th node of this kind iff the stride bucket advances:
-            // floor(i·cap/total) changes exactly `cap` times over i in [0, total).
-            let ordinal = seen_per_kind[slot];
-            let keep = (ordinal * cap) / total != ((ordinal + 1) * cap) / total;
-            seen_per_kind[slot] += 1;
-            if !keep {
-              continue;
-            }
-          }
-        }
       }
       let basename = view.path.rsplit('/').next().unwrap_or(view.path);
       let mut doc = tokenize(view.name);
       doc.extend(tokenize(view.signature));
       doc.extend(tokenize(basename));
+      if let Some(sk) = sketch.map(|s| s.sketch(id)).filter(|s| !s.is_empty()) {
+        doc.extend(tokenize(sk));
+      }
       callback(&doc);
     }
   };
+  // Item 15: commit-subject ↔ symbol-name parallel pairs from git history (silently
+  // empty on non-git trees or shallow clones).
+  let src_root = embedding_root(kg);
+  let commit_pairs = if !src_root.is_empty() {
+    cochange::commit_symbol_pairs(Path::new(&src_root), kg)
+  } else {
+    Vec::new()
+  };
+  if !commit_pairs.is_empty() {
+    vorpal_kg::phase_stamp(&format!(
+      "ann: commit parallel text ({} pairs)",
+      commit_pairs.len()
+    ));
+  }
+  // Item 14 + 15 cross-field pairs: bypass COOC_WINDOW = 2 by directly pairing each
+  // definition's identifier tokens with its behaviour-sketch tokens, plus git commit
+  // subject tokens with the modified definitions' name tokens.
+  let cross_pairs = |emit: &mut dyn FnMut(&str, &str)| {
+    if let Some(sidecar) = sketch {
+      let mut seen_per_kind: Vec<u64> = vec![0; 256];
+      for id in 0..kg.node_count() as u64 {
+        let Some(view) = kg.node(NodeId::new(id)) else {
+          continue;
+        };
+        if !admit_doc(view.kind, &mut seen_per_kind) {
+          continue;
+        }
+        let sk = sidecar.sketch(id);
+        if sk.is_empty() {
+          continue;
+        }
+        let mut name_toks = tokenize(view.name);
+        name_toks.retain(|t| t.len() >= 2);
+        name_toks.sort_unstable();
+        name_toks.dedup();
+        if name_toks.is_empty() {
+          continue;
+        }
+        let mut sk_toks = tokenize(sk);
+        sk_toks.retain(|t| t.len() >= 3);
+        sk_toks.sort_unstable();
+        sk_toks.dedup();
+        for nt in &name_toks {
+          for st in &sk_toks {
+            if nt != st {
+              emit(nt, st);
+            }
+          }
+        }
+      }
+    }
+    for (subj_tok, def_tok) in &commit_pairs {
+      emit(subj_tok, def_tok);
+    }
+  };
   vorpal_kg::phase_stamp("ann: train start");
-  let (model, _report) = LearnedModel::train(&corpus, LEARNED_TRAIN_SEED, &resources)?;
+  let (model, _report) = LearnedModel::train_with_cross_pairs(
+    &corpus,
+    &cross_pairs,
+    LEARNED_TRAIN_SEED,
+    &resources,
+  )?;
   vorpal_kg::phase_stamp("ann: train done");
   let _ = fs::remove_dir_all(&scratch);
   Ok(LearnedStaticEmbedder::new(model))
@@ -3280,7 +3553,7 @@ impl RetrofittedRows {
 ///   graph-Laplacian form. Symmetry is load-bearing: the solver's Jacobi-descent
 ///   proof needs a symmetric weight matrix (Faruqui's 1/deg(i) is a Gauss–Seidel
 ///   prescription).
-fn build_retro_edges(
+pub(crate) fn build_retro_edges(
   kg: &Kg,
   ids: &[u64],
   anchors: &[f32],
@@ -3540,6 +3813,7 @@ fn retrofit_learned_rows(
   kg: &Kg,
   index_dir: &Path,
   embedder: &ActiveEmbedder,
+  sketch: Option<&sketch::SketchSidecar>,
 ) -> Result<RetrofittedRows, String> {
   use rayon::prelude::*;
   let dim = embedder.dim();
@@ -3584,7 +3858,7 @@ fn retrofit_learned_rows(
     rows
       .par_chunks_mut(dim)
       .enumerate()
-      .for_each(|(i, row)| embed_node_into(kg, embedder, ids[i], row, &embed_root));
+      .for_each(|(i, row)| embed_node_with_sketch(kg, embedder, ids[i], row, &embed_root, sketch));
   }
   vorpal_kg::phase_stamp("retrofit: anchors embedded");
   let edges = {
@@ -3678,6 +3952,7 @@ fn build_ann(
   base_stamp: u64,
   embedder: &ActiveEmbedder,
   retrofitted: Option<&RetrofittedRows>,
+  sketch: Option<&sketch::SketchSidecar>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
   vorpal_kg::phase_stamp("ann: build start");
   let dim = embedder.dim();
@@ -3698,7 +3973,7 @@ fn build_ann(
       }
     }),
     None => AnnIndex::build_rows(dim, ids, |i, row| {
-      embed_node_into(kg, embedder, row_ids[i], row, &root)
+      embed_node_with_sketch(kg, embedder, row_ids[i], row, &root, sketch)
     }),
   };
   let calibration = index.calibration();
@@ -3970,7 +4245,12 @@ const ANN_CALIB_MAGIC: &[u8; 4] = b"VCAL";
 /// scan reference — early exit keeps probing cheap by construction, because every probe
 /// before the crossover is below the crossover. No crossing before `node_count` → the
 /// structural floor stands.
-fn calibrate_semantic_cutover(kg: &Kg, ann: &AnnIndex, embedder: &ActiveEmbedder) -> usize {
+fn calibrate_semantic_cutover(
+  kg: &Kg,
+  ann: &AnnIndex,
+  embedder: &ActiveEmbedder,
+  sketch: Option<&sketch::SketchSidecar>,
+) -> usize {
   let dim = embedder.dim();
   let node_count = kg.node_count();
   let rows = semantic_row_ids(kg);
@@ -4023,7 +4303,7 @@ fn calibrate_semantic_cutover(kg: &Kg, ann: &AnnIndex, embedder: &ActiveEmbedder
         std::hint::black_box(vorpal_ann::exhaustive_semantic(
           dim,
           &rows,
-          |i, row| embed_node_into(kg, embedder, rows[i], row, &embed_root),
+          |i, row| embed_node_with_sketch(kg, embedder, rows[i], row, &embed_root, sketch),
           query,
           1,
         ));
@@ -4324,6 +4604,7 @@ fn train_kind_policy() -> TrainKindPolicy {
 /// determinism. Lists may overlap and have different lengths; absence from a list adds nothing.
 /// [`rrf_fuse`] with provenance: each fused hit carries its per-channel rank (0-based;
 /// `None` where a channel did not surface it) — §11's "expose which rankers contributed".
+#[cfg(test)]
 fn rrf_fuse_explained(lists: &[Vec<u64>], k: usize) -> Vec<(u64, f32, Vec<Option<usize>>)> {
   rrf_fuse_with(lists, k, |_, rank| 1.0 / (RRF_K + rank as f32))
 }
@@ -4361,16 +4642,16 @@ fn rrf_fuse_with(
   ranked
 }
 
-/// Accumulate RRF mass (`Σ 1/(K + rank)`, the identical formula
-/// [`rrf_fuse_explained`] applies, in the identical channel-then-rank order) into a
-/// dense id-indexed table — the multi-phrase rungs' fused view, O(n) memory with no
-/// per-hit allocation. A present id always ends up with a strictly positive score, so
-/// `> 0.0` is the presence test.
+/// Accumulate RRF mass into a dense id-indexed table — the multi-phrase rungs' fused view,
+/// O(n) memory with no per-hit allocation. Channels 0 (`named`) and 2 (`by_degree`) split
+/// one lexical-name vote (`0.5` each) because `by_degree` is a re-ordering of `named`,
+/// matching [`Searcher::fuse`]. A present id always ends up strictly positive (`> 0.0`).
 fn rrf_accumulate_dense(lists: &[Vec<u64>], table: &mut [f32]) {
-  for list in lists {
+  for (channel, list) in lists.iter().enumerate() {
+    let weight = if channel == 0 || channel == 2 { 0.5f32 } else { 1.0f32 };
     for (rank, &id) in list.iter().enumerate() {
       if let Some(slot) = table.get_mut(id as usize) {
-        *slot += 1.0 / (RRF_K + rank as f32);
+        *slot += weight / (RRF_K + rank as f32);
       }
     }
   }
@@ -4724,7 +5005,17 @@ pub fn heal_postings(index_dir: &Path) -> Result<bool, Box<dyn Error>> {
     false
   } else {
     vorpal_kg::phase_stamp("postings: heal — the served generation has no fresh lexical tier");
-    postings::build_postings(&searcher.kg, &searcher.generation_dir, searcher.stamp)?;
+    let sketch = if sketch::is_fresh(&searcher.generation_dir, searcher.stamp) {
+      sketch::SketchSidecar::load(&searcher.generation_dir, searcher.stamp)
+    } else {
+      sketch::SketchSidecar::build(&searcher.kg, &searcher.generation_dir, searcher.stamp).ok()
+    };
+    postings::build_postings(
+      &searcher.kg,
+      &searcher.generation_dir,
+      searcher.stamp,
+      sketch.as_ref(),
+    )?;
     true
   };
   if let Some(tier) = postings::Postings::load(&searcher.generation_dir)
@@ -5087,6 +5378,9 @@ pub struct Searcher {
   /// The persisted lexical posting tier — set when its stamp matches this generation:
   /// at open when the file is fresh, else by [`heal_postings`] once it has built one.
   postings: std::sync::OnceLock<postings::Postings>,
+  /// Per-definition doc-comment & behaviour sketch sidecar (`sketch.bin`) — used by
+  /// learned-tier node embedding and BM25F Field 2 when fresh for this generation.
+  sketch: Option<sketch::SketchSidecar>,
   /// The node-segment stamp this generation's warm tiers are keyed by.
   stamp: u64,
   /// The embedder this handle queries with — the PERSISTED tier's model when coherent
@@ -5172,6 +5466,7 @@ impl Searcher {
     let postings = postings::Postings::load(&generation_dir)
       .filter(|p| p.stamp() == stamp)
       .map_or_else(std::sync::OnceLock::new, std::sync::OnceLock::from);
+    let sketch = sketch::SketchSidecar::load(&generation_dir, stamp);
     let semantic_cutover =
       load_ann_calibration(&generation_dir, stamp, kg.node_count()).unwrap_or(kg.node_count());
     let bm25_enabled = persisted_tier_record(&generation_dir)
@@ -5179,6 +5474,16 @@ impl Searcher {
       .unwrap_or(false);
     let (dense, dense_enabled, dense_eligible) =
       load_dense_sidecar(index_dir, &generation_dir, stamp, encoder.as_deref());
+    let encoder_cache = match encoder.as_deref() {
+      Some(enc) => EncoderCache::load(
+        &generation_dir,
+        stamp,
+        enc.model_identity(),
+        rerank_recipe_hash(dense.is_some()),
+        enc.dim(),
+      ),
+      None => EncoderCache::default(),
+    };
     Ok(Searcher {
       generation_dir,
       kg,
@@ -5187,13 +5492,14 @@ impl Searcher {
       scan_stats: Mutex::new(ScanStats::default()),
       ann,
       postings,
+      sketch,
       stamp,
       embedder,
       semantic_cutover,
       bm25_enabled,
       encoder,
       encoder_note,
-      encoder_cache: Mutex::new(EncoderCache::default()),
+      encoder_cache: Mutex::new(encoder_cache),
       dense,
       dense_enabled,
       dense_eligible,
@@ -5228,6 +5534,7 @@ impl Searcher {
     let (encoder, encoder_note) = open_selected_encoder(index_dir);
     let (dense, dense_enabled, dense_eligible) =
       load_dense_sidecar(index_dir, &generation_dir, stamp, encoder.as_deref());
+    let sketch = sketch::SketchSidecar::load(&generation_dir, stamp);
     Ok(Searcher {
       generation_dir,
       kg,
@@ -5236,6 +5543,7 @@ impl Searcher {
       scan_stats: Mutex::new(ScanStats::default()),
       ann: None,
       postings: std::sync::OnceLock::new(),
+      sketch,
       stamp,
       embedder,
       semantic_cutover,
@@ -5312,38 +5620,61 @@ impl Searcher {
     lists
   }
 
-  /// [`rrf_fuse_explained`] with the dense list ([`DENSE_LIST`]) weighted by the active
-  /// [`DenseFusion`] law: `Quantile` scales its ranks by n_eligible/n_covered, `Subset`
-  /// scales its K by n_covered/n_eligible; every other law (and any list set without a
-  /// dense list, or a sidecar without a population) is the plain fusion, byte for byte.
-  fn fuse(&self, lists: &[Vec<u64>], k: usize) -> Vec<FusedHit> {
+  /// Fuse `lists` by RRF for `query` and truncate to `k`.
+  ///
+  /// Two structural invariants beyond plain uniform RRF:
+  /// 1. **No `named` double-count**: channel 2 (`by_degree`) is a re-ordering of channel 0
+  ///    (`named`) — two views of one lexical candidate set, not two independent retrievers.
+  ///    Splitting that vote equally (`0.5` + `0.5`) caps a name-only candidate at `1/K`,
+  ///    so a rank-50 `named` distractor no longer outweighs a single-list `dense#1` or
+  ///    `body#1` hit while preserving in-degree disambiguation among name matches.
+  /// 2. **Exact-name supremacy**: when any candidate has `view.name == query` (tier 0),
+  ///    exact-name hits stably precede partial matches (keeping their fused order —
+  ///    including referential in-degree, semantic, BM25, and dense — among themselves),
+  ///    so partial BM25 hits cannot demote an exact identifier lookup.
+  ///
+  /// The dense list ([`DENSE_LIST`]) still respects the active [`DenseFusion`] law.
+  fn fuse(&self, query: &str, lists: &[Vec<u64>], k: usize) -> Vec<FusedHit> {
     let covered = self.dense.as_ref().map_or(0, dense::DenseSidecar::len);
-    if lists.len() <= DENSE_LIST || covered == 0 || self.dense_eligible == 0 {
-      return rrf_fuse_explained(lists, k);
-    }
-    let fraction = covered as f32 / self.dense_eligible as f32;
-    match dense_fusion() {
-      DenseFusion::Quantile => rrf_fuse_with(lists, k, |channel, rank| {
-        if channel == DENSE_LIST {
-          1.0 / (RRF_K + rank as f32 / fraction)
-        } else {
-          1.0 / (RRF_K + rank as f32)
+    let has_dense_pop = lists.len() > DENSE_LIST && covered > 0 && self.dense_eligible > 0;
+    let fraction = if has_dense_pop {
+      covered as f32 / self.dense_eligible as f32
+    } else {
+      1.0
+    };
+    let law = dense_fusion();
+    // `named` is sorted `(tier, name.len(), id)`, so any tier-0 exact match sits at slot 0.
+    let has_exact = lists
+      .first()
+      .and_then(|named| named.first())
+      .is_some_and(|&id| self.kg.node(NodeId::new(id)).is_some_and(|v| v.name == query));
+    let limit = if has_exact { usize::MAX } else { k };
+    let mut ranked = rrf_fuse_with(lists, limit, |channel, rank| {
+      if channel == DENSE_LIST && has_dense_pop {
+        match law {
+          DenseFusion::Quantile => return 1.0 / (RRF_K + rank as f32 / fraction),
+          DenseFusion::Subset => return 1.0 / (RRF_K * fraction + rank as f32),
+          _ => {}
         }
-      }),
-      DenseFusion::Subset => rrf_fuse_with(lists, k, |channel, rank| {
-        if channel == DENSE_LIST {
-          1.0 / (RRF_K * fraction + rank as f32)
+      }
+      let weight = if channel == 0 || channel == 2 { 0.5f32 } else { 1.0f32 };
+      weight / (RRF_K + rank as f32)
+    });
+    if has_exact {
+      let mut exact = Vec::new();
+      let mut rest = Vec::with_capacity(ranked.len());
+      for hit in ranked {
+        if self.kg.node(NodeId::new(hit.0)).is_some_and(|v| v.name == query) {
+          exact.push(hit);
         } else {
-          1.0 / (RRF_K + rank as f32)
+          rest.push(hit);
         }
-      }),
-      DenseFusion::Flat
-      | DenseFusion::Cutoff
-      | DenseFusion::Gap
-      | DenseFusion::Degree
-      | DenseFusion::Hub
-      | DenseFusion::Support => rrf_fuse_explained(lists, k),
+      }
+      exact.extend(rest);
+      exact.truncate(k);
+      ranked = exact;
     }
+    ranked
   }
 
   /// The fixed-order QUERY embedding for the dense channel — computed ONCE per
@@ -5414,7 +5745,7 @@ impl Searcher {
       dense_query.as_deref(),
     )?;
     let lists = self.fused_lists(channels, dense_query.is_some(), k);
-    let fused = self.fuse(&lists, k);
+    let fused = self.fuse(query, &lists, k);
     let reranked = self
       .encoder
       .is_some()
@@ -5456,8 +5787,8 @@ impl Searcher {
       without.push(channels.dense.clone());
       with_bm25.push(channels.dense);
     }
-    let off = self.rerank_with_encoder(query, self.fuse(&without, k), dense_query.clone());
-    let on = self.rerank_with_encoder(query, self.fuse(&with_bm25, k), dense_query);
+    let off = self.rerank_with_encoder(query, self.fuse(query, &without, k), dense_query.clone());
+    let on = self.rerank_with_encoder(query, self.fuse(query, &with_bm25, k), dense_query);
     Ok((
       self.hits_from_ranked(off, None),
       self.hits_from_ranked(on, None),
@@ -5504,8 +5835,8 @@ impl Searcher {
       without.push(channels.bm25.clone());
     }
     let with_dense = self.fused_lists(channels, true, k);
-    let off = self.rerank_with_encoder(query, self.fuse(&without, k), Some(query_vec.clone()));
-    let on = self.rerank_with_encoder(query, self.fuse(&with_dense, k), Some(query_vec));
+    let off = self.rerank_with_encoder(query, self.fuse(query, &without, k), Some(query_vec.clone()));
+    let on = self.rerank_with_encoder(query, self.fuse(query, &with_dense, k), Some(query_vec));
     Ok(Some((
       self.hits_from_ranked(off, None),
       self.hits_from_ranked(on, None),
@@ -5805,7 +6136,7 @@ impl Searcher {
     )?;
     let lists = self.fused_lists(channels, dense_query.is_some(), k);
     vorpal_kg::phase_stamp("search: lists ready");
-    let fused = self.fuse(&lists, k);
+    let fused = self.fuse(query, &lists, k);
     vorpal_kg::phase_stamp("search: fused");
     let out = self.rerank_with_encoder(query, fused, dense_query);
     vorpal_kg::phase_stamp("search: reranked");
@@ -5860,6 +6191,7 @@ impl Searcher {
     // under the unpinned blend.
     let first = if mode == RerankMode::Blend { 0 } else { 1 };
     let tail_ids: Vec<u64> = fused.iter().skip(first).map(|hit| hit.0).collect();
+    let sidecar = self.dense.as_ref();
     let mut rows: HashMap<u64, Vec<f32>> = HashMap::with_capacity(tail_ids.len());
     {
       let cache = self
@@ -5867,22 +6199,29 @@ impl Searcher {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
       for &id in &tail_ids {
+        if sidecar.is_some_and(|s| s.contains(id)) {
+          continue;
+        }
         if let Some(row) = cache.map.get(&id) {
           rows.insert(id, row.clone());
         }
       }
     }
-    // Candidate surfaces under the RERANK field of the surface pair (two-field
-    // law, `dense::SurfacePair`): the pinned head recipe, so the rerank's
-    // per-query encode cost and its exact-name evidence stay the shipped ones
-    // whatever the sidecar embeds; the sweep's richer rerank recipes read the
-    // candidates' source here (digest-verified; a changed file falls back to head).
+    // Reuse the fresh `DenseSidecar`'s stored f16 rows directly for covered candidates
+    // (preserving its full `HeadDocBody` semantics at zero encode cost); only uncovered
+    // cache-missed candidates are batch-encoded — using the sidecar's recipe when a
+    // sidecar is present so covered and uncovered cosines live in one space.
     let mut miss_ids: Vec<u64> = Vec::new();
     let mut miss_surfaces: Vec<String> = Vec::new();
-    let mut builder =
-      dense::SurfaceBuilder::new(&self.generation_dir, dense::active_surface_pair().rerank);
+    let surfaces = dense::active_surface_pair();
+    let miss_recipe = if sidecar.is_some() {
+      surfaces.sidecar
+    } else {
+      surfaces.rerank
+    };
+    let mut builder = dense::SurfaceBuilder::new(&self.generation_dir, miss_recipe);
     for &id in &tail_ids {
-      if rows.contains_key(&id) {
+      if sidecar.is_some_and(|s| s.contains(id)) || rows.contains_key(&id) {
         continue;
       }
       if self.kg.node(NodeId::new(id)).is_some() {
@@ -5890,9 +6229,9 @@ impl Searcher {
         miss_surfaces.push(builder.surface(&self.kg, id, encoder));
       }
     }
-    // One batch: the prefixed query (unless already embedded) plus every missed
-    // candidate surface; nothing to embed at all when the query is in hand and
-    // every candidate is cached.
+    // One batch: the prefixed query (unless already embedded) plus every uncovered,
+    // cache-missed candidate surface; nothing to embed when the query is in hand and
+    // every candidate is covered by the sidecar or session cache.
     let query_in_batch = query_vec.is_none();
     let mut sequences: Vec<&str> = Vec::with_capacity(1 + miss_surfaces.len());
     if query_in_batch {
@@ -5917,7 +6256,7 @@ impl Searcher {
         None => return fused,
       },
     };
-    {
+    if !miss_ids.is_empty() {
       let mut cache = self
         .encoder_cache
         .lock()
@@ -5926,16 +6265,29 @@ impl Searcher {
         cache.insert(*id, row.clone());
         rows.insert(*id, row);
       }
+      if !self.exact_only {
+        cache.save(
+          &self.generation_dir,
+          self.stamp,
+          encoder.model_identity(),
+          rerank_recipe_hash(sidecar.is_some()),
+          encoder.dim(),
+        );
+      }
     }
     let mut keyed: Vec<(f64, usize)> = Vec::with_capacity(fused.len().saturating_sub(first));
     for (position, hit) in fused.iter().enumerate().skip(first) {
-      let cosine = rows.get(&hit.0).map_or(f64::NEG_INFINITY, |row| {
-        query_vec
-          .iter()
-          .zip(row)
-          .map(|(a, b)| *a as f64 * *b as f64)
-          .sum()
-      });
+      let cosine = sidecar
+        .and_then(|s| s.row_cosine(hit.0, &query_vec))
+        .unwrap_or_else(|| {
+          rows.get(&hit.0).map_or(f64::NEG_INFINITY, |row| {
+            query_vec
+              .iter()
+              .zip(row)
+              .map(|(a, b)| *a as f64 * *b as f64)
+              .sum()
+          })
+        });
       keyed.push((cosine, position));
     }
     // The encoder's own rank list over the pool: cosine descending, fused position
@@ -6035,6 +6387,10 @@ impl Searcher {
     let mut wins = 0usize;
     let mut losses = 0usize;
     let (mut mean_on, mut mean_off) = (0.0f64, 0.0f64);
+
+    // Symmetric name-subset probes: both fusions (3-list without BM25F vs 4-list with
+    // BM25F) see the identical unmasked index, so neither semantic nor BM25F is
+    // asymmetrically handicapped on the probed node.
     for &(_, id) in &order {
       if probes == probe_target {
         break;
@@ -6064,7 +6420,8 @@ impl Searcher {
         self.channel_lists_with_bm25(&query, rerank_pool(CUTOFF), &filter, true, None, None)?;
       let base = vec![channels.named, channels.semantic, channels.by_degree];
       let rank_of = |lists: &[Vec<u64>]| -> f64 {
-        rrf_fuse_explained(lists, CUTOFF)
+        self
+          .fuse(&query, lists, CUTOFF)
           .iter()
           .position(|hit| hit.0 == id)
           .map_or(0.0, |rank| 1.0 / (rank as f64 + 1.0))
@@ -6132,7 +6489,7 @@ impl Searcher {
       dense_query.as_deref(),
     )?;
     let lists = self.fused_lists(channels, dense_query.is_some(), k);
-    Ok(self.rerank_with_encoder(query, self.fuse(&lists, k), dense_query))
+    Ok(self.rerank_with_encoder(query, self.fuse(query, &lists, k), dense_query))
   }
 
   /// [`Searcher::channel_lists`] with the BM25 list computed on demand — the serving
@@ -6142,6 +6499,23 @@ impl Searcher {
   /// dispatch when present; every other channel is unchanged. `dense_query` (the
   /// fixed-order encoder embedding of the prefixed query) turns the dense
   /// sidecar channel on for this call; `None` leaves that list empty.
+  /// Pre-prune CSLS hubness adjustment (`dist_sq + r_T(x)`): measured off by default
+  /// because graph-retrofitted subsystem APIs form legitimate dense clusters that CSLS
+  /// penalizes (CPython learned+BM25F: 0.3344 ON vs 0.3641 OFF; Vorpal: 0.6342 ON vs
+  /// 0.6345 OFF). Retained as an opt-in measurement seam under `bench-internals`
+  /// (`VORPAL_CSLS=1`), with `hubness` persisted cleanly in `ann.bin`.
+  fn csls_enabled() -> bool {
+    #[cfg(feature = "bench-internals")]
+    {
+      static FLAG: OnceLock<bool> = OnceLock::new();
+      return *FLAG.get_or_init(|| std::env::var_os("VORPAL_CSLS").is_some_and(|v| v == "1"));
+    }
+    #[cfg(not(feature = "bench-internals"))]
+    {
+      false
+    }
+  }
+
   fn channel_lists_with_bm25(
     &self,
     query: &str,
@@ -6150,6 +6524,20 @@ impl Searcher {
     want_bm25: bool,
     supplied_pool: Option<Vec<u64>>,
     dense_query: Option<&[f32]>,
+  ) -> Result<Channels, Box<dyn Error>> {
+    self.channel_lists_inner(query, pool, filter, want_bm25, supplied_pool, dense_query, None)
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  fn channel_lists_inner(
+    &self,
+    query: &str,
+    pool: usize,
+    filter: &SearchFilter,
+    want_bm25: bool,
+    supplied_pool: Option<Vec<u64>>,
+    dense_query: Option<&[f32]>,
+    mask_bm25_doc: Option<(u32, &[String])>,
   ) -> Result<Channels, Box<dyn Error>> {
     let kg = &self.kg;
     let index_dir = self.generation_dir.as_path();
@@ -6260,7 +6648,16 @@ impl Searcher {
     let overlay_hits = vorpal_ann::exhaustive_semantic(
       embedder.dim(),
       &overlay.overlay_ids,
-      |i, row| embed_node_into(kg, embedder, overlay.overlay_ids[i], row, embed_root),
+      |i, row| {
+        embed_node_with_sketch(
+          kg,
+          embedder,
+          overlay.overlay_ids[i],
+          row,
+          embed_root,
+          self.sketch.as_ref(),
+        )
+      },
       &query_vec,
       take,
     );
@@ -6285,12 +6682,23 @@ impl Searcher {
     // wherever it matters (flat tiers fall through — they exist only at sizes where
     // the re-embed scan is cheap). The exact-only reference seam still re-embeds:
     // it IS the full-precision truth, cost accepted.
+    let use_csls = matches!(&self.embedder, ActiveEmbedder::Learned(_)) && Self::csls_enabled();
     let quantized = match (&self.embedder, &self.ann) {
-      (ActiveEmbedder::Learned(_), Some(ann)) if !self.exact_only => ann.scan_codes(
-        &query_vec,
-        take,
-        |id| filter.is_empty() || compiled_filter.admits(kg, id),
-      ),
+      (ActiveEmbedder::Learned(_), Some(ann)) if !self.exact_only => {
+        if use_csls && ann.has_hubness() {
+          ann.scan_codes_csls(
+            &query_vec,
+            take,
+            |id| filter.is_empty() || compiled_filter.admits(kg, id),
+          )
+        } else {
+          ann.scan_codes(
+            &query_vec,
+            take,
+            |id| filter.is_empty() || compiled_filter.admits(kg, id),
+          )
+        }
+      }
       _ => None,
     };
     match quantized {
@@ -6302,10 +6710,18 @@ impl Searcher {
         if !filter.is_empty() {
           ids.retain(|&id| compiled_filter.admits(kg, id));
         }
+        let masked_id = mask_bm25_doc.map(|(mid, _)| mid as u64);
         SemanticCandidates::Exact(vorpal_ann::exhaustive_semantic(
           embedder.dim(),
           &ids,
-          |i, row| embed_node_into(kg, embedder, ids[i], row, embed_root),
+          |i, row| {
+            let row_sketch = if masked_id == Some(ids[i]) {
+              None
+            } else {
+              self.sketch.as_ref()
+            };
+            embed_node_with_sketch(kg, embedder, ids[i], row, embed_root, row_sketch);
+          },
           &query_vec,
           take,
         ))
@@ -6313,39 +6729,79 @@ impl Searcher {
     }
   };
 
-  // Exactly order the pool as (distance, id). Approximate candidates are re-embedded at
-  // full precision — approximation chooses the pool, never the final semantic order
-  // (§10's rerank bar) — and, since the tiers cannot pre-filter, non-admitted rows drop
-  // here. Exhaustive candidates arrive already exact, pre-filtered, and in this precise
-  // total order (crates/ann/src/scan.rs sorts by `(dist, id)` under `total_cmp`), so
-  // re-deriving them would be pure duplicate work at full-population sizes.
+  // Exactly order the pool as (rank_key, raw_dist2, id). Approximate candidates are
+  // re-embedded at full precision — under the learned tier with pre-prune CSLS hubness
+  // (Item 12), ranking uses `d2 + r_T(x)` while keeping raw `d2` in `semantic_dist2` so
+  // `POSITIVE_BOUNDARY` stays algebraically exact. When a doc-holdout probe masks
+  // `mask_bm25_doc`, the masked node is ALSO re-embedded without its doc sketch in the
+  // semantic channel so neither BM25F nor semantic leaks the verbatim doc sentence.
   let (semantic, semantic_dist2): (Vec<u64>, Vec<f32>) = {
-    let mut scored: Vec<(f32, u64)> = match candidates {
-      // Quantized lists arrive complete and ordered by the code-space distance the
-      // beam itself ranks by; re-embedding them here would put n rows through the
-      // model — full precision instead re-scores the bounded winners downstream.
-      SemanticCandidates::Exact(scored) | SemanticCandidates::Quantized(scored) => {
-        scored.into_iter().map(|(id, dist)| (dist, id)).collect()
+    let apply_csls = matches!(&self.embedder, ActiveEmbedder::Learned(_))
+      && Self::csls_enabled()
+      && self.ann.as_ref().is_some_and(AnnIndex::has_hubness);
+    let masked_id = mask_bm25_doc.map(|(mid, _)| mid as u64);
+    let mut scored: Vec<(f32, f32, u64)> = match candidates {
+      SemanticCandidates::Exact(scored) => {
+        scored.into_iter().map(|(id, dist)| (dist, dist, id)).collect()
+      }
+      SemanticCandidates::Quantized(scored) => {
+        let ann_ref = self.ann.as_ref();
+        let mut out: Vec<(f32, f32, u64)> = scored
+          .into_iter()
+          .map(|(id, dist)| {
+            let key = if apply_csls {
+              dist + ann_ref.map_or(0.0, |a| a.hubness_for_id(id))
+            } else {
+              dist
+            };
+            (key, dist, id)
+          })
+          .collect();
+        if let Some(mid) = masked_id
+          && matches!(&self.embedder, ActiveEmbedder::Learned(_))
+          && let Some(entry) = out.iter_mut().find(|(_, _, id)| *id == mid)
+        {
+          let mut row = vec![0.0f32; embedder.dim()];
+          embed_node_with_sketch(kg, embedder, mid, &mut row, embed_root, None);
+          let d2 = vorpal_ann::l2_sq(&row, &query_vec);
+          let key = if apply_csls {
+            d2 + ann_ref.map_or(0.0, |a| a.hubness_for_id(mid))
+          } else {
+            d2
+          };
+          *entry = (key, d2, mid);
+          out.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.2.cmp(&b.2)));
+        }
+        out
       }
       SemanticCandidates::Approx(ids) => {
-        let mut scored: Vec<(f32, u64)> = ids
+        let ann_ref = self.ann.as_ref();
+        let mut scored: Vec<(f32, f32, u64)> = ids
           .into_iter()
           .filter(|&id| filter.is_empty() || compiled_filter.admits(kg, id))
           .map(|id| {
             let mut row = vec![0.0f32; embedder.dim()];
-            embed_node_into(kg, embedder, id, &mut row, embed_root);
-            // The ONE shared distance tree (vorpal_ann::l2_sq — lane-decomposed SIMD,
-            // bit-deterministic): the exhaustive arm's rerank-skip is sound only
-            // because scan and rerank distances agree bit-for-bit.
-            (vorpal_ann::l2_sq(&row, &query_vec), id)
+            let row_sketch = if masked_id == Some(id) {
+              None
+            } else {
+              self.sketch.as_ref()
+            };
+            embed_node_with_sketch(kg, embedder, id, &mut row, embed_root, row_sketch);
+            let d2 = vorpal_ann::l2_sq(&row, &query_vec);
+            let key = if apply_csls {
+              d2 + ann_ref.map_or(0.0, |a| a.hubness_for_id(id))
+            } else {
+              d2
+            };
+            (key, d2, id)
           })
           .collect();
-        scored.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        scored.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.2.cmp(&b.2)));
         scored
       }
     };
     scored.truncate(pool);
-    scored.into_iter().map(|(dist, id)| (id, dist)).unzip()
+    scored.into_iter().map(|(_, dist, id)| (id, dist)).unzip()
   };
 
   vorpal_kg::phase_stamp("search: semantic ready");
@@ -6404,7 +6860,13 @@ impl Searcher {
         .collect()
     }
   };
-  named.sort_by_key(|&(id, key)| (key, id));
+  named.sort_by_key(|&(id, key)| {
+    (
+      key,
+      std::cmp::Reverse(kg.in_degree_referential(NodeId::new(id))),
+      id,
+    )
+  });
   named.truncate(pool);
   let named: Vec<u64> = named.into_iter().map(|(id, _)| id).collect();
   vorpal_kg::phase_stamp("search: named ready");
@@ -6412,8 +6874,14 @@ impl Searcher {
   // In-degree is a *disambiguator among name-matched candidates* (three `seal` methods → the
   // most-called one first), never a global popularity prior — a union with the semantic pool
   // let popular-but-irrelevant symbols outrank the semantically-best hit on descriptive queries
-  // (caught by dogfood: a heavily-referenced `stdin` field beat `Manifest`).
-  let mut by_degree: Vec<u64> = named.clone();
+  // (caught by dogfood: a heavily-referenced `stdin` field beat `Manifest`). Only candidates
+  // with actual referential callers (`in_degree_referential > 0`) carry graph evidence —
+  // uncalled symbols belong in `named`, never double-counted by an empty graph score.
+  let mut by_degree: Vec<u64> = named
+    .iter()
+    .copied()
+    .filter(|&id| kg.in_degree_referential(NodeId::new(id)) > 0)
+    .collect();
   by_degree.sort_by_key(|&id| {
     (
       // Referential degree only: the flow-era edge families (similar_to, changes_with,
@@ -6434,9 +6902,25 @@ impl Searcher {
     let bm25_admit = |id: u32| filter.is_empty() || compiled_filter.admits(kg, id as u64);
     match self.postings.get() {
       Some(postings) => postings
-        .bm25_ranked(&query_tokens, pool, bm25_admit)
-        .unwrap_or_else(|| postings::bm25_exhaustive(kg, &query_tokens, pool, bm25_admit)),
-      None => postings::bm25_exhaustive(kg, &query_tokens, pool, bm25_admit),
+        .bm25_ranked_masked(&query_tokens, pool, bm25_admit, mask_bm25_doc)
+        .unwrap_or_else(|| {
+          postings::bm25_exhaustive_masked(
+            kg,
+            &query_tokens,
+            pool,
+            bm25_admit,
+            self.sketch.as_ref(),
+            mask_bm25_doc,
+          )
+        }),
+      None => postings::bm25_exhaustive_masked(
+        kg,
+        &query_tokens,
+        pool,
+        bm25_admit,
+        self.sketch.as_ref(),
+        mask_bm25_doc,
+      ),
     }
   } else {
     Vec::new()
@@ -6468,10 +6952,11 @@ impl Searcher {
     by_degree.sort_by_key(|&id| (std::cmp::Reverse(kg.in_degree_referential(NodeId::new(id))), id));
   }
 
-    // The body channel: only when no definition name carries a query word — a phrase
-    // from a comment, a string, a macro body. Definitions whose bodies hold every word,
-    // through the text tier (candidates → read → memmem → enclosing definition).
-    let body = if named.is_empty() && bm25.is_empty() && !query_tokens.is_empty() && !Self::body_channel_disabled() {
+    // The body channel: whenever no definition name contains all query tokens — a phrase
+    // from a comment, a string, a macro body, or multi-concept conjunctive terms. Decoupled
+    // from BM25 (whose union semantics return noisy partial matches even when no single
+    // identifier matches the full concept) so enabling BM25 never suppresses body evidence.
+    let body = if named.is_empty() && !query_tokens.is_empty() && !Self::body_channel_disabled() {
       self.body_channel(
         &query_tokens,
         pool,
@@ -7987,5 +8472,51 @@ mod tests {
     // Odd count: the middle element is the median; floor = (0.9 + 0.7)/2 = 0.8 admits two.
     assert_eq!(admit_dense(DenseFusion::Gap, &scored[..5], 10), vec![10, 11]);
     assert!(admit_dense(DenseFusion::Gap, &[], 10).is_empty());
+  }
+
+  #[test]
+  fn rerank_cache_round_trips_and_rejects_mismatch_or_corruption() {
+    use super::{EncoderCache, RERANK_CACHE_FILE, RERANK_CACHE_HEADER_BYTES, fs, rerank_recipe_hash};
+    let dir = std::env::temp_dir().join(format!("vorpal-rerank-cache-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let dim = 8;
+    let stamp = 0xDEAD_BEEFu64;
+    let model_id = 0x0123_4567_89AB_CDEF_FEDC_BA98_7654_3210u128;
+    let recipe = rerank_recipe_hash(true);
+
+    let mut cache = EncoderCache::default();
+    let r1 = vec![0.1f32, -0.2, 0.3, -0.4, 0.5, -0.6, 0.7, -0.8];
+    let r2 = vec![0.9f32, 0.0, -0.1, 0.2, -0.3, 0.4, -0.5, 0.6];
+    cache.insert(42, r1.clone());
+    cache.insert(99, r2.clone());
+    cache.save(&dir, stamp, model_id, recipe, dim);
+
+    // Exact round-trip preserves f32 bits identically.
+    let loaded = EncoderCache::load(&dir, stamp, model_id, recipe, dim);
+    assert_eq!(loaded.map.len(), 2);
+    assert_eq!(
+      loaded.map[&42].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+      r1.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
+    assert_eq!(
+      loaded.map[&99].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+      r2.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
+
+    // Mismatched stamp / model / recipe / dim yields empty cache cleanly.
+    assert!(EncoderCache::load(&dir, stamp + 1, model_id, recipe, dim).map.is_empty());
+    assert!(EncoderCache::load(&dir, stamp, model_id + 1, recipe, dim).map.is_empty());
+    assert!(EncoderCache::load(&dir, stamp, model_id, recipe ^ 1, dim).map.is_empty());
+    assert!(EncoderCache::load(&dir, stamp, model_id, recipe, dim + 1).map.is_empty());
+
+    // Tampered payload rejected by xxh3-128 checksum.
+    let path = dir.join(RERANK_CACHE_FILE);
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[RERANK_CACHE_HEADER_BYTES] ^= 0x01;
+    fs::write(&path, &bytes).unwrap();
+    assert!(EncoderCache::load(&dir, stamp, model_id, recipe, dim).map.is_empty());
+
+    let _ = fs::remove_dir_all(&dir);
   }
 }

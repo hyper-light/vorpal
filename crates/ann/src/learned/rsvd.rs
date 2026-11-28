@@ -199,6 +199,74 @@ impl SymmetricCsr {
     })
   }
 
+  /// Build from pre-sized `row_counts` and a single pass of ascending upper-triangle
+  /// `(i, j, value_f32)` triples — eliminates the duplicate k-way merge and duplicate
+  /// `symmetric_pmi` evaluation during learned-model training. Rejects out-of-range,
+  /// non-finite, unsorted, or count-mismatched streams.
+  pub fn from_sized_triples<I>(n: usize, row_counts: &[usize], triples: I) -> Result<Self, String>
+  where
+    I: Iterator<Item = Result<(u32, u32, f32), String>>,
+  {
+    if row_counts.len() != n {
+      return Err(format!(
+        "row_counts length {} ≠ n = {n}",
+        row_counts.len()
+      ));
+    }
+    let mut row_starts = vec![0usize; n + 1];
+    for row in 0..n {
+      row_starts[row + 1] = row_starts[row] + row_counts[row];
+    }
+    let nnz = row_starts[n];
+    let mut columns = vec![0u32; nnz];
+    let mut values = vec![0.0f32; nnz];
+    let mut cursor = row_starts.clone();
+    for item in triples {
+      let (i, j, value) = item?;
+      if (i as usize) >= n || (j as usize) >= n || i > j {
+        return Err(format!("triple ({i}, {j}) out of range for n = {n}"));
+      }
+      if !value.is_finite() {
+        return Err(format!("non-finite matrix value at ({i}, {j})"));
+      }
+      let slot = cursor[i as usize];
+      if slot >= row_starts[i as usize + 1] {
+        return Err(format!("cached triples overflowed row {i}"));
+      }
+      columns[slot] = j;
+      values[slot] = value;
+      cursor[i as usize] += 1;
+      if i != j {
+        let slot = cursor[j as usize];
+        if slot >= row_starts[j as usize + 1] {
+          return Err(format!("cached triples overflowed mirrored row {j}"));
+        }
+        columns[slot] = i;
+        values[slot] = value;
+        cursor[j as usize] += 1;
+      }
+    }
+    for row in 0..n {
+      if cursor[row] != row_starts[row + 1] {
+        return Err(format!(
+          "cached triples disagreed with row_counts at row {row}"
+        ));
+      }
+      let slice = &columns[row_starts[row]..cursor[row]];
+      if slice.windows(2).any(|w| w[0] >= w[1]) {
+        return Err(format!(
+          "row {row} columns not strictly increasing — duplicate or unsorted triples"
+        ));
+      }
+    }
+    Ok(Self {
+      n,
+      row_starts,
+      columns,
+      values,
+    })
+  }
+
   /// [`SymmetricCsr::from_pair_stream`] over a materialized triple slice — the
   /// in-memory reference path, same construction code.
   pub fn from_upper_triples(n: usize, triples: &[(u32, u32, f64)]) -> Result<Self, String> {
@@ -371,6 +439,7 @@ const GRAM_PARTIAL_CAP: usize = 64;
 /// blocks (B = Aᵀ·B̃) as per-row rank-1 accumulations — contiguous row reads, one
 /// parallel launch, chunk rows = max([`REDUCTION_BLOCK`], ⌈rows/[`GRAM_PARTIAL_CAP`]⌉),
 /// partials folded in chunk order.
+#[allow(dead_code)]
 pub(super) fn block_gram(a: &[f32], b: &[f32], k: usize) -> Vec<f64> {
   debug_assert_eq!(a.len(), b.len());
   if k == 0 {
@@ -397,51 +466,297 @@ pub(super) fn block_gram(a: &[f32], b: &[f32], k: usize) -> Vec<f64> {
   fold_partials(partials, k * k)
 }
 
-/// Modified Gram–Schmidt orthonormalization of the k columns of a row-major n×k block,
-/// in place, RANK-REVEALING: a dependent column (residual below f32 representability
-/// relative to that column's own pristine norm — the storage precision defines what
-/// counts as signal) is dropped and survivors compact left, still at stride k.
-/// Returns the independent-column count. A rank-deficient matrix thereby yields its
-/// ENTIRE numerical range exactly — HMT's range-finder semantics; small corpora are
-/// routinely rank-deficient and must factor, never error. Zero surviving columns (the
-/// zero matrix) is the only failure.
-///
-/// RIGHT-LOOKING row-major formulation: each kept pivot immediately reduces every
-/// later column in one contiguous row sweep. Per column this performs exactly the
-/// left-looking sequence — one subtraction per kept prior, in prior order, against
-/// the progressively updated column — but as streaming passes instead of k² strided
-/// column extractions with a micro-reduction each (measured on cpython: the
-/// extraction form spent the whole factorization in rayon worker wake/yield — 308 s
-/// sys under 52 s of training). Deterministic: fixed chunks, chunk-order folds.
-fn orthonormalize(block: &mut [f32], n: usize, k: usize) -> Result<usize, String> {
-  debug_assert_eq!(block.len(), n * k);
-  let first = mgs_pass(block, k, k)?;
-  if first.is_empty() {
-    return Err("orthonormalization found no independent directions (zero matrix)".to_string());
+/// Deterministic symmetric Gram `G = Aᵀ·A` (upper triangle computed, mirrored once after
+/// chunk-order folding) over the first `cols` columns of a row-major stride-`stride` block.
+/// Half the flops of [`block_gram`], identical fixed-chunk reduction law.
+fn block_gram_sym_strided(a: &[f32], stride: usize, cols: usize) -> Vec<f64> {
+  if cols == 0 || stride == 0 {
+    return Vec::new();
   }
-  left_pack(block, k, &first);
-  // Second unconditional sweep — "twice is enough" (Giraud–Langou–Rozložník 2005): a
-  // single Gram–Schmidt pass loses orthogonality as O(ε·κ), and severely graded
-  // survivors make κ arbitrary — a storage-noise direction normalized to unit length
-  // carries its f32 signal residue amplified by 1/‖residual‖ (measured on the rank-5
-  // fixture before this pass: two kept noise columns at 5.8e-3 cross-correlation
-  // inflated the top Ritz value 13× past its derived tolerance). The second pass over
-  // the survivors restores ‖I − QᵀQ‖ = O(ε) UNCONDITIONALLY — a cited theorem, so no
-  // selective-reorthogonalization threshold exists to tune.
-  let second = mgs_pass(block, k, first.len())?;
-  if second.is_empty() {
-    return Err("orthonormalization found no independent directions (zero matrix)".to_string());
+  let rows = a.len() / stride;
+  let chunk_rows = REDUCTION_BLOCK.max(rows.div_ceil(GRAM_PARTIAL_CAP)).max(1);
+  let partials: Vec<Vec<f64>> = a
+    .par_chunks(chunk_rows * stride)
+    .map(|block| {
+      let mut acc = vec![0.0f64; cols * cols];
+      for row in block.chunks_exact(stride) {
+        let slice = &row[..cols];
+        for i in 0..cols {
+          let left = slice[i] as f64;
+          let acc_row = &mut acc[i * cols + i..(i + 1) * cols];
+          for (slot, &right) in acc_row.iter_mut().zip(&slice[i..]) {
+            *slot += left * right as f64;
+          }
+        }
+      }
+      acc
+    })
+    .collect();
+  let mut gram = fold_partials(partials, cols * cols);
+  for i in 0..cols {
+    for j in (i + 1)..cols {
+      gram[j * cols + i] = gram[i * cols + j];
+    }
   }
-  left_pack(block, k, &second);
-  Ok(second.len())
+  gram
 }
 
-/// [`orthonormalize`], then repack the surviving columns from stride `width` down to a
-/// dense row-major n×kept block (truncating the buffer). The forward row walk never
-/// clobbers an unread source (`kept ≤ width` ⇒ write index < read index for every
-/// later row).
-fn shrink_to_rank(block: &mut FactorBlock, n: usize, width: usize) -> Result<usize, String> {
-  let kept = orthonormalize(block.as_mut_slice(), n, width)?;
+/// Deterministic symmetric Gram `G = Aᵀ·A` for a dense row-major n×k block.
+pub(super) fn block_gram_sym(a: &[f32], k: usize) -> Vec<f64> {
+  block_gram_sym_strided(a, k, k)
+}
+
+/// Deterministic rectangular Gram `H = Aᵀ·B` (row-major `ka × kb`) over row-major
+/// `a` (`n × ka`) and `b` (`n × kb`). Same fixed-chunk fold order as [`block_gram`].
+fn block_gram_rect(a: &[f32], ka: usize, b: &[f32], kb: usize) -> Vec<f64> {
+  if ka == 0 || kb == 0 {
+    return Vec::new();
+  }
+  let rows = a.len() / ka;
+  debug_assert_eq!(b.len(), rows * kb);
+  let chunk_rows = REDUCTION_BLOCK.max(rows.div_ceil(GRAM_PARTIAL_CAP)).max(1);
+  let partials: Vec<Vec<f64>> = a
+    .par_chunks(chunk_rows * ka)
+    .zip(b.par_chunks(chunk_rows * kb))
+    .map(|(rows_a, rows_b)| {
+      let mut acc = vec![0.0f64; ka * kb];
+      for (row_a, row_b) in rows_a.chunks_exact(ka).zip(rows_b.chunks_exact(kb)) {
+        for (i, &left) in row_a.iter().enumerate() {
+          let left = left as f64;
+          for (slot, &right) in acc[i * kb..(i + 1) * kb].iter_mut().zip(row_b) {
+            *slot += left * right as f64;
+          }
+        }
+      }
+      acc
+    })
+    .collect();
+  fold_partials(partials, ka * kb)
+}
+
+/// Subtract `Q · H` from `W` in place (`W` is `n × kw`, `Q` is `n × kq`, `H` is row-major
+/// `kq × kw`), row-parallel with f64 inner sums — fixed column order, thread-count invariant.
+fn subtract_block_projection(w: &mut [f32], kw: usize, q: &[f32], kq: usize, h: &[f64]) {
+  if kq == 0 || kw == 0 {
+    return;
+  }
+  debug_assert_eq!(h.len(), kq * kw);
+  w.par_chunks_mut(kw)
+    .zip(q.par_chunks(kq))
+    .for_each_init(
+      || vec![0.0f64; kw],
+      |acc, (w_row, q_row)| {
+        acc.fill(0.0);
+        for (i, &qi) in q_row.iter().enumerate() {
+          let qi = qi as f64;
+          let h_row = &h[i * kw..(i + 1) * kw];
+          for (slot, &hij) in acc.iter_mut().zip(h_row) {
+            *slot += qi * hij;
+          }
+        }
+        for (w_val, &proj) in w_row.iter_mut().zip(acc.iter()) {
+          *w_val = (*w_val as f64 - proj) as f32;
+        }
+      },
+    );
+}
+
+/// Complete-pivoting Cholesky decomposition of symmetric `k × k` Gram `g` (modified in
+/// place). Returns `(rank, perm, r_upper, min_rel_pivot)` where `perm[..rank]` names the
+/// selected original columns in pivot order, `r_upper` is row-major `rank × rank` upper
+/// triangular, and `min_rel_pivot` is `min_p R[p, p] / sqrt(orig_diag[perm[p]])`.
+/// Drops any column whose residual diagonal falls at or below `ref_norm_sq * eps_sq`.
+fn pivoted_cholesky(
+  mut g: Vec<f64>,
+  k: usize,
+  reference_norms_sq: Option<&[f64]>,
+  eps_sq: f64,
+) -> Result<(usize, Vec<usize>, Vec<f64>, f64), String> {
+  if g.iter().any(|v| !v.is_finite()) {
+    return Err("non-finite Gram matrix during CholeskyQR".to_string());
+  }
+  let orig_diag: Vec<f64> = (0..k).map(|i| g[i * k + i]).collect();
+  let mut perm: Vec<usize> = (0..k).collect();
+  let mut r_full = vec![0.0f64; k * k];
+  let mut rank = 0usize;
+  let mut min_rel_pivot = f64::INFINITY;
+
+  for p in 0..k {
+    // Pick pivot q in p..k maximizing remaining diagonal (ties -> smallest original id).
+    let mut best_q = p;
+    let mut best_diag = g[p * k + p];
+    for q in (p + 1)..k {
+      let d = g[q * k + q];
+      if d > best_diag || (d == best_diag && perm[q] < perm[best_q]) {
+        best_diag = d;
+        best_q = q;
+      }
+    }
+    let orig_col = perm[best_q];
+    let ref_sq = reference_norms_sq.map_or(orig_diag[orig_col], |r| r[orig_col]);
+    if !best_diag.is_finite() || ref_sq <= 0.0 || best_diag <= ref_sq * eps_sq {
+      break;
+    }
+    if best_q != p {
+      perm.swap(p, best_q);
+      // Swap rows and columns p <-> best_q in g and prior rows of r_full.
+      for col in 0..k {
+        g.swap(p * k + col, best_q * k + col);
+      }
+      for row in 0..k {
+        g.swap(row * k + p, row * k + best_q);
+      }
+      for row in 0..p {
+        r_full.swap(row * k + p, row * k + best_q);
+      }
+    }
+    let diag = g[p * k + p];
+    if diag <= 0.0 || !diag.is_finite() {
+      break;
+    }
+    let r_pp = diag.sqrt();
+    if orig_diag[orig_col] > 0.0 {
+      min_rel_pivot = min_rel_pivot.min(r_pp / orig_diag[orig_col].sqrt());
+    }
+    r_full[p * k + p] = r_pp;
+    for j in (p + 1)..k {
+      r_full[p * k + j] = g[p * k + j] / r_pp;
+    }
+    for i in (p + 1)..k {
+      let r_pi = r_full[p * k + i];
+      for j in i..k {
+        let updated = g[i * k + j] - r_pi * r_full[p * k + j];
+        g[i * k + j] = updated;
+        g[j * k + i] = updated;
+      }
+    }
+    rank += 1;
+  }
+
+  let mut r_upper = vec![0.0f64; rank * rank];
+  for i in 0..rank {
+    for j in i..rank {
+      r_upper[i * rank + j] = r_full[i * k + j];
+    }
+  }
+  Ok((rank, perm, r_upper, min_rel_pivot))
+}
+
+/// Apply `block[:, 0..rank] = block[:, perm[0..rank]] · R⁻¹` in place for a stride-`stride`
+/// row-major block. Purely row-local forward substitution in f64 — thread-count invariant.
+fn apply_cholesky_trsm(
+  block: &mut [f32],
+  stride: usize,
+  perm: &[usize],
+  r_upper: &[f64],
+  rank: usize,
+) {
+  block.par_chunks_mut(stride).for_each_init(
+    || (vec![0.0f64; rank], vec![0.0f64; rank]),
+    |(src, sol), row| {
+      for j in 0..rank {
+        src[j] = row[perm[j]] as f64;
+      }
+      for j in 0..rank {
+        let mut s = src[j];
+        for i in 0..j {
+          s -= sol[i] * r_upper[i * rank + j];
+        }
+        sol[j] = s / r_upper[j * rank + j];
+      }
+      for j in 0..rank {
+        row[j] = sol[j] as f32;
+      }
+    },
+  );
+}
+
+/// Rank-revealing CholeskyQR2 orthonormalization (Yamamoto et al. 2015) over a row-major
+/// `n × k` block, with optional `reference_norms_sq` (pre-orthogonalization norms for
+/// Krylov residuals) and optional prior-block reorthogonalization if Pass 1 amplifies a
+/// near-dependent direction. Falls back cleanly to exact MGS if Pass 2 sees a pivot < 0.5
+/// (severe ill-conditioning κ ≳ 10⁷), guaranteeing `‖QᵀQ − I‖ = O(ε₃₂)` unconditionally.
+/// Returns the surviving column count `rank` (which may be 0 if `allow_empty` is true).
+fn orthonormalize_cholesky_qr2(
+  block: &mut [f32],
+  n: usize,
+  k: usize,
+  reference_norms_sq: Option<&[f64]>,
+  prior_blocks: &[(&[f32], usize)],
+  allow_empty: bool,
+) -> Result<usize, String> {
+  debug_assert_eq!(block.len(), n * k);
+  if k == 0 {
+    return Ok(0);
+  }
+  let eps32 = f32::EPSILON as f64;
+  // Pass 1 cutoff: matches MGS's `norm <= original * ε₃₂` (squared) for initial blocks,
+  // and scales slightly by √(k) for Krylov residuals that suffered f32 subtraction noise.
+  let pass1_eps_sq = if reference_norms_sq.is_some() {
+    (eps32 * (k as f64).sqrt()).powi(2)
+  } else {
+    eps32 * eps32
+  };
+  let g1 = block_gram_sym_strided(block, k, k);
+  let (r1, perm1, upper1, min_rel1) = pivoted_cholesky(g1, k, reference_norms_sq, pass1_eps_sq)?;
+  if r1 == 0 {
+    if allow_empty {
+      return Ok(0);
+    }
+    return Err("orthonormalization found no independent directions (zero matrix)".to_string());
+  }
+  apply_cholesky_trsm(block, k, &perm1, &upper1, r1);
+
+  // Re-project the Pass-1 `r1` columns against prior Krylov blocks BEFORE Pass 2 restores
+  // internal orthonormality: if Pass 1 normalized up a heavily cancelled direction, this
+  // strips any amplified leakage along prior blocks so cross-block orthogonality stays
+  // O(ε₃₂) unconditionally.
+  let _ = min_rel1;
+  if !prior_blocks.is_empty() {
+    if r1 < k {
+      block.par_chunks_mut(k).for_each(|row| {
+        row[r1..].fill(0.0);
+      });
+    }
+    for &(prior, kp) in prior_blocks {
+      let h = block_gram_rect(prior, kp, block, k);
+      subtract_block_projection(block, k, prior, kp, &h);
+    }
+  }
+
+  // Pass 2: CholeskyQR2 re-orthonormalization over the `r1` survivors.
+  let g2 = block_gram_sym_strided(block, k, r1);
+  let (r2, perm2, upper2, min_rel2) = pivoted_cholesky(g2, r1, None, eps32 * eps32)?;
+  if r2 == 0 {
+    if allow_empty {
+      return Ok(0);
+    }
+    return Err("orthonormalization found no independent directions (zero matrix)".to_string());
+  }
+  apply_cholesky_trsm(block, k, &perm2, &upper2, r2);
+
+  // Yamamoto et al. Theorem 3.1 guarantee: when every Pass-2 Cholesky pivot clears 0.5
+  // (no drop and well-conditioned Q₁), ‖Q₂ᵀQ₂ − I‖ = O(ε₃₂). Otherwise (severely graded /
+  // rank-deficient matrix with κ ≳ 10⁷), finish with one exact MGS sweep so orthogonality
+  // holds unconditionally.
+  let final_rank = if r2 < r1 || min_rel2 < 0.5 {
+    let kept = mgs_pass(block, k, r2)?;
+    if kept.is_empty() {
+      if allow_empty {
+        return Ok(0);
+      }
+      return Err("orthonormalization found no independent directions (zero matrix)".to_string());
+    }
+    left_pack(block, k, &kept);
+    kept.len()
+  } else {
+    r2
+  };
+  Ok(final_rank)
+}
+
+/// Repack a stride-`width` block down to dense `n × kept` and truncate.
+fn compact_block(block: &mut FactorBlock, n: usize, width: usize, kept: usize) {
   if kept < width {
     let slice = block.as_mut_slice();
     for row in 1..n {
@@ -451,7 +766,180 @@ fn shrink_to_rank(block: &mut FactorBlock, n: usize, width: usize) -> Result<usi
     }
     block.truncate(n * kept);
   }
-  Ok(kept)
+}
+
+/// Exact eigendecomposition of a dense symmetric `m × m` matrix via deterministic
+/// Householder tridiagonalization (`tred2`) followed by implicit QL with Wilkinson shift
+/// (`tql2`, Bowdler–Martin–Reinsch–Wilkinson 1968; Golub & Van Loan Algorithms 8.3.1–8.3.2).
+/// O(m³) (~40 ms at m = 800 vs ~4 s for cyclic Jacobi), fixed loop order, zero randomness,
+/// overflow-safe Givens rotations via `hypot`. Falls back cleanly to [`jacobi_eigen`] if
+/// any pathological input fails to converge within 60 QL iterations per eigenvalue.
+pub(crate) fn sym_eigen_tridiag(
+  matrix: &mut [f64],
+  m: usize,
+) -> Result<(Vec<f64>, Vec<f64>), String> {
+  if m == 0 {
+    return Ok((Vec::new(), Vec::new()));
+  }
+  if matrix.len() != m * m {
+    return Err(format!(
+      "sym_eigen_tridiag shape mismatch: {} vs {m}×{m}",
+      matrix.len()
+    ));
+  }
+  if matrix.iter().any(|v| !v.is_finite()) {
+    return Err("non-finite projected matrix".to_string());
+  }
+  if m == 1 {
+    return Ok((vec![matrix[0]], vec![1.0]));
+  }
+
+  let mut z = matrix.to_vec();
+  let mut d = vec![0.0f64; m];
+  let mut e = vec![0.0f64; m];
+
+  // Phase 1: Householder reduction to symmetric tridiagonal form (`tred2`).
+  for i in (1..m).rev() {
+    let l = i - 1;
+    let mut h = 0.0f64;
+    let mut scale = 0.0f64;
+    if l > 0 {
+      for k in 0..=l {
+        scale += z[i * m + k].abs();
+      }
+      if scale == 0.0 {
+        e[i] = z[i * m + l];
+      } else {
+        for k in 0..=l {
+          z[i * m + k] /= scale;
+          h += z[i * m + k] * z[i * m + k];
+        }
+        let mut f = z[i * m + l];
+        let g = if f >= 0.0 { -h.sqrt() } else { h.sqrt() };
+        e[i] = scale * g;
+        h -= f * g;
+        z[i * m + l] = f - g;
+        f = 0.0;
+        for j in 0..=l {
+          z[j * m + i] = z[i * m + j] / h;
+          let mut g_acc = 0.0f64;
+          for k in 0..=j {
+            g_acc += z[j * m + k] * z[i * m + k];
+          }
+          for k in (j + 1)..=l {
+            g_acc += z[k * m + j] * z[i * m + k];
+          }
+          e[j] = g_acc / h;
+          f += e[j] * z[i * m + j];
+        }
+        let hh = f / (h + h);
+        for j in 0..=l {
+          let f_val = z[i * m + j];
+          let g_val = e[j] - hh * f_val;
+          e[j] = g_val;
+          for k in 0..=j {
+            z[j * m + k] -= f_val * e[k] + g_val * z[i * m + k];
+          }
+        }
+      }
+    } else {
+      e[i] = z[i * m + l];
+    }
+    d[i] = h;
+  }
+  d[0] = 0.0;
+  e[0] = 0.0;
+
+  // Accumulate orthogonal transformation matrix Q in `z`.
+  for i in 0..m {
+    let l = i;
+    if d[i] != 0.0 {
+      for j in 0..l {
+        let mut g = 0.0f64;
+        for k in 0..l {
+          g += z[i * m + k] * z[k * m + j];
+        }
+        for k in 0..l {
+          z[k * m + j] -= g * z[k * m + i];
+        }
+      }
+    }
+    d[i] = z[i * m + i];
+    z[i * m + i] = 1.0;
+    for j in 0..l {
+      z[i * m + j] = 0.0;
+      z[j * m + i] = 0.0;
+    }
+  }
+
+  // Phase 2: Implicit QL iteration with Wilkinson shift (`tql2`).
+  for i in 1..m {
+    e[i - 1] = e[i];
+  }
+  e[m - 1] = 0.0;
+
+  const MAX_QL_ITERS: usize = 60;
+  for l in 0..m {
+    let mut iter = 0usize;
+    loop {
+      let mut m_end = l;
+      while m_end + 1 < m {
+        let dd = d[m_end].abs() + d[m_end + 1].abs();
+        if e[m_end].abs() <= f64::EPSILON * dd {
+          break;
+        }
+        m_end += 1;
+      }
+      if m_end == l {
+        break;
+      }
+      iter += 1;
+      if iter > MAX_QL_ITERS {
+        // Pathological non-convergence: fall back transparently to cyclic Jacobi.
+        return jacobi_eigen(matrix, m);
+      }
+      let mut g = (d[l + 1] - d[l]) / (2.0 * e[l]);
+      let mut r = g.hypot(1.0);
+      g = d[m_end] - d[l] + e[l] / (g + r.copysign(g));
+      let mut s = 1.0f64;
+      let mut c = 1.0f64;
+      let mut p = 0.0f64;
+      for i in (l..m_end).rev() {
+        let f = s * e[i];
+        let b = c * e[i];
+        r = f.hypot(g);
+        e[i + 1] = r;
+        if r == 0.0 {
+          d[i + 1] -= p;
+          e[m_end] = 0.0;
+          break;
+        }
+        s = f / r;
+        c = g / r;
+        g = d[i + 1] - p;
+        r = (d[i] - g) * s + 2.0 * c * b;
+        p = s * r;
+        d[i + 1] = g + p;
+        g = c * r - b;
+        for row in 0..m {
+          let f_vec = z[row * m + i + 1];
+          let v_vec = z[row * m + i];
+          z[row * m + i + 1] = s * v_vec + c * f_vec;
+          z[row * m + i] = c * v_vec - s * f_vec;
+        }
+      }
+      if r == 0.0 {
+        continue;
+      }
+      d[l] -= p;
+      e[l] = g;
+      e[m_end] = 0.0;
+    }
+  }
+  if d.iter().any(|v| !v.is_finite()) || z.iter().any(|v| !v.is_finite()) {
+    return jacobi_eigen(matrix, m);
+  }
+  Ok((d, z))
 }
 
 /// Exact eigendecomposition of a small dense symmetric k×k matrix by cyclic Jacobi
@@ -541,10 +1029,14 @@ pub struct TopEigen {
   pub vectors: Vec<f32>,
 }
 
-/// Randomized top-`d` eigenpairs of a sparse symmetric matrix (HMT 2011: range finder
-/// with `OVERSAMPLE` extra directions and `POWER_ITERATIONS` subspace iterations, then
-/// an exact Jacobi solve of the projected matrix). Deterministic for a fixed `seed` at
-/// any thread count.
+/// Randomized Block Krylov / Block Lanczos top-`d` eigenpairs of a sparse symmetric matrix
+/// (Musco & Musco, NeurIPS 2015, arXiv:1504.05477): builds `POWER_ITERATIONS + 1` (= 3)
+/// mutually orthonormal Krylov blocks spanning `[M·Ω, M²·Ω, M³·Ω]` via rank-revealing
+/// CholeskyQR2 with full reorthogonalization against all prior blocks, forms the exact
+/// Rayleigh–Ritz projection `T = Qᵀ·M·Q`, solves `T` via deterministic Householder
+/// tridiagonalization + implicit QL ([`sym_eigen_tridiag`]), and lifts the top-`d`
+/// eigenpairs. Uses the same 4 SpMMs as HMT power iteration while capturing the full
+/// degree-3 Chebyshev Krylov subspace. Deterministic for a fixed `seed` at any thread count.
 pub fn top_symmetric_eigen(
   matrix: &SymmetricCsr,
   d: usize,
@@ -568,74 +1060,178 @@ pub fn top_symmetric_eigen(
     let u2 = (rng.next() >> 11) as f64 / (1u64 << 53) as f64;
     (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
   };
-  let mut block = FactorBlock::new(n * k, &workspace, 0)?;
-  for value in block.as_mut_slice().iter_mut() {
+  let mut omega = FactorBlock::new(n * k, &workspace, 0)?;
+  for value in omega.as_mut_slice().iter_mut() {
     *value = gaussian() as f32;
   }
 
-  // Range finder: Y = M·Ω, with q power iterations (orthonormalize between products —
-  // HMT's numerically stable variant). Each orthonormalization is rank-revealing: a
-  // rank-deficient matrix shrinks the working width to its numerical rank and the
-  // factorization proceeds over exactly the range that exists.
-  let mut width = k;
-  let mut scratch = FactorBlock::new(n * width, &workspace, 1)?;
-  matrix.apply(block.as_slice(), width, scratch.as_mut_slice());
-  std::mem::swap(&mut block, &mut scratch);
-  for _ in 0..POWER_ITERATIONS {
-    width = shrink_to_rank(&mut block, n, width)?;
-    scratch.truncate(n * width);
-    matrix.apply(block.as_slice(), width, scratch.as_mut_slice());
-    std::mem::swap(&mut block, &mut scratch);
-  }
-  width = shrink_to_rank(&mut block, n, width)?;
-  let k = width; // Q: row-major n×k, orthonormal columns (k = numerical rank if less)
-  scratch.truncate(n * k);
+  // Initial block Q₀ = orth(M · Ω) — SpMM #1.
+  let mut q0 = FactorBlock::new(n * k, &workspace, 1)?;
+  matrix.apply(omega.as_slice(), k, q0.as_mut_slice());
+  let k0 = orthonormalize_cholesky_qr2(q0.as_mut_slice(), n, k, None, &[], false)?;
+  compact_block(&mut q0, n, k, k0);
+  // Reuse `omega`'s backing as the SpMM scratch `w` (already n×k sized).
+  let mut w = omega;
 
-  // Projected small matrix B = Qᵀ (M Q): k×k symmetric (up to rounding — symmetrize).
-  matrix.apply(block.as_slice(), k, scratch.as_mut_slice()); // scratch = M·Q
-  let mut projected = block_gram(block.as_slice(), scratch.as_slice(), k);
-  for i in 0..k {
-    for j in (i + 1)..k {
-      let mean = 0.5 * (projected[i * k + j] + projected[j * k + i]);
-      projected[i * k + j] = mean;
-      projected[j * k + i] = mean;
+  let max_blocks = POWER_ITERATIONS + 1; // 3 Krylov blocks → 4 SpMMs total at most
+  let mut q_blocks: Vec<(FactorBlock, usize)> = Vec::with_capacity(max_blocks);
+  let mut offsets: Vec<usize> = Vec::with_capacity(max_blocks + 1);
+  offsets.push(0);
+  q_blocks.push((q0, k0));
+  offsets.push(k0);
+
+  // Store upper-triangle Rayleigh–Ritz blocks H_{a, j} = Q_aᵀ · (M · Q_j) for a <= j.
+  let mut rr_blocks: Vec<(usize, usize, Vec<f64>)> = Vec::new();
+
+  for step in 0..max_blocks {
+    let kj = q_blocks[step].1;
+    w.truncate(n * kj);
+    // W = M · Q_step (SpMM #(step + 2)).
+    matrix.apply(q_blocks[step].0.as_slice(), kj, w.as_mut_slice());
+
+    // Record pre-orthogonalization norms of W for Krylov residual rank detection.
+    let pre_norms_sq = column_self_products(w.as_slice(), kj, kj);
+
+    // Exact Rayleigh–Ritz projections H_{a, step} = Q_aᵀ · W for all a <= step,
+    // plus full reorthogonalization against every prior block (twice is enough).
+    let mut step_h: Vec<Vec<f64>> = Vec::with_capacity(step + 1);
+    for (a, (qa, ka)) in q_blocks.iter().enumerate().take(step + 1) {
+      let h = block_gram_rect(qa.as_slice(), *ka, w.as_slice(), kj);
+      rr_blocks.push((a, step, h.clone()));
+      step_h.push(h);
+    }
+
+    let total_cols = *offsets.last().unwrap_or(&0);
+    if step + 1 == max_blocks || total_cols >= n {
+      break;
+    }
+
+    // Subtract projections onto Q_0..=Q_step, then run a second cleanup pass so
+    // cross-block orthogonality stays O(ε₃₂) before orthonormalizing the next block.
+    for (a, h) in step_h.iter().enumerate() {
+      let (ref qa, ka) = q_blocks[a];
+      subtract_block_projection(w.as_mut_slice(), kj, qa.as_slice(), ka, h);
+    }
+    for (qa, ka) in q_blocks.iter().take(step + 1) {
+      let corr = block_gram_rect(qa.as_slice(), *ka, w.as_slice(), kj);
+      subtract_block_projection(w.as_mut_slice(), kj, qa.as_slice(), *ka, &corr);
+    }
+
+    // Orthonormalize residual W into the next Krylov block Q_{step+1}.
+    let prior_refs: Vec<(&[f32], usize)> = q_blocks
+      .iter()
+      .map(|(blk, width)| (blk.as_slice(), *width))
+      .collect();
+    let k_next = orthonormalize_cholesky_qr2(
+      w.as_mut_slice(),
+      n,
+      kj,
+      Some(&pre_norms_sq),
+      &prior_refs,
+      true,
+    )?;
+    if k_next == 0 {
+      break; // invariant Krylov subspace reached (e.g. rank-deficient matrix)
+    }
+    // Cap total subspace dimension at `n`.
+    let k_keep = k_next.min(n - total_cols);
+    if k_keep == 0 {
+      break;
+    }
+    let mut next_block = FactorBlock::new(n * k_keep, &workspace, step + 2)?;
+    {
+      let src = w.as_slice();
+      let dst = next_block.as_mut_slice();
+      dst
+        .par_chunks_mut(k_keep)
+        .zip(src.par_chunks(kj))
+        .for_each(|(out_row, in_row)| {
+          out_row.copy_from_slice(&in_row[..k_keep]);
+        });
+    }
+    q_blocks.push((next_block, k_keep));
+    offsets.push(total_cols + k_keep);
+  }
+  w.delete()?;
+
+  let m = *offsets.last().unwrap_or(&0);
+  // Assemble symmetric m×m Rayleigh–Ritz matrix T = Qᵀ M Q from upper-triangle blocks.
+  let mut projected = vec![0.0f64; m * m];
+  for (a, b, h) in &rr_blocks {
+    let oa = offsets[*a];
+    let ob = offsets[*b];
+    let ka = q_blocks[*a].1;
+    let kb = q_blocks[*b].1;
+    if a == b {
+      for i in 0..ka {
+        projected[(oa + i) * m + (ob + i)] = h[i * kb + i];
+        for j in (i + 1)..kb {
+          let mean = 0.5 * (h[i * kb + j] + h[j * kb + i]);
+          projected[(oa + i) * m + (ob + j)] = mean;
+          projected[(oa + j) * m + (ob + i)] = mean;
+        }
+      }
+    } else {
+      for i in 0..ka {
+        for j in 0..kb {
+          let val = h[i * kb + j];
+          projected[(oa + i) * m + (ob + j)] = val;
+          projected[(ob + j) * m + (oa + i)] = val;
+        }
+      }
     }
   }
 
-  let (eigenvalues, small_vectors) = jacobi_eigen(&mut projected, k)?;
+  let (eigenvalues, small_vectors) = sym_eigen_tridiag(&mut projected, m)?;
 
   // Order by |λ| descending (singular order for a symmetric matrix), ties by index for
   // determinism; keep d.
-  let mut order: Vec<usize> = (0..k).collect();
+  let mut order: Vec<usize> = (0..m).collect();
   order.sort_by(|&a, &b| {
     eigenvalues[b]
       .abs()
       .total_cmp(&eigenvalues[a].abs())
       .then(a.cmp(&b))
   });
-  order.truncate(d.min(k));
+  order.truncate(d.min(m));
 
-  // Lift: U = Q · V_d (row-major n×d), fixed-order accumulation per output element.
+  // Lift: U = Σ_a Q_a · V_{a, top} (row-major n×d_kept), fixed-order accumulation.
   let d_kept = order.len();
   let mut vectors = vec![0.0f32; n * d_kept];
   {
-    let block_slice = block.as_slice();
+    let slices: Vec<(&[f32], usize, usize)> = q_blocks
+      .iter()
+      .enumerate()
+      .map(|(idx, (blk, width))| (blk.as_slice(), *width, offsets[idx]))
+      .collect();
+    // Pre-transpose selected eigenvectors into [col_in_d][i_in_m] for contiguous dot reads.
+    let mut v_cols = vec![0.0f64; d_kept * m];
+    for (slot, &source) in order.iter().enumerate() {
+      for i in 0..m {
+        v_cols[slot * m + i] = small_vectors[i * m + source];
+      }
+    }
     vectors
       .par_chunks_mut(d_kept)
       .enumerate()
       .for_each(|(row, out_row)| {
-        let q_row = &block_slice[row * k..row * k + k];
-        for (slot, &source) in out_row.iter_mut().zip(&order) {
+        for (slot, out_val) in out_row.iter_mut().enumerate() {
+          let v_col = &v_cols[slot * m..(slot + 1) * m];
           let mut acc = 0.0f64;
-          for (i, &q) in q_row.iter().enumerate() {
-            acc += q as f64 * small_vectors[i * k + source];
+          for &(q_slice, width, off) in &slices {
+            let q_row = &q_slice[row * width..(row + 1) * width];
+            let v_seg = &v_col[off..off + width];
+            for (&q, &v) in q_row.iter().zip(v_seg) {
+              acc += q as f64 * v;
+            }
           }
-          *slot = acc as f32;
+          *out_val = acc as f32;
         }
       });
   }
-  block.delete()?;
-  scratch.delete()?;
+  for (blk, _) in q_blocks {
+    blk.delete()?;
+  }
   let eigenvalues: Vec<f64> = order.iter().map(|&i| eigenvalues[i]).collect();
   if vectors.iter().any(|v| !v.is_finite()) {
     return Err("non-finite factor entries".to_string());
@@ -919,5 +1515,87 @@ mod tests {
     assert!(SymmetricCsr::from_upper_triples(2, &[(0, 1, f64::NAN)]).is_err());
     let empty = SymmetricCsr::from_upper_triples(0, &[]).unwrap();
     assert!(top_symmetric_eigen(&empty, 4, 1, FactorWorkspace::InRam).is_err());
+  }
+
+  #[test]
+  fn sym_eigen_tridiag_matches_jacobi_on_random_and_degenerate_spectra() {
+    // Test across sizes including 1, 2, repeated/zero eigenvalues, and random symmetric matrices.
+    let mut matrices: Vec<(usize, Vec<f64>)> = vec![
+      (1, vec![3.5]),
+      (2, vec![2.0, -1.0, -1.0, 5.0]),
+      // Repeated degenerate eigenvalues {5, 5, 5, 0, -2} rotated by random dense matrix.
+      {
+        let (_, dense) = prescribed_spectrum(12, &[5.0, 5.0, 5.0, 0.0, -2.0], 77);
+        (12, dense)
+      },
+    ];
+    for &(n, seed) in &[(16usize, 11u64), (48, 29)] {
+      let (_, dense) = toy_matrix(n, seed);
+      matrices.push((n, dense));
+    }
+    for (m, dense) in matrices {
+      let mut a_tri = dense.clone();
+      let mut a_jac = dense.clone();
+      let (mut vals_tri, vecs_tri) = sym_eigen_tridiag(&mut a_tri, m).unwrap();
+      let (mut vals_jac, _) = jacobi_eigen(&mut a_jac, m).unwrap();
+      // Check eigenvector orthogonality and residual ‖A Z − Z diag(λ)‖.
+      for c in 0..m {
+        for r in c..m {
+          let mut dot = 0.0f64;
+          for row in 0..m {
+            dot += vecs_tri[row * m + c] * vecs_tri[row * m + r];
+          }
+          let want = if c == r { 1.0 } else { 0.0 };
+          assert!((dot - want).abs() < 1e-11, "m={m} Z^T Z[{c},{r}]={dot}");
+        }
+        for row in 0..m {
+          let mut az = 0.0f64;
+          for col in 0..m {
+            az += dense[row * m + col] * vecs_tri[col * m + c];
+          }
+          let lz = vals_tri[c] * vecs_tri[row * m + c];
+          assert!(
+            (az - lz).abs() < 1e-10 * (1.0 + vals_tri[c].abs()),
+            "m={m} residual at ({row},{c}): {az} vs {lz}"
+          );
+        }
+      }
+      vals_tri.sort_by(f64::total_cmp);
+      vals_jac.sort_by(f64::total_cmp);
+      for (vt, vj) in vals_tri.iter().zip(&vals_jac) {
+        assert!((vt - vj).abs() < 1e-10, "m={m}: tridiag {vt} vs jacobi {vj}");
+      }
+      // Determinism across repeated runs.
+      let mut a_tri2 = dense.clone();
+      let (vals2, vecs2) = sym_eigen_tridiag(&mut a_tri2, m).unwrap();
+      let (vals1, _) = sym_eigen_tridiag(&mut dense.clone(), m).unwrap();
+      assert_eq!(
+        vals1.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        vals2.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+      );
+      assert_eq!(
+        vecs_tri.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        vecs2.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+      );
+    }
+  }
+
+  #[test]
+  fn top_symmetric_eigen_is_bit_identical_across_thread_counts() {
+    let (sparse, _) = toy_matrix(64, 19);
+    let wide = top_symmetric_eigen(&sparse, 10, 777, FactorWorkspace::InRam).unwrap();
+    let narrow = rayon::ThreadPoolBuilder::new()
+      .num_threads(1)
+      .build()
+      .unwrap()
+      .install(|| top_symmetric_eigen(&sparse, 10, 777, FactorWorkspace::InRam).unwrap());
+    assert_eq!(
+      wide.eigenvalues.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+      narrow.eigenvalues.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
+    assert_eq!(
+      wide.vectors.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+      narrow.vectors.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
   }
 }

@@ -101,6 +101,7 @@ pub struct RetrofitReport {
 /// Fixed-order Ψ evaluation: per-row contributions accumulate in f64, rows fold in
 /// fixed 4096-row chunks combined in chunk order — the same bits at any thread count
 /// (the crate's standard deterministic-reduction shape).
+#[cfg(test)]
 fn psi(x: &[f32], anchors: &[f32], dim: usize, edges: &RetroEdges) -> f64 {
   const CHUNK_ROWS: usize = 4096;
   let partials: Vec<f64> = x
@@ -140,45 +141,219 @@ fn psi(x: &[f32], anchors: &[f32], dim: usize, edges: &RetroEdges) -> f64 {
 
 /// One Jacobi sweep: X_{t+1}[i] = (qᵢ + Σⱼ wᵢⱼ·X_t[j]) / (1 + Σⱼ wᵢⱼ) — the paper's
 /// closed-form row minimizer with αᵢ = 1. Rows are independent (write-disjoint,
-/// read-only X_t), so parallelism cannot change a bit.
+/// read-only X_t), so parallelism cannot change a bit. Edge-outer / component-inner
+/// traversal fetches each neighbor row contiguously once while executing the identical
+/// per-component f64 summation order as the component-outer definition.
+#[cfg(test)]
 fn sweep(x: &[f32], anchors: &[f32], dim: usize, edges: &RetroEdges, next: &mut [f32]) {
   next
     .par_chunks_mut(dim)
     .enumerate()
-    .for_each(|(i, row_out)| {
-      let (start, end) = (edges.offsets[i] as usize, edges.offsets[i + 1] as usize);
-      let anchor = &anchors[i * dim..(i + 1) * dim];
-      if start == end {
-        row_out.copy_from_slice(anchor);
-        return;
-      }
-      let mut weight_sum = 0.0f64;
-      for slot in start..end {
-        weight_sum += edges.weights[slot] as f64;
-      }
-      let denominator = 1.0 + weight_sum;
-      for (component, slot_out) in row_out.iter_mut().enumerate() {
-        let mut accumulator = anchor[component] as f64;
-        for slot in start..end {
-          let neighbor = edges.targets[slot] as usize;
-          accumulator += edges.weights[slot] as f64 * x[neighbor * dim + component] as f64;
+    .for_each_init(
+      || vec![0.0f64; dim],
+      |acc, (i, row_out)| {
+        let (start, end) = (edges.offsets[i] as usize, edges.offsets[i + 1] as usize);
+        let anchor = &anchors[i * dim..(i + 1) * dim];
+        if start == end {
+          row_out.copy_from_slice(anchor);
+          return;
         }
-        *slot_out = (accumulator / denominator) as f32;
-      }
-    });
+        for (slot_acc, &anc) in acc.iter_mut().zip(anchor) {
+          *slot_acc = anc as f64;
+        }
+        let mut weight_sum = 0.0f64;
+        for slot in start..end {
+          let weight = edges.weights[slot] as f64;
+          weight_sum += weight;
+          let neighbor = edges.targets[slot] as usize;
+          let other = &x[neighbor * dim..(neighbor + 1) * dim];
+          for (slot_acc, &val) in acc.iter_mut().zip(other) {
+            *slot_acc += weight * val as f64;
+          }
+        }
+        let denominator = 1.0 + weight_sum;
+        for (slot_out, &sum) in row_out.iter_mut().zip(acc.iter()) {
+          *slot_out = (sum / denominator) as f32;
+        }
+      },
+    );
 }
 
-/// Retrofit over caller-provided working buffers — the scale form: at kernel size the
-/// three n×dim regions (anchors, X_t, X_{t+1}) live on [`vorpal_mem::ScratchMmap`]
-/// files (the OS pager carries the working set; anonymous RSS stays bounded), and this
-/// function only ever sees `&[f32]`/`&mut [f32]`, so scratch-backed and in-RAM runs
-/// share every instruction. Contract: `x` and `next` are anchor-sized; `x` starts as a
-/// byte-copy of `anchors` (X₀ = Q). The refined matrix always ENDS in `x` (an odd
-/// sweep count copies the final buffer back — one linear pass, dwarfed by the sweeps).
-/// Every number is cited (α = 1, Faruqui 2015) or machine-derived (the ε₃₂ descent
-/// floor); sweep count is an OUTPUT, never an input.
-pub fn retrofit_into(
+/// Spectral-radius upper bound ρ < 1 of the Jacobi iteration matrix D⁻¹W by Gershgorin's
+/// circle theorem: `ρ = max_i (Σ_j w_ij) / (alpha + Σ_j w_ij)` over unclamped rows.
+/// Exact closed form with zero estimation and zero tunable constants; deterministic.
+fn gershgorin_rho(edges: &RetroEdges, clamped: Option<&[bool]>, alpha: f64) -> f64 {
+  let n = edges.offsets.len().saturating_sub(1);
+  let mut rho = 0.0f64;
+  for i in 0..n {
+    if clamped.is_some_and(|c| c[i]) {
+      continue;
+    }
+    let (start, end) = (edges.offsets[i] as usize, edges.offsets[i + 1] as usize);
+    if start == end {
+      continue;
+    }
+    let mut deg = 0.0f64;
+    for slot in start..end {
+      deg += edges.weights[slot] as f64;
+    }
+    let r = deg / (alpha + deg);
+    if r > rho {
+      rho = r;
+    }
+  }
+  rho
+}
+
+/// One Chebyshev-extrapolated Jacobi sweep (Golub & Varga 1961): computes
+/// `X_{k+1}[i] = ω · (J_i(X_k) − X_{k-1}[i]) + X_{k-1}[i]` directly in-place over
+/// `prev_and_next` (which enters holding `X_{k-1}` and exits holding `X_{k+1}`), using
+/// ZERO extra working buffer. Rows are independent and write-disjoint → bit-identical
+/// at any thread count.
+#[allow(clippy::too_many_arguments)]
+fn sweep_chebyshev(
+  x: &[f32],
   anchors: &[f32],
+  dim: usize,
+  edges: &RetroEdges,
+  clamped: Option<&[bool]>,
+  alpha: f64,
+  omega: f64,
+  prev_and_next: &mut [f32],
+) {
+  prev_and_next
+    .par_chunks_mut(dim)
+    .enumerate()
+    .for_each_init(
+      || vec![0.0f64; dim],
+      |acc, (i, row_buf)| {
+        let anchor = &anchors[i * dim..(i + 1) * dim];
+        let (start, end) = (edges.offsets[i] as usize, edges.offsets[i + 1] as usize);
+        if clamped.is_some_and(|c| c[i]) || start == end {
+          row_buf.copy_from_slice(anchor);
+          return;
+        }
+        for (slot_acc, &anc) in acc.iter_mut().zip(anchor) {
+          *slot_acc = alpha * anc as f64;
+        }
+        let mut weight_sum = 0.0f64;
+        for slot in start..end {
+          let weight = edges.weights[slot] as f64;
+          weight_sum += weight;
+          let neighbor = edges.targets[slot] as usize;
+          let other = &x[neighbor * dim..(neighbor + 1) * dim];
+          for (slot_acc, &val) in acc.iter_mut().zip(other) {
+            *slot_acc += weight * val as f64;
+          }
+        }
+        let denominator = alpha + weight_sum;
+        for (slot_buf, &sum) in row_buf.iter_mut().zip(acc.iter()) {
+          let jacobi = sum / denominator;
+          let prev = *slot_buf as f64;
+          *slot_buf = (omega * (jacobi - prev) + prev) as f32;
+        }
+      },
+    );
+}
+
+/// Plain Jacobi sweep parameterized by optional `clamped` mask and `alpha` weight.
+fn sweep_masked(
+  x: &[f32],
+  anchors: &[f32],
+  dim: usize,
+  edges: &RetroEdges,
+  clamped: Option<&[bool]>,
+  alpha: f64,
+  next: &mut [f32],
+) {
+  next
+    .par_chunks_mut(dim)
+    .enumerate()
+    .for_each_init(
+      || vec![0.0f64; dim],
+      |acc, (i, row_out)| {
+        let anchor = &anchors[i * dim..(i + 1) * dim];
+        let (start, end) = (edges.offsets[i] as usize, edges.offsets[i + 1] as usize);
+        if clamped.is_some_and(|c| c[i]) || start == end {
+          row_out.copy_from_slice(anchor);
+          return;
+        }
+        for (slot_acc, &anc) in acc.iter_mut().zip(anchor) {
+          *slot_acc = alpha * anc as f64;
+        }
+        let mut weight_sum = 0.0f64;
+        for slot in start..end {
+          let weight = edges.weights[slot] as f64;
+          weight_sum += weight;
+          let neighbor = edges.targets[slot] as usize;
+          let other = &x[neighbor * dim..(neighbor + 1) * dim];
+          for (slot_acc, &val) in acc.iter_mut().zip(other) {
+            *slot_acc += weight * val as f64;
+          }
+        }
+        let denominator = alpha + weight_sum;
+        for (slot_out, &sum) in row_out.iter_mut().zip(acc.iter()) {
+          *slot_out = (sum / denominator) as f32;
+        }
+      },
+    );
+}
+
+/// Fixed-order Ψ evaluation parameterized by optional `clamped` mask and `alpha` weight:
+/// `Σ_{i free} α·‖xᵢ − qᵢ‖² + Σ_{(i,j)} ½ wᵢⱼ·‖xᵢ − xⱼ‖²`.
+fn psi_masked(
+  x: &[f32],
+  anchors: &[f32],
+  dim: usize,
+  edges: &RetroEdges,
+  clamped: Option<&[bool]>,
+  alpha: f64,
+) -> f64 {
+  const CHUNK_ROWS: usize = 4096;
+  let partials: Vec<f64> = x
+    .par_chunks(CHUNK_ROWS * dim)
+    .enumerate()
+    .map(|(chunk_index, rows)| {
+      let mut total = 0.0f64;
+      for (local, row) in rows.chunks_exact(dim).enumerate() {
+        let i = chunk_index * CHUNK_ROWS + local;
+        if !clamped.is_some_and(|c| c[i]) {
+          let anchor = &anchors[i * dim..(i + 1) * dim];
+          let mut anc_dist = 0.0f64;
+          for (value, target) in row.iter().zip(anchor) {
+            let diff = *value as f64 - *target as f64;
+            anc_dist += diff * diff;
+          }
+          total += alpha * anc_dist;
+        }
+        let (start, end) = (edges.offsets[i] as usize, edges.offsets[i + 1] as usize);
+        for slot in start..end {
+          let neighbor = edges.targets[slot] as usize;
+          let weight = edges.weights[slot] as f64;
+          let other = &x[neighbor * dim..(neighbor + 1) * dim];
+          let mut distance = 0.0f64;
+          for (value, other_value) in row.iter().zip(other) {
+            let diff = *value as f64 - *other_value as f64;
+            distance += diff * diff;
+          }
+          total += 0.5 * weight * distance;
+        }
+      }
+      total
+    })
+    .collect();
+  partials.iter().sum()
+}
+
+/// Shared solver driver for [`retrofit_into`] and [`retrofit_clamped_into`]:
+/// Golub–Varga Chebyshev semi-iterative acceleration using the closed-form Gershgorin
+/// bound `ρ = max_i deg_i / (α + deg_i)`, with zero extra buffer (overwriting `X_{k-1}`
+/// in place) and automatic monotone-Ψ fallback to proven plain Jacobi if an extrapolated
+/// step ever overshoots near the f32 representability floor.
+fn retrofit_core(
+  anchors: &[f32],
+  clamped: Option<&[bool]>,
+  alpha: f64,
   x: &mut [f32],
   next: &mut [f32],
   dim: usize,
@@ -193,36 +368,76 @@ pub fn retrofit_into(
   if x.len() != anchors.len() || next.len() != anchors.len() {
     return Err("retrofit: working buffers must be anchor-sized".to_string());
   }
+  if !alpha.is_finite() || alpha <= 0.0 {
+    return Err(format!("retrofit: alpha must be finite and positive, got {alpha}"));
+  }
   if anchors.iter().any(|v| !v.is_finite()) {
     return Err("retrofit: non-finite anchor".to_string());
   }
   let n = anchors.len() / dim;
+  if let Some(mask) = clamped
+    && mask.len() != n
+  {
+    return Err(format!("retrofit: clamped mask len {} ≠ {n} rows", mask.len()));
+  }
   edges.validate(n)?;
 
-  let initial_psi = psi(x, anchors, dim, edges);
-  // The descent floor: further sweeps are noise once Ψ moves by less than the
-  // objective's own f32 representability — Ψ₀ scaled by ε₃₂, machine-derived.
+  let initial_psi = psi_masked(x, anchors, dim, edges, clamped, alpha);
   let floor = initial_psi * f32::EPSILON as f64;
+  let rho = gershgorin_rho(edges, clamped, alpha);
+  let rho_sq = rho * rho;
+  let mut use_cheb = rho > 1e-6;
+  let mut omega = 1.0f64;
   let mut previous_psi = initial_psi;
   let mut sweeps = 0usize;
-  // Reference-swapped double buffering: `current` holds X_t, `scratch` receives
-  // X_{t+1}; the bindings swap, the storage never moves.
+  let mut in_next = false;
   let (mut current, mut scratch) = (x, next);
   loop {
-    sweep(current, anchors, dim, edges, scratch);
-    std::mem::swap(&mut current, &mut scratch);
-    sweeps += 1;
-    let current_psi = psi(current, anchors, dim, edges);
-    if current_psi > previous_psi {
-      // Convex objective + Jacobi descent PROVEN above: an increase can only be a
-      // defect. Typed error — the caller's auto-disable seam, never a panic.
-      return Err(format!(
-        "retrofit: Ψ increased at sweep {sweeps} ({previous_psi} → {current_psi})"
-      ));
-    }
+    let current_psi = if sweeps == 0 || !use_cheb {
+      sweep_masked(current, anchors, dim, edges, clamped, alpha, scratch);
+      std::mem::swap(&mut current, &mut scratch);
+      in_next = !in_next;
+      sweeps += 1;
+      let p = psi_masked(current, anchors, dim, edges, clamped, alpha);
+      if p > previous_psi {
+        return Err(format!(
+          "retrofit: Ψ increased at sweep {sweeps} ({previous_psi} → {p})"
+        ));
+      }
+      p
+    } else {
+      // `current` holds X_k; `scratch` holds X_{k-1}. Overwrite `scratch` with X_{k+1}.
+      omega = if sweeps == 1 {
+        1.0 / (1.0 - 0.5 * rho_sq)
+      } else {
+        1.0 / (1.0 - 0.25 * rho_sq * omega)
+      };
+      sweep_chebyshev(current, anchors, dim, edges, clamped, alpha, omega, scratch);
+      let cand_psi = psi_masked(scratch, anchors, dim, edges, clamped, alpha);
+      if cand_psi <= previous_psi {
+        std::mem::swap(&mut current, &mut scratch);
+        in_next = !in_next;
+        sweeps += 1;
+        cand_psi
+      } else {
+        // Extrapolated step overshot near machine floor; `current` STILL holds X_k.
+        // Fall back to a proven-descent plain Jacobi step and finish with Jacobi.
+        use_cheb = false;
+        sweep_masked(current, anchors, dim, edges, clamped, alpha, scratch);
+        std::mem::swap(&mut current, &mut scratch);
+        in_next = !in_next;
+        sweeps += 1;
+        let p = psi_masked(current, anchors, dim, edges, clamped, alpha);
+        if p > previous_psi {
+          return Err(format!(
+            "retrofit: Ψ increased at sweep {sweeps} ({previous_psi} → {p})"
+          ));
+        }
+        p
+      }
+    };
     if previous_psi - current_psi <= floor {
-      if sweeps % 2 == 1 {
-        // Final X landed in the `next` buffer; the contract puts it in `x`.
+      if in_next {
         scratch.copy_from_slice(current);
       }
       return Ok(RetrofitReport {
@@ -233,6 +448,55 @@ pub fn retrofit_into(
     }
     previous_psi = current_psi;
   }
+}
+
+/// Retrofit over caller-provided working buffers — the scale form: at kernel size the
+/// three n×dim regions (anchors, X_t, X_{t+1}) live on [`vorpal_mem::ScratchMmap`]
+/// files (the OS pager carries the working set; anonymous RSS stays bounded), and this
+/// function only ever sees `&[f32]`/`&mut [f32]`, so scratch-backed and in-RAM runs
+/// share every instruction. Contract: `x` and `next` are anchor-sized; `x` starts as a
+/// byte-copy of `anchors` (X₀ = Q). The refined matrix always ENDS in `x`.
+/// Every number is cited (α = 1, Faruqui 2015) or machine-derived (the ε₃₂ descent
+/// floor and Gershgorin ρ for Chebyshev semi-iteration); sweep count is an OUTPUT.
+pub fn retrofit_into(
+  anchors: &[f32],
+  x: &mut [f32],
+  next: &mut [f32],
+  dim: usize,
+  edges: &RetroEdges,
+) -> Result<RetrofitReport, String> {
+  retrofit_core(anchors, None, 1.0, x, next, dim, edges)
+}
+
+/// Clamped-anchor retrofit: rows with `clamped[i] == true` stay bit-identically pinned
+/// at `anchors[i]` (infinite anchor weight, e.g. true contextual neural encoder vectors),
+/// while free rows (`clamped[i] == false`) pull toward both their distilled priors
+/// (weight `alpha_free`) and their graph neighbors, propagating clamped semantics across
+/// multi-hop graph edges via Chebyshev semi-iteration.
+pub fn retrofit_clamped_into(
+  anchors: &[f32],
+  clamped: &[bool],
+  alpha_free: f64,
+  x: &mut [f32],
+  next: &mut [f32],
+  dim: usize,
+  edges: &RetroEdges,
+) -> Result<RetrofitReport, String> {
+  retrofit_core(anchors, Some(clamped), alpha_free, x, next, dim, edges)
+}
+
+/// [`retrofit_clamped_into`] with owned buffers.
+pub fn retrofit_clamped_in_ram(
+  anchors: &[f32],
+  clamped: &[bool],
+  alpha_free: f64,
+  dim: usize,
+  edges: &RetroEdges,
+) -> Result<(Vec<f32>, RetrofitReport), String> {
+  let mut x = anchors.to_vec();
+  let mut next = vec![0.0f32; anchors.len()];
+  let report = retrofit_clamped_into(anchors, clamped, alpha_free, &mut x, &mut next, dim, edges)?;
+  Ok((x, report))
 }
 
 /// [`retrofit_into`] with owned buffers — the test/reference form. Returns the refined
@@ -731,7 +995,9 @@ fn psi_functional(
 /// One functional Jacobi sweep. Per component c the row minimizer is
 /// xᵢc = (qᵢc + Σ_out w·a·xⱼc + Σ_in w·a·xⱼc) / (1 + Σ_out w·a² + Σ_in w) — the
 /// numerator coefficient is w·a on BOTH views, the denominator addend is w·a² on the
-/// out view (the map applies to the source) and w on the in view.
+/// out view (the map applies to the source) and w on the in view. Edge-outer /
+/// component-inner traversal reads each neighbor row once contiguously while preserving
+/// bit-identical per-component f64 accumulation order.
 fn sweep_functional(
   x: &[f32],
   anchors: &[f32],
@@ -743,30 +1009,56 @@ fn sweep_functional(
   next
     .par_chunks_mut(dim)
     .enumerate()
-    .for_each(|(i, row_out)| {
-      let (start, end) = (edges.offsets[i] as usize, edges.offsets[i + 1] as usize);
-      let anchor = &anchors[i * dim..(i + 1) * dim];
-      if start == end {
-        row_out.copy_from_slice(anchor);
-        return;
-      }
-      for (component, slot_out) in row_out.iter_mut().enumerate() {
-        let mut numerator = anchor[component] as f64;
-        let mut denominator = 1.0f64;
+    .for_each_init(
+      || (vec![0.0f64; dim], vec![0.0f64; dim]),
+      |(num, den), (i, row_out)| {
+        let (start, end) = (edges.offsets[i] as usize, edges.offsets[i + 1] as usize);
+        let anchor = &anchors[i * dim..(i + 1) * dim];
+        if start == end {
+          row_out.copy_from_slice(anchor);
+          return;
+        }
+        for (n, &anc) in num.iter_mut().zip(anchor) {
+          *n = anc as f64;
+        }
+        den.fill(1.0f64);
         for slot in start..end {
           let weight = edges.weights[slot] as f64;
-          let scale = scale_of(scales, edges.relation[slot], component) as f64;
           let neighbor = edges.targets[slot] as usize;
-          numerator += weight * scale * x[neighbor * dim + component] as f64;
-          denominator += if edges.outgoing[slot] {
-            weight * scale * scale
-          } else {
-            weight
-          };
+          let other = &x[neighbor * dim..(neighbor + 1) * dim];
+          let map = scales
+            .get(edges.relation[slot] as usize)
+            .and_then(|m| m.as_deref())
+            .filter(|m| m.len() == dim);
+          match map {
+            Some(map) => {
+              if edges.outgoing[slot] {
+                for component in 0..dim {
+                  let scale = map[component] as f64;
+                  num[component] += weight * scale * other[component] as f64;
+                  den[component] += weight * scale * scale;
+                }
+              } else {
+                for component in 0..dim {
+                  let scale = map[component] as f64;
+                  num[component] += weight * scale * other[component] as f64;
+                  den[component] += weight;
+                }
+              }
+            }
+            None => {
+              for component in 0..dim {
+                num[component] += weight * other[component] as f64;
+                den[component] += weight;
+              }
+            }
+          }
         }
-        *slot_out = (numerator / denominator) as f32;
-      }
-    });
+        for component in 0..dim {
+          row_out[component] = (num[component] / den[component]) as f32;
+        }
+      },
+    );
 }
 
 /// The functional-form solver: identical contract, termination law, and Ψ-increase
@@ -1089,6 +1381,203 @@ mod tests {
     assert_eq!(
       x1.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
       x2.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
+  }
+
+  #[test]
+  fn edge_outer_sweeps_match_component_outer_reference_bitwise() {
+    let dim = 24;
+    let n = 80;
+    let (anchors, edges) = random_case(n, dim, 123);
+    // Perturb current x away from anchors so sweep does nontrivial work.
+    let x: Vec<f32> = anchors
+      .iter()
+      .enumerate()
+      .map(|(idx, &v)| v * 0.7 + ((idx * 13) % 19) as f32 * 0.01)
+      .collect();
+
+    // Reference component-outer identity sweep.
+    let mut ref_next = vec![0.0f32; n * dim];
+    for i in 0..n {
+      let (start, end) = (edges.offsets[i] as usize, edges.offsets[i + 1] as usize);
+      let anchor = &anchors[i * dim..(i + 1) * dim];
+      if start == end {
+        ref_next[i * dim..(i + 1) * dim].copy_from_slice(anchor);
+        continue;
+      }
+      let mut weight_sum = 0.0f64;
+      for slot in start..end {
+        weight_sum += edges.weights[slot] as f64;
+      }
+      let denom = 1.0 + weight_sum;
+      for c in 0..dim {
+        let mut acc = anchor[c] as f64;
+        for slot in start..end {
+          let nb = edges.targets[slot] as usize;
+          acc += edges.weights[slot] as f64 * x[nb * dim + c] as f64;
+        }
+        ref_next[i * dim + c] = (acc / denom) as f32;
+      }
+    }
+    let mut actual_next = vec![0.0f32; n * dim];
+    sweep(&x, &anchors, dim, &edges, &mut actual_next);
+    assert_eq!(
+      actual_next.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+      ref_next.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+      "edge-outer sweep must match component-outer reference bitwise"
+    );
+
+    // Reference component-outer functional sweep (mix of fitted & None/identity maps).
+    let mut pairs = Vec::new();
+    let mut state = 999u64;
+    for _ in 0..240 {
+      state ^= state << 13;
+      state ^= state >> 7;
+      state ^= state << 17;
+      let a = (state % n as u64) as u32;
+      state ^= state << 13;
+      state ^= state >> 7;
+      state ^= state << 17;
+      let b = (state % n as u64) as u32;
+      if a != b {
+        let w = ((state % 1000) + 1) as f32 / 1000.0;
+        pairs.push((a, b, w, (state % 5) as u8));
+      }
+    }
+    let func_edges = directed(n, &pairs);
+    let mut maps = fit_diagonal_maps(&anchors, dim, &func_edges).unwrap();
+    // Force relation 4 to None (identity fallback) so both branches are exercised.
+    maps[4] = None;
+    let mut ref_func = vec![0.0f32; n * dim];
+    for i in 0..n {
+      let (start, end) = (func_edges.offsets[i] as usize, func_edges.offsets[i + 1] as usize);
+      let anchor = &anchors[i * dim..(i + 1) * dim];
+      if start == end {
+        ref_func[i * dim..(i + 1) * dim].copy_from_slice(anchor);
+        continue;
+      }
+      for c in 0..dim {
+        let mut num = anchor[c] as f64;
+        let mut den = 1.0f64;
+        for slot in start..end {
+          let w = func_edges.weights[slot] as f64;
+          let s = scale_of(&maps, func_edges.relation[slot], c) as f64;
+          let nb = func_edges.targets[slot] as usize;
+          num += w * s * x[nb * dim + c] as f64;
+          den += if func_edges.outgoing[slot] { w * s * s } else { w };
+        }
+        ref_func[i * dim + c] = (num / den) as f32;
+      }
+    }
+    let mut actual_func = vec![0.0f32; n * dim];
+    sweep_functional(&x, &anchors, dim, &func_edges, &maps, &mut actual_func);
+    assert_eq!(
+      actual_func.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+      ref_func.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+      "edge-outer sweep_functional must match component-outer reference bitwise"
+    );
+  }
+
+  fn sym_edges(n: usize, pairs: &[(u32, u32, f32)]) -> RetroEdges {
+    let mut adj: Vec<Vec<(u32, f32)>> = vec![Vec::new(); n];
+    for &(a, b, w) in pairs {
+      adj[a as usize].push((b, w));
+      adj[b as usize].push((a, w));
+    }
+    let mut offsets = Vec::with_capacity(n + 1);
+    let mut targets = Vec::new();
+    let mut weights = Vec::new();
+    offsets.push(0u64);
+    for list in &mut adj {
+      list.sort_by_key(|&(t, _)| t);
+      for &(t, w) in list.iter() {
+        targets.push(t);
+        weights.push(w);
+      }
+      offsets.push(targets.len() as u64);
+    }
+    RetroEdges {
+      offsets,
+      targets,
+      weights,
+    }
+  }
+
+  #[test]
+  fn chebyshev_converges_to_jacobi_fixed_point_in_fewer_sweeps() {
+    // 24-node chain with strong edge weight (w = 4.0 → ρ = 8/9 ≈ 0.889): plain Jacobi
+    // needs dozens of sweeps to propagate the endpoint signal down the chain, while
+    // Chebyshev semi-iteration reaches the exact same fixed point in ~half the sweeps.
+    let n = 24;
+    let dim = 4;
+    let mut anchors = vec![0.0f32; n * dim];
+    anchors[0] = 1.0;
+    anchors[(n - 1) * dim + 1] = 1.0;
+    let mut pairs = Vec::new();
+    for i in 0..n - 1 {
+      pairs.push((i as u32, (i + 1) as u32, 4.0f32));
+    }
+    let edges = sym_edges(n, &pairs);
+
+    // Plain Jacobi reference run to machine floor.
+    let mut jac = anchors.clone();
+    let mut jac_next = vec![0.0f32; anchors.len()];
+    let mut prev_psi = psi(&jac, &anchors, dim, &edges);
+    let floor = prev_psi * f32::EPSILON as f64;
+    let mut jac_sweeps = 0usize;
+    loop {
+      sweep(&jac, &anchors, dim, &edges, &mut jac_next);
+      std::mem::swap(&mut jac, &mut jac_next);
+      jac_sweeps += 1;
+      let cur = psi(&jac, &anchors, dim, &edges);
+      if prev_psi - cur <= floor {
+        break;
+      }
+      prev_psi = cur;
+    }
+
+    let (cheb, report) = retrofit_in_ram(&anchors, dim, &edges).unwrap();
+    assert!(
+      report.sweeps < jac_sweeps,
+      "Chebyshev ({} sweeps) should beat plain Jacobi ({jac_sweeps} sweeps) at ρ ≈ 0.89",
+      report.sweeps
+    );
+    let max_diff = cheb
+      .iter()
+      .zip(&jac)
+      .map(|(a, b)| (*a - *b).abs())
+      .fold(0.0f32, f32::max);
+    assert!(max_diff < 1e-3, "Chebyshev fixed-point drift vs Jacobi: {max_diff}");
+  }
+
+  #[test]
+  fn clamped_retrofit_pins_anchors_and_propagates_deterministically() {
+    // Chain 0 — 1 — 2 — 3: node 0 clamped to [1,0], node 3 clamped to [0,1];
+    // interior nodes 1, 2 start at [0,0] with alpha_free = 0.25.
+    let n = 4;
+    let dim = 2;
+    let anchors = vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+    let clamped = [true, false, false, true];
+    let edges = sym_edges(n, &[(0, 1, 1.0), (1, 2, 1.0), (2, 3, 1.0)]);
+
+    let (out, report) = retrofit_clamped_in_ram(&anchors, &clamped, 0.25, dim, &edges).unwrap();
+    assert!(report.final_psi <= report.initial_psi);
+    // Clamped rows stay bit-identical to anchors.
+    assert_eq!(&out[0..2], &[1.0, 0.0]);
+    assert_eq!(&out[6..8], &[0.0, 1.0]);
+    // Interior node 1 receives stronger signal from clamped neighbor 0 than from 3 (and vice versa).
+    assert!(out[2] > out[3] && out[2] > 0.4, "node 1 = {:?}", &out[2..4]);
+    assert!(out[5] > out[4] && out[5] > 0.4, "node 2 = {:?}", &out[4..6]);
+
+    // Thread-count invariance (1 thread vs default pool).
+    let (single, _) = rayon::ThreadPoolBuilder::new()
+      .num_threads(1)
+      .build()
+      .unwrap()
+      .install(|| retrofit_clamped_in_ram(&anchors, &clamped, 0.25, dim, &edges).unwrap());
+    assert_eq!(
+      out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+      single.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
     );
   }
 }

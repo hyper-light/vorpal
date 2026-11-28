@@ -447,3 +447,219 @@ fn short_reason(reason: &str) -> String {
     first.to_string()
   }
 }
+
+/// Maximum commits read for warm-time commit-message ↔ symbol parallel text (Item 15).
+const COMMIT_TEXT_LIMIT: usize = 5_000;
+/// Skip commits modifying more than this many files (bulk refactors/reformats carry no
+/// fine-grained intent-to-symbol link).
+const MAX_COMMIT_TEXT_FILES: usize = 5;
+/// Hard cap on emitted cross-field pairs so huge histories stay bounded in RAM.
+const MAX_COMMIT_TEXT_PAIRS: usize = 500_000;
+
+/// Extract a likely function/symbol identifier from a git unified-diff hunk context
+/// tail (`@@ -10,0 +11,3 @@ pub fn foo_bar(x: u32) {` → `"foo_bar"`).
+fn extract_hunk_symbol(ctx: &str) -> Option<&str> {
+  let trimmed = ctx.trim();
+  if trimmed.is_empty() {
+    return None;
+  }
+  // Prefer the identifier immediately preceding `(` (covers C, C++, Rust, Python, Go, Java, JS/TS).
+  let head = trimmed.split('(').next().unwrap_or(trimmed).trim_end();
+  let mut best: Option<&str> = None;
+  for part in head.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+    if part.len() >= 2 && part.bytes().any(|b| b.is_ascii_alphabetic()) {
+      best = Some(part);
+    }
+  }
+  best
+}
+
+/// Filter commit-subject tokens down to meaningful English/domain words (drops PR numbers,
+/// short hex commit hashes, and pure numbers).
+fn clean_subject_tokens(subject: &str) -> Vec<String> {
+  let mut out = Vec::new();
+  let mut seen: HashSet<String> = HashSet::new();
+  for raw_word in subject.split_whitespace() {
+    // Skip PR refs (`#1234`, `(#1234)`), revert boilerplate, and hex SHAs.
+    let w = raw_word.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ':' | ',' | '"' | '\''));
+    if w.is_empty() || w.starts_with('#') || w.eq_ignore_ascii_case("revert") {
+      continue;
+    }
+    if w.len() >= 7 && w.bytes().all(|b| b.is_ascii_hexdigit()) {
+      continue;
+    }
+    for tok in vorpal_ann::tokenize(w) {
+      if tok.len() < 3 || !tok.bytes().any(|b| b.is_ascii_alphabetic()) {
+        continue;
+      }
+      if seen.insert(tok.clone()) {
+        out.push(tok);
+      }
+    }
+  }
+  out
+}
+
+/// Warm-time parallel text from git history (Item 15): pairs commit subject words with
+/// the tokens of definitions modified in that commit (via `-U0` hunk headers verified
+/// against `kg` definitions in the touched file). Returns empty silently on non-git
+/// trees, shallow/empty histories, or `VORPAL_NO_COMMIT_PAIRS=1` — deterministic for a
+/// fixed `HEAD`.
+pub(crate) fn commit_symbol_pairs(src: &Path, kg: &vorpal_kg::Kg) -> Vec<(String, String)> {
+  if std::env::var_os("VORPAL_NO_COMMIT_PAIRS").is_some_and(|v| v == "1") {
+    return Vec::new();
+  }
+  let Ok(toplevel) = git_output(src, &["rev-parse", "--show-toplevel"]) else {
+    return Vec::new();
+  };
+  let toplevel_canon = Path::new(toplevel.trim())
+    .canonicalize()
+    .map(|p| p.to_string_lossy().into_owned())
+    .unwrap_or_else(|_| toplevel.trim().to_string());
+  let src_canon = src
+    .canonicalize()
+    .map(|p| p.to_string_lossy().into_owned())
+    .unwrap_or_default();
+  let prefix = src_canon
+    .strip_prefix(&toplevel_canon)
+    .map(|rest| rest.trim_start_matches('/').to_string())
+    .unwrap_or_default();
+
+  // Map git-relative file paths -> set of known definition names in `kg`.
+  let mut file_defs: HashMap<String, HashSet<String>> = HashMap::new();
+  for id in 0..kg.node_count() as u64 {
+    let Some(view) = kg.node(vorpal_kg::NodeId::new(id)) else {
+      continue;
+    };
+    if matches!(
+      view.kind,
+      vorpal_kg::SymbolKind::File | vorpal_kg::SymbolKind::Import | vorpal_kg::SymbolKind::Macro
+    ) || view.name.is_empty()
+    {
+      continue;
+    }
+    let rel = view
+      .path
+      .strip_prefix(&toplevel_canon)
+      .or_else(|| view.path.strip_prefix(&src_canon))
+      .map(|r| r.trim_start_matches('/'))
+      .unwrap_or(view.path);
+    let git_rel = if prefix.is_empty() || rel.starts_with(&prefix) {
+      rel.to_string()
+    } else {
+      format!("{prefix}/{rel}")
+    };
+    file_defs
+      .entry(git_rel)
+      .or_default()
+      .insert(view.name.to_string());
+  }
+  if file_defs.is_empty() {
+    return Vec::new();
+  }
+
+  let limit = COMMIT_TEXT_LIMIT.to_string();
+  let Ok(stdout) = git_output(
+    src,
+    &[
+      "log",
+      "--no-merges",
+      "--format=%x01%s",
+      "--diff-filter=M",
+      "--unified=0",
+      "--no-color",
+      "--no-ext-diff",
+      "--no-textconv",
+      "--no-renames",
+      "-n",
+      &limit,
+    ],
+  ) else {
+    return Vec::new();
+  };
+
+  let mut out: Vec<(String, String)> = Vec::new();
+  let mut subject_tokens: Vec<String> = Vec::new();
+  let mut commit_files: usize = 0;
+  let mut current_file: Option<String> = None;
+  let mut commit_symbols: Vec<String> = Vec::new();
+
+  let flush_commit = |subj: &[String], syms: &[String], out: &mut Vec<(String, String)>| {
+    if subj.is_empty() || syms.is_empty() {
+      return;
+    }
+    let mut uniq_sym_toks: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for sym in syms {
+      for dt in vorpal_ann::tokenize(sym) {
+        if dt.len() >= 2 {
+          uniq_sym_toks.insert(dt);
+        }
+      }
+    }
+    for st in subj {
+      for dt in &uniq_sym_toks {
+        if st != dt {
+          out.push((st.clone(), dt.clone()));
+          if out.len() >= MAX_COMMIT_TEXT_PAIRS {
+            return;
+          }
+        }
+      }
+    }
+  };
+
+  for line in stdout.lines() {
+    if out.len() >= MAX_COMMIT_TEXT_PAIRS {
+      break;
+    }
+    if let Some(subj) = line.strip_prefix('\x01') {
+      if commit_files <= MAX_COMMIT_TEXT_FILES {
+        flush_commit(&subject_tokens, &commit_symbols, &mut out);
+      }
+      subject_tokens = clean_subject_tokens(subj);
+      commit_files = 0;
+      current_file = None;
+      commit_symbols.clear();
+      continue;
+    }
+    if let Some(path) = line.strip_prefix("+++ b/") {
+      commit_files += 1;
+      current_file = (commit_files <= MAX_COMMIT_TEXT_FILES).then(|| path.to_string());
+      continue;
+    }
+    if commit_files > MAX_COMMIT_TEXT_FILES {
+      continue;
+    }
+    if line.starts_with("@@ ") {
+      if let Some(after_second) = line.get(3..).and_then(|rest| rest.find("@@").map(|at| &rest[at + 2..]))
+        && let Some(sym) = extract_hunk_symbol(after_second)
+        && let Some(ref file) = current_file
+        && file_defs.get(file).is_some_and(|defs| defs.contains(sym))
+        && !commit_symbols.iter().any(|s| s == sym)
+      {
+        commit_symbols.push(sym.to_string());
+      }
+    }
+  }
+  if out.len() < MAX_COMMIT_TEXT_PAIRS && commit_files <= MAX_COMMIT_TEXT_FILES {
+    flush_commit(&subject_tokens, &commit_symbols, &mut out);
+  }
+  out
+}
+
+#[cfg(test)]
+mod commit_text_tests {
+  use super::*;
+
+  #[test]
+  fn extracts_hunk_symbols_and_cleans_subjects() {
+    assert_eq!(extract_hunk_symbol(" pub fn alloc_skb(size: usize) -> u32 {"), Some("alloc_skb"));
+    assert_eq!(extract_hunk_symbol(" def merge_runs(a, b):"), Some("merge_runs"));
+    let toks = clean_subject_tokens("net: fix socket leak (#4212) deadbeef123");
+    assert!(toks.contains(&"net".to_string()));
+    assert!(toks.contains(&"fix".to_string()));
+    assert!(toks.contains(&"socket".to_string()));
+    assert!(toks.contains(&"leak".to_string()));
+    assert!(!toks.iter().any(|t| t == "4212" || t == "deadbeef123"));
+  }
+}

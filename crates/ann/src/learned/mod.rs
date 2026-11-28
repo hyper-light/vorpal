@@ -30,8 +30,8 @@ mod subword;
 pub use cooc::{CoocCounts, PpmiStream, Vocab, ppmi, ppmi_stream};
 pub use embedder::{LEARNED_EMBED_VERSION, LearnedStaticEmbedder};
 pub use model::{
-  COOC_WINDOW, DIMENSION_CLAMP, GRAM_BUCKET_BOUND, LearnedModel, MIN_COUNT, TrainReport,
-  TrainResources,
+  COOC_WINDOW, CrossPairsFn, DIMENSION_CLAMP, GRAM_BUCKET_BOUND, LearnedModel, MIN_COUNT,
+  TrainReport, TrainResources,
 };
 pub use persist::{LEARNED_MODEL_VERSION, ModelView, load_model, model_to_bytes, save_model};
 pub use pip::{

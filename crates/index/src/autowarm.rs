@@ -103,6 +103,7 @@ pub fn maybe_spawn(index_dir: &Path) {
   command
     .arg(WARM_SENTINEL)
     .arg(&dir)
+    .arg("--text-index")
     .stdin(std::process::Stdio::null())
     .stdout(std::process::Stdio::null())
     .stderr(std::process::Stdio::null());

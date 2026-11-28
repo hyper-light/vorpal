@@ -158,7 +158,10 @@ pub(crate) fn smoothed_mass(marginals: &[u64]) -> Result<f64, String> {
 
 /// The symmetric cds-smoothed PMI of one pair — may be ≤ 0 (PPMI keeps only > 0).
 /// ONE source of the formula for the in-memory and streaming paths, so the two can
-/// never drift: `PMI = ½(ln(P(a,b)/(P(a)·P_α(b))) + ln(P(a,b)/(P(b)·P_α(a))))`.
+/// never drift: `PMI = ½(ln(P(a,b)/(P(a)·P_α(b))) + ln(P(a,b)/(P(b)·P_α(a))))`,
+/// multiplied when positive by Pantel & Lin's (KDD 2002) small-count discount
+/// `(c/(c+1)) · (min(c_a, c_b)/(min(c_a, c_b)+1))` so single-occurrence pairs never
+/// dominate the singular spectrum while well-supported pairs approach factor 1.
 pub(crate) fn symmetric_pmi(
   a: u32,
   b: u32,
@@ -180,7 +183,14 @@ pub(crate) fn symmetric_pmi(
   }
   let pmi_ab = (joint_p / (p_a * p_b_smooth)).ln();
   let pmi_ba = (joint_p / (p_b * p_a_smooth)).ln();
-  let pmi = 0.5 * (pmi_ab + pmi_ba);
+  let raw_pmi = 0.5 * (pmi_ab + pmi_ba);
+  let pmi = if raw_pmi > 0.0 {
+    let c = joint as f64;
+    let m = marginal_a.min(marginal_b) as f64;
+    raw_pmi * (c / (c + 1.0)) * (m / (m + 1.0))
+  } else {
+    raw_pmi
+  };
   if !pmi.is_finite() {
     return Err(format!("non-finite PMI for pair ({a}, {b})"));
   }
@@ -310,7 +320,8 @@ mod tests {
     //   total = 1; joint(a,b) = 1; marginal(a) = marginal(b) = 1.
     //   P(a,b) = 1; P(a) = P(b) = 1.
     //   smoothed mass = 1^α + 1^α = 2; P_α(a) = P_α(b) = 1/2.
-    //   PMI(a,b) = ln( 1 / (1 · 1/2) ) = ln 2 — both directions identical.
+    //   raw PMI(a,b) = ln( 1 / (1 · 1/2) ) = ln 2 — both directions identical.
+    //   Pantel & Lin discount = (1/2) · (1/2) = 1/4 → 0.25 · ln 2.
     let mut vocab = Vocab::default();
     let ids = intern_doc(&mut vocab, &["a", "b"]);
     let mut counts = CoocCounts::default();
@@ -319,7 +330,11 @@ mod tests {
     assert_eq!(rows.len(), 1);
     let (a, b, value) = rows[0];
     assert_eq!((a, b), (0, 1));
-    assert!((value - 2f64.ln()).abs() < 1e-12, "got {value}, want ln 2");
+    let expected = 0.25 * 2f64.ln();
+    assert!(
+      (value - expected).abs() < 1e-12,
+      "got {value}, want {expected}"
+    );
   }
 
   #[test]
@@ -327,10 +342,8 @@ mod tests {
     // Hand-checked corpus: 3×[a,b], 2×[a,c], 2×[b,c], 4×[c,d], window 1.
     //   total = 11; joints: ab 3, ac 2, bc 2, cd 4; marginals a 5, b 5, c 8, d 4.
     //   Smoothed mass = 2·5^.75 + 8^.75 + 4^.75 ≈ 14.273.
-    //   PPMI(a,b) ≈ 0.9405 (both smoothing directions equal);
-    //   PPMI(a,c) ≈ ½(0.1823 + 0.0647) ≈ 0.1235 — positive but far weaker: the cds
-    //   denominator grows sublinearly for the frequent context c, the exact correction
-    //   TACL 2015 measures.
+    //   raw PPMI(a,b) ≈ 0.9405; Pantel & Lin (3/4)·(5/6) = 0.625 → ≈ 0.5878.
+    //   raw PPMI(a,c) ≈ 0.1235; Pantel & Lin (2/3)·(5/6) = 5/9   → ≈ 0.0686.
     let mut vocab = Vocab::default();
     let mut counts = CoocCounts::default();
     for _ in 0..3 {
@@ -356,9 +369,44 @@ mod tests {
     };
     let ab = value(0, 1).expect("(a,b) must be positive");
     let ac = value(0, 2).expect("(a,c) must be positive");
-    assert!((ab - 0.9405).abs() < 5e-4, "hand-computed PPMI(a,b): got {ab}");
-    assert!((ac - 0.1235).abs() < 5e-4, "hand-computed PPMI(a,c): got {ac}");
+    assert!((ab - 0.5878).abs() < 5e-4, "hand-computed PPMI(a,b): got {ab}");
+    assert!((ac - 0.0686).abs() < 5e-4, "hand-computed PPMI(a,c): got {ac}");
     assert!(ab > ac);
+  }
+
+  #[test]
+  fn pantel_lin_discount_suppresses_singleton_noise() {
+    // Ten repeated word pairs (20× each) beside one singleton pair [r1, r2] (c = 1):
+    // without Pantel & Lin discounting, the singleton's rare-marginal PMI (~5.3) dwarfs
+    // every real pair (~2.3); discounting damps c=1 by 0.25 (~1.3) while c=20 keeps
+    // (20/21)^2 ≈ 0.907 (~2.1), flipping the ranking to favor supported pairs.
+    let mut vocab = Vocab::default();
+    let mut counts = CoocCounts::default();
+    let rare = intern_doc(&mut vocab, &["r1", "r2"]);
+    counts.add_document(&rare, 1);
+    let mut first_strong = (0u32, 0u32);
+    for i in 0..10 {
+      let a = format!("w{i}a");
+      let b = format!("w{i}b");
+      let strong = intern_doc(&mut vocab, &[&a, &b]);
+      if i == 0 {
+        first_strong = (strong[0], strong[1]);
+      }
+      for _ in 0..20 {
+        counts.add_document(&strong, 1);
+      }
+    }
+    let rows = ppmi(&counts).unwrap();
+    let rare_val = rows.iter().find(|&&(a, b, _)| (a, b) == (0, 1)).unwrap().2;
+    let strong_val = rows
+      .iter()
+      .find(|&&(a, b, _)| (a, b) == first_strong)
+      .unwrap()
+      .2;
+    assert!(
+      rare_val < strong_val,
+      "discounted singleton ({rare_val}) should not outweigh repeated pair ({strong_val})"
+    );
   }
 
   #[test]

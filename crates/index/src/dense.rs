@@ -382,7 +382,21 @@ impl SurfaceBuilder {
     let Some(view) = kg.node(NodeId::new(id)) else {
       return String::new();
     };
-    let head = surface_of(&view);
+    let mut head = surface_of(&view);
+    if matches!(
+      view.kind,
+      vorpal_kg::SymbolKind::Method
+        | vorpal_kg::SymbolKind::Constructor
+        | vorpal_kg::SymbolKind::Field
+        | vorpal_kg::SymbolKind::Property
+    ) {
+      let containers = crate::postings::enclosing_container_names(kg, NodeId::new(id));
+      if let Some(parent) = containers.first()
+        && !view.name.contains(parent.as_str())
+      {
+        head = format!("{parent} {head}");
+      }
+    }
     if !self.recipe.reads_source() {
       return head;
     }
@@ -978,6 +992,15 @@ pub(crate) struct DenseSidecar {
   n: usize,
   dim: usize,
   layout: Layout,
+  /// Lazy sorted `(node_id, row_index)` lookup table for O(log n) row access
+  /// during rerank without re-encoding already-embedded definitions.
+  id_index: std::sync::OnceLock<Vec<(u64, u32)>>,
+  /// Optional warm-distilled + anchored-retrofitted complement covering the
+  /// remaining uncovered `eligible` definitions when `ann.dense` is partial.
+  /// Queried during [`DenseSidecar::search_scored`], NEVER returned by
+  /// [`DenseSidecar::contains`] or [`DenseSidecar::row_cosine`] (rerank stays 100%
+  /// exact true encoder vectors).
+  distill: Option<crate::distill::DistillSidecar>,
   /// The record's definition population (the `share` sweep point's numerator).
   #[cfg(feature = "bench-internals")]
   population: usize,
@@ -987,6 +1010,17 @@ impl DenseSidecar {
   /// Map `dir`'s sidecar when its header carries `stamp` and its sections fit
   /// the file; `None` is always safe (the channel stays out).
   pub(crate) fn load(dir: &Path, stamp: u64) -> Option<DenseSidecar> {
+    Self::load_with_distill(dir, stamp, None, None)
+  }
+
+  /// [`DenseSidecar::load`] optionally attaching a fresh distilled complement
+  /// (`ann.distill`) when `record` is incomplete and matches `(stamp, encoder, coverage)`.
+  pub(crate) fn load_with_distill(
+    dir: &Path,
+    stamp: u64,
+    encoder: Option<&CodeEncoder>,
+    record: Option<&DenseRecord>,
+  ) -> Option<DenseSidecar> {
     let path = dir.join(SIDECAR_FILE);
     let (n, dim) = peek_header(&path, stamp)?;
     let layout = layout(n, dim)?;
@@ -1001,14 +1035,82 @@ impl DenseSidecar {
     if store.as_bytes().len() < layout.end {
       return None;
     }
+    let distill = match (encoder, record) {
+      (Some(enc), Some(rec))
+        if !rec.complete && crate::distill::is_fresh(dir, stamp, enc, rec) =>
+      {
+        crate::distill::DistillSidecar::load(dir, stamp, rec.coverage, dim)
+      }
+      _ => None,
+    };
     Some(DenseSidecar {
       store,
       n,
       dim,
       layout,
+      id_index: std::sync::OnceLock::new(),
+      distill,
       #[cfg(feature = "bench-internals")]
       population: read_record(dir).map_or(n, |record| record.population),
     })
+  }
+
+  /// Decode all stored f16 rows into f32 (row-major `n × dim`), used by warm-time
+  /// distillation to pin covered rows as clamped anchors.
+  pub(crate) fn decode_rows_f32(&self) -> Option<Vec<f32>> {
+    let (_, _, _, halves) = self.sections()?;
+    Some(
+      halves
+        .iter()
+        .map(|&h| vorpal_ann::encoder::f16_bits_to_f32(h))
+        .collect(),
+    )
+  }
+
+  /// Lazily built sorted `(node_id, row)` table for O(log n) lookup.
+  fn id_table(&self) -> &[(u64, u32)] {
+    self.id_index.get_or_init(|| {
+      let Some((ids, _, _, _)) = self.sections() else {
+        return Vec::new();
+      };
+      let mut table: Vec<(u64, u32)> = ids
+        .iter()
+        .enumerate()
+        .filter_map(|(row, &id)| u32::try_from(row).ok().map(|r| (id, r)))
+        .collect();
+      table.sort_unstable_by_key(|&(id, _)| id);
+      table
+    })
+  }
+
+  /// Whether `id` has a persisted embedding row in this sidecar.
+  pub(crate) fn contains(&self, id: u64) -> bool {
+    self
+      .id_table()
+      .binary_search_by_key(&id, |&(node_id, _)| node_id)
+      .is_ok()
+  }
+
+  /// Exact f64-accumulated cosine between `query` and `id`'s stored f16 row
+  /// (same ascending-dim algebra as `vorpal_ann::dense::rescore_f16`). Returns
+  /// `None` if `id` is not covered or `query.len() != dim`.
+  pub(crate) fn row_cosine(&self, id: u64, query: &[f32]) -> Option<f64> {
+    if query.len() != self.dim {
+      return None;
+    }
+    let table = self.id_table();
+    let idx = table
+      .binary_search_by_key(&id, |&(node_id, _)| node_id)
+      .ok()?;
+    let row = table[idx].1 as usize;
+    let (_, _, _, halves) = self.sections()?;
+    let half = halves.get(row * self.dim..(row + 1) * self.dim)?;
+    let dot: f64 = half
+      .iter()
+      .zip(query)
+      .map(|(&h, &q)| vorpal_ann::encoder::f16_bits_to_f32(h) as f64 * q as f64)
+      .sum();
+    Some(dot)
   }
 
   /// Row count — read by the bench-internals probes.
@@ -1083,10 +1185,21 @@ impl DenseSidecar {
     let q_scale = quantize_row(query, &mut q_codes);
     let take = pool.saturating_mul(RESCORE_OVERSAMPLE);
     let candidates = scan_i8(codes, scales, dim, &q_codes, q_scale, take, |row| admit(ids[row]));
-    rescore_f16(halves, dim, query, &candidates)
+    let mut scored: Vec<(u64, f32)> = rescore_f16(halves, dim, query, &candidates)
       .into_iter()
       .map(|(row, cosine)| (ids[row], cosine))
-      .collect()
+      .collect();
+    if let Some(distill) = &self.distill {
+      let extra = distill.search_scored(query, pool, admit);
+      if !extra.is_empty() {
+        scored.extend(extra);
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        let mut seen = std::collections::HashSet::with_capacity(scored.len());
+        scored.retain(|&(id, _)| seen.insert(id));
+        scored.truncate(take);
+      }
+    }
+    scored
   }
 }
 

@@ -35,10 +35,10 @@ use crate::learned::pool::{Abtt, SentenceComponents, UsifWeighting};
 /// never silently deserialize (docs INDEX_FORMAT row: mismatch → lexical fallback →
 /// re-warm retrains). v2: `word_rows` carry COMPOSED word vectors (factor row + Σ gram
 /// rows, precomputed at train). v3: the zero-copy layout — aligned numeric sections,
-/// offset/permutation tables, term blobs (a v2 file under a v3 reader would misparse
-/// past the header, which is why the freshness gate is the FULL open, never a prefix
-/// check: a forgotten-bump incident proved prefix gates and readers can drift).
-pub const LEARNED_MODEL_VERSION: u32 = 3;
+/// offset/permutation tables, term blobs. v4: eigenbasis-rotated rows with canonical
+/// post-uSIF coordinate ordering and compact `sentence_mode` header field (mode 0 =
+/// full sentence vectors, mode 1 = `u32` canonical coordinate indices).
+pub const LEARNED_MODEL_VERSION: u32 = 4;
 
 const MAGIC: &[u8; 4] = b"VMD1";
 
@@ -75,10 +75,14 @@ pub fn model_to_bytes(model: &LearnedModel) -> Result<Vec<u8>, String> {
     return Err("gram row table shape mismatch".to_string());
   }
 
-  // v3 layout: fixed 56-byte header, then 8-aligned numeric sections in one
+  // v4 layout: fixed 56-byte header, then 8-aligned numeric sections in one
   // deterministic order, then offset/permutation tables, then raw term blobs — every
   // section boundary derivable from the header (+ the offsets' final entries for the
   // blobs), so the zero-copy view casts sections in place with no scan.
+  let sentence_canonical =
+    model.sentence.components.is_empty() && !model.sentence.canonical_indices.is_empty();
+  let sentence_mode: u32 = u32::from(sentence_canonical);
+  let sentence_count = model.sentence.lambdas.len();
   let mut bytes = Vec::new();
   bytes.extend_from_slice(MAGIC);
   bytes.extend_from_slice(&LEARNED_MODEL_VERSION.to_le_bytes());
@@ -86,8 +90,8 @@ pub fn model_to_bytes(model: &LearnedModel) -> Result<Vec<u8>, String> {
   bytes.extend_from_slice(&(word_count as u32).to_le_bytes());
   bytes.extend_from_slice(&(gram_mode as u32).to_le_bytes());
   bytes.extend_from_slice(&(model.abtt.components.len() as u32).to_le_bytes());
-  bytes.extend_from_slice(&(model.sentence.components.len() as u32).to_le_bytes());
-  bytes.extend_from_slice(&0u32.to_le_bytes()); // reserved
+  bytes.extend_from_slice(&(sentence_count as u32).to_le_bytes());
+  bytes.extend_from_slice(&sentence_mode.to_le_bytes());
   bytes.extend_from_slice(&(gram_slots as u64).to_le_bytes());
   bytes.extend_from_slice(&(model.frequencies.len() as u64).to_le_bytes());
   bytes.extend_from_slice(&model.usif.a.to_le_bytes());
@@ -119,18 +123,33 @@ pub fn model_to_bytes(model: &LearnedModel) -> Result<Vec<u8>, String> {
       bytes.extend_from_slice(&value.to_le_bytes());
     }
   }
-  if model.sentence.lambdas.len() != model.sentence.components.len() {
-    return Err("sentence component shape mismatch".to_string());
-  }
-  for value in &model.sentence.lambdas {
-    bytes.extend_from_slice(&value.to_le_bytes());
-  }
-  for component in &model.sentence.components {
-    if component.len() != dim {
+  if sentence_canonical {
+    if model.sentence.canonical_indices.len() != sentence_count {
+      return Err("sentence canonical index shape mismatch".to_string());
+    }
+    for value in &model.sentence.lambdas {
+      bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    for &idx in &model.sentence.canonical_indices {
+      if (idx as usize) >= dim {
+        return Err(format!("sentence canonical index {idx} out of range {dim}"));
+      }
+      bytes.extend_from_slice(&idx.to_le_bytes());
+    }
+  } else {
+    if model.sentence.lambdas.len() != model.sentence.components.len() {
       return Err("sentence component shape mismatch".to_string());
     }
-    for value in component {
+    for value in &model.sentence.lambdas {
       bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    for component in &model.sentence.components {
+      if component.len() != dim {
+        return Err("sentence component shape mismatch".to_string());
+      }
+      for value in component {
+        bytes.extend_from_slice(&value.to_le_bytes());
+      }
     }
   }
   while bytes.len() % 8 != 0 {
@@ -292,7 +311,7 @@ impl<'a> Reader<'a> {
 /// counts + uSIF a.
 const HEADER_BYTES: usize = 56;
 
-/// The v3 header, parsed and sanity-checked — ONE parser shared by the owned loader
+/// The v4 header, parsed and sanity-checked — ONE parser shared by the owned loader
 /// and the zero-copy view, so the two can never disagree about the layout.
 struct Header {
   dim: usize,
@@ -300,6 +319,7 @@ struct Header {
   gram_mode: u32,
   abtt_count: usize,
   sentence_count: usize,
+  sentence_mode: u32,
   gram_slots: usize,
   freq_count: usize,
   usif_a: f64,
@@ -324,7 +344,7 @@ fn parse_header(body: &[u8]) -> Result<Header, String> {
   let gram_mode = reader.u32()?;
   let abtt_count = reader.u32()? as usize;
   let sentence_count = reader.u32()? as usize;
-  let _reserved = reader.u32()?;
+  let sentence_mode = reader.u32()?;
   let gram_slots = reader.u64()? as usize;
   let freq_count = reader.u64()? as usize;
   let usif_a = reader.f64()?;
@@ -334,12 +354,16 @@ fn parse_header(body: &[u8]) -> Result<Header, String> {
   if gram_mode > 1 {
     return Err(format!("unknown gram mode {gram_mode}"));
   }
+  if sentence_mode > 1 {
+    return Err(format!("unknown sentence mode {sentence_mode}"));
+  }
   Ok(Header {
     dim,
     word_count,
     gram_mode,
     abtt_count,
     sentence_count,
+    sentence_mode,
     gram_slots,
     freq_count,
     usif_a,
@@ -384,10 +408,19 @@ pub fn load_model(path: &Path) -> Result<(LearnedModel, u128), String> {
     components.push(reader.f32_vec(dim)?);
   }
   let lambdas = reader.f32_vec(header.sentence_count)?;
-  let mut sentence_vectors = Vec::with_capacity(header.sentence_count);
-  for _ in 0..header.sentence_count {
-    sentence_vectors.push(reader.f32_vec(dim)?);
-  }
+  let (sentence_vectors, canonical_indices) = if header.sentence_mode == 1 {
+    let indices = reader.u32_vec(header.sentence_count)?;
+    if indices.iter().any(|&idx| (idx as usize) >= dim) {
+      return Err("sentence canonical index out of range".to_string());
+    }
+    (Vec::new(), indices)
+  } else {
+    let mut vecs = Vec::with_capacity(header.sentence_count);
+    for _ in 0..header.sentence_count {
+      vecs.push(reader.f32_vec(dim)?);
+    }
+    (vecs, Vec::new())
+  };
   reader.pad_to8()?;
   let word_offsets = reader.u64_vec(header.word_count + 1)?;
   let gram_offsets = if exact {
@@ -496,6 +529,7 @@ pub fn load_model(path: &Path) -> Result<(LearnedModel, u128), String> {
       sentence: SentenceComponents {
         lambdas,
         components: sentence_vectors,
+        canonical_indices,
       },
     },
     stored,
@@ -587,7 +621,12 @@ impl ModelView {
     let abtt_comp_at = add(abtt_mean_at, mul(dim, 4)?)?;
     let lambdas_at = add(abtt_comp_at, mul(mul(header.abtt_count, dim)?, 4)?)?;
     let sent_comp_at = add(lambdas_at, mul(header.sentence_count, 4)?)?;
-    let pad_at = add(sent_comp_at, mul(mul(header.sentence_count, dim)?, 4)?)?;
+    let sent_payload_bytes = if header.sentence_mode == 1 {
+      mul(header.sentence_count, 4)?
+    } else {
+      mul(mul(header.sentence_count, dim)?, 4)?
+    };
+    let pad_at = add(sent_comp_at, sent_payload_bytes)?;
     let word_offsets_at = add(pad_at, (8 - pad_at % 8) % 8)?;
     let gram_offsets_at = add(word_offsets_at, mul(header.word_count + 1, 8)?)?;
     let freq_offsets_at = add(
@@ -683,10 +722,22 @@ impl ModelView {
       components.push(f32s(abtt_comp_at + index * dim * 4, dim));
     }
     let lambdas = f32s(lambdas_at, header.sentence_count);
-    let mut sentence_vectors = Vec::with_capacity(header.sentence_count);
-    for index in 0..header.sentence_count {
-      sentence_vectors.push(f32s(sent_comp_at + index * dim * 4, dim));
-    }
+    let (sentence_vectors, canonical_indices) = if header.sentence_mode == 1 {
+      let indices: Vec<u32> = bytes[sent_comp_at..sent_comp_at + header.sentence_count * 4]
+        .chunks_exact(4)
+        .map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+        .collect();
+      if indices.iter().any(|&idx| (idx as usize) >= dim) {
+        return Err("sentence canonical index out of range".to_string());
+      }
+      (Vec::new(), indices)
+    } else {
+      let mut vecs = Vec::with_capacity(header.sentence_count);
+      for index in 0..header.sentence_count {
+        vecs.push(f32s(sent_comp_at + index * dim * 4, dim));
+      }
+      (vecs, Vec::new())
+    };
     Ok((
       ModelView {
         store: store.clone(),
@@ -711,6 +762,7 @@ impl ModelView {
         sentence: SentenceComponents {
           lambdas,
           components: sentence_vectors,
+          canonical_indices,
         },
       },
       stored,

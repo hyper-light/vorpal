@@ -27,6 +27,67 @@ use std::sync::Mutex;
 
 /// One aggregated record on disk: (min id, max id, count), little-endian, 16 bytes.
 const RECORD_BYTES: usize = 16;
+/// Hard ceiling on simultaneously open merge-run file descriptors: safely below the
+/// default process soft FD limits across macOS (256), Windows CRT (512), and Linux
+/// (1024), leaving ample headroom for KG mmaps, sockets, and stdout/stderr.
+const MAX_OPEN_MERGE_FDS: usize = 64;
+
+#[inline]
+fn pack_pair(a: u32, b: u32) -> u64 {
+  ((a.min(b) as u64) << 32) | (a.max(b) as u64)
+}
+
+#[inline]
+fn unpack_pair(key: u64) -> (u32, u32) {
+  ((key >> 32) as u32, key as u32)
+}
+
+/// Deterministic base-256 LSD radix sort over packed `u64` pair keys `((a << 32) | b)`.
+/// Computes all 8 byte histograms in a single pass and skips any byte position where all
+/// keys share the same value (for vocab < 65,536 only 4 passes run; for < 16M only 6).
+/// Bit-identical to `slice::sort_unstable` and reuses caller-provided `scratch`.
+pub(crate) fn radix_sort_u64(keys: &mut Vec<u64>, scratch: &mut Vec<u64>) {
+  let n = keys.len();
+  if n < 256 {
+    keys.sort_unstable();
+    return;
+  }
+  let mut hist = [[0usize; 256]; 8];
+  for &k in keys.iter() {
+    for (pass, bucket) in hist.iter_mut().enumerate() {
+      bucket[((k >> (pass * 8)) & 0xFF) as usize] += 1;
+    }
+  }
+  scratch.resize(n, 0);
+  let mut in_scratch = false;
+  for (pass, bucket) in hist.iter().enumerate() {
+    let shift = pass * 8;
+    let first_byte = ((if in_scratch { scratch[0] } else { keys[0] }) >> shift) & 0xFF;
+    if bucket[first_byte as usize] == n {
+      continue; // constant byte across all keys — skip pass
+    }
+    let mut offsets = [0usize; 256];
+    let mut sum = 0usize;
+    for b in 0..256 {
+      offsets[b] = sum;
+      sum += bucket[b];
+    }
+    let (src, dst): (&[u64], &mut [u64]) = if in_scratch {
+      (scratch.as_slice(), keys.as_mut_slice())
+    } else {
+      (keys.as_slice(), scratch.as_mut_slice())
+    };
+    for &k in src {
+      let b = ((k >> shift) & 0xFF) as usize;
+      dst[offsets[b]] = k;
+      offsets[b] += 1;
+    }
+    in_scratch = !in_scratch;
+  }
+  if in_scratch {
+    std::mem::swap(keys, scratch);
+  }
+}
 
 /// Derive the event-buffer capacity (in events) for an expected total: `√N` balanced
 /// against the policy's arena clamp as the floor (small corpora stay entirely in the
@@ -55,7 +116,8 @@ pub fn buffer_events_for(
 /// Streaming pair counter with spill-to-scratch overflow.
 pub struct SpillCounter {
   scratch_path: PathBuf,
-  buffer: Vec<(u32, u32)>,
+  buffer: Vec<u64>,
+  sort_scratch: Vec<u64>,
   buffer_cap: usize,
   /// Per sorted run: record count (runs are appended back-to-back in file order).
   run_records: Vec<u64>,
@@ -77,10 +139,11 @@ impl SpillCounter {
   pub fn new(scratch_path: PathBuf, buffer_cap: usize, page_bytes: usize) -> SpillCounter {
     let buffer_cap = buffer_cap.max(1);
     let page_bytes = page_bytes.max(RECORD_BYTES);
-    let fan_in = ((buffer_cap * std::mem::size_of::<(u32, u32)>()) / page_bytes).max(2);
+    let fan_in = merge_fan_in(buffer_cap, page_bytes);
     SpillCounter {
       scratch_path,
       buffer: Vec::with_capacity(buffer_cap.min(1 << 20)),
+      sort_scratch: Vec::new(),
       buffer_cap,
       run_records: Vec::new(),
       writer: None,
@@ -94,15 +157,15 @@ impl SpillCounter {
   /// Count one symmetric event (canonicalized to (min, max); both marginals credited —
   /// identical bookkeeping to `CoocCounts::add_document`).
   pub fn push(&mut self, a: u32, b: u32) -> Result<(), String> {
-    let key = (a.min(b), a.max(b));
-    let max_id = key.1 as usize;
+    let (lo, hi) = (a.min(b), a.max(b));
+    let max_id = hi as usize;
     if self.marginals.len() <= max_id {
       self.marginals.resize(max_id + 1, 0);
     }
-    self.marginals[key.0 as usize] += 1;
-    self.marginals[key.1 as usize] += 1;
+    self.marginals[lo as usize] += 1;
+    self.marginals[hi as usize] += 1;
     self.total_events += 1;
-    self.buffer.push(key);
+    self.buffer.push(pack_pair(lo, hi));
     if self.buffer.len() >= self.buffer_cap {
       self.spill()?;
     }
@@ -113,8 +176,7 @@ impl SpillCounter {
     if self.buffer.is_empty() {
       return Ok(());
     }
-    use rayon::prelude::*;
-    self.buffer.par_sort_unstable();
+    radix_sort_u64(&mut self.buffer, &mut self.sort_scratch);
     if self.writer.is_none() {
       let file = File::create(&self.scratch_path)
         .map_err(|e| format!("creating spill scratch {}: {e}", self.scratch_path.display()))?;
@@ -133,7 +195,8 @@ impl SpillCounter {
         run += 1;
         index += 1;
       }
-      write_record(writer, key.0, key.1, run)?;
+      let (a, b) = unpack_pair(key);
+      write_record(writer, a, b, run)?;
       records += 1;
     }
     self.run_records.push(records);
@@ -148,8 +211,7 @@ impl SpillCounter {
     if self.writer.is_none() {
       // Pure in-memory path: aggregate the buffer exactly like a spill would, minus
       // the file.
-      use rayon::prelude::*;
-      self.buffer.par_sort_unstable();
+      radix_sort_u64(&mut self.buffer, &mut self.sort_scratch);
       let mut records = Vec::new();
       let mut index = 0usize;
       while index < self.buffer.len() {
@@ -159,7 +221,8 @@ impl SpillCounter {
           run += 1;
           index += 1;
         }
-        records.push((key.0, key.1, run));
+        let (a, b) = unpack_pair(key);
+        records.push((a, b, run));
       }
       return Ok(SpilledCounts {
         source: CountSource::Memory(records),
@@ -223,72 +286,88 @@ enum CountSource {
   },
 }
 
-/// Compact to at most `fan_in` runs in ONE parallel level: the runs split into
-/// `min(threads, fan_in)` contiguous groups, each k-way merged to its own segment
-/// file CONCURRENTLY (groups are independent; the immutable inputs tolerate
-/// concurrent readers). Output runs ≤ groups ≤ fan_in by construction, so a single
-/// level always suffices; group count shapes wall time and file layout only — the
-/// merged stream is partition-invariant. Shared by the serial and parallel feeds.
+/// Compact to at most `fan_in` runs while NEVER exceeding `fan_in` simultaneously open
+/// input file descriptors (safe under macOS's 256 soft FD limit, Windows' 512 CRT limit,
+/// and Linux containers at any scale). Each pass groups runs into fixed-width batches
+/// (≤ `min(fan_in, 16)` runs per merge task) and executes waves whose total concurrent
+/// input FDs stay ≤ `fan_in`; superseded scratch files are removed only after every
+/// cursor referencing them has dropped (Windows-safe). Partition-invariant → bit-identical.
 fn compact_to_fan_in(
-  files: Vec<PathBuf>,
-  runs: Vec<SegmentRun>,
+  mut files: Vec<PathBuf>,
+  mut runs: Vec<SegmentRun>,
   fan_in: usize,
   page_bytes: usize,
   name_base: &Path,
 ) -> Result<(Vec<PathBuf>, Vec<SegmentRun>), String> {
-  if runs.len() <= fan_in {
-    return Ok((files, runs));
-  }
   use rayon::prelude::*;
-  let group_count = rayon::current_num_threads().max(1).min(fan_in).max(1);
-  let per_group = runs.len().div_ceil(group_count).max(1);
-  let merged: Vec<Result<(PathBuf, u64), String>> = runs
-    .par_chunks(per_group)
-    .enumerate()
-    .map(|(group_index, group)| {
-      let path = name_base.with_extension(format!("merge{group_index}"));
-      let file = File::create(&path)
-        .map_err(|e| format!("creating merge level {}: {e}", path.display()))?;
-      let mut writer = BufWriter::new(file);
-      let mut cursors = Vec::with_capacity(group.len());
-      for run in group {
-        let source = files
-          .get(run.file as usize)
-          .ok_or("run references a missing scratch file (invariant)")?;
-        cursors.push(RunCursor::open(
-          source,
-          run.offset_records * RECORD_BYTES as u64,
-          run.records,
-          page_bytes,
-        )?);
+  let fan_in = fan_in.clamp(2, MAX_OPEN_MERGE_FDS);
+  let mut level = 0usize;
+  while runs.len() > fan_in {
+    // Target per-task merge width: at most 16 runs (or fan_in if smaller), giving wide
+    // reduction per pass while allowing multiple groups to run concurrently within `fan_in` FDs.
+    let group_width = fan_in.clamp(2, 16);
+    let groups: Vec<&[SegmentRun]> = runs.chunks(group_width).collect();
+    let max_parallel_groups = (fan_in / group_width).max(1);
+    let mut new_files = Vec::with_capacity(groups.len());
+    let mut new_runs = Vec::with_capacity(groups.len());
+
+    // Process waves of at most `max_parallel_groups` tasks in parallel so total open
+    // input FDs across all rayon workers never exceeds `fan_in`.
+    let mut global_group_idx = 0usize;
+    for wave in groups.chunks(max_parallel_groups) {
+      let base_idx = global_group_idx;
+      let merged: Vec<Result<(PathBuf, u64), String>> = wave
+        .par_iter()
+        .enumerate()
+        .map(|(local_idx, group)| {
+          let group_index = base_idx + local_idx;
+          let path = name_base.with_extension(format!("m{level}_{group_index}"));
+          let file = File::create(&path)
+            .map_err(|e| format!("creating merge level {}: {e}", path.display()))?;
+          let mut writer = BufWriter::new(file);
+          let mut cursors = Vec::with_capacity(group.len());
+          for run in *group {
+            let source = files
+              .get(run.file as usize)
+              .ok_or("run references a missing scratch file (invariant)")?;
+            cursors.push(RunCursor::open(
+              source,
+              run.offset_records * RECORD_BYTES as u64,
+              run.records,
+              page_bytes,
+            )?);
+          }
+          let mut records = 0u64;
+          merge_cursors(cursors, &mut |a, b, count| {
+            write_record(&mut writer, a, b, count)?;
+            records += 1;
+            Ok(())
+          })?;
+          writer
+            .flush()
+            .map_err(|e| format!("flushing merge level: {e}"))?;
+          Ok((path, records))
+        })
+        .collect();
+      global_group_idx += wave.len();
+      for outcome in merged {
+        let (path, records) = outcome?;
+        new_runs.push(SegmentRun {
+          file: new_files.len() as u32,
+          offset_records: 0,
+          records,
+        });
+        new_files.push(path);
       }
-      let mut records = 0u64;
-      merge_cursors(cursors, &mut |a, b, count| {
-        write_record(&mut writer, a, b, count)?;
-        records += 1;
-        Ok(())
-      })?;
-      writer
-        .flush()
-        .map_err(|e| format!("flushing merge level: {e}"))?;
-      Ok((path, records))
-    })
-    .collect();
-  let mut new_files = Vec::with_capacity(merged.len());
-  let mut new_runs = Vec::with_capacity(merged.len());
-  for outcome in merged {
-    let (path, records) = outcome?;
-    new_runs.push(SegmentRun {
-      file: new_files.len() as u32,
-      offset_records: 0,
-      records,
-    });
-    new_files.push(path);
+    }
+    for file in &files {
+      let _ = std::fs::remove_file(file);
+    }
+    files = new_files;
+    runs = new_runs;
+    level += 1;
   }
-  for file in &files {
-    let _ = std::fs::remove_file(file);
-  }
-  Ok((new_files, new_runs))
+  Ok((files, runs))
 }
 
 /// Finished counts: marginals + a re-streamable, ascending, fully aggregated pair
@@ -509,21 +588,18 @@ fn merge_cursors(
 /// of read+rewrite to save ~17 s of consumer heap depth).
 pub fn merge_fan_in(buffer_events: usize, page_bytes: usize) -> usize {
   let page_bytes = page_bytes.max(RECORD_BYTES);
-  ((buffer_events.max(1) * std::mem::size_of::<(u32, u32)>()) / page_bytes).max(2)
+  ((buffer_events.max(1) * std::mem::size_of::<(u32, u32)>()) / page_bytes)
+    .clamp(2, MAX_OPEN_MERGE_FDS)
 }
 
-/// PARALLEL event feed for the three training counters (full + the two σ halves):
-/// `emit(range, push)` generates document range `range`'s events — `push(a, b, half)`
-/// counts the pair in the FULL counter and in half `half` — with ranges processed in
-/// parallel. Each range sorts + pre-aggregates its events locally (exactly the
-/// serial spill's per-buffer step) into ONE run per counter, appended through a
-/// small writer pool; marginals and totals are integer sums (order-free). The merged
-/// streams are bit-equal to the serial [`SpillCounter`] feed over the same events —
-/// aggregation makes run partitioning, file layout, and scheduling invisible — and
-/// the equality oracle pins it. `id_bound` is an exclusive upper bound on every
-/// pushed id: marginals pre-size ONCE per worker split (per-range exact growth was
-/// measured as the dominant parallel-feed cost at kernel scale) and an out-of-bound
-/// id is a typed error. Returns `[full, half0, half1]`.
+/// PARALLEL event feed for the training co-occurrence counter:
+/// `emit(range, push)` generates document range `range`'s `(a, b)` events in parallel.
+/// Each range radix-sorts + pre-aggregates its packed `u64` keys locally into ONE run,
+/// appended through a small writer pool; marginals and totals are integer sums
+/// (order-free). The merged stream is bit-equal to the serial [`SpillCounter`] feed
+/// over the same events — aggregation makes run partitioning, file layout, and
+/// scheduling invisible. `id_bound` is an exclusive upper bound on every pushed id:
+/// marginals pre-size ONCE per worker split and an out-of-bound id is a typed error.
 pub fn count_ranges<F>(
   scratch_dir: &Path,
   range_count: usize,
@@ -531,50 +607,51 @@ pub fn count_ranges<F>(
   buffer_events: usize,
   page_bytes: usize,
   emit: F,
-) -> Result<[SpilledCounts; 3], String>
+) -> Result<SpilledCounts, String>
 where
-  F: Fn(usize, &mut dyn FnMut(u32, u32, u8)) + Sync,
+  F: Fn(usize, &mut dyn FnMut(u32, u32)) + Sync,
 {
   use rayon::prelude::*;
   let page_bytes = page_bytes.max(RECORD_BYTES);
   let fan_in = merge_fan_in(buffer_events, page_bytes);
   let pool_size = rayon::current_num_threads().max(1);
-  // Per counter: a fixed pool of scratch files with lock-guarded writers. Which file
-  // a range's run lands in is scheduling-shaped only; the run SET is deterministic.
+  // A fixed pool of scratch files with lock-guarded writers. Which file a range's run
+  // lands in is scheduling-shaped only; the run SET is deterministic.
   struct CounterPool {
     files: Vec<PathBuf>,
     writers: Vec<Mutex<(BufWriter<File>, u64)>>,
   }
-  let make_pool = |name: &str| -> Result<CounterPool, String> {
-    let mut files = Vec::with_capacity(pool_size);
-    let mut writers = Vec::with_capacity(pool_size);
-    for slot in 0..pool_size {
-      let path = scratch_dir.join(format!("train-cooc-{name}-{slot}.spill"));
-      let file = File::create(&path)
-        .map_err(|e| format!("creating spill scratch {}: {e}", path.display()))?;
-      files.push(path);
-      writers.push(Mutex::new((BufWriter::new(file), 0u64)));
-    }
-    Ok(CounterPool { files, writers })
-  };
-  let pools = [make_pool("full")?, make_pool("half0")?, make_pool("half1")?];
+  let mut files = Vec::with_capacity(pool_size);
+  let mut writers = Vec::with_capacity(pool_size);
+  for slot in 0..pool_size {
+    let path = scratch_dir.join(format!("train-cooc-full-{slot}.spill"));
+    let file = File::create(&path)
+      .map_err(|e| format!("creating spill scratch {}: {e}", path.display()))?;
+    files.push(path);
+    writers.push(Mutex::new((BufWriter::new(file), 0u64)));
+  }
+  let pool = CounterPool { files, writers };
 
   /// Per rayon SPLIT (bounded ≈ 2×threads by `with_min_len`), reused across every
-  /// range that split processes: pre-sized marginals (the per-range exact-growth
-  /// resize was measured as the parallel feed's dominant cost — quadratic-ish memcpy
-  /// 700× over), cleared-and-reused event buffers, and the split's accumulated runs.
+  /// range that split processes: pre-sized marginals, cleared-and-reused event & radix
+  /// scratch buffers, and the split's accumulated runs.
   struct WorkerState {
-    buffers: [Vec<(u32, u32)>; 3],
-    marginals: [Vec<u64>; 3],
-    totals: [u64; 3],
-    runs: [Vec<SegmentRun>; 3],
+    buffer: Vec<u64>,
+    sort_scratch: Vec<u64>,
+    marginals: Vec<u64>,
+    total: u64,
+    runs: Vec<SegmentRun>,
     error: Option<String>,
   }
-  let flush_run = |pool: &CounterPool, range: usize, events: &mut Vec<(u32, u32)>| -> Result<Option<SegmentRun>, String> {
+  let flush_run = |pool: &CounterPool,
+                   range: usize,
+                   events: &mut Vec<u64>,
+                   sort_scratch: &mut Vec<u64>|
+   -> Result<Option<SegmentRun>, String> {
     if events.is_empty() {
       return Ok(None);
     }
-    events.sort_unstable();
+    radix_sort_u64(events, sort_scratch);
     // Serialize the aggregated records locally, then append under the writer lock in
     // one bounded write (the lock never covers sorting or aggregation).
     let mut bytes = Vec::with_capacity(events.len().min(1 << 20) * RECORD_BYTES);
@@ -587,8 +664,9 @@ where
         run += 1;
         index += 1;
       }
-      bytes.extend_from_slice(&key.0.to_le_bytes());
-      bytes.extend_from_slice(&key.1.to_le_bytes());
+      let (a, b) = unpack_pair(key);
+      bytes.extend_from_slice(&a.to_le_bytes());
+      bytes.extend_from_slice(&b.to_le_bytes());
       bytes.extend_from_slice(&run.to_le_bytes());
       records += 1;
     }
@@ -617,112 +695,91 @@ where
     .with_min_len(min_ranges_per_split)
     .fold(
       || WorkerState {
-        buffers: std::array::from_fn(|_| Vec::new()),
-        marginals: std::array::from_fn(|_| vec![0u64; id_bound]),
-        totals: [0u64; 3],
-        runs: std::array::from_fn(|_| Vec::new()),
+        buffer: Vec::new(),
+        sort_scratch: Vec::new(),
+        marginals: vec![0u64; id_bound],
+        total: 0,
+        runs: Vec::new(),
         error: None,
       },
       |mut state, range| {
         if state.error.is_some() {
           return state;
         }
-        for buffer in &mut state.buffers {
-          buffer.clear();
-        }
+        state.buffer.clear();
         let mut out_of_bound = false;
         {
-          let buffers = &mut state.buffers;
+          let buffer = &mut state.buffer;
           let marginals = &mut state.marginals;
-          let totals = &mut state.totals;
-          emit(range, &mut |a: u32, b: u32, half: u8| {
-            let key = (a.min(b), a.max(b));
-            if key.1 as usize >= id_bound {
+          let total = &mut state.total;
+          emit(range, &mut |a: u32, b: u32| {
+            let (lo, hi) = (a.min(b), a.max(b));
+            if hi as usize >= id_bound {
               out_of_bound = true;
               return;
             }
-            let half_counter = 1 + (half as usize & 1);
-            for counter in [0usize, half_counter] {
-              marginals[counter][key.0 as usize] += 1;
-              marginals[counter][key.1 as usize] += 1;
-              totals[counter] += 1;
-              buffers[counter].push(key);
-            }
+            marginals[lo as usize] += 1;
+            marginals[hi as usize] += 1;
+            *total += 1;
+            buffer.push(pack_pair(lo, hi));
           });
         }
         if out_of_bound {
           state.error = Some(format!("event id outside bound {id_bound} (caller invariant)"));
           return state;
         }
-        let mut flush_error: Option<String> = None;
-        for ((pool, buffer), runs) in pools
-          .iter()
-          .zip(&mut state.buffers)
-          .zip(&mut state.runs)
-        {
-          match flush_run(pool, range, buffer) {
-            Ok(Some(run)) => runs.push(run),
-            Ok(None) => {}
-            Err(reason) => {
-              flush_error = Some(reason);
-              break;
-            }
-          }
-        }
-        if let Some(reason) = flush_error {
-          state.error = Some(reason);
+        match flush_run(&pool, range, &mut state.buffer, &mut state.sort_scratch) {
+          Ok(Some(run)) => state.runs.push(run),
+          Ok(None) => {}
+          Err(reason) => state.error = Some(reason),
         }
         state
       },
     )
     .collect();
 
-  let mut counters: Vec<SpilledCounts> = Vec::with_capacity(3);
-  for (counter, pool) in pools.into_iter().enumerate() {
-    for writer in &pool.writers {
-      writer
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .0
-        .flush()
-        .map_err(|e| format!("flushing spill runs: {e}"))?;
-    }
-    let mut marginals: Vec<u64> = vec![0; id_bound];
-    let mut total_events = 0u64;
-    let mut runs = Vec::new();
-    for worker in &workers {
-      if let Some(reason) = &worker.error {
-        return Err(reason.clone());
-      }
-      runs.extend_from_slice(&worker.runs[counter]);
-      total_events += worker.totals[counter];
-      for (total, part) in marginals.iter_mut().zip(&worker.marginals[counter]) {
-        *total += part;
-      }
-    }
-    // Bit parity with the serial marginal length: SpillCounter's vec ends at the
-    // highest seen id, whose marginal is necessarily nonzero — trailing zeros trim
-    // to exactly that length.
-    while marginals.last() == Some(&0) {
-      marginals.pop();
-    }
-    let name_base = pool.files.first().cloned().unwrap_or_else(|| {
-      scratch_dir.join(format!("train-cooc-{counter}.spill"))
-    });
-    let (files, runs) =
-      compact_to_fan_in(pool.files, runs, fan_in, page_bytes, &name_base)?;
-    counters.push(SpilledCounts {
-      source: CountSource::Runs { files, runs },
-      marginals,
-      total_events,
-      fan_in,
-      page_bytes,
-    });
+  // Flush and explicitly drop all writer handles BEFORE compaction so their FDs are
+  // released (critical on macOS 256-FD defaults and Windows unlink-while-open semantics).
+  let CounterPool { files, writers } = pool;
+  for writer in writers {
+    writer
+      .into_inner()
+      .unwrap_or_else(|poisoned| poisoned.into_inner())
+      .0
+      .flush()
+      .map_err(|e| format!("flushing spill runs: {e}"))?;
   }
-  let [full, half0, half1]: [SpilledCounts; 3] = counters
-    .try_into()
-    .map_err(|_| "counter assembly (invariant)".to_string())?;
-  Ok([full, half0, half1])
+  let mut marginals: Vec<u64> = vec![0; id_bound];
+  let mut total_events = 0u64;
+  let mut runs = Vec::new();
+  for worker in &workers {
+    if let Some(reason) = &worker.error {
+      return Err(reason.clone());
+    }
+    runs.extend_from_slice(&worker.runs);
+    total_events += worker.total;
+    for (total, part) in marginals.iter_mut().zip(&worker.marginals) {
+      *total += part;
+    }
+  }
+  // Bit parity with the serial marginal length: SpillCounter's vec ends at the
+  // highest seen id, whose marginal is necessarily nonzero — trailing zeros trim
+  // to exactly that length.
+  while marginals.last() == Some(&0) {
+    marginals.pop();
+  }
+  let name_base = files
+    .first()
+    .cloned()
+    .unwrap_or_else(|| scratch_dir.join("train-cooc-full.spill"));
+  let (files, runs) = compact_to_fan_in(files, runs, fan_in, page_bytes, &name_base)?;
+  Ok(SpilledCounts {
+    source: CountSource::Runs { files, runs },
+    marginals,
+    total_events,
+    fan_in,
+    page_bytes,
+  })
 }
 
 #[cfg(test)]
@@ -826,10 +883,9 @@ mod tests {
   #[test]
   fn parallel_ranges_match_the_serial_feed_bitwise() {
     // The invariance the parallel feed rests on, asserted end to end: the SAME
-    // (a, b, half) event stream through the serial SpillCounter trio (tiny buffer —
-    // real runs, real merges) and through `count_ranges` (parallel ranges, writer
-    // pool, per-range runs) yields BIT-EQUAL aggregated streams, marginals, and
-    // totals for all three counters.
+    // (a, b) event stream through the serial SpillCounter (tiny buffer — real runs,
+    // real merges) and through `count_ranges` (parallel ranges, writer pool, per-range
+    // runs) yields BIT-EQUAL aggregated streams, marginals, and totals.
     let events = random_events(50_000, 700, 33);
     let docs: Vec<&[(u32, u32)]> = events.chunks(5).collect();
     let dir = std::env::temp_dir().join(format!("vorpal-spill-par-{}", std::process::id()));
@@ -837,25 +893,14 @@ mod tests {
     std::fs::create_dir_all(&dir).unwrap();
 
     let mut full = SpillCounter::new(dir.join("s-full.spill"), 64, 64);
-    let mut half0 = SpillCounter::new(dir.join("s-half0.spill"), 64, 64);
-    let mut half1 = SpillCounter::new(dir.join("s-half1.spill"), 64, 64);
-    for (doc_index, doc) in docs.iter().enumerate() {
+    for doc in &docs {
       for &(a, b) in *doc {
         full.push(a, b).unwrap();
-        if doc_index % 2 == 0 {
-          half0.push(a, b).unwrap();
-        } else {
-          half1.push(a, b).unwrap();
-        }
       }
     }
-    let serial = [
-      full.finish().unwrap(),
-      half0.finish().unwrap(),
-      half1.finish().unwrap(),
-    ];
+    let serial = full.finish().unwrap();
 
-    // Uneven ranges (13 docs — deliberately misaligned with the doc-parity period).
+    // Uneven ranges (13 docs).
     let ranges_dir = dir.join("ranges");
     std::fs::create_dir_all(&ranges_dir).unwrap();
     let docs_per_range = 13usize;
@@ -863,20 +908,48 @@ mod tests {
     let parallel = count_ranges(&ranges_dir, range_count, 700, 64, 64, |range, push| {
       let start = range * docs_per_range;
       let end = ((range + 1) * docs_per_range).min(docs.len());
-      for (doc_index, doc) in docs.iter().enumerate().take(end).skip(start) {
+      for doc in docs.iter().take(end).skip(start) {
         for &(a, b) in *doc {
-          push(a, b, (doc_index % 2) as u8);
+          push(a, b);
         }
       }
     })
     .unwrap();
 
-    for (serial_counts, parallel_counts) in serial.iter().zip(&parallel) {
-      assert_eq!(serial_counts.total_events(), parallel_counts.total_events());
-      assert_eq!(serial_counts.marginals(), parallel_counts.marginals());
-      assert_eq!(collect(serial_counts), collect(parallel_counts));
-    }
+    assert_eq!(serial.total_events(), parallel.total_events());
+    assert_eq!(serial.marginals(), parallel.marginals());
+    assert_eq!(collect(&serial), collect(&parallel));
     let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  #[test]
+  fn radix_sort_u64_matches_std_sort_across_shapes() {
+    let mut state = 0xDEAD_BEEF_CAFE_BABEu64;
+    let mut next = || {
+      state ^= state << 13;
+      state ^= state >> 7;
+      state ^= state << 17;
+      state
+    };
+    let cases: Vec<Vec<u64>> = vec![
+      vec![],
+      vec![42],
+      vec![7; 500],
+      // Narrow 16-bit ids (4 constant zero bytes skipped).
+      (0..2_000).map(|_| pack_pair((next() % 500) as u32, (next() % 500) as u32)).collect(),
+      // Full 64-bit values (all 8 passes active).
+      (0..3_000).map(|_| next()).collect(),
+      // Odd number of active passes (forces swap back from scratch).
+      (0..1_000).map(|_| (next() & 0xFF) << 16).collect(),
+    ];
+    let mut scratch = Vec::new();
+    for case in cases {
+      let mut got = case.clone();
+      let mut want = case;
+      radix_sort_u64(&mut got, &mut scratch);
+      want.sort_unstable();
+      assert_eq!(got, want);
+    }
   }
 
   #[test]
@@ -894,5 +967,28 @@ mod tests {
       out
     };
     assert_eq!(run("det-a"), run("det-b"));
+  }
+
+  #[test]
+  fn compact_to_fan_in_bounds_open_fds_across_hundreds_of_runs() {
+    // 320 parallel ranges → 320 runs (> macOS default RLIMIT_NOFILE = 256). Verifies
+    // multi-level wave compaction succeeds without hitting EMFILE and matches CoocCounts.
+    let dir = std::env::temp_dir().join(format!("vorpal-spill-many-runs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let events = random_events(16_000, 300, 77);
+    let range_count = 320usize;
+    let chunk = events.len().div_ceil(range_count);
+    let counts = count_ranges(&dir, range_count, 300, 4096, 64, |r, push| {
+      let lo = r * chunk;
+      let hi = (lo + chunk).min(events.len());
+      for &(a, b) in &events[lo..hi] {
+        push(a, b);
+      }
+    })
+    .unwrap();
+    assert_eq!(collect(&counts), reference(&events));
+    counts.delete().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
   }
 }

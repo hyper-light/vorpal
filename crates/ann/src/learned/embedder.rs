@@ -15,7 +15,9 @@ use crate::learned::persist::ModelView;
 /// knobs, factorization, ABTT/uSIF post-processing). Bumped on ANY semantic change so
 /// vectors persisted under older semantics never silently compare against fresh query
 /// vectors — the same contract `LEXICAL_EMBED_VERSION` carries for the default.
-pub const LEARNED_EMBED_VERSION: u32 = 1;
+/// v2: Pantel–Lin PPMI discount, word-only factorization with frequency-weighted gram
+/// folding, scale-matched OOV gram averaging, and Block Lanczos SVD.
+pub const LEARNED_EMBED_VERSION: u32 = 2;
 
 /// The two backings of one embedder: the owned in-RAM model (the BUILD side — training
 /// just produced it and still has to persist it) and the zero-copy mapped view (the

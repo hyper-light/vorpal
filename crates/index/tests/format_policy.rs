@@ -156,6 +156,27 @@ fn generated_table() -> String {
       version_of("crates/kg/src/trigramstore.rs", "VERSION"),
       "bucket treated as absent → its files scan exhaustively → the daemon's next warm heals it from source",
     ),
+    (
+      "behaviour sketches (`sketch.bin`), a warm sidecar outside generation identity",
+      "VERSION",
+      "crates/index/src/sketch.rs",
+      version_of("crates/index/src/sketch.rs", "VERSION"),
+      "sidecar treated as absent → head-only surfaces → warm rebuilds",
+    ),
+    (
+      "distilled dense complement (`ann.distill`), a warm sidecar outside generation identity",
+      "VERSION",
+      "crates/index/src/distill.rs",
+      version_of("crates/index/src/distill.rs", "VERSION"),
+      "sidecar treated as absent → partial `ann.dense` serves alone → warm rebuilds",
+    ),
+    (
+      "persistent reranker cache (`ann.rerank.cache`), a query-time cache outside generation identity",
+      "RERANK_CACHE_VERSION",
+      "crates/index/src/lib.rs",
+      version_of("crates/index/src/lib.rs", "RERANK_CACHE_VERSION"),
+      "cache ignored → starts empty, repopulated lazily on rerank misses",
+    ),
   ];
 
   let mut table = String::from("| Artifact | Constant | Value | On mismatch |\n|---|---|---|---|\n");

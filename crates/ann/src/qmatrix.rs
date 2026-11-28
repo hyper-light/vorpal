@@ -18,24 +18,46 @@
 use rayon::prelude::*;
 use vorpal_mem::PodColumn;
 
-/// Row-major i8 matrix with per-row dequantization scale and precomputed self term. Columns
-/// are [`PodColumn`]s: owned when built, zero-copy mapped sections when loaded from disk.
+/// Prefix coordinate width used for Cauchy–Schwarz exact early-abandon scans when a
+/// matrix is wide enough (`padded >= 128`). Multiple of 16 for SDOT alignment.
+pub(crate) const PREFIX_LEN: usize = 64;
+
+#[inline]
+pub(crate) fn prefix_len_for(padded: usize) -> usize {
+  if padded >= 128 { PREFIX_LEN } else { 0 }
+}
+
+/// Row-major i8 matrix with per-row dequantization scale, precomputed self term, and
+/// per-row upper-bounded suffix L2 norm (`‖s · codes[prefix..]‖₂`) for exact
+/// Cauchy–Schwarz early-abandon scans on front-loaded spectra (such as eigenbasis-rotated
+/// learned embeddings). Columns are [`PodColumn`]s: owned when built, zero-copy mapped
+/// sections when loaded from disk.
 pub(crate) struct QuantMatrix {
   /// Logical dimensionality (as embedded).
   dim: usize,
   /// Row stride: `dim` rounded up to a multiple of 16 so vector loops need no tail; the
   /// padding lanes are zero in every row and the query, contributing exactly nothing.
   padded: usize,
+  /// Prefix width (`PREFIX_LEN` when `padded >= 128`, else `0`).
+  prefix: usize,
   pub(crate) scales: PodColumn<f32>,
   pub(crate) snorm: PodColumn<f32>,
+  pub(crate) suffix_norm: PodColumn<f32>,
   pub(crate) codes: PodColumn<i8>,
 }
 
-/// A quantized query: codes padded to the matrix stride, plus its scale algebra terms.
+/// A quantized query: codes padded to the matrix stride, plus its scale algebra terms
+/// and prefix/suffix energy split.
 pub(crate) struct QuantQuery {
   pub codes: Vec<i8>,
   pub scale: f32,
   pub snorm: f32,
+  /// Upper-bounded `‖scale · codes[prefix..]‖₂` (0.0 when `prefix == 0`).
+  pub suffix_norm: f32,
+  /// True when strictly more than half of the query's quantized squared norm sits in
+  /// `0..prefix` (structural criterion: enables prefix early-abandon without hurting
+  /// uniform-energy lexical-hash vectors).
+  pub prefix_energy_dominant: bool,
 }
 
 /// Quantize one row: `scale = max|x| / 127`, codes rounded to nearest. Exactly reversible
@@ -142,36 +164,68 @@ pub(crate) fn quantize_row(row: &[f32], codes: &mut [i8]) -> (f32, f32) {
   (scale, scale * scale * norm2 as f32)
 }
 
+/// Upper-bounded suffix L2 norm `‖scale · codes[prefix..]‖₂` (rounded up by 1 ULP so
+/// Cauchy–Schwarz lower bounds on squared L2 can never falsely prune due to rounding).
+#[inline]
+pub(crate) fn suffix_norm_of(codes: &[i8], scale: f32, prefix: usize) -> f32 {
+  if prefix == 0 || prefix >= codes.len() || scale == 0.0 {
+    return 0.0;
+  }
+  let mut norm2 = 0i64;
+  for &c in &codes[prefix..] {
+    let v = c as i64;
+    norm2 += v * v;
+  }
+  if norm2 == 0 {
+    return 0.0;
+  }
+  let exact = scale as f64 * (norm2 as f64).sqrt();
+  (exact as f32).next_up()
+}
+
 impl QuantMatrix {
   /// Row stride (dim padded to a 16 multiple) — overlay rows must match it exactly.
   pub(crate) fn padded(&self) -> usize {
     self.padded
   }
 
+  /// Prefix length for Cauchy–Schwarz exact early-abandon (`PREFIX_LEN` when
+  /// `padded >= 128`, else `0`).
+  #[inline]
+  pub(crate) fn prefix_len(&self) -> usize {
+    self.prefix
+  }
+
   /// Build by filling and quantizing one row at a time, in parallel — the full-precision
   /// matrix never exists (at kernel scale it was 2.9 GB of pure transient).
   pub fn from_rows<F: Fn(usize, &mut [f32]) + Sync>(n: usize, dim: usize, fill: F) -> Self {
     let padded = dim.next_multiple_of(16);
+    let prefix = prefix_len_for(padded);
     let mut codes = vec![0i8; n * padded];
     let mut scales = vec![0.0f32; n];
     let mut snorm = vec![0.0f32; n];
+    let mut suffix_norm = vec![0.0f32; n];
     codes
       .par_chunks_mut(padded)
       .zip(scales.par_iter_mut())
       .zip(snorm.par_iter_mut())
+      .zip(suffix_norm.par_iter_mut())
       .enumerate()
-      .for_each(|(i, ((row_codes, scale), self_term))| {
+      .for_each(|(i, (((row_codes, scale), self_term), suf))| {
         let mut row = vec![0.0f32; dim];
         fill(i, &mut row);
         let (s, sn) = quantize_row(&row, &mut row_codes[..dim]);
         *scale = s;
         *self_term = sn;
+        *suf = suffix_norm_of(row_codes, s, prefix);
       });
     Self {
       dim,
       padded,
+      prefix,
       scales: PodColumn::from_vec(scales),
       snorm: PodColumn::from_vec(snorm),
+      suffix_norm: PodColumn::from_vec(suffix_norm),
       codes: PodColumn::from_vec(codes),
     }
   }
@@ -182,16 +236,21 @@ impl QuantMatrix {
     dim: usize,
     scales: PodColumn<f32>,
     snorm: PodColumn<f32>,
+    suffix_norm: PodColumn<f32>,
     codes: PodColumn<i8>,
   ) -> Self {
     let padded = dim.next_multiple_of(16);
+    let prefix = prefix_len_for(padded);
     debug_assert_eq!(codes.len(), scales.len() * padded);
     debug_assert_eq!(scales.len(), snorm.len());
+    debug_assert_eq!(scales.len(), suffix_norm.len());
     Self {
       dim,
       padded,
+      prefix,
       scales,
       snorm,
+      suffix_norm,
       codes,
     }
   }
@@ -213,10 +272,20 @@ impl QuantMatrix {
   pub fn quantize_query(&self, query: &[f32]) -> QuantQuery {
     let mut codes = vec![0i8; self.padded];
     let (scale, snorm) = quantize_row(&query[..self.dim], &mut codes[..self.dim]);
+    let suffix_norm = suffix_norm_of(&codes, scale, self.prefix);
+    let prefix_energy_dominant = if self.prefix > 0 && scale > 0.0 {
+      let pre_n2: i64 = codes[..self.prefix].iter().map(|&c| (c as i64) * (c as i64)).sum();
+      let suf_n2: i64 = codes[self.prefix..].iter().map(|&c| (c as i64) * (c as i64)).sum();
+      pre_n2 > suf_n2
+    } else {
+      false
+    };
     QuantQuery {
       codes,
       scale,
       snorm,
+      suffix_norm,
+      prefix_energy_dominant,
     }
   }
 
@@ -295,6 +364,60 @@ impl QuantMatrix {
     let dot = dot_i8(self.row_codes(i), &query.codes);
     self.snorm[i as usize] + query.snorm - 2.0 * self.scales[i as usize] * query.scale * dot as f32
   }
+
+  /// Four-row batched prefix dot + proven Cauchy–Schwarz lower bound on `dist_to_query`.
+  /// Guaranteed `lb[k] <= dist_to_query(rows[k], query)` (with 1e-5 rounding headroom in
+  /// f64), so any row with `lb[k] > heap_threshold` is strictly impossible to enter top-k.
+  #[inline]
+  pub fn dist_to_query_prefix_lb_x4(&self, rows: [u32; 4], query: &QuantQuery) -> ([i32; 4], [f32; 4]) {
+    let p = self.prefix;
+    let qp = &query.codes[..p];
+    let dots = dot_i8_x4(
+      [
+        &self.row_codes(rows[0])[..p],
+        &self.row_codes(rows[1])[..p],
+        &self.row_codes(rows[2])[..p],
+        &self.row_codes(rows[3])[..p],
+      ],
+      qp,
+    );
+    let qn = query.snorm as f64;
+    let qs = query.scale as f64;
+    let q_suf = query.suffix_norm as f64;
+    let mut lbs = [0.0f32; 4];
+    for k in 0..4 {
+      let i = rows[k] as usize;
+      let lb = self.snorm[i] as f64 + qn
+        - 2.0 * self.scales[i] as f64 * qs * dots[k] as f64
+        - 2.000_02 * self.suffix_norm[i] as f64 * q_suf;
+      lbs[k] = lb as f32;
+    }
+    (dots, lbs)
+  }
+
+  /// Single-row prefix dot + proven Cauchy–Schwarz lower bound on `dist_to_query`.
+  #[inline]
+  pub fn dist_to_query_prefix_lb(&self, row: u32, query: &QuantQuery) -> (i32, f32) {
+    let p = self.prefix;
+    let dot_pre = dot_i8(&self.row_codes(row)[..p], &query.codes[..p]);
+    let i = row as usize;
+    let lb = self.snorm[i] as f64 + query.snorm as f64
+      - 2.0 * self.scales[i] as f64 * query.scale as f64 * dot_pre as f64
+      - 2.000_02 * self.suffix_norm[i] as f64 * query.suffix_norm as f64;
+    (dot_pre, lb as f32)
+  }
+
+  /// Complete an exact `dist_to_query` evaluation from a survivor's prefix dot `dot_pre`.
+  /// Because `dot_pre + dot_suf == dot_i8(full_row, full_query)` in exact integer
+  /// arithmetic, the returned f32 is bit-identical to [`QuantMatrix::dist_to_query`].
+  #[inline]
+  pub fn finish_dist_from_prefix(&self, row: u32, dot_pre: i32, query: &QuantQuery) -> f32 {
+    let p = self.prefix;
+    let dot_suf = dot_i8(&self.row_codes(row)[p..], &query.codes[p..]);
+    let dot = dot_pre + dot_suf;
+    let i = row as usize;
+    self.snorm[i] + query.snorm - 2.0 * self.scales[i] * query.scale * dot as f32
+  }
 }
 
 /// Exact i8 dot product. Both slices have equal, 16-multiple length. Every path — SDOT,
@@ -367,7 +490,7 @@ unsafe fn dot_i8_sdot_x4(a: [&[i8]; 4], b: &[i8]) -> [i32; 4] {
 
 /// Batched form of [`dot_i8`]: identical integers per pair on every path (the fallback IS
 /// four single calls), so batching is invisible to output bytes.
-fn dot_i8_x4(a: [&[i8]; 4], b: &[i8]) -> [i32; 4] {
+pub(crate) fn dot_i8_x4(a: [&[i8]; 4], b: &[i8]) -> [i32; 4] {
   #[cfg(target_arch = "aarch64")]
   {
     if cfg!(target_feature = "dotprod") || std::arch::is_aarch64_feature_detected!("dotprod") {

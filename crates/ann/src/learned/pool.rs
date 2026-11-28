@@ -17,7 +17,7 @@
 
 use rayon::prelude::*;
 
-use super::rsvd::jacobi_eigen;
+use super::rsvd::sym_eigen_tridiag;
 
 /// uSIF's m: the number of common components removed piecewise — fixed at 5 by the
 /// paper ("We fix m at 5", W18-3012 §3.3).
@@ -36,7 +36,7 @@ fn top_gram_components(gram: &[f64], d: usize, m: usize) -> Result<(Vec<f64>, Ve
     return Err(format!("gram matrix shape {} ≠ {d}×{d}", gram.len()));
   }
   let mut work = gram.to_vec();
-  let (values, vectors) = jacobi_eigen(&mut work, d)?;
+  let (values, vectors) = sym_eigen_tridiag(&mut work, d)?;
   let mut order: Vec<usize> = (0..d).collect();
   order.sort_by(|&a, &b| values[b].abs().total_cmp(&values[a].abs()).then(a.cmp(&b)));
   order.truncate(m.min(d));
@@ -85,19 +85,23 @@ impl Abtt {
     for m in mean64.iter_mut() {
       *m /= n as f64;
     }
-    // Centered Gram: fixed 4096-row blocks summed serially, block partials combined
-    // serially — the reduction-tree discipline the whole crate uses.
+    // Centered Gram (upper triangle computed, mirrored once after chunk-order fold):
+    // fixed 4096-row blocks summed serially, block partials combined serially.
     let block_rows = 4096usize;
     let partials: Vec<Vec<f64>> = rows
       .par_chunks(block_rows * d)
       .map(|block| {
         let mut gram = vec![0.0f64; d * d];
+        let mut centered = vec![0.0f64; d];
         for row in block.chunks_exact(d) {
           for i in 0..d {
-            let ci = row[i] as f64 - mean64[i];
-            let gram_row = &mut gram[i * d..(i + 1) * d];
-            for (j, slot) in gram_row.iter_mut().enumerate() {
-              *slot += ci * (row[j] as f64 - mean64[j]);
+            centered[i] = row[i] as f64 - mean64[i];
+          }
+          for i in 0..d {
+            let ci = centered[i];
+            let gram_row = &mut gram[i * d + i..(i + 1) * d];
+            for (slot, &cj) in gram_row.iter_mut().zip(&centered[i..]) {
+              *slot += ci * cj;
             }
           }
         }
@@ -108,6 +112,11 @@ impl Abtt {
     for partial in &partials {
       for (g, p) in gram.iter_mut().zip(partial) {
         *g += p;
+      }
+    }
+    for i in 0..d {
+      for j in (i + 1)..d {
+        gram[j * d + i] = gram[i * d + j];
       }
     }
     let (_, components) = top_gram_components(&gram, d, abtt_component_count(d))?;
@@ -182,9 +191,20 @@ impl UsifWeighting {
 /// 10–17). Fit from the d×d Gram of the document embeddings (Σ c̃ c̃ᵀ) — its
 /// eigenvalues ARE σ_i² and its eigenvectors the right singular vectors, which live in
 /// embedding space.
+///
+/// Two equivalent representations:
+/// - **General** (`components` populated, `canonical_indices` empty): removes projections
+///   along arbitrary unit vectors `components[i]`.
+/// - **Eigenbasis-canonical** (`components` empty, `canonical_indices` populated): after
+///   rotating the whole word/gram/ABTT basis by the full document-Gram eigenbasis V
+///   (ordered by descending post-uSIF variance), each common component `i` IS standard
+///   basis vector `e_{canonical_indices[i]}`, so piecewise removal collapses to `m`
+///   scalar multiplies (zero dot products) AND coordinates `0..d` are strictly
+///   energy-ordered for prefix pruning.
 pub struct SentenceComponents {
   pub lambdas: Vec<f32>,
   pub components: Vec<Vec<f32>>,
+  pub canonical_indices: Vec<u32>,
 }
 
 impl SentenceComponents {
@@ -198,11 +218,96 @@ impl SentenceComponents {
     Ok(Self {
       lambdas: kept.iter().map(|&v| (v / mass) as f32).collect(),
       components,
+      canonical_indices: Vec::new(),
     })
+  }
+
+  /// Fit the exact uSIF sentence components AND return the full orthogonal eigenbasis
+  /// `V` (`d×d` row-major, column `j` = eigenvector `j`) ordered by descending
+  /// **post-uSIF** document variance:
+  /// - Top `m = min(5, d)` pre-removal PCs keep exact uSIF weights `λ_k = σ_k² / Σ σ_j²`,
+  ///   so their post-removal variance is `(1 − λ_k)² · σ_k²`.
+  /// - Remaining PCs (`m..d`) keep full variance `σ_i²`.
+  /// - Every column of `V` has canonical sign (first nonzero entry positive).
+  ///
+  /// Rotating all word/gram rows and ABTT parameters by `x' = Vᵀ x` is an exact
+  /// orthogonal isometry that diagonalizes `SentenceComponents::remove` into `m` scalar
+  /// multiplies at `canonical_indices` and front-loads coordinate energy into `0..p`.
+  pub fn from_gram_with_basis(gram: &[f64], d: usize) -> Result<(Self, Vec<f64>), String> {
+    if gram.len() != d * d {
+      return Err(format!("gram matrix shape {} ≠ {d}×{d}", gram.len()));
+    }
+    let mut work = gram.to_vec();
+    let (values, vectors) = sym_eigen_tridiag(&mut work, d)?;
+
+    // Pre-removal eigenvalue order: descending |λ|, tie-break by index.
+    let mut pre_order: Vec<usize> = (0..d).collect();
+    pre_order.sort_by(|&a, &b| values[b].abs().total_cmp(&values[a].abs()).then(a.cmp(&b)));
+
+    let m = USIF_COMPONENTS.min(d);
+    let kept: Vec<f64> = pre_order[..m].iter().map(|&idx| values[idx].max(0.0)).collect();
+    let mass: f64 = kept.iter().sum();
+    if !(mass.is_finite() && mass > 0.0) {
+      return Err("sentence-component spectrum degenerate (zero mass)".to_string());
+    }
+    let lambdas_f64: Vec<f64> = kept.iter().map(|&v| v / mass).collect();
+
+    // Post-uSIF variance for every pre_order slot.
+    let mut post_entries: Vec<(f64, usize, Option<usize>)> = Vec::with_capacity(d);
+    for (rank, &orig_col) in pre_order.iter().enumerate() {
+      let var = values[orig_col].max(0.0);
+      if rank < m {
+        let damp = 1.0 - lambdas_f64[rank];
+        post_entries.push((damp * damp * var, orig_col, Some(rank)));
+      } else {
+        post_entries.push((var, orig_col, None));
+      }
+    }
+    // Sort by descending post-uSIF variance; tie-break by original column index.
+    post_entries.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+
+    // Build basis V (d×d row-major, column `new_col` = chosen eigenvector with canonical sign).
+    let mut basis = vec![0.0f64; d * d];
+    let mut canonical_indices = vec![0u32; m];
+    for (new_col, &(_, orig_col, damped_rank)) in post_entries.iter().enumerate() {
+      let mut sign = 1.0f64;
+      for row in 0..d {
+        let v = vectors[row * d + orig_col];
+        if v != 0.0 {
+          if v < 0.0 {
+            sign = -1.0;
+          }
+          break;
+        }
+      }
+      for row in 0..d {
+        basis[row * d + new_col] = sign * vectors[row * d + orig_col];
+      }
+      if let Some(rank) = damped_rank {
+        canonical_indices[rank] = new_col as u32;
+      }
+    }
+
+    Ok((
+      Self {
+        lambdas: lambdas_f64.iter().map(|&l| l as f32).collect(),
+        components: Vec::new(),
+        canonical_indices,
+      },
+      basis,
+    ))
   }
 
   /// c ← c − Σᵢ λᵢ · proj_{c'ᵢ}(c) — the piecewise removal (Algorithm 1 line 19).
   pub fn remove(&self, vector: &mut [f32]) {
+    if self.components.is_empty() && !self.canonical_indices.is_empty() {
+      for (&lambda, &coord) in self.lambdas.iter().zip(&self.canonical_indices) {
+        if let Some(slot) = vector.get_mut(coord as usize) {
+          *slot = (*slot as f64 * (1.0 - lambda as f64)) as f32;
+        }
+      }
+      return;
+    }
     for (lambda, component) in self.lambdas.iter().zip(&self.components) {
       let mut projection = 0.0f64;
       for (v, c) in vector.iter().zip(component) {
@@ -309,5 +414,83 @@ mod tests {
     assert!((vector[0] - 0.2).abs() < 1e-5, "{vector:?}");
     assert!((vector[1] - 0.8).abs() < 1e-5, "{vector:?}");
     assert!((vector[2] - 1.0).abs() < 1e-6, "{vector:?}");
+  }
+
+  #[test]
+  fn eigenbasis_rotation_matches_general_usif_and_orders_post_variance() {
+    // Non-axis-aligned document Gram (rotated SPD matrix): verify `from_gram_with_basis`
+    // matches `from_gram` under orthogonal transformation Vᵀx AND orders post-uSIF
+    // coordinate variances monotonically descending.
+    let d = 8;
+    let mut gram = vec![0.0f64; d * d];
+    let mut state = 0x1234_5678u64;
+    let mut next = || -> f64 {
+      state ^= state << 13;
+      state ^= state >> 7;
+      state ^= state << 17;
+      ((state % 1000) as f64 / 500.0) - 1.0
+    };
+    let mut docs = Vec::new();
+    for _ in 0..80 {
+      let mut doc = vec![0.0f64; d];
+      let common = 4.0 * next();
+      for c in 0..d {
+        doc[c] = common * ((c + 1) as f64) + 0.5 * next() * (d - c) as f64;
+      }
+      for i in 0..d {
+        for j in 0..d {
+          gram[i * d + j] += doc[i] * doc[j];
+        }
+      }
+      docs.push(doc);
+    }
+
+    let general = SentenceComponents::from_gram(&gram, d).unwrap();
+    let (canonical, basis_v) = SentenceComponents::from_gram_with_basis(&gram, d).unwrap();
+    assert!(canonical.components.is_empty());
+    assert_eq!(canonical.canonical_indices.len(), canonical.lambdas.len());
+
+    // Orthogonality check: VᵀV = I.
+    for i in 0..d {
+      for j in 0..d {
+        let dot: f64 = (0..d).map(|r| basis_v[r * d + i] * basis_v[r * d + j]).sum();
+        let want = if i == j { 1.0 } else { 0.0 };
+        assert!((dot - want).abs() < 1e-10, "V not orthonormal at ({i},{j}): {dot}");
+      }
+    }
+
+    // Apply general removal to original docs vs canonical removal to Vᵀ-rotated docs:
+    // every pairwise inner product must match, and post-uSIF coordinate variances must
+    // be non-increasing across 0..d.
+    let mut general_out = Vec::new();
+    let mut canonical_out = Vec::new();
+    let mut coord_var = vec![0.0f64; d];
+    for doc in &docs {
+      let mut g: Vec<f32> = doc.iter().map(|&x| x as f32).collect();
+      general.remove(&mut g);
+      general_out.push(g);
+
+      let mut r = vec![0.0f32; d];
+      for j in 0..d {
+        let acc: f64 = (0..d).map(|i| doc[i] * basis_v[i * d + j]).sum();
+        r[j] = acc as f32;
+      }
+      canonical.remove(&mut r);
+      for (slot, &val) in coord_var.iter_mut().zip(&r) {
+        *slot += (val as f64) * (val as f64);
+      }
+      canonical_out.push(r);
+    }
+
+    for a in 0..10 {
+      for b in a..10 {
+        let dg: f64 = general_out[a].iter().zip(&general_out[b]).map(|(x, y)| *x as f64 * *y as f64).sum();
+        let dc: f64 = canonical_out[a].iter().zip(&canonical_out[b]).map(|(x, y)| *x as f64 * *y as f64).sum();
+        assert!((dg - dc).abs() < 1e-3, "inner product drift ({a},{b}): {dg} vs {dc}");
+      }
+    }
+    for w in coord_var.windows(2) {
+      assert!(w[0] + 1e-3 >= w[1], "post-uSIF coordinate variances not descending: {coord_var:?}");
+    }
   }
 }

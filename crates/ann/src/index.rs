@@ -66,14 +66,13 @@ pub(crate) const CALIBRATION_K: usize = 10;
 /// contract with the DEFAULT multiplier regardless of the VORPAL_ANN_BEAM override, so the
 /// chosen rung never depends on the environment.
 pub(crate) const CALIBRATION_SEARCH_L: usize = 200;
-/// "ANN5" — v2 moved the Vamana tier's vectors to per-row-scaled i8 codes (4× smaller,
-/// integer-exact distances; flat tiers still store f32); v3 dropped Import nodes from the
-/// row set (wiring, not semantic targets); v4 lays the Vamana tier out as aligned sections
-/// with a CSR adjacency so queries **mmap it zero-copy**; v5 stamps the header with the
-/// **generation of the KG the build embedded** (`base_stamp`), so a torn rebuild window can
-/// never pair one generation's bin with another generation's sidecars. Older files fail the
-/// magic check and are rebuilt (the ANN tier is a cache — see `ensure_ann`).
-const MAGIC: u32 = 0x414E_4E35;
+/// "ANN6" — v2 moved Vamana rows to per-row-scaled i8 codes; v3 dropped Import nodes;
+/// v4 laid out Vamana as aligned zero-copy mmap sections; v5 stamped the header with
+/// `base_stamp`; v6 adds `hubness: PodColumn<f32>` (pre-prune CSLS local mean cosine
+/// `r_T(x)` captured at zero extra distance cost during Vamana's final refinement pass)
+/// and `suffix_norm: PodColumn<f32>` (exact Cauchy–Schwarz early-abandon suffix bounds).
+/// Older files fail the magic check and rebuild automatically.
+const MAGIC: u32 = 0x414E_4E36;
 
 /// One calibration measurement: run the production-shaped beam search from the graph's
 /// medoid for every probe and report what fraction of the exact oracle pool it visited.
@@ -138,6 +137,9 @@ pub struct AnnIndex {
   code_words: usize,
   /// i8 rows + scale algebra — the Vamana tier's only vector storage.
   pub(crate) quant: Option<QuantMatrix>,
+  /// Pre-prune CSLS local-neighborhood mean cosine `r_T(x)` per Vamana row (`None` on
+  /// flat tiers). Mapped zero-copy on load.
+  pub(crate) hubness: Option<PodColumn<f32>>,
   /// Vamana adjacency: per-node lists when just built, CSR columns when loaded (mapped).
   pub(crate) graph: AnnGraphStore,
   pub(crate) medoid: u32,
@@ -293,6 +295,7 @@ impl AnnIndex {
       codes,
       code_words,
       quant: None,
+      hubness: None,
       graph: AnnGraphStore::Flat {
         flat: Vec::new(),
         lens: Vec::new(),
@@ -404,6 +407,7 @@ impl AnnIndex {
       codes: Vec::new(),
       code_words: 0,
       quant: Some(quant),
+      hubness: Some(PodColumn::from_vec(vamana.hubness)),
       graph: AnnGraphStore::Flat {
         flat: vamana.flat,
         lens: vamana.lens,
@@ -442,6 +446,146 @@ impl AnnIndex {
     self.config
   }
 
+  /// Whether this tier carries pre-prune CSLS hubness statistics (`r_T(x)`).
+  pub fn has_hubness(&self) -> bool {
+    self.hubness.is_some()
+  }
+
+  /// Pre-prune CSLS local mean cosine `r_T(id)` for a stable node id (0.0 if absent or
+  /// if `ids` are not ascending).
+  pub fn hubness_for_id(&self, id: u64) -> f32 {
+    let Some(hubs) = &self.hubness else {
+      return 0.0;
+    };
+    if !self.ids_ascending() {
+      return 0.0;
+    }
+    match self.ids.binary_search(&id) {
+      Ok(row) => hubs[row],
+      Err(_) => 0.0,
+    }
+  }
+
+  /// CSLS-adjusted variant of [`AnnIndex::scan_codes`]: ranks admitted rows by
+  /// `dist_sq(q, x) + r_T(x)` (algebraically equivalent to `2·cos(q, x) - r_T(x)` on
+  /// unit vectors — penalizing hubs without distorting metric distances), while returning
+  /// `(id, raw_dist_sq)` so downstream orthogonality boundaries remain exact.
+  pub fn scan_codes_csls<A>(&self, query: &[f32], take: usize, admit: A) -> Option<Vec<(u64, f32)>>
+  where
+    A: Fn(u64) -> bool + Sync,
+  {
+    use rayon::prelude::*;
+
+    use crate::scan::HeapEntry;
+    if self.config != AnnConfig::Vamana {
+      return None;
+    }
+    let quant = self.quant.as_ref()?;
+    let hubs = self.hubness.as_ref();
+    let n = self.len();
+    if n == 0 || take == 0 {
+      return Some(Vec::new());
+    }
+    let mut q = query.to_vec();
+    q.resize(self.dim, 0.0);
+    normalize(&mut q);
+    let quantized = quant.quantize_query(&q);
+    let use_prefix = quant.prefix_len() > 0 && quantized.prefix_energy_dominant;
+    let evict_push = |heap: &mut std::collections::BinaryHeap<HeapEntry>, entry: HeapEntry| {
+      if heap.len() == take {
+        if let Some(worst) = heap.peek()
+          && entry.cmp(worst) != std::cmp::Ordering::Less
+        {
+          return;
+        }
+        heap.pop();
+      }
+      heap.push(entry);
+    };
+    let chunk = scan_chunk_rows();
+    let top = (0..n as u32)
+      .into_par_iter()
+      .step_by(chunk as usize)
+      .fold(std::collections::BinaryHeap::<HeapEntry>::new, |mut heap, start| {
+        let end = (start.saturating_add(chunk)).min(n as u32);
+        let mut batch = [0u32; 4];
+        let mut batch_len = 0usize;
+        for i in start..end {
+          if !admit(self.ids[i as usize]) {
+            continue;
+          }
+          batch[batch_len] = i;
+          batch_len += 1;
+          if batch_len == 4 {
+            if use_prefix {
+              let (dots, lbs) = quant.dist_to_query_prefix_lb_x4(batch, &quantized);
+              for k in 0..4 {
+                let row = batch[k];
+                let hub = hubs.map_or(0.0, |h| h[row as usize]);
+                if heap.len() == take
+                  && let Some(worst) = heap.peek()
+                  && (lbs[k] + hub) > worst.0
+                {
+                  continue;
+                }
+                let raw = quant.finish_dist_from_prefix(row, dots[k], &quantized);
+                evict_push(&mut heap, HeapEntry(raw + hub, self.ids[row as usize]));
+              }
+            } else {
+              let dists = quant.dist_to_query_x4(batch, &quantized);
+              for k in 0..4 {
+                let row = batch[k];
+                let hub = hubs.map_or(0.0, |h| h[row as usize]);
+                evict_push(&mut heap, HeapEntry(dists[k] + hub, self.ids[row as usize]));
+              }
+            }
+            batch_len = 0;
+          }
+        }
+        for &row in &batch[..batch_len] {
+          let hub = hubs.map_or(0.0, |h| h[row as usize]);
+          let raw = if use_prefix {
+            let (dot_pre, lb) = quant.dist_to_query_prefix_lb(row, &quantized);
+            if heap.len() == take
+              && let Some(worst) = heap.peek()
+              && (lb + hub) > worst.0
+            {
+              continue;
+            }
+            quant.finish_dist_from_prefix(row, dot_pre, &quantized)
+          } else {
+            quant.dist_to_query(row, &quantized)
+          };
+          evict_push(&mut heap, HeapEntry(raw + hub, self.ids[row as usize]));
+        }
+        heap
+      })
+      .reduce(std::collections::BinaryHeap::new, |mut a, mut b| {
+        if b.len() > a.len() {
+          std::mem::swap(&mut a, &mut b);
+        }
+        for entry in b {
+          evict_push(&mut a, entry);
+        }
+        a
+      });
+    let mut merged: Vec<(f32, u64)> = top.into_iter().map(|HeapEntry(adj, id)| (adj, id)).collect();
+    merged.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    Some(
+      merged
+        .into_iter()
+        .map(|(adj, id)| {
+          let raw = if hubs.is_some() {
+            adj - self.hubness_for_id(id)
+          } else {
+            adj
+          };
+          (id, raw)
+        })
+        .collect(),
+    )
+  }
+
   /// Exhaustive linear walk over the PERSISTED i8 codes: every admitted row is scored
   /// with the same code-space distance the beam traversal ranks by
   /// (`QuantMatrix::dist_to_query` — an exact, deterministic function of the stored
@@ -476,6 +620,7 @@ impl AnnIndex {
     q.resize(self.dim, 0.0);
     normalize(&mut q);
     let quantized = quant.quantize_query(&q);
+    let use_prefix = quant.prefix_len() > 0 && quantized.prefix_energy_dominant;
     let evict_push = |heap: &mut std::collections::BinaryHeap<HeapEntry>, entry: HeapEntry| {
       if heap.len() == take {
         // Full: admit only candidates strictly better than the current worst.
@@ -488,12 +633,57 @@ impl AnnIndex {
       }
       heap.push(entry);
     };
+    let chunk = scan_chunk_rows();
     let top = (0..n as u32)
       .into_par_iter()
-      .fold(std::collections::BinaryHeap::new, |mut heap, i| {
-        let id = self.ids[i as usize];
-        if admit(id) {
-          evict_push(&mut heap, HeapEntry(quant.dist_to_query(i, &quantized), id));
+      .step_by(chunk as usize)
+      .fold(std::collections::BinaryHeap::<HeapEntry>::new, |mut heap, start| {
+        let end = (start.saturating_add(chunk)).min(n as u32);
+        let mut batch = [0u32; 4];
+        let mut batch_len = 0usize;
+        for i in start..end {
+          if !admit(self.ids[i as usize]) {
+            continue;
+          }
+          batch[batch_len] = i;
+          batch_len += 1;
+          if batch_len == 4 {
+            if use_prefix {
+              let (dots, lbs) = quant.dist_to_query_prefix_lb_x4(batch, &quantized);
+              for k in 0..4 {
+                if heap.len() == take
+                  && let Some(worst) = heap.peek()
+                  && lbs[k] > worst.0
+                {
+                  continue;
+                }
+                let row = batch[k];
+                let d = quant.finish_dist_from_prefix(row, dots[k], &quantized);
+                evict_push(&mut heap, HeapEntry(d, self.ids[row as usize]));
+              }
+            } else {
+              let dists = quant.dist_to_query_x4(batch, &quantized);
+              for k in 0..4 {
+                evict_push(&mut heap, HeapEntry(dists[k], self.ids[batch[k] as usize]));
+              }
+            }
+            batch_len = 0;
+          }
+        }
+        for &row in &batch[..batch_len] {
+          let d = if use_prefix {
+            let (dot_pre, lb) = quant.dist_to_query_prefix_lb(row, &quantized);
+            if heap.len() == take
+              && let Some(worst) = heap.peek()
+              && lb > worst.0
+            {
+              continue;
+            }
+            quant.finish_dist_from_prefix(row, dot_pre, &quantized)
+          } else {
+            quant.dist_to_query(row, &quantized)
+          };
+          evict_push(&mut heap, HeapEntry(d, self.ids[row as usize]));
         }
         heap
       })
@@ -571,24 +761,53 @@ impl AnnIndex {
       heap.push(entry);
     };
     // One parallel task per chunk; inside a task the rows go four at a time through the
-    // batched kernel, a short tail one by one.
+    // batched kernel (with exact Cauchy–Schwarz prefix early-abandon on front-loaded
+    // queries), a short tail one by one.
+    let use_prefix = quant.prefix_len() > 0 && quantized.prefix_energy_dominant;
     let chunk = scan_chunk_rows();
     let top = rows
       .par_iter()
       .flat_map(|r| (r.start..r.end).into_par_iter().step_by(chunk as usize).map(move |i| (i, r.end)))
-      .fold(std::collections::BinaryHeap::new, |mut heap, (start, end)| {
+      .fold(std::collections::BinaryHeap::<HeapEntry>::new, |mut heap, (start, end)| {
         let end = end.min(start.saturating_add(chunk));
         let mut i = start;
         while i + 4 <= end {
           let group = [i, i + 1, i + 2, i + 3];
-          let dists = quant.dist_to_query_x4(group, &quantized);
-          for k in 0..4 {
-            evict_push(&mut heap, HeapEntry(dists[k], self.ids[group[k] as usize]));
+          if use_prefix {
+            let (dots, lbs) = quant.dist_to_query_prefix_lb_x4(group, &quantized);
+            for k in 0..4 {
+              if heap.len() == take
+                && let Some(worst) = heap.peek()
+                && lbs[k] > worst.0
+              {
+                continue;
+              }
+              let row = group[k];
+              let d = quant.finish_dist_from_prefix(row, dots[k], &quantized);
+              evict_push(&mut heap, HeapEntry(d, self.ids[row as usize]));
+            }
+          } else {
+            let dists = quant.dist_to_query_x4(group, &quantized);
+            for k in 0..4 {
+              evict_push(&mut heap, HeapEntry(dists[k], self.ids[group[k] as usize]));
+            }
           }
           i += 4;
         }
         for j in i..end {
-          evict_push(&mut heap, HeapEntry(quant.dist_to_query(j, &quantized), self.ids[j as usize]));
+          let d = if use_prefix {
+            let (dot_pre, lb) = quant.dist_to_query_prefix_lb(j, &quantized);
+            if heap.len() == take
+              && let Some(worst) = heap.peek()
+              && lb > worst.0
+            {
+              continue;
+            }
+            quant.finish_dist_from_prefix(j, dot_pre, &quantized)
+          } else {
+            quant.dist_to_query(j, &quantized)
+          };
+          evict_push(&mut heap, HeapEntry(d, self.ids[j as usize]));
         }
         heap
       })
@@ -656,7 +875,7 @@ impl AnnIndex {
           l,
           &mut stamps,
           |i| quant.dist_to_query(i, &query),
-          |xs| xs.map(|i| quant.dist_to_query(i, &query)),
+          |xs| quant.dist_to_query_x4(xs, &query),
           |i| quant.prefetch_row(i),
         );
         pool.sort_by(|a, b| {
@@ -748,6 +967,14 @@ impl AnnIndex {
         }
         write_le(&mut out, &quant.scales, |x: &f32| x.to_le_bytes())?;
         write_le(&mut out, &quant.snorm, |x: &f32| x.to_le_bytes())?;
+        match &self.hubness {
+          Some(hubs) => write_le(&mut out, hubs, |x: &f32| x.to_le_bytes())?,
+          None => {
+            let zeros = vec![0.0f32; n];
+            write_le(&mut out, &zeros, |x: &f32| x.to_le_bytes())?;
+          }
+        }
+        write_le(&mut out, &quant.suffix_norm, |x: &f32| x.to_le_bytes())?;
         match &self.graph {
           AnnGraphStore::Flat { flat, lens, cap } => {
             for (i, &len) in lens.iter().enumerate() {
@@ -855,6 +1082,9 @@ impl AnnIndex {
         PodColumn::from_mapped_le(&store, take((n + 1) * 8), (n + 1) * 8, u64::from_le_bytes)?;
       let scales = PodColumn::from_mapped_le(&store, take(n * 4), n * 4, f32::from_le_bytes)?;
       let snorm = PodColumn::from_mapped_le(&store, take(n * 4), n * 4, f32::from_le_bytes)?;
+      let hubness = PodColumn::from_mapped_le(&store, take(n * 4), n * 4, f32::from_le_bytes)?;
+      let suffix_norm =
+        PodColumn::from_mapped_le(&store, take(n * 4), n * 4, f32::from_le_bytes)?;
       let targets =
         PodColumn::from_mapped_le(&store, take(edges * 4), edges * 4, u32::from_le_bytes)?;
       let padded = dim.next_multiple_of(16);
@@ -871,7 +1101,8 @@ impl AnnIndex {
         config,
         codes: Vec::new(),
         code_words: 0,
-        quant: Some(QuantMatrix::from_columns(dim, scales, snorm, codes)),
+        quant: Some(QuantMatrix::from_columns(dim, scales, snorm, suffix_norm, codes)),
+        hubness: Some(hubness),
         graph: AnnGraphStore::Csr { offsets, targets },
         medoid,
       });
@@ -899,6 +1130,7 @@ impl AnnIndex {
       codes,
       code_words,
       quant: None,
+      hubness: None,
       graph: AnnGraphStore::Flat {
         flat: Vec::new(),
         lens: Vec::new(),
@@ -950,5 +1182,124 @@ mod range_scan_tests {
     assert_eq!(index.scan_codes_ranges(&query, 10, &[]).unwrap(), Vec::new());
     let beyond = 100_000..200_000;
     assert_eq!(index.scan_codes_ranges(&query, 10, std::slice::from_ref(&beyond)).unwrap(), Vec::new());
+  }
+
+  #[test]
+  fn csls_hubness_round_trips_and_penalizes_cluster_hubs() {
+    let dim = 32;
+    let mut rows: Vec<(u64, Vec<f32>)> = (0..400u64).map(|i| (i, vector_for(i, dim))).collect();
+    // Create a tight cluster of 20 near-identical vectors around vector_for(1, dim) so its
+    // members have much higher local mean cosine r_T(x) than isolated vectors.
+    let hub_base = vector_for(1, dim);
+    for i in 10..30usize {
+      let mut v = hub_base.clone();
+      v[i % dim] += 0.01;
+      normalize(&mut v);
+      rows[i].1 = v;
+    }
+    let built = AnnIndex::build(dim, rows, Some(AnnConfig::Vamana));
+    assert!(built.has_hubness());
+    let hub_rt = built.hubness_for_id(15);
+    let iso_rt = built.hubness_for_id(200);
+    assert!(
+      hub_rt > iso_rt + 0.3,
+      "dense cluster member ({hub_rt}) should have much higher r_T than isolated row ({iso_rt})"
+    );
+    // Persistence round-trip preserves hubness bit-for-bit.
+    let path = std::env::temp_dir().join(format!("vorpal-csls-ann6-{}.bin", std::process::id()));
+    built.with_base_stamp(99).save(&path).unwrap();
+    let loaded = AnnIndex::load(&path).unwrap();
+    assert!(loaded.has_hubness());
+    assert_eq!(loaded.hubness_for_id(15).to_bits(), hub_rt.to_bits());
+    assert_eq!(loaded.hubness_for_id(200).to_bits(), iso_rt.to_bits());
+    // CSLS scan is deterministic across thread counts.
+    let q = vector_for(777, dim);
+    let wide = loaded.scan_codes_csls(&q, 15, |_| true).unwrap();
+    let narrow = rayon::ThreadPoolBuilder::new()
+      .num_threads(1)
+      .build()
+      .unwrap()
+      .install(|| loaded.scan_codes_csls(&q, 15, |_| true).unwrap());
+    assert_eq!(wide, narrow);
+    let _ = fs::remove_file(&path);
+  }
+
+  #[test]
+  fn prefix_early_abandon_matches_full_scan_bitwise() {
+    // 192-d eigenbasis-shaped vectors with decaying variance across coordinates so
+    // prefix_energy_dominant == true and Cauchy–Schwarz prunes aggressively.
+    let dim = 192;
+    let shaped = |seed: u64| -> Vec<f32> {
+      let mut v = vector_for(seed, dim);
+      for (c, val) in v.iter_mut().enumerate() {
+        *val /= (1.0 + c as f32).sqrt();
+      }
+      normalize(&mut v);
+      v
+    };
+    let rows: Vec<(u64, Vec<f32>)> = (0..1500u64).map(|i| (i * 2 + 1, shaped(i))).collect();
+    let built = AnnIndex::build(dim, rows, Some(AnnConfig::Vamana));
+    let path = std::env::temp_dir().join(format!("vorpal-prefix-ea-{}.bin", std::process::id()));
+    built.with_base_stamp(7).save(&path).unwrap();
+    let loaded = AnnIndex::load(&path).unwrap();
+
+    let query = shaped(999_999);
+    let quant = loaded.quant.as_ref().unwrap();
+    let q_norm = {
+      let mut q = query.clone();
+      normalize(&mut q);
+      quant.quantize_query(&q)
+    };
+    assert!(quant.prefix_len() == 64 && q_norm.prefix_energy_dominant);
+
+    // Brute-force full-scan oracle (no prefix early abandon).
+    let mut oracle_plain: Vec<(f32, u64)> = (0..loaded.len() as u32)
+      .map(|i| (quant.dist_to_query(i, &q_norm), loaded.ids[i as usize]))
+      .collect();
+    oracle_plain.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    let want_plain: Vec<(u64, u32)> = oracle_plain
+      .iter()
+      .take(25)
+      .map(|&(d, id)| (id, d.to_bits()))
+      .collect();
+
+    let got_plain: Vec<(u64, u32)> = loaded
+      .scan_codes(&query, 25, |_| true)
+      .unwrap()
+      .into_iter()
+      .map(|(id, d)| (id, d.to_bits()))
+      .collect();
+    assert_eq!(got_plain, want_plain, "scan_codes with prefix early-abandon must match full scan bitwise");
+
+    // CSLS oracle.
+    let hubs = loaded.hubness.as_ref().unwrap();
+    let mut oracle_csls: Vec<(f32, u64, f32)> = (0..loaded.len() as u32)
+      .map(|i| {
+        let raw = quant.dist_to_query(i, &q_norm);
+        (raw + hubs[i as usize], loaded.ids[i as usize], raw)
+      })
+      .collect();
+    oracle_csls.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    let want_csls: Vec<(u64, u32)> = oracle_csls
+      .iter()
+      .take(25)
+      .map(|&(_, id, _)| (id, loaded.hubness_for_id(id).to_bits()))
+      .collect();
+    let got_csls: Vec<(u64, u32)> = loaded
+      .scan_codes_csls(&query, 25, |_| true)
+      .unwrap()
+      .into_iter()
+      .map(|(id, _)| (id, loaded.hubness_for_id(id).to_bits()))
+      .collect();
+    assert_eq!(got_csls, want_csls, "scan_codes_csls with prefix early-abandon must match full scan");
+
+    // Range scan oracle.
+    let ranges = [100u64..900, 1500..2200];
+    let admit = |id: u64| ranges.iter().any(|r| r.contains(&id));
+    let got_ranges = loaded.scan_codes_ranges(&query, 15, &ranges).unwrap();
+    let want_ranges = loaded.scan_codes(&query, 15, admit).unwrap();
+    assert_eq!(got_ranges, want_ranges, "scan_codes_ranges with prefix early-abandon must match scan_codes");
+
+    let _ = fs::remove_file(&path);
   }
 }

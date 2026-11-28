@@ -24,9 +24,124 @@
 //! computed (0·∞ never forms); an empty post-threshold spectrum is a typed error — the
 //! corpus is below its own noise floor and the caller must state the lexical fallback.
 
+use crate::learned::cooc::{smoothed_mass, symmetric_pmi};
+
 /// The symmetric eigenvalue-weighting exponent (TACL 2015: Σ^p, p = 0.5 — "using SVD
 /// 'correctly' (p=1) is bad"; design determination D2). PIP's α is the same exponent.
 pub const PIP_ALPHA_EXPONENT: f64 = 0.5;
+
+#[inline]
+fn splitmix64(state: &mut u64) -> u64 {
+  *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+  let mut z = *state;
+  z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+  z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+  z ^ (z >> 31)
+}
+
+/// Deterministic key-seeded draw from `Binomial(count, 1/2)` — thins an aggregated pair
+/// count `c` into two independent half-counts `(c0, c - c0)` without maintaining two extra
+/// spill counters. Exact bit-counting for `count <= 256`; deterministic Box–Muller normal
+/// approximation clamped to `[0, count]` above 256. Pure function of `(count, a, b, seed)`,
+/// so spill partitioning and thread count cannot alter a bit.
+pub fn binomial_half(count: u64, a: u32, b: u32, seed: u64) -> u64 {
+  if count == 0 {
+    return 0;
+  }
+  let mut key = [0u8; 8];
+  key[0..4].copy_from_slice(&a.to_le_bytes());
+  key[4..8].copy_from_slice(&b.to_le_bytes());
+  let mut state = xxhash_rust::xxh3::xxh3_64_with_seed(&key, seed);
+  if count <= 256 {
+    let mut left = count;
+    let mut hits = 0u64;
+    while left > 0 {
+      let word = splitmix64(&mut state);
+      if left >= 64 {
+        hits += word.count_ones() as u64;
+        left -= 64;
+      } else {
+        let mask = (1u64 << left) - 1;
+        hits += (word & mask).count_ones() as u64;
+        left = 0;
+      }
+    }
+    return hits;
+  }
+  let u1 = ((splitmix64(&mut state) >> 11) + 1) as f64 / (1u64 << 53) as f64;
+  let u2 = (splitmix64(&mut state) >> 11) as f64 / (1u64 << 53) as f64;
+  let z = (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos();
+  let c = count as f64;
+  (0.5 * c + 0.5 * c.sqrt() * z).round().clamp(0.0, c) as u64
+}
+
+/// Single-pass `σ̂ = ‖M̃₁ − M̃₂‖_F / (2|V|)` from one aggregated count stream thinned by
+/// [`binomial_half`]. Each pair `(a, b, c)` replays the exact same `(c0, c - c0)` split
+/// that produced `marginals_a`/`marginals_b`, so the two halves need no separate spill
+/// counters or two-stream zip.
+pub fn estimate_noise_sigma_thinned<I>(
+  pairs: I,
+  marginals_a: &[u64],
+  total_a: u64,
+  marginals_b: &[u64],
+  total_b: u64,
+  vocab: usize,
+  seed: u64,
+) -> Result<f64, String>
+where
+  I: Iterator<Item = Result<(u32, u32, u64), String>>,
+{
+  if vocab == 0 {
+    return Err("noise estimate over an empty vocabulary".to_string());
+  }
+  let mass_a = if total_a > 0 {
+    Some(smoothed_mass(marginals_a)?)
+  } else {
+    None
+  };
+  let mass_b = if total_b > 0 {
+    Some(smoothed_mass(marginals_b)?)
+  } else {
+    None
+  };
+  if mass_a.is_none() && mass_b.is_none() {
+    return Err("both thinned σ halves are empty".to_string());
+  }
+  let total_a_f = total_a as f64;
+  let total_b_f = total_b as f64;
+  let mut frobenius_sq = 0.0f64;
+  for item in pairs {
+    let (a, b, count) = item?;
+    let c0 = binomial_half(count, a, b, seed);
+    let c1 = count - c0;
+    let ppmi_a = match (mass_a, c0 > 0) {
+      (Some(ma), true) => {
+        let ma_a = marginals_a.get(a as usize).copied().unwrap_or(0);
+        let ma_b = marginals_a.get(b as usize).copied().unwrap_or(0);
+        symmetric_pmi(a, b, c0, ma_a, ma_b, total_a_f, ma)?.max(0.0)
+      }
+      _ => 0.0,
+    };
+    let ppmi_b = match (mass_b, c1 > 0) {
+      (Some(mb), true) => {
+        let mb_a = marginals_b.get(a as usize).copied().unwrap_or(0);
+        let mb_b = marginals_b.get(b as usize).copied().unwrap_or(0);
+        symmetric_pmi(a, b, c1, mb_a, mb_b, total_b_f, mb)?.max(0.0)
+      }
+      _ => 0.0,
+    };
+    let delta = ppmi_a - ppmi_b;
+    if delta != 0.0 {
+      let weight = if a == b { 1.0 } else { 2.0 };
+      frobenius_sq += weight * delta * delta;
+    }
+  }
+  let sigma = frobenius_sq.sqrt() / (2.0 * vocab as f64);
+  if !sigma.is_finite() {
+    return Err(format!("noise estimate non-finite ({sigma})"));
+  }
+  Ok(sigma)
+}
 
 /// `σ̂ = ‖M̃₁ − M̃₂‖_F / (2√(m·n))` over two half-corpus SYMMETRIC matrices streamed as
 /// ASCENDING upper-triangle triples (i ≤ j — the PPMI stream's order). Off-diagonal
@@ -284,5 +399,69 @@ mod tests {
     assert_eq!(first.d, second.d);
     let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
     assert_eq!(bits(&first.losses), bits(&second.losses));
+  }
+
+  #[test]
+  fn binomial_half_is_deterministic_bounded_and_unbiased() {
+    assert_eq!(binomial_half(0, 1, 2, 42), 0);
+    for count in [1u64, 5, 64, 100, 256, 257, 10_000] {
+      let mut sum = 0u64;
+      let trials = 400u64;
+      for i in 0..trials {
+        let draw = binomial_half(count, i as u32, (i + 7) as u32, 99);
+        assert!(draw <= count);
+        assert_eq!(draw, binomial_half(count, i as u32, (i + 7) as u32, 99));
+        sum += draw;
+      }
+      let mean = sum as f64 / trials as f64;
+      let expected = 0.5 * count as f64;
+      let std_err = (0.25 * count as f64 / trials as f64).sqrt();
+      assert!(
+        (mean - expected).abs() <= 5.0 * std_err.max(1e-6),
+        "count={count}: mean {mean} drifted from {expected} (se {std_err})"
+      );
+    }
+  }
+
+  #[test]
+  fn thinned_sigma_matches_explicit_two_stream_split() {
+    let pairs = [(0u32, 1u32, 30u64), (1, 2, 18), (0, 2, 12), (2, 3, 25)];
+    let seed = 12345u64;
+    let vocab = 4usize;
+    let mut ma = vec![0u64; vocab];
+    let mut mb = vec![0u64; vocab];
+    let (mut ta, mut tb) = (0u64, 0u64);
+    let mut pairs_a = Vec::new();
+    let mut pairs_b = Vec::new();
+    for &(a, b, c) in &pairs {
+      let c0 = binomial_half(c, a, b, seed);
+      let c1 = c - c0;
+      if c0 > 0 {
+        ma[a as usize] += c0;
+        ma[b as usize] += c0;
+        ta += c0;
+        pairs_a.push((a, b, c0));
+      }
+      if c1 > 0 {
+        mb[a as usize] += c1;
+        mb[b as usize] += c1;
+        tb += c1;
+        pairs_b.push((a, b, c1));
+      }
+    }
+    let thinned = estimate_noise_sigma_thinned(
+      pairs.iter().map(|&p| Ok(p)),
+      &ma,
+      ta,
+      &mb,
+      tb,
+      vocab,
+      seed,
+    )
+    .unwrap();
+    let stream_a = crate::learned::cooc::ppmi_stream(pairs_a.into_iter().map(Ok), &ma, ta).unwrap();
+    let stream_b = crate::learned::cooc::ppmi_stream(pairs_b.into_iter().map(Ok), &mb, tb).unwrap();
+    let explicit = estimate_noise_sigma_streams(stream_a, stream_b, vocab).unwrap();
+    assert_eq!(thinned.to_bits(), explicit.to_bits());
   }
 }

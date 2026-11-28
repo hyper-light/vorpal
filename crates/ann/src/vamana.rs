@@ -24,6 +24,10 @@ pub(crate) struct Vamana {
   pub lens: Vec<u8>,
   pub cap: usize,
   pub medoid: u32,
+  /// Pre-prune CSLS local-neighborhood mean cosine `r_T(x)` (Conneau et al., ICLR 2018)
+  /// over the `CALIBRATION_K` closest pre-prune candidates discovered during the final
+  /// refinement pass — zero extra distance evaluations, deterministic at any thread count.
+  pub hubness: Vec<f32>,
 }
 
 /// Adjacency access for beam search: per-node lists during construction, CSR sections
@@ -286,11 +290,13 @@ fn run_round(
   stamp_pool: &std::sync::Mutex<Vec<VisitStamps>>,
   batch: &[u32],
   include_existing: bool,
+  mut hubness_out: Option<&mut [f32]>,
 ) {
   let n = lens.len();
   let threads = rayon::current_num_threads().max(1);
   let chunk = batch.len().div_ceil(threads * 4).max(1);
-  let proposals: Vec<(u32, Vec<u32>)> = batch
+  let capture_hubness = hubness_out.is_some();
+  let proposals: Vec<(u32, Vec<u32>, f32)> = batch
     .par_chunks(chunk)
     .flat_map_iter(|points| {
       let mut stamps = stamp_pool
@@ -320,10 +326,16 @@ fn run_round(
             candidates.push((v, matrix.dist_sq(v, p)));
           }
         }
-        out.push((
+        let (pruned, rt) = robust_prune_with_hubness(
+          matrix,
           p,
-          robust_prune(matrix, p, candidates, alpha, params.r, params.l_build),
-        ));
+          candidates,
+          alpha,
+          params.r,
+          params.l_build,
+          capture_hubness,
+        );
+        out.push((p, pruned, rt));
       }
       stamp_pool
         .lock()
@@ -332,13 +344,16 @@ fn run_round(
       out
     })
     .collect();
-  for (p, pruned) in &proposals {
+  for (p, pruned, rt) in &proposals {
     let at = *p as usize * params.r;
     flat[at..at + pruned.len()].copy_from_slice(pruned);
     lens[*p as usize] = pruned.len() as u8;
+    if let Some(hubs) = hubness_out.as_deref_mut() {
+      hubs[*p as usize] = *rt;
+    }
   }
   counts[..].fill(0);
-  for (_, pruned) in &proposals {
+  for (_, pruned, _) in &proposals {
     for &b in pruned {
       counts[b as usize] += 1;
     }
@@ -351,7 +366,7 @@ fn run_round(
   offsets[n] = total;
   let mut incoming_flat: Vec<u32> = vec![0; total as usize];
   cursors[..n].copy_from_slice(&offsets[..n]);
-  for (p, pruned) in &proposals {
+  for (p, pruned, _) in &proposals {
     for &b in pruned {
       let slot = cursors[b as usize];
       incoming_flat[slot as usize] = *p;
@@ -396,6 +411,7 @@ impl Vamana {
         lens: Vec::new(),
         cap: params.r,
         medoid: 0,
+        hubness: Vec::new(),
       };
     }
 
@@ -426,6 +442,7 @@ impl Vamana {
     // node, re-cloned on every swap-in, and scattered traversal over ~n heap pages.
     let mut flat: Vec<u32> = vec![0; n * params.r];
     let mut lens: Vec<u8> = vec![0; n];
+    let mut hubness: Vec<f32> = vec![0.0; n];
 
     // Seeded random insertion order, processed in doubling-prefix rounds. One α pass:
     // DiskANN's classic build runs α=1 then α>1, but the α=1 pass exists to refine reach
@@ -473,6 +490,7 @@ impl Vamana {
           &stamp_pool,
           &batch,
           false,
+          None,
         );
         start += round;
         round *= 2;
@@ -480,24 +498,15 @@ impl Vamana {
       if counters_enabled() {
         crate::trace(&format!("vamana: insertion rounds {:?}", phase_t0.elapsed()));
       }
-      // Refinement round (two-pass Vamana; FastKCNA's k-CNA result): every node re-acquires
-      // its candidate pool by searching the FINISHED graph — early-round nodes chose their
-      // edges against a graph that barely existed, and this is the pass that repairs them.
-      // One bulk-synchronous round over ascending ids (deterministic), existing out-edges
-      // included in each pool so re-pruning can only refine, never regress reach.
-      // Two passes, measured to saturation on-corpus (0.9812 → 0.9937 → 0.9937; FastKCNA
-      // reports the same ~2-iteration saturation): the SECOND pass costs a fraction of the
-      // first — the once-refined graph navigates so much better that its own re-search
-      // converges in far fewer expansions.
       const REFINEMENT_PASSES: usize = 2;
       let refine: Vec<u32> = (0..n as u32).collect();
-      // Each pass is ONE frozen bulk-synchronous round over all n. Chunked variants were
-      // gated and rejected (docs/wip/ANN_FRONTIER.md): splitting the pass makes early
-      // chunks' merges see fewer competitors and later chunks see a different graph —
-      // pass-2 cost tripled and recall fell. The frozen-round symmetry (every node
-      // re-evaluated against the SAME complete graph) is load-bearing.
       for pass in 0..REFINEMENT_PASSES {
         let pass_t0 = std::time::Instant::now();
+        let capture = if pass + 1 == REFINEMENT_PASSES {
+          Some(hubness.as_mut_slice())
+        } else {
+          None
+        };
         run_round(
           matrix,
           params,
@@ -512,6 +521,7 @@ impl Vamana {
           &stamp_pool,
           &refine,
           true,
+          capture,
         );
         if counters_enabled() {
           crate::trace(&format!("vamana: refine pass {} {:?}", pass + 1, pass_t0.elapsed()));
@@ -567,35 +577,54 @@ impl Vamana {
       lens,
       cap: params.r,
       medoid,
+      hubness,
     }
   }
 }
 
-/// DiskANN's robust prune: repeatedly keep the closest candidate and discard candidates it
-/// α-dominates, bounding degree at `r` while preserving reach in all directions.
-///
-/// Lazily memoized (the DiskANN-Rust `prune.rs` structure): instead of the eager form —
-/// each selected neighbor rescanning every remaining candidate — each candidate, taken in
-/// (distance, id) order, checks the already-selected list from where it last stopped and
-/// halts at its FIRST occluder. A candidate is selected iff no earlier-selected neighbor
-/// α-dominates it, which is exactly the eager loop's condition, in the same order — the
-/// selected set is bit-identical (pinned by the unchanged ann.bin sha) — but a rejected
-/// candidate now costs ~1 pairwise distance instead of being rescanned by every later
-/// selection.
 fn robust_prune(
+  matrix: &QuantMatrix,
+  p: u32,
+  candidates: Vec<Scored>,
+  alpha: f32,
+  r: usize,
+  pool_cap: usize,
+) -> Vec<u32> {
+  robust_prune_with_hubness(matrix, p, candidates, alpha, r, pool_cap, false).0
+}
+
+/// DiskANN's robust prune with optional pre-prune CSLS local-neighborhood mean cosine
+/// (`r_T(p)` over the `CALIBRATION_K` closest distinct candidates before α-pruning
+/// discards local neighbors in favor of long-range highways).
+fn robust_prune_with_hubness(
   matrix: &QuantMatrix,
   p: u32,
   mut candidates: Vec<Scored>,
   alpha: f32,
   r: usize,
   pool_cap: usize,
-) -> Vec<u32> {
+  capture_hubness: bool,
+) -> (Vec<u32>, f32) {
   candidates.sort_by(|a, b| {
     (a.1, a.0)
       .partial_cmp(&(b.1, b.0))
       .unwrap_or(std::cmp::Ordering::Equal)
   });
   candidates.dedup_by_key(|c| c.0);
+  let rt = if capture_hubness {
+    let k = crate::index::CALIBRATION_K.min(candidates.len());
+    if k > 0 {
+      let sum: f64 = candidates[..k]
+        .iter()
+        .map(|&(_, d2)| (1.0 - 0.5 * d2 as f64).clamp(-1.0, 1.0))
+        .sum();
+      (sum / k as f64) as f32
+    } else {
+      0.0
+    }
+  } else {
+    0.0
+  };
   // The farthest tail of a big visited pool never survives domination anyway; capping at
   // the search beam width (DiskANN prunes from an L-bounded pool) bounds the cost without
   // changing what the loop would have kept in practice.
@@ -603,10 +632,6 @@ fn robust_prune(
   let mut result: Vec<u32> = Vec::with_capacity(r.min(candidates.len()));
   let mut prune_evals = 0u64;
   'candidates: for &(v, dist_p) in &candidates {
-    // Check against selected neighbors in selection order; first occluder rejects. The
-    // eager form removed `v` the moment its first occluder was SELECTED — same pairs, same
-    // outcome, no rescans. (`result` only grows, so no memo index is even needed: every
-    // candidate is visited once and scans the selected prefix exactly once.)
     for &s_id in &result {
       if v == s_id {
         continue 'candidates;
@@ -625,5 +650,5 @@ fn robust_prune(
     BUILD_DIST_EVALS.fetch_add(prune_evals, std::sync::atomic::Ordering::Relaxed);
   }
   let _ = p;
-  result
+  (result, rt)
 }

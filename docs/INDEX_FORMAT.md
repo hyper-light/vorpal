@@ -75,12 +75,15 @@ migration, policy #1). The format is a property of a generation, never mixed wit
 | sigs sketch ledger (`sigs/<k>.bin` + toc) | `VERSION` (crates/kg/src/sigstore.rs) | 2 | prior generation neither reused nor composed from → full pipeline rebuilds the family |
 | include-reach graph (`reach.bin`) | `REACH_GRAPH_VERSION` (crates/resolve/src/reach.rs) | 2 | scoped composes decline (reach oracle unreplayable) → full pipeline rebuilds it |
 | data-flow sidecar (`dataflow.bin`) | `VERSION` (crates/kg/src/dataflow.rs) | 1 | load fails loudly → rebuild (absent file ≠ mismatch: older generations answer no flows) |
-| lexical posting tier (`postings.bin`) | `VERSION` (crates/index/src/postings.rs) | 2 | scan fallback → the daemon heals it when it pins the generation; a warm rebuilds it |
+| lexical posting tier (`postings.bin`) | `VERSION` (crates/index/src/postings.rs) | 3 | scan fallback → the daemon heals it when it pins the generation; a warm rebuilds it |
 | embedding semantics (`ann.model.json`) | `LEXICAL_EMBED_VERSION` (crates/ann/src/embed.rs) | 2 | ANN tier distrusted → exact fallback → warm rebuilds |
 | calls-graph communities (`communities.bin`) | `VERSION` (crates/kg/src/communities.rs) | 1 | sidecar treated as absent → `community` answers `null`, `architecture` says not built → warm rebuilds |
 | semantic engine calibration (`ann.calib`) | `ANN_CALIB_VERSION` (crates/index/src/lib.rs) | 1 | calibration treated as absent → structural routing floor (full-population fetches scan; the beam keeps everything below) → next warm re-measures |
-| learned embedding model (`ann.model.bin`) | `LEARNED_MODEL_VERSION` (crates/ann/src/learned/persist.rs) | 3 | model unreadable/stale → lexical fallback stated in provenance → warm retrains |
+| learned embedding model (`ann.model.bin`) | `LEARNED_MODEL_VERSION` (crates/ann/src/learned/persist.rs) | 4 | model unreadable/stale → lexical fallback stated in provenance → warm retrains |
 | text tier — trigram postings per file bucket (`trigrams/<k>.tri` + `trigrams/toc.bin`), a sidecar outside generation identity | `VERSION` (crates/kg/src/trigramstore.rs) | 1 | bucket treated as absent → its files scan exhaustively → the daemon's next warm heals it from source |
+| behaviour sketches (`sketch.bin`), a warm sidecar outside generation identity | `VERSION` (crates/index/src/sketch.rs) | 1 | sidecar treated as absent → head-only surfaces → warm rebuilds |
+| distilled dense complement (`ann.distill`), a warm sidecar outside generation identity | `VERSION` (crates/index/src/distill.rs) | 1 | sidecar treated as absent → partial `ann.dense` serves alone → warm rebuilds |
+| persistent reranker cache (`ann.rerank.cache`), a query-time cache outside generation identity | `RERANK_CACHE_VERSION` (crates/index/src/lib.rs) | 1 | cache ignored → starts empty, repopulated lazily on rerank misses |
 <!-- END GENERATED VERSION TABLE -->
 
 The ANN tier itself (`ann.bin` + `ann.files` + `ann.stamp`) is freshness-gated by the
