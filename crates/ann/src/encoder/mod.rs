@@ -32,6 +32,7 @@ mod gemm_i4;
 mod gemm_i8;
 #[cfg(feature = "encoder-gpu")]
 mod gemm_wgpu;
+mod reranker;
 mod safetensors;
 mod tokenizer;
 mod tokenizer_bpe;
@@ -45,9 +46,11 @@ use gemm_i8::Int8Layer;
 pub use f16::{f16_bits_to_f32, f32_to_f16_bits};
 pub use forward::{
   AttentionMask, GemmPath, NormKind, NormPlacement, PoolingKind, SequenceClassifierHead,
-  TokenBatch, TransformerSpec, bench_gemm, bench_gemm_i4, forward_batch_general, l2_normalize,
-  rms_norm, score_pairs, set_throughput_shards, throughput_shards,
+  TokenBatch, TransformerSpec, bench_gemm, bench_gemm_i4, forward_batch_cached_prefix,
+  forward_batch_general, l2_normalize, rms_norm, score_pairs, score_pairs_cached_prefix,
+  set_throughput_shards, throughput_shards,
 };
+pub use reranker::CrossEncoder;
 pub use tokenizer_bpe::ByteLevelBpe;
 pub use gemm_i4::{
   Int4Isa, QuantizedMatrixI4, detect_i4 as int4_kernel, gemm_i4, gemm_i4_under,

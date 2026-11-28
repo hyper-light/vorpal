@@ -2785,6 +2785,53 @@ pub fn write_encoder_opt_out(index_root: &Path) -> io::Result<()> {
   fs::rename(tmp, index_root.join("encoder.dir"))
 }
 
+/// Optional Stage-3 cross-encoder reranker selection (`<root>/reranker.dir`, Wave B4):
+/// names a local vendored cross-encoder directory (`config.json` + `tokenizer.json` +
+/// `model.safetensors`), or `off` / absent = Stage 3 inactive. Any failed open is a
+/// STATED degradation (`Searcher::reranker_status`), never a failed search.
+fn reranker_selection(index_root: &Path) -> Option<EncoderSelection> {
+  let text = fs::read_to_string(index_root.join("reranker.dir")).ok()?;
+  let trimmed = text.trim();
+  if trimmed.is_empty() {
+    None
+  } else if trimmed == "off" {
+    Some(EncoderSelection::Off)
+  } else {
+    Some(EncoderSelection::Model(PathBuf::from(trimmed)))
+  }
+}
+
+fn open_selected_reranker(
+  index_root: &Path,
+) -> (Option<Box<vorpal_ann::encoder::CrossEncoder>>, Option<String>) {
+  match reranker_selection(index_root) {
+    None | Some(EncoderSelection::Off) => (None, None),
+    Some(EncoderSelection::Model(model_dir)) => {
+      match vorpal_ann::encoder::CrossEncoder::open(&model_dir) {
+        Ok(reranker) => (Some(Box::new(reranker)), None),
+        Err(reason) => (
+          None,
+          Some(format!("cross-encoder disabled: {reason} ({})", model_dir.display())),
+        ),
+      }
+    }
+  }
+}
+
+/// Persist the Stage-3 cross-encoder selection at `<root>/reranker.dir` (tmp + rename).
+pub fn write_reranker_selection(index_root: &Path, model_dir: &Path) -> io::Result<()> {
+  let tmp = index_root.join("reranker.dir.tmp");
+  fs::write(&tmp, format!("{}\n", model_dir.display()))?;
+  fs::rename(tmp, index_root.join("reranker.dir"))
+}
+
+/// Persist the per-index Stage-3 cross-encoder opt-out sentinel (`reranker.dir` = `off`).
+pub fn write_reranker_opt_out(index_root: &Path) -> io::Result<()> {
+  let tmp = index_root.join("reranker.dir.tmp");
+  fs::write(&tmp, "off\n")?;
+  fs::rename(tmp, index_root.join("reranker.dir"))
+}
+
 /// The dense sidecar a handle serves, and whether its channel is ON: fresh for
 /// this generation and the OPENED encoder (else `None`). ON by default wherever
 /// a fresh sidecar exists (owner decision 2026-09-02, BENCHMARKS "Doc-side dense
@@ -5721,6 +5768,11 @@ pub struct Searcher {
   /// Present exactly when an encoder SELECTION could not be honored (stated
   /// degradation — surfaced by [`Searcher::encoder_status`]).
   encoder_note: Option<String>,
+  /// Optional Stage-3 cross-encoder reranker (`<root>/reranker.dir`, Wave B4), scoring
+  /// the top-`min(k, 20)` uncertain candidates with query-prefix KV-cache sharing.
+  reranker: Option<Box<vorpal_ann::encoder::CrossEncoder>>,
+  /// Stated reason a configured Stage-3 cross-encoder is inactive (`None` = active or off).
+  reranker_note: Option<String>,
   /// Session cache of candidate-surface embeddings for the reranker — node
   /// surfaces are immutable per pinned generation, so rows never go stale within
   /// a handle. FIFO-bounded at [`ENCODER_CACHE_ROWS`].
@@ -5792,6 +5844,7 @@ impl Searcher {
       .unwrap_or(false);
     let (dense, dense_enabled, dense_eligible, dense_rerank_p95) =
       load_dense_sidecar(index_dir, &generation_dir, stamp, encoder.as_deref());
+    let (reranker, reranker_note) = open_selected_reranker(index_dir);
     let encoder_cache = match encoder.as_deref() {
       Some(enc) => EncoderCache::load(
         &generation_dir,
@@ -5818,6 +5871,8 @@ impl Searcher {
       bm25_enabled,
       encoder,
       encoder_note,
+      reranker,
+      reranker_note,
       encoder_cache: Mutex::new(encoder_cache),
       dense,
       dense_enabled,
@@ -5852,6 +5907,7 @@ impl Searcher {
     // pipeline the index actually answers with — the dense channel included,
     // under the same per-corpus verdict.
     let (encoder, encoder_note) = open_selected_encoder(index_dir);
+    let (reranker, reranker_note) = open_selected_reranker(index_dir);
     let (dense, dense_enabled, dense_eligible, dense_rerank_p95) =
       load_dense_sidecar(index_dir, &generation_dir, stamp, encoder.as_deref());
     let sketch = sketch::SketchSidecar::load(&generation_dir, stamp);
@@ -5872,6 +5928,8 @@ impl Searcher {
       bm25_enabled,
       encoder,
       encoder_note,
+      reranker,
+      reranker_note,
       encoder_cache: Mutex::new(EncoderCache::default()),
       dense,
       dense_enabled,
@@ -6024,7 +6082,7 @@ impl Searcher {
     k: usize,
     dense_query: Option<Vec<f32>>,
   ) -> Vec<FusedHit> {
-    if self.encoder.is_none() || rerank_mode() == RerankMode::Off {
+    if (self.encoder.is_none() && self.reranker.is_none()) || rerank_mode() == RerankMode::Off {
       return self.fuse(query, lists, k);
     }
     let full = self.fuse(query, lists, usize::MAX);
@@ -6035,33 +6093,40 @@ impl Searcher {
     if exact_prefix >= k {
       return full.into_iter().take(k).collect();
     }
-    let pool_cap = rerank_pool(k);
-    let mut top_k_union: std::collections::HashSet<u64> =
-      std::collections::HashSet::with_capacity(k.saturating_mul(lists.len()));
-    for list in lists {
-      for &id in list.iter().take(k) {
-        top_k_union.insert(id);
-      }
-    }
-    // Collapse the corpus prefix floor to `k` when an exact/tier-1 head has high
-    // cross-channel agreement; otherwise use the corpus-learned p95 depth (at least `k`).
-    let prefix_depth = if exact_prefix > 0 && top_k_union.len() <= k.saturating_mul(2) {
-      k
-    } else {
-      self.dense_rerank_p95.map_or(k, |p95| p95.max(k)).min(pool_cap)
-    };
-    let mut pool: Vec<FusedHit> = Vec::with_capacity(pool_cap.min(full.len()));
-    for (idx, hit) in full.into_iter().enumerate() {
-      if idx < prefix_depth || top_k_union.contains(&hit.0) {
-        pool.push(hit);
-        if pool.len() >= pool_cap {
-          break;
+    let mut stage2 = if self.encoder.is_some() {
+      let pool_cap = rerank_pool(k);
+      let mut top_k_union: std::collections::HashSet<u64> =
+        std::collections::HashSet::with_capacity(k.saturating_mul(lists.len()));
+      for list in lists {
+        for &id in list.iter().take(k) {
+          top_k_union.insert(id);
         }
       }
+      // Collapse the corpus prefix floor to `k` when an exact/tier-1 head has high
+      // cross-channel agreement; otherwise use the corpus-learned p95 depth (at least `k`).
+      let prefix_depth = if exact_prefix > 0 && top_k_union.len() <= k.saturating_mul(2) {
+        k
+      } else {
+        self.dense_rerank_p95.map_or(k, |p95| p95.max(k)).min(pool_cap)
+      };
+      let mut pool: Vec<FusedHit> = Vec::with_capacity(pool_cap.min(full.len()));
+      for (idx, hit) in full.into_iter().enumerate() {
+        if idx < prefix_depth || top_k_union.contains(&hit.0) {
+          pool.push(hit);
+          if pool.len() >= pool_cap {
+            break;
+          }
+        }
+      }
+      self.rerank_with_encoder(query, pool, dense_query, k)
+    } else {
+      full.into_iter().take(k.max(20)).collect()
+    };
+    if self.reranker.is_some() {
+      stage2 = self.rerank_with_cross_encoder(query, stage2, k);
     }
-    let mut reranked = self.rerank_with_encoder(query, pool, dense_query, k);
-    reranked.truncate(k);
-    reranked
+    stage2.truncate(k);
+    stage2
   }
 
   fn dense_query(&self, query: &str) -> Option<Vec<f32>> {
@@ -6528,6 +6593,105 @@ impl Searcher {
   /// selection exists).
   pub fn encoder_status(&self) -> Option<&str> {
     self.encoder_note.as_deref()
+  }
+
+  /// The stated reason a configured Stage-3 cross-encoder is NOT active (`None` = active,
+  /// or no `reranker.dir` selection exists).
+  pub fn reranker_status(&self) -> Option<&str> {
+    self.reranker_note.as_deref()
+  }
+
+  /// Optional Stage-3 cross-encoder cascade (Wave B4): reranks only the top-`min(k_out, 20)`
+  /// uncertain candidates right after exact/tier-1 pins using `CrossEncoder::score_candidates`
+  /// with query-prefix KV-cache sharing. Preserves exact/tier-1 pins, multi-token name-superset
+  /// stratification, and 100% cache-invariant determinism; any runtime failure leaves `ranked`
+  /// intact cleanly.
+  fn rerank_with_cross_encoder(
+    &self,
+    query: &str,
+    mut ranked: Vec<FusedHit>,
+    k_out: usize,
+  ) -> Vec<FusedHit> {
+    const STAGE3_CAP: usize = 20;
+    let Some(reranker) = &self.reranker else {
+      return ranked;
+    };
+    let first = rerank_pin_prefix(&self.kg, query, &ranked).min(ranked.len());
+    let window_end = (first + k_out.min(STAGE3_CAP)).min(ranked.len());
+    if window_end <= first + 1 {
+      return ranked;
+    }
+    let superset_end = if first == 0 {
+      rerank_name_superset_prefix(&self.kg, query, &ranked[..window_end])
+    } else {
+      0
+    };
+    let hub_pin = superset_end >= 1 && {
+      let deg0 = self.kg.in_degree_referential(NodeId::new(ranked[0].0));
+      let deg1 = ranked
+        .get(1)
+        .map_or(0, |h| self.kg.in_degree_referential(NodeId::new(h.0)));
+      deg0 >= 4 && deg0 >= deg1.max(1).saturating_mul(2)
+    };
+    let surfaces: Vec<String> = ranked[first..window_end]
+      .iter()
+      .map(|hit| {
+        let Some(view) = self.kg.node(NodeId::new(hit.0)) else {
+          return String::new();
+        };
+        let mut s = dense::surface_of(&view);
+        if let Some(sk) = &self.sketch {
+          let doc = sk.doc_sentence(hit.0);
+          if !doc.is_empty() {
+            s.push(' ');
+            s.push_str(doc);
+          }
+        }
+        s
+      })
+      .collect();
+    let borrowed: Vec<&str> = surfaces.iter().map(String::as_str).collect();
+    let Ok(logits) = reranker.score_candidates(query, &borrowed, reranker.query_gemm_path()) else {
+      return ranked;
+    };
+    if logits.len() != borrowed.len() {
+      return ranked;
+    }
+    let n_win = window_end - first;
+    let prev_scores: Vec<f64> = (0..n_win).map(|i| 1.0 / (RRF_K as f64 + i as f64)).collect();
+    let ce_scores: Vec<f64> = logits.iter().map(|&v| v as f64).collect();
+    let z_prev = zscore_values(&prev_scores);
+    let z_ce = zscore_values(&ce_scores);
+    let mut keyed: Vec<(bool, bool, f64, u64, usize)> = (0..n_win)
+      .map(|local| {
+        let pos = first + local;
+        let in_superset = pos < superset_end;
+        let score = if in_superset {
+          2.0 * z_prev[local] + z_ce[local]
+        } else {
+          z_prev[local] + z_ce[local]
+        };
+        (hub_pin && pos == 0, in_superset, score, ranked[pos].0, pos)
+      })
+      .collect();
+    keyed.sort_by(|a, b| {
+      b.0
+        .cmp(&a.0)
+        .then_with(|| b.1.cmp(&a.1))
+        .then_with(|| b.2.total_cmp(&a.2))
+        .then(a.3.cmp(&b.3))
+    });
+    let mut out = Vec::with_capacity(ranked.len());
+    for slot in ranked.iter_mut().take(first) {
+      out.push(std::mem::replace(slot, (0, 0.0, Vec::new())));
+    }
+    for (_, _, _, _, pos) in keyed {
+      out.push(std::mem::replace(&mut ranked[pos], (0, 0.0, Vec::new())));
+    }
+    for slot in ranked.iter_mut().skip(window_end) {
+      out.push(std::mem::replace(slot, (0, 0.0, Vec::new())));
+    }
+    out
   }
 
   /// Stage-6 opt-in rerank: stable-reorder the fused top-k by encoder cosine
@@ -8007,13 +8171,19 @@ type SearcherCache = Mutex<Vec<(PathBuf, String, Arc<Searcher>)>>;
 /// when the root carries one (`off`, or a model directory), else the global enable, else
 /// none. Resolved exactly as [`open_selected_encoder`] resolves it.
 fn encoder_selection_key(index_root: &Path) -> String {
-  match encoder_selection(index_root) {
+  let enc = match encoder_selection(index_root) {
     Some(EncoderSelection::Off) => "off".to_string(),
     Some(EncoderSelection::Model(dir)) => dir.to_string_lossy().into_owned(),
     None => models::global_encoder_selection()
       .map(|dir| dir.to_string_lossy().into_owned())
       .unwrap_or_default(),
-  }
+  };
+  let ce = match reranker_selection(index_root) {
+    Some(EncoderSelection::Off) => "off".to_string(),
+    Some(EncoderSelection::Model(dir)) => dir.to_string_lossy().into_owned(),
+    None => String::new(),
+  };
+  format!("{enc}|{ce}")
 }
 
 fn cached_searcher(index_dir: &Path) -> Result<Arc<Searcher>, Box<dyn Error>> {
@@ -9313,5 +9483,149 @@ mod tests {
     let d_half = vec![vec![1.0, 0.0]];
     assert!((colbert_maxsim(&q, &d_exact) - 1.0).abs() < 1e-12);
     assert!((colbert_maxsim(&q, &d_half) - 0.5).abs() < 1e-12);
+  }
+
+  #[test]
+  fn stage3_cross_encoder_reranks_deterministically_preserves_exact_pin_and_degrades_cleanly() {
+    use super::{SearchFilter, Searcher, fs, write_encoder_opt_out, write_reranker_selection};
+    use std::collections::BTreeMap;
+    let base = std::env::temp_dir().join(format!("vorpal-stage3-ce-{}", std::process::id()));
+    let src = base.join("src");
+    let idx = base.join("index");
+    let model = base.join("ce_model");
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&src).unwrap();
+    fs::create_dir_all(&model).unwrap();
+
+    fs::write(
+      src.join("net.rs"),
+      "/// Allocate a network socket buffer for incoming frames.\n\
+       pub fn alloc_socket_buffer(len: usize) -> usize { len }\n\
+       /// Free a network socket buffer back to the ring pool.\n\
+       pub fn free_socket_buffer(ptr: usize) -> usize { ptr }\n\
+       /// Inspect a socket buffer header length.\n\
+       pub fn inspect_socket_header(ptr: usize) -> usize { ptr }\n\
+       pub fn exact_target_fn() -> u32 { 7 }\n",
+    )
+    .unwrap();
+
+    // Synthesize a valid causal GQA+RMSNorm+BPE cross-encoder directory on disk.
+    let (dim, heads, kv_heads, inner, vocab) = (16usize, 4usize, 2usize, 32usize, 80usize);
+    let qkv_out = dim + 2 * kv_heads * (dim / heads);
+    let cfg = serde_json::json!({
+      "model_type": "vorpal_reranker",
+      "hidden_size": dim,
+      "num_attention_heads": heads,
+      "num_key_value_heads": kv_heads,
+      "num_hidden_layers": 1,
+      "intermediate_size": inner,
+      "vocab_size": vocab,
+      "max_position_embeddings": 128,
+      "rms_norm_eps": 1e-6,
+      "rope_theta": 10000.0,
+      "causal": true,
+      "use_rms_norm": true,
+      "prenorm": true,
+      "pooling": "last_token"
+    });
+    fs::write(model.join("config.json"), cfg.to_string()).unwrap();
+
+    let mut vocab_map = serde_json::Map::new();
+    let mut id = 0u32;
+    for ch in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_ :.()\n".chars() {
+      let s = if ch == ' ' {
+        "\u{0120}".to_string()
+      } else if ch == '\n' {
+        "\u{010A}".to_string()
+      } else {
+        ch.to_string()
+      };
+      if !vocab_map.contains_key(&s) && (id as usize) < vocab {
+        vocab_map.insert(s, serde_json::Value::from(id));
+        id += 1;
+      }
+    }
+    let tok = serde_json::json!({
+      "model": { "type": "BPE", "vocab": vocab_map, "merges": [] },
+      "added_tokens": []
+    });
+    fs::write(model.join("tokenizer.json"), tok.to_string()).unwrap();
+
+    let mut seed = 0x57A6_E300_CE01u64;
+    let mut det = |n: usize, scale: f32| -> Vec<f32> {
+      (0..n)
+        .map(|_| {
+          seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+          (((seed >> 40) as f32 / (1u64 << 23) as f32) - 1.0) * scale
+        })
+        .collect()
+    };
+    let mut tensors: BTreeMap<&str, (Vec<usize>, Vec<f32>)> = BTreeMap::new();
+    tensors.insert("embeddings.word_embeddings.weight", (vec![vocab, dim], det(vocab * dim, 0.5)));
+    tensors.insert("encoder.layers.0.attn.Wqkv.weight", (vec![qkv_out, dim], det(qkv_out * dim, 0.2)));
+    tensors.insert("encoder.layers.0.attn.out_proj.weight", (vec![dim, dim], det(dim * dim, 0.2)));
+    tensors.insert("encoder.layers.0.norm1.weight", (vec![dim], vec![1.0; dim]));
+    tensors.insert("encoder.layers.0.norm2.weight", (vec![dim], vec![1.0; dim]));
+    tensors.insert("encoder.layers.0.mlp.fc11.weight", (vec![inner, dim], det(inner * dim, 0.2)));
+    tensors.insert("encoder.layers.0.mlp.fc12.weight", (vec![inner, dim], det(inner * dim, 0.2)));
+    tensors.insert("encoder.layers.0.mlp.fc2.weight", (vec![dim, inner], det(dim * inner, 0.2)));
+    tensors.insert("final_norm.weight", (vec![dim], vec![1.0; dim]));
+    tensors.insert("score.weight", (vec![1, dim], det(dim, 0.5)));
+    tensors.insert("score.bias", (vec![1], vec![0.0]));
+
+    let mut header = serde_json::Map::new();
+    let mut data: Vec<u8> = Vec::new();
+    for (name, (shape, vals)) in &tensors {
+      let start = data.len();
+      for &v in vals {
+        data.extend_from_slice(&v.to_le_bytes());
+      }
+      let end = data.len();
+      header.insert(
+        (*name).to_string(),
+        serde_json::json!({ "dtype": "F32", "shape": shape, "data_offsets": [start, end] }),
+      );
+    }
+    let mut h_str = serde_json::Value::Object(header).to_string();
+    while (8 + h_str.len()) % 8 != 0 {
+      h_str.push(' ');
+    }
+    let mut st = Vec::with_capacity(8 + h_str.len() + data.len());
+    st.extend_from_slice(&(h_str.len() as u64).to_le_bytes());
+    st.extend_from_slice(h_str.as_bytes());
+    st.extend_from_slice(&data);
+    fs::write(model.join("model.safetensors"), st).unwrap();
+
+    unsafe { std::env::set_var("VORPAL_NO_AUTOWARM", "1") };
+    crate::build_index(&src, &idx).unwrap();
+    write_encoder_opt_out(&idx).unwrap();
+    write_reranker_selection(&idx, &model).unwrap();
+
+    let searcher = Searcher::open(&idx).expect("opens index with Stage-3 cross-encoder");
+    assert!(searcher.reranker.is_some());
+    assert!(searcher.reranker_status().is_none());
+
+    // Exact-name match MUST stay pinned at #1 under Stage 3.
+    let exact_hits = searcher.records("exact_target_fn", 5, &SearchFilter::default()).unwrap();
+    assert_eq!(exact_hits[0].node.name, "exact_target_fn");
+
+    // Descriptive query runs Stage 3 prefix-KV scoring deterministically across thread counts.
+    let multi = searcher.run("network socket buffer", 5, &SearchFilter::default()).unwrap();
+    let single = rayon::ThreadPoolBuilder::new()
+      .num_threads(1)
+      .build()
+      .unwrap()
+      .install(|| searcher.run("network socket buffer", 5, &SearchFilter::default()).unwrap());
+    assert!(!multi.is_empty());
+    assert_eq!(multi, single, "Stage-3 cross-encoder ranking must be thread-count deterministic");
+
+    // Corrupt/missing reranker directory degrades cleanly with stated reason, never failing search.
+    write_reranker_selection(&idx, &base.join("nonexistent_ce")).unwrap();
+    let degraded = Searcher::open(&idx).expect("degraded reranker must still open");
+    assert!(degraded.reranker.is_none());
+    assert!(degraded.reranker_status().is_some_and(|s| s.contains("cross-encoder disabled")));
+    assert!(!degraded.records("socket buffer", 5, &SearchFilter::default()).unwrap().is_empty());
+
+    let _ = fs::remove_dir_all(&base);
   }
 }

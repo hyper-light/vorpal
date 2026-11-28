@@ -453,6 +453,76 @@ pub(crate) fn body_head(bytes: &[u8], span: (usize, usize)) -> String {
   out
 }
 
+/// Multi-span salient body sampler for oversized definitions (Wave B4.3):
+/// when a function span exceeds `LONG_SPAN_BYTES` (e.g. `_PyEval_EvalFrameDefault`,
+/// `__alloc_pages_noprof`, `schedule()`), `body_head` stops at the first blank line
+/// (often just local variable declarations). This deterministically samples up to 6
+/// high-signal control-flow / return / call / string-literal lines evenly across the
+/// remainder of the span so deep-body semantics reach `CodeRankEmbed` inside
+/// `SURFACE_TOKEN_CAP`.
+pub(crate) fn body_salient_tail(bytes: &[u8], span: (usize, usize)) -> String {
+  const LONG_SPAN_BYTES: usize = 1024;
+  const MAX_SALIENT_LINES: usize = 6;
+  let end = span.1.min(bytes.len());
+  let start = span.0.min(end);
+  if end.saturating_sub(start) <= LONG_SPAN_BYTES {
+    return String::new();
+  }
+  let text = String::from_utf8_lossy(&bytes[start..end]);
+  let mut past_first_blank = false;
+  let mut candidates: Vec<&str> = Vec::new();
+  for line in text.lines() {
+    let trimmed = line.trim();
+    if !past_first_blank {
+      if trimmed.is_empty() {
+        past_first_blank = true;
+      }
+      continue;
+    }
+    if trimmed.len() < 10
+      || trimmed.starts_with("//")
+      || trimmed.starts_with("/*")
+      || trimmed.starts_with('*')
+      || trimmed.starts_with('#')
+      || trimmed == "{"
+      || trimmed == "}"
+      || trimmed == "};"
+    {
+      continue;
+    }
+    let salient = trimmed.starts_with("return ")
+      || trimmed.starts_with("if ")
+      || trimmed.starts_with("if(")
+      || trimmed.starts_with("switch ")
+      || trimmed.starts_with("switch(")
+      || trimmed.starts_with("match ")
+      || trimmed.starts_with("case ")
+      || trimmed.contains('"')
+      || (trimmed.contains('(') && trimmed.contains(')'));
+    if salient {
+      candidates.push(trimmed);
+    }
+  }
+  if candidates.is_empty() {
+    return String::new();
+  }
+  let take = candidates.len().min(MAX_SALIENT_LINES);
+  let mut out = String::new();
+  for i in 0..take {
+    // Evenly spread across the body (first, middle quartiles, and final return/tail).
+    let idx = if take == 1 {
+      0
+    } else {
+      i * (candidates.len() - 1) / (take - 1)
+    };
+    if !out.is_empty() {
+      out.push(' ');
+    }
+    out.push_str(candidates[idx]);
+  }
+  out
+}
+
 /// Builds candidate surfaces under the active recipe — shared by the sidecar
 /// build and the rerank. Source bytes come through the indexed-source read
 /// (digest-verified against the generation's product pack; a changed or
@@ -540,6 +610,13 @@ impl<'a> SurfaceBuilder<'a> {
                 text.push(' ');
               }
               text.push_str(&body);
+            }
+            let tail = body_salient_tail(bytes, (start, end));
+            if !tail.is_empty() {
+              if !text.is_empty() {
+                text.push(' ');
+              }
+              text.push_str(&tail);
             }
           }
           (text, true)
@@ -1716,7 +1793,7 @@ mod record_tests {
 
 #[cfg(test)]
 mod surface_tests {
-  use super::{body_head, leading_comment};
+  use super::{body_head, body_salient_tail, leading_comment};
 
   #[test]
   fn rust_doc_comment_block_is_collected_over_attributes() {
@@ -1756,5 +1833,27 @@ mod surface_tests {
       "def ingest(path): \"\"\"Load folded stacks.\"\"\" x = 1"
     );
     assert_eq!(body_head(src, (end, end)), "");
+  }
+
+  #[test]
+  fn body_salient_tail_samples_oversized_functions_past_first_paragraph() {
+    // Short function (< 1024 B): untouched (empty tail).
+    let short = b"fn small() {\n    let x = 1;\n\n    return x;\n}\n";
+    assert_eq!(body_salient_tail(short, (0, short.len())), "");
+
+    // Oversized function (> 1024 B) where the first paragraph is only local declarations
+    // and real dispatch / return logic lives far below.
+    let mut big = String::from("int eval_loop(Frame *f) {\n    int status = 0;\n    int op = 0;\n\n");
+    for i in 0..40 {
+      big.push_str(&format!("    /* padding comment block number {i:02} for long function span */\n"));
+    }
+    big.push_str("    switch (op) {\n");
+    big.push_str("    case OP_CALL_DISPATCH: dispatch_bytecode(f);\n");
+    big.push_str("    if (status < 0) { report_frame_error(\"stack underflow\"); }\n");
+    big.push_str("    return finalize_frame_result(f, status);\n}\n");
+    let tail = body_salient_tail(big.as_bytes(), (0, big.len()));
+    assert!(tail.contains("switch (op)"), "missing switch line: {tail}");
+    assert!(tail.contains("dispatch_bytecode"), "missing call line: {tail}");
+    assert!(tail.contains("finalize_frame_result"), "missing tail return line: {tail}");
   }
 }
