@@ -10,6 +10,16 @@ repository.workspace = true
 rust-version.workspace = true
 version.workspace = true
 
+[features]
+# Pure CPU by default (Linux, macOS, Windows — zero graphics/driver dependencies).
+# Opt in to `encoder-gpu` only to compile the optional wgpu doc-side compute path.
+default = []
+encoder-gpu = ["dep:wgpu"]
+
+[[example]]
+name = "gpu_gemm_probe"
+required-features = ["encoder-gpu"]
+
 [dependencies]
 bytemuck = { version = "1", features = ["extern_crate_alloc"] }
 rayon.workspace = true
@@ -17,15 +27,9 @@ serde_json = "1"
 unicode-normalization = "0.1"
 unicode-properties = "0.1"
 vorpal-mem.workspace = true
-# The ONE GPU path for the doc-side encoder fill (encoder/gemm_wgpu.rs): compute
-# shaders over Metal / Vulkan / DX12 through the OS driver alone — no vendor SDK,
-# nothing to install beside the binary. MIT OR Apache-2.0; rust-version 1.87 ≤
-# the workspace toolchain. Pinned exactly: the shader/pipeline contract is
-# version-specific and re-verified by the gated parity oracle. 30.0.0, not
-# 30.0.1: the patch release raised its (wasm32-only, optional) wasm-bindgen
-# floor to 0.2.127, which the workspace's `crates/wasm` pins at =0.2.126 and the
-# resolver unifies platform-independently.
-wgpu = { version = "=30.0.0", default-features = false, features = ["std", "wgsl", "metal", "vulkan", "dx12"] }
+# Optional GPU path for the doc-side encoder fill (encoder/gemm_wgpu.rs): compute
+# shaders over Metal / Vulkan / DX12, behind `encoder-gpu` (off by default).
+wgpu = { version = "=30.0.0", optional = true, default-features = false, features = ["std", "wgsl", "metal", "vulkan", "dx12"] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 [lints]

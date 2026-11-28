@@ -434,8 +434,8 @@ mod tests {
     for _ in 0..80 {
       let mut doc = vec![0.0f64; d];
       let common = 4.0 * next();
-      for c in 0..d {
-        doc[c] = common * ((c + 1) as f64) + 0.5 * next() * (d - c) as f64;
+      for (c, slot) in doc.iter_mut().enumerate().take(d) {
+        *slot = common * ((c + 1) as f64) + 0.5 * next() * (d - c) as f64;
       }
       for i in 0..d {
         for j in 0..d {

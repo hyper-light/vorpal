@@ -381,6 +381,7 @@ fn throughput_path_reproducibility_is_stated() {
 /// of the fixed-order path on every surface of the battery — the same bound
 /// that admits the Accelerate rows. Without an adapter the test states the
 /// typed refusal and passes (the ladder's own behaviour on such a machine).
+#[cfg(feature = "encoder-gpu")]
 #[test]
 fn gpu_path_matches_fixed_order_within_cosine() {
   use vorpal_ann::encoder::GemmPath;
@@ -423,6 +424,7 @@ fn gpu_path_matches_fixed_order_within_cosine() {
 /// REPORTS whether a second, separately opened device (a fresh pipeline
 /// compile) and a 1-thread rayon pool (the CPU passes around the GEMMs) also
 /// agree bitwise.
+#[cfg(feature = "encoder-gpu")]
 #[test]
 fn gpu_path_reproducibility_is_stated() {
   use vorpal_ann::encoder::GemmPath;
@@ -462,6 +464,83 @@ fn gpu_path_reproducibility_is_stated() {
 /// The ladder names its rung: the record label is the device-qualified GPU
 /// label when a GPU was chosen, else the CPU rung with the refusal stated.
 #[test]
+fn int4_path_is_deterministic_and_reports_retention_and_speed() {
+  use vorpal_ann::encoder::GemmPath;
+  let Some(dir) = model_dir() else {
+    eprintln!("skipped: VORPAL_CODERANK_DIR unset");
+    return;
+  };
+  let encoder = CodeEncoder::open(&dir).unwrap();
+  let texts = parity_battery(&dir);
+  let borrowed: Vec<&str> = texts.iter().map(String::as_str).collect();
+  // Warm up quantized tables before timing.
+  let _ = encoder.embed_batch_with(&borrowed[..1], GemmPath::Int8).unwrap();
+  let _ = encoder.embed_batch_with(&borrowed[..1], GemmPath::Int4).unwrap();
+
+  let t0 = std::time::Instant::now();
+  let fixed = encoder.embed_batch_with(&borrowed, GemmPath::FixedOrder).unwrap();
+  let dt_fixed = t0.elapsed().as_secs_f64() * 1e3;
+
+  let t1 = std::time::Instant::now();
+  let fast = encoder.embed_batch_with(&borrowed, GemmPath::Throughput).unwrap();
+  let dt_fast = t1.elapsed().as_secs_f64() * 1e3;
+
+  let t2 = std::time::Instant::now();
+  let i8_rows = encoder.embed_batch_with(&borrowed, GemmPath::Int8).unwrap();
+  let dt_i8 = t2.elapsed().as_secs_f64() * 1e3;
+
+  let t3 = std::time::Instant::now();
+  let first = encoder.embed_batch_with(&borrowed, GemmPath::Int4).unwrap();
+  let dt_i4 = t3.elapsed().as_secs_f64() * 1e3;
+
+  let second = encoder.embed_batch_with(&borrowed, GemmPath::Int4).unwrap();
+  assert_eq!(bits(&first), bits(&second), "int4 path must be run-to-run reproducible");
+  let single = rayon::ThreadPoolBuilder::new()
+    .num_threads(1)
+    .build()
+    .unwrap()
+    .install(|| encoder.embed_batch_with(&borrowed, GemmPath::Int4).unwrap());
+  assert_eq!(bits(&single), bits(&first), "int4 path must be bit-stable across thread counts");
+
+  let (mut min_i8, mut min_i4, mut mean_i8, mut mean_i4) = (1.0f64, 1.0f64, 0.0f64, 0.0f64);
+  for ((f, q8), q4) in fixed.iter().zip(&i8_rows).zip(&first) {
+    let c8 = cosine(f, q8);
+    let c4 = cosine(f, q4);
+    min_i8 = min_i8.min(c8);
+    min_i4 = min_i4.min(c4);
+    mean_i8 += c8;
+    mean_i4 += c4;
+  }
+  let n = texts.len() as f64;
+  let _ = fast;
+  eprintln!(
+    "battery ({} seqs): fixed={dt_fixed:.1}ms, throughput({})={dt_fast:.1}ms, \
+     int8({})={dt_i8:.1}ms (min cos {min_i8:.5}, mean {:.5}, {} MB), \
+     int4({})={dt_i4:.1}ms (min cos {min_i4:.5}, mean {:.5}, {} MB)",
+    texts.len(),
+    GemmPath::Throughput.label(),
+    GemmPath::Int8.label(),
+    mean_i8 / n,
+    encoder.int8_bytes() / (1 << 20),
+    GemmPath::Int4.label(),
+    mean_i4 / n,
+    encoder.int4_bytes() / (1 << 20),
+  );
+  // Functional floor: factorial snippet still outranks unrelated snippet.
+  let (hit, miss) = (&first[texts.len() - 1], &first[texts.len() - 2]);
+  let fq = encoder
+    .embed_batch_with(
+      &["Represent this query for searching relevant code: Calculate the n-th factorial"],
+      GemmPath::Int4,
+    )
+    .unwrap();
+  assert!(
+    cosine(&fq[0], hit) > cosine(&fq[0], miss),
+    "int4 path must still rank the factorial snippet above the unrelated one"
+  );
+}
+
+#[test]
 fn doc_side_rung_names_its_device() {
   use vorpal_ann::encoder::GemmPath;
   let Some(dir) = model_dir() else {
@@ -471,6 +550,7 @@ fn doc_side_rung_names_its_device() {
   let encoder = CodeEncoder::open(&dir).unwrap();
   let rung = encoder.doc_side_rung();
   let label = rung.label();
+  #[cfg(feature = "encoder-gpu")]
   match rung.gpu() {
     Some(gpu) => {
       assert!(label.starts_with("wgpu-"), "GPU rung label {label:?}");
@@ -478,10 +558,17 @@ fn doc_side_rung_names_its_device() {
       assert!(gpu.resident_bytes() > 0, "weights must be resident");
     }
     None => {
-      assert!(label.starts_with(GemmPath::Throughput.label()), "CPU rung label {label:?}");
+      assert!(label.starts_with(rung.path().label()), "CPU rung label {label:?}");
       assert!(rung.refusal().is_some(), "a CPU rung must state why the GPU was not chosen");
-      assert!(matches!(rung.path(), GemmPath::Throughput));
     }
+  }
+  #[cfg(not(feature = "encoder-gpu"))]
+  {
+    assert!(label.starts_with(rung.path().label()), "CPU rung label {label:?}");
+    assert!(
+      matches!(rung.path(), GemmPath::Throughput | GemmPath::Int8 | GemmPath::Int4 | GemmPath::FixedOrder),
+      "CPU-only rung must pick a CPU path"
+    );
   }
   eprintln!("doc-side rung: {label}");
 }

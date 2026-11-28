@@ -35,7 +35,9 @@
 
 use rayon::prelude::*;
 
+use super::gemm_i4::{Int4Layer, QuantizedMatrixI4};
 use super::gemm_i8::{Int8Layer, QuantizedMatrix};
+#[cfg(feature = "encoder-gpu")]
 use super::gemm_wgpu::GpuGemm;
 
 /// Which GEMM numerics a forward pass runs under (module doc, third pass).
@@ -51,22 +53,34 @@ pub enum GemmPath<'a> {
   /// ([`GemmPath::throughput_is_native`] says which).
   Throughput,
   /// The six GEMMs on a `wgpu` compute device with the weights resident
-  /// (`gemm_wgpu.rs`) — the doc-side ladder's top rung, same admissibility and
-  /// parity bound as `Throughput`. A runtime fault degrades THAT call and every
-  /// later one to `Throughput` with the reason recorded on the handle.
+  /// (`gemm_wgpu.rs`, opt-in `encoder-gpu` feature).
+  #[cfg(feature = "encoder-gpu")]
   Gpu(&'a GpuGemm),
+  /// Keeps the `'a` lifetime identical across CPU-only and `encoder-gpu` builds
+  /// without ever being constructible.
+  #[cfg(not(feature = "encoder-gpu"))]
+  #[doc(hidden)]
+  _CpuOnly(std::marker::PhantomData<&'a ()>, std::convert::Infallible),
   /// int8 weights (per-output-row max-abs, quantized at first use) × int8
-  /// activations (per row, per GEMM), exact i32 dots (`gemm_i8`: NEON `sdot`,
-  /// AVX-512-VNNI, AVX-VNNI, AVX2 `pmaddwd`, portable). Doc-side only — its
-  /// distance from the f32 forward is the gated retention measurement, never a
-  /// query-side numerics.
+  /// activations (per row, per GEMM), exact i32 dots (`gemm_i8`: NEON `smmla` /
+  /// `sdot`, AVX-512-VNNI, AVX-VNNI, AVX2 `pmaddwd`, portable). Bit-identical
+  /// across ISAs, OSes, and thread counts.
   Int8,
+  /// Group-32 INT4 weights × group-32 INT8 activations (`gemm_i4`: NEON `sdot`,
+  /// AVX2 `pmaddwd`, portable), exact integer block dots + fixed-order f64
+  /// rescaling — 7.1× smaller weights (~64 MB for 137M) and bit-identical across
+  /// ISAs, OSes, and thread counts.
+  Int4,
 }
 
 impl PartialEq for GemmPath<'_> {
   fn eq(&self, other: &Self) -> bool {
     match (self, other) {
-      (GemmPath::FixedOrder, GemmPath::FixedOrder) | (GemmPath::Throughput, GemmPath::Throughput) => true,
+      (GemmPath::FixedOrder, GemmPath::FixedOrder)
+      | (GemmPath::Throughput, GemmPath::Throughput)
+      | (GemmPath::Int8, GemmPath::Int8)
+      | (GemmPath::Int4, GemmPath::Int4) => true,
+      #[cfg(feature = "encoder-gpu")]
       (GemmPath::Gpu(a), GemmPath::Gpu(b)) => std::ptr::eq(*a, *b),
       _ => false,
     }
@@ -81,15 +95,17 @@ impl GemmPath<'_> {
     Self::throughput_label() != GemmPath::FixedOrder.label()
   }
 
-  /// The path's provenance label — written into any sidecar built under it
-  /// (the GPU rung's device-qualified label comes from [`GpuGemm::label`];
-  /// this is its static family name).
+  /// The path's provenance label — written into any sidecar built under it.
   pub fn label(self) -> &'static str {
     match self {
       GemmPath::FixedOrder => "fixed-order",
       GemmPath::Throughput => Self::throughput_label(),
+      #[cfg(feature = "encoder-gpu")]
       GemmPath::Gpu(_) => "wgpu-compute",
+      #[cfg(not(feature = "encoder-gpu"))]
+      GemmPath::_CpuOnly(_, never) => match never {},
       GemmPath::Int8 => super::gemm_i8::detect().label(),
+      GemmPath::Int4 => super::gemm_i4::detect_i4().label(),
     }
   }
 
@@ -226,6 +242,9 @@ pub struct LayerWeights<'a> {
   /// The int8 forms of the five projections — present only under
   /// [`GemmPath::Int8`] (quantized lazily by the encoder handle).
   pub int8: Option<&'a Int8Layer>,
+  /// The group-32 int4 forms of the five projections — present only under
+  /// [`GemmPath::Int4`] (quantized lazily by the encoder handle).
+  pub int4: Option<&'a Int4Layer>,
   pub wqkv: &'a [f32],
   pub out_proj: &'a [f32],
   pub norm1_weight: &'a [f32],
@@ -283,12 +302,14 @@ const GEMM_LANES: usize = 8;
 /// the selected path. Shapes are validated once here (the platform sgemm takes
 /// raw pointers and 32-bit extents): a mismatch is a typed error, never a
 /// silent out-of-bounds read.
+#[allow(clippy::too_many_arguments)]
 fn gemm(
   path: GemmPath<'_>,
   x: &[f32],
   dim_in: usize,
   w: &[f32],
-  q: Option<&QuantizedMatrix>,
+  q8: Option<&QuantizedMatrix>,
+  q4: Option<&QuantizedMatrixI4>,
   rows_out: usize,
   out: &mut [f32],
 ) -> Result<(), String> {
@@ -302,19 +323,24 @@ fn gemm(
   match path {
     GemmPath::FixedOrder => gemm_fixed_order(x, dim_in, w, rows_out, out),
     GemmPath::Throughput => gemm_throughput(x, dim_in, w, rows_out, rows, out)?,
-    // The ladder's runtime step: a GPU fault retires the rung (stated reason on
-    // the handle, surfaced by the sidecar record) and this GEMM — plus every
-    // later one — runs on the next rung. The fill never fails because of the GPU.
+    #[cfg(feature = "encoder-gpu")]
     GemmPath::Gpu(gpu) => {
       if let Err(reason) = gpu.gemm(x, dim_in, w, rows_out, rows, out) {
         gpu.retire(reason);
         gemm_throughput(x, dim_in, w, rows_out, rows, out)?;
       }
     }
-    GemmPath::Int8 => match q {
+    #[cfg(not(feature = "encoder-gpu"))]
+    GemmPath::_CpuOnly(_, never) => match never {},
+    GemmPath::Int8 => match q8 {
       Some(q) if q.rows() == rows_out && q.cols() == dim_in => super::gemm_i8::gemm_i8(x, q, out)?,
       Some(_) => return Err("encoder: int8 weights disagree with the GEMM shape (invariant)".to_string()),
       None => return Err("encoder: int8 path without quantized weights (invariant)".to_string()),
+    },
+    GemmPath::Int4 => match q4 {
+      Some(q) if q.rows() == rows_out && q.cols() == dim_in => super::gemm_i4::gemm_i4(x, q, out)?,
+      Some(_) => return Err("encoder: int4 weights disagree with the GEMM shape (invariant)".to_string()),
+      None => return Err("encoder: int4 path without quantized weights (invariant)".to_string()),
     },
   }
   Ok(())
@@ -331,7 +357,19 @@ pub fn bench_gemm(
   rows_out: usize,
   out: &mut [f32],
 ) -> Result<(), String> {
-  gemm(path, x, dim_in, w, q, rows_out, out)
+  gemm(path, x, dim_in, w, q, None, rows_out, out)
+}
+
+/// Bench seam for group-32 INT4 GEMM (`examples/gemm_bench.rs`).
+pub fn bench_gemm_i4(
+  x: &[f32],
+  dim_in: usize,
+  w: &[f32],
+  q4: &QuantizedMatrixI4,
+  rows_out: usize,
+  out: &mut [f32],
+) -> Result<(), String> {
+  gemm(GemmPath::Int4, x, dim_in, w, None, Some(q4), rows_out, out)
 }
 
 /// How many row-shards each throughput GEMM splits into, each shard an
@@ -513,6 +551,56 @@ pub fn forward_batch_with(
   sequences: &[&[u32]],
   path: GemmPath<'_>,
 ) -> Result<Vec<Vec<f32>>, String> {
+  let (x, offsets) = forward_batch_core(weights, sequences, path)?;
+  let dim = weights.dim;
+  Ok(
+    offsets[..sequences.len()]
+      .iter()
+      .map(|&start| x[start * dim..(start + 1) * dim].to_vec())
+      .collect(),
+  )
+}
+
+/// Batched CLS embeddings plus per-sequence L2-normalized content token embeddings.
+pub type TokenBatch = (Vec<Vec<f32>>, Vec<Vec<Vec<f32>>>);
+
+/// Like [`forward_batch_with`], also returning per-sequence L2-normalized
+/// content token hidden states (excluding leading `[CLS]` and trailing `[SEP]`,
+/// falling back to `[CLS]` for ≤2-token sequences) from the SAME single forward
+/// pass — zero extra transformer FLOPs for ColBERT MaxSim late interaction.
+pub fn forward_batch_with_tokens(
+  weights: &ModelWeights<'_>,
+  sequences: &[&[u32]],
+  path: GemmPath<'_>,
+) -> Result<TokenBatch, String> {
+  let (x, offsets) = forward_batch_core(weights, sequences, path)?;
+  let dim = weights.dim;
+  let mut cls_rows = Vec::with_capacity(sequences.len());
+  let mut token_rows = Vec::with_capacity(sequences.len());
+  for window in offsets.windows(2) {
+    let (start, end) = (window[0], window[1]);
+    cls_rows.push(x[start * dim..(start + 1) * dim].to_vec());
+    let content_range = if end > start + 2 {
+      (start + 1)..(end - 1)
+    } else {
+      start..(start + 1)
+    };
+    let mut seq_tokens = Vec::with_capacity(content_range.len());
+    for t in content_range {
+      let mut tok = x[t * dim..(t + 1) * dim].to_vec();
+      l2_normalize(&mut tok);
+      seq_tokens.push(tok);
+    }
+    token_rows.push(seq_tokens);
+  }
+  Ok((cls_rows, token_rows))
+}
+
+fn forward_batch_core(
+  weights: &ModelWeights<'_>,
+  sequences: &[&[u32]],
+  path: GemmPath<'_>,
+) -> Result<(Vec<f32>, Vec<usize>), String> {
   let (dim, heads) = (weights.dim, weights.heads);
   if dim == 0 || heads == 0 || dim % heads != 0 {
     return Err("encoder: degenerate architecture constants".to_string());
@@ -522,7 +610,7 @@ pub fn forward_batch_with(
     return Err("encoder: rotary needs an even head dim".to_string());
   }
   if sequences.is_empty() {
-    return Ok(Vec::new());
+    return Ok((Vec::new(), vec![0]));
   }
   let mut offsets = Vec::with_capacity(sequences.len() + 1);
   offsets.push(0usize);
@@ -626,8 +714,18 @@ pub fn forward_batch_with(
     // qkv: [total][3*dim] rows (t-major, then head, then component); unpack into
     // contiguous q/k/v matrices [total][heads][head_dim] for the attention walk.
     let int8_of = |pick: fn(&Int8Layer) -> &QuantizedMatrix| layer.int8.map(pick);
+    let int4_of = |pick: fn(&Int4Layer) -> &QuantizedMatrixI4| layer.int4.map(pick);
     clock.time(|c| &mut c.gemm, || {
-      gemm(path, &x, dim, layer.wqkv, int8_of(|l| &l.wqkv), 3 * dim, &mut qkv)
+      gemm(
+        path,
+        &x,
+        dim,
+        layer.wqkv,
+        int8_of(|l| &l.wqkv),
+        int4_of(|l| &l.wqkv),
+        3 * dim,
+        &mut qkv,
+      )
     })?;
     clock.time(
       |c| &mut c.other,
@@ -646,81 +744,147 @@ pub fn forward_batch_with(
         rotate(&mut k, &bounds);
       },
     );
-    // Attention per (query-row, head), keys bounded to the row's OWN sequence
-    // (block-diagonal): independent outputs; f64 dots, stable softmax, f64 A·V
-    // accumulation in ascending key order — per-row identical to the solo run.
-    clock.time(|c| &mut c.attention, || context
-      .par_chunks_mut(dim)
-      .enumerate()
-      .for_each(|(s, out_row)| {
-        let (start, end) = (bounds[s].0 as usize, bounds[s].1 as usize);
-        let keys = end - start;
-        let mut weights_buffer = vec![0.0f64; keys];
-        let mut head_accumulator = vec![0.0f64; head_dim];
-        for h in 0..heads {
-          let q_row = &q[(s * heads + h) * head_dim..(s * heads + h + 1) * head_dim];
-          let mut max_score = f64::NEG_INFINITY;
-          for (local, slot) in weights_buffer.iter_mut().enumerate() {
-            let t = start + local;
-            let k_row = &k[(t * heads + h) * head_dim..(t * heads + h + 1) * head_dim];
-            let mut dot = 0.0f64;
-            for (a, b) in q_row.iter().zip(k_row) {
-              dot += *a as f64 * *b as f64;
+    // Attention per `(sequence, head)` with L1-contiguous gathered K_h / V_h panels:
+    // eliminates the 3 KiB per-key stride jump across `[total][heads][head_dim]` while
+    // keeping exact ascending-key f64 dot, stable softmax, and ascending-key f64 A·V
+    // accumulation — 100% bit-identical to the per-token loop across all thread counts.
+    clock.time(|c| &mut c.attention, || {
+      let n_seqs = sequences.len();
+      let mut seq_head_outs: Vec<Vec<f32>> = (0..(n_seqs * heads))
+        .into_par_iter()
+        .map_init(
+          || {
+            (
+              Vec::with_capacity(longest * head_dim),
+              Vec::with_capacity(longest * head_dim),
+              Vec::with_capacity(longest),
+              vec![0.0f64; head_dim],
+            )
+          },
+          |(k_panel, v_panel, weights_buffer, head_accumulator), task_idx| {
+            let seq = task_idx / heads;
+            let h = task_idx % heads;
+            let start = offsets[seq];
+            let end = offsets[seq + 1];
+            let keys = end - start;
+            k_panel.clear();
+            v_panel.clear();
+            for t in start..end {
+              let base = (t * heads + h) * head_dim;
+              k_panel.extend_from_slice(&k[base..base + head_dim]);
+              v_panel.extend_from_slice(&v[base..base + head_dim]);
             }
-            let score = dot * scale;
-            *slot = score;
-            if score > max_score {
-              max_score = score;
+            weights_buffer.resize(keys, 0.0);
+            let mut out_head_seq = vec![0.0f32; keys * head_dim];
+            for local_s in 0..keys {
+              let s = start + local_s;
+              let q_row = &q[(s * heads + h) * head_dim..(s * heads + h + 1) * head_dim];
+              let mut max_score = f64::NEG_INFINITY;
+              for (local_k, slot) in weights_buffer.iter_mut().enumerate() {
+                let k_row = &k_panel[local_k * head_dim..(local_k + 1) * head_dim];
+                let mut dot = 0.0f64;
+                for (a, b) in q_row.iter().zip(k_row) {
+                  dot += *a as f64 * *b as f64;
+                }
+                let score = dot * scale;
+                *slot = score;
+                if score > max_score {
+                  max_score = score;
+                }
+              }
+              let mut total_weight = 0.0f64;
+              for slot in weights_buffer.iter_mut() {
+                *slot = (*slot - max_score).exp();
+                total_weight += *slot;
+              }
+              head_accumulator.fill(0.0);
+              for (local_k, &weight) in weights_buffer.iter().enumerate() {
+                let value = weight / total_weight;
+                let v_row = &v_panel[local_k * head_dim..(local_k + 1) * head_dim];
+                for (slot, &component) in head_accumulator.iter_mut().zip(v_row) {
+                  *slot += value * component as f64;
+                }
+              }
+              let dst = &mut out_head_seq[local_s * head_dim..(local_s + 1) * head_dim];
+              for (slot, &val) in dst.iter_mut().zip(head_accumulator.iter()) {
+                *slot = val as f32;
+              }
             }
+            out_head_seq
+          },
+        )
+        .collect();
+      // Scatter contiguous head outputs back into `context[total][heads][head_dim]`.
+      context
+        .par_chunks_exact_mut(dim)
+        .enumerate()
+        .for_each(|(s, out_row)| {
+          let start = bounds[s].0 as usize;
+          let local_s = s - start;
+          let seq = offsets.partition_point(|&off| off <= s) - 1;
+          for h in 0..heads {
+            let src = &seq_head_outs[seq * heads + h][local_s * head_dim..(local_s + 1) * head_dim];
+            out_row[h * head_dim..(h + 1) * head_dim].copy_from_slice(src);
           }
-          let mut total_weight = 0.0f64;
-          for slot in weights_buffer.iter_mut() {
-            *slot = (*slot - max_score).exp();
-            total_weight += *slot;
-          }
-          head_accumulator.fill(0.0);
-          for (local, weight) in weights_buffer.iter().enumerate() {
-            let t = start + local;
-            let value = weight / total_weight;
-            let v_row = &v[(t * heads + h) * head_dim..(t * heads + h + 1) * head_dim];
-            for (slot, component) in head_accumulator.iter_mut().zip(v_row) {
-              *slot += value * *component as f64;
-            }
-          }
-          let out_head = &mut out_row[h * head_dim..(h + 1) * head_dim];
-          for (slot, value) in out_head.iter_mut().zip(&head_accumulator) {
-            *slot = *value as f32;
-          }
-        }
-      }));
+        });
+      seq_head_outs.clear();
+    });
     clock.time(|c| &mut c.gemm, || {
-      gemm(path, &context, dim, layer.out_proj, int8_of(|l| &l.out_proj), dim, &mut attn_out)
+      gemm(
+        path,
+        &context,
+        dim,
+        layer.out_proj,
+        int8_of(|l| &l.out_proj),
+        int4_of(|l| &l.out_proj),
+        dim,
+        &mut attn_out,
+      )
     })?;
     clock.time(|c| &mut c.other, || residual_add(&mut x, &attn_out));
     clock.time(|c| &mut c.norm, || {
       layer_norm(&mut x, dim, layer.norm1_weight, layer.norm1_bias, weights.layer_norm_eps)
     });
-    // The GPU rung runs the whole MLP block fused on the device (fc11, fc12,
-    // gate, fc2 — the intermediates never cross the host boundary); a fault
-    // retires the rung and the block falls through to the per-GEMM form below,
-    // whose GEMMs then take the next rung.
+    // Optional GPU fused MLP (behind `encoder-gpu` feature); CPU-only builds
+    // always take the per-GEMM form below.
     let fused = clock.time(|c| &mut c.gemm, || match path {
+      #[cfg(feature = "encoder-gpu")]
       GemmPath::Gpu(gpu) => gpu
         .mlp(&x, dim, layer.fc11, layer.fc12, layer.fc2, weights.inner, total, &mut mlp_out)
         .map_err(|reason| gpu.retire(reason))
         .is_ok(),
-      GemmPath::FixedOrder | GemmPath::Throughput | GemmPath::Int8 => false,
+      #[cfg(not(feature = "encoder-gpu"))]
+      GemmPath::_CpuOnly(_, never) => match never {},
+      GemmPath::FixedOrder | GemmPath::Throughput | GemmPath::Int8 | GemmPath::Int4 => false,
     });
     if !fused {
       clock.time(|c| &mut c.gemm, || {
-        gemm(path, &x, dim, layer.fc11, int8_of(|l| &l.fc11), weights.inner, &mut mlp_y)
+        gemm(
+          path,
+          &x,
+          dim,
+          layer.fc11,
+          int8_of(|l| &l.fc11),
+          int4_of(|l| &l.fc11),
+          weights.inner,
+          &mut mlp_y,
+        )
       })?;
       clock.time(|c| &mut c.gemm, || {
-        gemm(path, &x, dim, layer.fc12, int8_of(|l| &l.fc12), weights.inner, &mut mlp_gate)
+        gemm(
+          path,
+          &x,
+          dim,
+          layer.fc12,
+          int8_of(|l| &l.fc12),
+          int4_of(|l| &l.fc12),
+          weights.inner,
+          &mut mlp_gate,
+        )
       })?;
       // SwiGLU gate: f64 libm on the fixed-order path (the query-side law); the
-      // vectorizable f32 `exp_fast` on the throughput, GPU-fallback and int8 paths
-      // (parity-oracle bound).
+      // vectorizable f32 `exp_fast` on throughput, int8, and int4 paths (pure
+      // polynomial, bit-identical across OSes/threads).
       clock.time(|c| &mut c.gate, || {
         mlp_y
           .par_chunks_exact_mut(weights.inner)
@@ -732,7 +896,16 @@ pub fn forward_batch_with(
                 *y = (*y as f64 * (g / (1.0 + (-g).exp()))) as f32;
               }
             }
-            GemmPath::Throughput | GemmPath::Gpu(_) | GemmPath::Int8 => {
+            #[cfg(feature = "encoder-gpu")]
+            GemmPath::Gpu(_) => {
+              for (y, gate) in y_row.iter_mut().zip(gate_row) {
+                let g = *gate;
+                *y *= g / (1.0 + exp_fast(-g));
+              }
+            }
+            #[cfg(not(feature = "encoder-gpu"))]
+            GemmPath::_CpuOnly(_, never) => match never {},
+            GemmPath::Throughput | GemmPath::Int8 | GemmPath::Int4 => {
               for (y, gate) in y_row.iter_mut().zip(gate_row) {
                 let g = *gate;
                 *y *= g / (1.0 + exp_fast(-g));
@@ -741,7 +914,16 @@ pub fn forward_batch_with(
           })
       });
       clock.time(|c| &mut c.gemm, || {
-        gemm(path, &mlp_y, weights.inner, layer.fc2, int8_of(|l| &l.fc2), dim, &mut mlp_out)
+        gemm(
+          path,
+          &mlp_y,
+          weights.inner,
+          layer.fc2,
+          int8_of(|l| &l.fc2),
+          int4_of(|l| &l.fc2),
+          dim,
+          &mut mlp_out,
+        )
       })?;
     }
     clock.time(|c| &mut c.other, || residual_add(&mut x, &mlp_out));
@@ -750,12 +932,7 @@ pub fn forward_batch_with(
     });
   }
   clock.report(path, total);
-  Ok(
-    offsets[..sequences.len()]
-      .iter()
-      .map(|&start| x[start * dim..(start + 1) * dim].to_vec())
-      .collect(),
-  )
+  Ok((x, offsets))
 }
 
 /// L2-normalize in place; a zero vector stays zero (stated by the caller's report).
@@ -765,5 +942,591 @@ pub fn l2_normalize(v: &mut [f32]) {
     for value in v {
       *value = (*value as f64 / norm) as f32;
     }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Multi-architecture owned CPU transformer engine (Wave N5):
+// supports Pre/Post-Norm, LayerNorm / RMSNorm, MHA / Grouped-Query Attention
+// (GQA), Bidirectional / Causal attention masks, CLS / Mean / LastToken
+// pooling, and Cross-Encoder sequence classification (`score_pairs`) — all
+// sharing the exact same CPU `FixedOrder` / `Throughput` / `Int8` / `Int4` GEMM
+// engine with bit-identical thread-count determinism.
+// ---------------------------------------------------------------------------
+
+/// Normalization formula for a transformer block.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NormKind {
+  /// Standard mean-centered LayerNorm (`weight` + `bias`).
+  LayerNorm,
+  /// Root-mean-square normalization (`x / sqrt(mean(x²) + eps) * weight`; Llama / Qwen / Gemma).
+  RmsNorm,
+}
+
+/// Residual placement relative to normalization.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NormPlacement {
+  /// `h = Norm1(x + Attn(x))` (BERT / NomicBert).
+  PostNorm,
+  /// `h = x + Attn(Norm1(x))` (Llama / Qwen / ModernBERT / Gemma).
+  PreNorm,
+}
+
+/// Attention visibility pattern.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AttentionMask {
+  /// Full bidirectional self-attention within each sequence.
+  Bidirectional,
+  /// Lower-triangular causal mask (`key_pos <= query_pos`; decoder-only embeddings/rerankers).
+  Causal,
+}
+
+/// Sequence-level pooling over the final hidden states.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PoolingKind {
+  /// First token (`[CLS]`).
+  Cls,
+  /// Arithmetic mean over all tokens in the sequence (f64-accumulated).
+  Mean,
+  /// Final token in the sequence (standard for causal Qwen/E5-Mistral embeddings).
+  LastToken,
+}
+
+/// Architectural specification for [`forward_batch_general`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TransformerSpec {
+  pub norm_kind: NormKind,
+  pub norm_placement: NormPlacement,
+  pub mask: AttentionMask,
+  /// Number of key/value heads (`kv_heads == heads` for MHA; `heads % kv_heads == 0` for GQA).
+  pub kv_heads: usize,
+  pub pooling: PoolingKind,
+}
+
+/// Optional final norm + linear sequence classification head for cross-encoder rerankers
+/// (`score = w · pooled + b`).
+pub struct SequenceClassifierHead<'a> {
+  pub final_norm_weight: Option<&'a [f32]>,
+  pub final_norm_bias: Option<&'a [f32]>,
+  pub weight: &'a [f32],
+  pub bias: f32,
+}
+
+/// RMSNorm over each `dim`-row of `x`, in place: exact f64 mean-square, bit-stable across threads.
+pub fn rms_norm(x: &mut [f32], dim: usize, weight: &[f32], eps: f64) {
+  x.par_chunks_exact_mut(dim).for_each(|row| {
+    let mut sq = 0.0f64;
+    for &value in row.iter() {
+      let v = value as f64;
+      sq += v * v;
+    }
+    let inv = 1.0 / (sq / dim as f64 + eps).sqrt();
+    for (value, &w) in row.iter_mut().zip(weight) {
+      *value = ((*value as f64 * inv) * w as f64) as f32;
+    }
+  });
+}
+
+fn apply_norm(
+  x: &mut [f32],
+  dim: usize,
+  weight: &[f32],
+  bias: &[f32],
+  eps: f64,
+  kind: NormKind,
+) {
+  match kind {
+    NormKind::LayerNorm => layer_norm(x, dim, weight, bias, eps),
+    NormKind::RmsNorm => rms_norm(x, dim, weight, eps),
+  }
+}
+
+/// General multi-architecture CPU transformer forward pass supporting Post/Pre-Norm,
+/// LayerNorm/RMSNorm, MHA/GQA, Bidirectional/Causal masking, and CLS/Mean/LastToken
+/// pooling under any [`GemmPath`].
+pub fn forward_batch_general(
+  weights: &ModelWeights<'_>,
+  sequences: &[&[u32]],
+  path: GemmPath<'_>,
+  spec: TransformerSpec,
+) -> Result<Vec<Vec<f32>>, String> {
+  let (dim, heads, kv_heads) = (weights.dim, weights.heads, spec.kv_heads);
+  if dim == 0 || heads == 0 || kv_heads == 0 || dim % heads != 0 || heads % kv_heads != 0 {
+    return Err("encoder: degenerate GQA/head architecture constants".to_string());
+  }
+  let head_dim = dim / heads;
+  if head_dim % 2 != 0 {
+    return Err("encoder: rotary needs an even head dim".to_string());
+  }
+  if sequences.is_empty() {
+    return Ok(Vec::new());
+  }
+  let kv_dim = kv_heads * head_dim;
+  let qkv_out = dim + 2 * kv_dim;
+  let kv_group = heads / kv_heads;
+
+  let mut offsets = Vec::with_capacity(sequences.len() + 1);
+  offsets.push(0usize);
+  let mut longest = 0usize;
+  for ids in sequences {
+    if ids.is_empty() {
+      return Err("encoder: empty token sequence".to_string());
+    }
+    for &id in *ids {
+      if id as usize >= weights.vocab_rows {
+        return Err(format!("encoder: token id {id} outside the embedding table"));
+      }
+    }
+    longest = longest.max(ids.len());
+    offsets.push(offsets[offsets.len() - 1] + ids.len());
+  }
+  let total = offsets[offsets.len() - 1];
+  let mut bounds = vec![(0u32, 0u32); total];
+  for window in offsets.windows(2) {
+    let (start, end) = (window[0], window[1]);
+    for bound in &mut bounds[start..end] {
+      *bound = (start as u32, end as u32);
+    }
+  }
+
+  let mut x = vec![0.0f32; total * dim];
+  for (sequence, ids) in sequences.iter().enumerate() {
+    for (local, &id) in ids.iter().enumerate() {
+      let global = offsets[sequence] + local;
+      let word = &weights.word_embeddings[id as usize * dim..(id as usize + 1) * dim];
+      let row = &mut x[global * dim..(global + 1) * dim];
+      if weights.token_type_row0.len() == dim {
+        for ((slot, w), t) in row.iter_mut().zip(word).zip(weights.token_type_row0) {
+          *slot = w + t;
+        }
+      } else {
+        row.copy_from_slice(word);
+      }
+    }
+  }
+  if !weights.emb_ln_weight.is_empty() {
+    apply_norm(
+      &mut x,
+      dim,
+      weights.emb_ln_weight,
+      weights.emb_ln_bias,
+      weights.layer_norm_eps,
+      spec.norm_kind,
+    );
+  }
+
+  let half = head_dim / 2;
+  let mut cos = vec![0.0f64; longest * half];
+  let mut sin = vec![0.0f64; longest * half];
+  for position in 0..longest {
+    for f in 0..half {
+      let inv_freq = 1.0 / weights.rotary_base.powf((2 * f) as f64 / head_dim as f64);
+      let angle = position as f64 * inv_freq;
+      cos[position * half + f] = angle.cos();
+      sin[position * half + f] = angle.sin();
+    }
+  }
+  let rotate_heads = |vectors: &mut [f32], n_heads: usize, bounds: &[(u32, u32)]| {
+    let row_dim = n_heads * head_dim;
+    vectors
+      .par_chunks_exact_mut(row_dim)
+      .zip(bounds.par_iter())
+      .enumerate()
+      .for_each(|(global, (row, &(start, _)))| {
+        let position = global - start as usize;
+        for h in 0..n_heads {
+          let base = h * head_dim;
+          for f in 0..half {
+            let (c, n) = (cos[position * half + f], sin[position * half + f]);
+            let (a, b) = (row[base + f] as f64, row[base + half + f] as f64);
+            row[base + f] = (a * c - b * n) as f32;
+            row[base + half + f] = (b * c + a * n) as f32;
+          }
+        }
+      });
+  };
+  let residual_add = |x: &mut [f32], add: &[f32]| {
+    x.par_chunks_exact_mut(dim)
+      .zip(add.par_chunks_exact(dim))
+      .for_each(|(row, add_row)| {
+        for (value, add) in row.iter_mut().zip(add_row) {
+          *value += add;
+        }
+      });
+  };
+
+  let mut normed = vec![0.0f32; total * dim];
+  let mut qkv = vec![0.0f32; total * qkv_out];
+  let mut q = vec![0.0f32; total * dim];
+  let mut k = vec![0.0f32; total * kv_dim];
+  let mut v = vec![0.0f32; total * kv_dim];
+  let mut attn_out = vec![0.0f32; total * dim];
+  let mut context = vec![0.0f32; total * dim];
+  let mut mlp_y = vec![0.0f32; total * weights.inner];
+  let mut mlp_gate = vec![0.0f32; total * weights.inner];
+  let mut mlp_out = vec![0.0f32; total * dim];
+  let scale = 1.0 / (head_dim as f64).sqrt();
+
+  for layer in &weights.layers {
+    let int8_of = |pick: fn(&Int8Layer) -> &QuantizedMatrix| layer.int8.map(pick);
+    let int4_of = |pick: fn(&Int4Layer) -> &QuantizedMatrixI4| layer.int4.map(pick);
+    let attn_in: &[f32] = match spec.norm_placement {
+      NormPlacement::PostNorm => &x,
+      NormPlacement::PreNorm => {
+        normed.copy_from_slice(&x);
+        apply_norm(
+          &mut normed,
+          dim,
+          layer.norm1_weight,
+          layer.norm1_bias,
+          weights.layer_norm_eps,
+          spec.norm_kind,
+        );
+        &normed
+      }
+    };
+    gemm(
+      path,
+      attn_in,
+      dim,
+      layer.wqkv,
+      int8_of(|l| &l.wqkv),
+      int4_of(|l| &l.wqkv),
+      qkv_out,
+      &mut qkv,
+    )?;
+    qkv
+      .par_chunks_exact(qkv_out)
+      .zip(q.par_chunks_exact_mut(dim))
+      .zip(k.par_chunks_exact_mut(kv_dim))
+      .zip(v.par_chunks_exact_mut(kv_dim))
+      .for_each(|(((row, q_row), k_row), v_row)| {
+        q_row.copy_from_slice(&row[0..dim]);
+        k_row.copy_from_slice(&row[dim..dim + kv_dim]);
+        v_row.copy_from_slice(&row[dim + kv_dim..qkv_out]);
+      });
+    rotate_heads(&mut q, heads, &bounds);
+    rotate_heads(&mut k, kv_heads, &bounds);
+
+    context
+      .par_chunks_mut(dim)
+      .enumerate()
+      .for_each_init(
+        || (Vec::with_capacity(longest), vec![0.0f64; head_dim]),
+        |(weights_buffer, head_accumulator), (s, out_row)| {
+          let (start, seq_end) = (bounds[s].0 as usize, bounds[s].1 as usize);
+          let end = match spec.mask {
+            AttentionMask::Bidirectional => seq_end,
+            AttentionMask::Causal => (s + 1).min(seq_end),
+          };
+          let keys = end - start;
+          weights_buffer.resize(keys, 0.0);
+          for h in 0..heads {
+            let kvh = h / kv_group;
+            let q_row = &q[(s * heads + h) * head_dim..(s * heads + h + 1) * head_dim];
+            let mut max_score = f64::NEG_INFINITY;
+            for (local, slot) in weights_buffer.iter_mut().enumerate() {
+              let t = start + local;
+              let k_row = &k[(t * kv_heads + kvh) * head_dim..(t * kv_heads + kvh + 1) * head_dim];
+              let mut dot = 0.0f64;
+              for (a, b) in q_row.iter().zip(k_row) {
+                dot += *a as f64 * *b as f64;
+              }
+              let score = dot * scale;
+              *slot = score;
+              if score > max_score {
+                max_score = score;
+              }
+            }
+            let mut total_weight = 0.0f64;
+            for slot in weights_buffer.iter_mut() {
+              *slot = (*slot - max_score).exp();
+              total_weight += *slot;
+            }
+            head_accumulator.fill(0.0);
+            for (local, weight) in weights_buffer.iter().enumerate() {
+              let t = start + local;
+              let value = weight / total_weight;
+              let v_row = &v[(t * kv_heads + kvh) * head_dim..(t * kv_heads + kvh + 1) * head_dim];
+              for (slot, component) in head_accumulator.iter_mut().zip(v_row) {
+                *slot += value * *component as f64;
+              }
+            }
+            let out_head = &mut out_row[h * head_dim..(h + 1) * head_dim];
+            for (slot, value) in out_head.iter_mut().zip(head_accumulator.iter()) {
+              *slot = *value as f32;
+            }
+          }
+        },
+      );
+
+    gemm(
+      path,
+      &context,
+      dim,
+      layer.out_proj,
+      int8_of(|l| &l.out_proj),
+      int4_of(|l| &l.out_proj),
+      dim,
+      &mut attn_out,
+    )?;
+    residual_add(&mut x, &attn_out);
+    if spec.norm_placement == NormPlacement::PostNorm {
+      apply_norm(
+        &mut x,
+        dim,
+        layer.norm1_weight,
+        layer.norm1_bias,
+        weights.layer_norm_eps,
+        spec.norm_kind,
+      );
+    }
+
+    let mlp_in: &[f32] = match spec.norm_placement {
+      NormPlacement::PostNorm => &x,
+      NormPlacement::PreNorm => {
+        normed.copy_from_slice(&x);
+        apply_norm(
+          &mut normed,
+          dim,
+          layer.norm2_weight,
+          layer.norm2_bias,
+          weights.layer_norm_eps,
+          spec.norm_kind,
+        );
+        &normed
+      }
+    };
+    gemm(
+      path,
+      mlp_in,
+      dim,
+      layer.fc11,
+      int8_of(|l| &l.fc11),
+      int4_of(|l| &l.fc11),
+      weights.inner,
+      &mut mlp_y,
+    )?;
+    gemm(
+      path,
+      mlp_in,
+      dim,
+      layer.fc12,
+      int8_of(|l| &l.fc12),
+      int4_of(|l| &l.fc12),
+      weights.inner,
+      &mut mlp_gate,
+    )?;
+    mlp_y
+      .par_chunks_exact_mut(weights.inner)
+      .zip(mlp_gate.par_chunks_exact(weights.inner))
+      .for_each(|(y_row, gate_row)| {
+        for (y, gate) in y_row.iter_mut().zip(gate_row) {
+          let g = *gate as f64;
+          *y = (*y as f64 * (g / (1.0 + (-g).exp()))) as f32;
+        }
+      });
+    gemm(
+      path,
+      &mlp_y,
+      weights.inner,
+      layer.fc2,
+      int8_of(|l| &l.fc2),
+      int4_of(|l| &l.fc2),
+      dim,
+      &mut mlp_out,
+    )?;
+    residual_add(&mut x, &mlp_out);
+    if spec.norm_placement == NormPlacement::PostNorm {
+      apply_norm(
+        &mut x,
+        dim,
+        layer.norm2_weight,
+        layer.norm2_bias,
+        weights.layer_norm_eps,
+        spec.norm_kind,
+      );
+    }
+  }
+
+  let mut pooled = Vec::with_capacity(sequences.len());
+  for window in offsets.windows(2) {
+    let (start, end) = (window[0], window[1]);
+    match spec.pooling {
+      PoolingKind::Cls => pooled.push(x[start * dim..(start + 1) * dim].to_vec()),
+      PoolingKind::LastToken => {
+        let last = end.saturating_sub(1);
+        pooled.push(x[last * dim..(last + 1) * dim].to_vec());
+      }
+      PoolingKind::Mean => {
+        let len = (end - start).max(1) as f64;
+        let mut acc = vec![0.0f64; dim];
+        for t in start..end {
+          let row = &x[t * dim..(t + 1) * dim];
+          for (s, &v) in acc.iter_mut().zip(row) {
+            *s += v as f64;
+          }
+        }
+        pooled.push(acc.into_iter().map(|v| (v / len) as f32).collect());
+      }
+    }
+  }
+  Ok(pooled)
+}
+
+/// Cross-encoder sequence classification scoring over concatenated `(query, doc)` token
+/// sequences: runs [`forward_batch_general`], applies optional final norm, and computes
+/// exact f64-accumulated relevance logits `w · h + bias`.
+pub fn score_pairs(
+  weights: &ModelWeights<'_>,
+  pair_sequences: &[&[u32]],
+  path: GemmPath<'_>,
+  spec: TransformerSpec,
+  head: &SequenceClassifierHead<'_>,
+) -> Result<Vec<f32>, String> {
+  if head.weight.len() != weights.dim {
+    return Err("encoder: classifier head width disagrees with model dim".to_string());
+  }
+  let mut pooled = forward_batch_general(weights, pair_sequences, path, spec)?;
+  if let Some(nw) = head.final_norm_weight {
+    let nb = head.final_norm_bias.unwrap_or(&[]);
+    for row in &mut pooled {
+      apply_norm(row, weights.dim, nw, nb, weights.layer_norm_eps, spec.norm_kind);
+    }
+  }
+  let mut logits = Vec::with_capacity(pooled.len());
+  for row in &pooled {
+    let dot: f64 = row
+      .iter()
+      .zip(head.weight)
+      .map(|(&h, &w)| h as f64 * w as f64)
+      .sum();
+    logits.push((dot + head.bias as f64) as f32);
+  }
+  Ok(logits)
+}
+
+#[cfg(test)]
+mod multi_arch_tests {
+  use super::*;
+
+  fn det_vec(seed: &mut u64, n: usize, scale: f32) -> Vec<f32> {
+    (0..n)
+      .map(|_| {
+        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (((*seed >> 40) as f32 / (1u64 << 23) as f32) - 1.0) * scale
+      })
+      .collect()
+  }
+
+  #[test]
+  fn pre_rms_gqa_causal_and_cross_encoder_are_thread_deterministic_and_causal() {
+    let mut seed = 0x5150_BEEF_CAFE_0001u64;
+    let (dim, heads, kv_heads, inner, vocab) = (16usize, 4usize, 2usize, 32usize, 16usize);
+    let head_dim = dim / heads;
+    let qkv_out = dim + 2 * kv_heads * head_dim;
+
+    let word_emb = det_vec(&mut seed, vocab * dim, 0.5);
+    let ones = vec![1.0f32; dim];
+    let zeros = vec![0.0f32; dim];
+    let wqkv = det_vec(&mut seed, qkv_out * dim, 0.25);
+    let out_proj = det_vec(&mut seed, dim * dim, 0.25);
+    let fc11 = det_vec(&mut seed, inner * dim, 0.25);
+    let fc12 = det_vec(&mut seed, inner * dim, 0.25);
+    let fc2 = det_vec(&mut seed, dim * inner, 0.25);
+
+    let int8_layer = Int8Layer {
+      wqkv: QuantizedMatrix::quantize(&wqkv, qkv_out, dim).unwrap(),
+      out_proj: QuantizedMatrix::quantize(&out_proj, dim, dim).unwrap(),
+      fc11: QuantizedMatrix::quantize(&fc11, inner, dim).unwrap(),
+      fc12: QuantizedMatrix::quantize(&fc12, inner, dim).unwrap(),
+      fc2: QuantizedMatrix::quantize(&fc2, dim, inner).unwrap(),
+    };
+    let weights = ModelWeights {
+      word_embeddings: &word_emb,
+      token_type_row0: &[],
+      emb_ln_weight: &[],
+      emb_ln_bias: &[],
+      layers: vec![LayerWeights {
+        int8: Some(&int8_layer),
+        int4: None,
+        wqkv: &wqkv,
+        out_proj: &out_proj,
+        norm1_weight: &ones,
+        norm1_bias: &zeros,
+        norm2_weight: &ones,
+        norm2_bias: &zeros,
+        fc11: &fc11,
+        fc12: &fc12,
+        fc2: &fc2,
+      }],
+      dim,
+      heads,
+      inner,
+      layer_norm_eps: 1e-6,
+      rotary_base: 10_000.0,
+      vocab_rows: vocab,
+    };
+
+    let causal_spec = TransformerSpec {
+      norm_kind: NormKind::RmsNorm,
+      norm_placement: NormPlacement::PreNorm,
+      mask: AttentionMask::Causal,
+      kv_heads,
+      pooling: PoolingKind::Cls,
+    };
+    // Causal invariance: changing future tokens [2, 3] cannot alter position 0 (Cls).
+    let seq_a: &[u32] = &[1, 2, 3, 4];
+    let seq_b: &[u32] = &[1, 9, 10, 11];
+    let out_f32 =
+      forward_batch_general(&weights, &[seq_a, seq_b], GemmPath::FixedOrder, causal_spec).unwrap();
+    assert_eq!(
+      out_f32[0].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+      out_f32[1].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+      "causal mask must prevent future tokens from affecting earlier positions"
+    );
+
+    // Int8 thread determinism + close parity with FP32 under LastToken pooling.
+    let last_spec = TransformerSpec {
+      pooling: PoolingKind::LastToken,
+      ..causal_spec
+    };
+    let f32_last =
+      forward_batch_general(&weights, &[seq_a, seq_b], GemmPath::FixedOrder, last_spec).unwrap();
+    let i8_multi =
+      forward_batch_general(&weights, &[seq_a, seq_b], GemmPath::Int8, last_spec).unwrap();
+    let i8_single = rayon::ThreadPoolBuilder::new()
+      .num_threads(1)
+      .build()
+      .unwrap()
+      .install(|| {
+        forward_batch_general(&weights, &[seq_a, seq_b], GemmPath::Int8, last_spec).unwrap()
+      });
+    assert_eq!(
+      i8_multi.iter().flatten().map(|v| v.to_bits()).collect::<Vec<_>>(),
+      i8_single.iter().flatten().map(|v| v.to_bits()).collect::<Vec<_>>(),
+      "general GQA+RMSNorm Int8 forward must be bit-identical across thread counts"
+    );
+    let mut a = f32_last[0].clone();
+    let mut b = i8_multi[0].clone();
+    l2_normalize(&mut a);
+    l2_normalize(&mut b);
+    let cos: f64 = a.iter().zip(&b).map(|(&x, &y)| x as f64 * y as f64).sum();
+    assert!(cos > 0.99, "Int8 GQA+RMSNorm cosine {cos:.5} must track FP32 closely");
+
+    // Cross-encoder head produces finite, deterministic relevance logits.
+    let head_w = det_vec(&mut seed, dim, 0.5);
+    let head = SequenceClassifierHead {
+      final_norm_weight: Some(&ones),
+      final_norm_bias: None,
+      weight: &head_w,
+      bias: 0.1,
+    };
+    let scores_a = score_pairs(&weights, &[seq_a, seq_b], GemmPath::Int8, last_spec, &head).unwrap();
+    let scores_b = score_pairs(&weights, &[seq_a, seq_b], GemmPath::Int8, last_spec, &head).unwrap();
+    assert_eq!(scores_a.len(), 2);
+    assert!(scores_a.iter().all(|s| s.is_finite()));
+    assert_eq!(scores_a[0].to_bits(), scores_b[0].to_bits());
+    assert_ne!(scores_a[0].to_bits(), scores_a[1].to_bits());
   }
 }

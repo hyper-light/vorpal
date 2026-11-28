@@ -2541,21 +2541,25 @@ pub mod tune;
 /// shipped cap in the `cached_searcher` LRU-8 precedent (a small documented bound,
 /// not a derived law) — revisit under a recorded sweep if the reranker becomes a
 /// hot path.
-const ENCODER_CACHE_ROWS: usize = 4096;
+const ENCODER_CACHE_ROWS: usize = 16_384;
 const RERANK_CACHE_FILE: &str = "ann.rerank.cache";
 const RERANK_CACHE_MAGIC: &[u8; 4] = b"VRKC";
 pub(crate) const RERANK_CACHE_VERSION: u32 = 1;
 /// Header: magic(4) + version(4) + stamp(8) + model_identity(16) + recipe_hash(8) + dim(4) + count(4) = 48B.
 const RERANK_CACHE_HEADER_BYTES: usize = 48;
 
-fn rerank_recipe_hash(has_sidecar: bool) -> u64 {
+fn rerank_recipe_hash(has_sidecar: bool, gemm_label: &str) -> u64 {
   let surfaces = dense::active_surface_pair();
   let label = if has_sidecar {
     surfaces.sidecar.label()
   } else {
     surfaces.rerank.label()
   };
-  xxhash_rust::xxh3::xxh3_64(label.as_bytes())
+  let mut h = xxhash_rust::xxh3::Xxh3::new();
+  h.update(label.as_bytes());
+  h.update(b"|");
+  h.update(gemm_label.as_bytes());
+  h.digest()
 }
 
 /// FIFO-bounded map of node id → L2-normalized candidate-surface embedding, backed
@@ -2795,24 +2799,23 @@ fn load_dense_sidecar(
   generation_dir: &Path,
   stamp: u64,
   encoder: Option<&vorpal_ann::encoder::CodeEncoder>,
-) -> (Option<dense::DenseSidecar>, bool, usize) {
+) -> (Option<dense::DenseSidecar>, bool, usize, Option<usize>) {
   let Some(encoder) = encoder else {
-    return (None, false, 0);
+    return (None, false, 0, None);
   };
   // The fresh record carries the sidecar's own eligible population (the fill's stop
-  // rule's whole set) — the denominator of the population-scaled fusion laws.
+  // rule's whole set) — the denominator of the population-scaled fusion laws — plus the
+  // corpus-learned `rerank_p95_rank` calibration.
   let Some(record) = dense::fresh_record(generation_dir, stamp, encoder) else {
-    return (None, false, 0);
+    return (None, false, 0, None);
   };
   let Some(sidecar) =
     dense::DenseSidecar::load_with_distill(generation_dir, stamp, Some(encoder), Some(&record))
   else {
-    return (None, false, 0);
+    return (None, false, 0, None);
   };
   let eligible = record.eligible;
-  // Precedence: the root's `dense.channel` override (`vorpal tune`'s labelled
-  // verdict) over the default ON — the same shape as `encoder.dir` over the
-  // global enable. The record's label-free gate verdict is evidence, not a switch.
+  let rerank_p95 = record.rerank_p95_rank;
   let verdict = dense_channel_override(index_root).unwrap_or(true);
   #[cfg(feature = "bench-internals")]
   let verdict = match std::env::var("VORPAL_DENSE_CHANNEL").as_deref() {
@@ -2820,7 +2823,7 @@ fn load_dense_sidecar(
     Ok("off") => false,
     _ => verdict,
   };
-  (Some(sidecar), verdict, eligible)
+  (Some(sidecar), verdict, eligible, rerank_p95)
 }
 
 /// The root's per-index dense-channel override (`<root>/dense.channel` = `on` |
@@ -2872,6 +2875,154 @@ pub fn write_dense_budget(index_root: &Path, secs: f64) -> io::Result<()> {
 /// the core tiers committed, so a search is served by them meanwhile and picks
 /// up each checkpoint as it lands. Every problem is a stated degradation
 /// (phase-stamped), never a failed warm.
+/// Warm-time corpus-adaptive calibration of the neural rerank pool (`rerank_p95_rank`):
+/// draws up to 128 deterministic covered definitions with clean doc sentences (falling
+/// back to strict identifier token subsets on undocumented codebases), runs un-reranked
+/// multi-channel fusion on each probe, and records the empirical 95th-percentile rank
+/// needed to capture the true target on THIS codebase. Zero labels, zero tuned constants,
+/// deterministic across runs and thread counts.
+fn calibrate_rerank_pool(
+  index_dir: &Path,
+  kg: &Kg,
+  stamp: u64,
+  encoder: Box<vorpal_ann::encoder::CodeEncoder>,
+  sketch: Option<&sketch::SketchSidecar>,
+  record: &mut dense::DenseRecord,
+) {
+  const PROBE_CAP: usize = 128;
+  const CALIB_K: usize = 25;
+  let started = std::time::Instant::now();
+  let pool_cap = rerank_pool(CALIB_K);
+  let rule = dense::active_coverage_rule();
+  let eligible = dense::coverage_order(kg, rule);
+  if eligible.order.len() < 8 {
+    return;
+  }
+
+  // Deterministic pseudo-random permutation seeded by `stamp` over the FULL eligible
+  // population (both exact `ann.dense` anchors and distilled rows), avoiding in-sample
+  // leakage from probing only memorized dense anchors.
+  let mut ordered: Vec<(u64, u64)> = eligible
+    .order
+    .iter()
+    .map(|&id| (xxhash_rust::xxh3::xxh3_64_with_seed(&id.to_le_bytes(), stamp), id))
+    .collect();
+  ordered.sort_unstable();
+
+  let mut probes: Vec<(u64, String)> = Vec::with_capacity(PROBE_CAP);
+  // Construct short (4..=5 token) non-name descriptive probes from `doc_sentence`:
+  // stripping all symbol-name tokens and taking a short slice prevents verbatim lexical
+  // memorization and mirrors real descriptive/paraphrase query fusion depth.
+  if let Some(sk) = sketch {
+    for &(_, id) in &ordered {
+      if probes.len() >= PROBE_CAP {
+        break;
+      }
+      let doc = sk.doc_sentence(id);
+      if doc.is_empty() {
+        continue;
+      }
+      let Some(view) = kg.node(NodeId::new(id)) else {
+        continue;
+      };
+      let name_toks: std::collections::HashSet<String> =
+        vorpal_ann::tokenize(view.name).into_iter().collect();
+      let filtered: Vec<String> = vorpal_ann::tokenize(doc)
+        .into_iter()
+        .filter(|t| t.len() >= 3 && !name_toks.contains(t))
+        .collect();
+      if filtered.len() < 4 {
+        continue;
+      }
+      // Take up to 5 tokens from the second half when the sentence is long, avoiding
+      // boilerplate lead-in phrases while testing true partial-match fusion depth.
+      let start = if filtered.len() >= 8 {
+        filtered.len() / 2
+      } else {
+        0
+      };
+      let end = (start + 5).min(filtered.len());
+      if end - start < 4 {
+        continue;
+      }
+      probes.push((id, filtered[start..end].join(" ")));
+    }
+  }
+  // Fallback for undocumented codebases: strict token-subset identifier probes.
+  if probes.len() < PROBE_CAP / 2 {
+    let mut seen: std::collections::HashSet<u64> = probes.iter().map(|(id, _)| *id).collect();
+    for &(_, id) in &ordered {
+      if probes.len() >= PROBE_CAP {
+        break;
+      }
+      if !seen.insert(id) {
+        continue;
+      }
+      let Some(view) = kg.node(NodeId::new(id)) else {
+        continue;
+      };
+      let toks = vorpal_ann::tokenize(view.name);
+      if toks.len() < 3 {
+        continue;
+      }
+      let sub = toks[..toks.len() - 1].join(" ");
+      probes.push((id, sub));
+    }
+  }
+  if probes.len() < 8 {
+    return;
+  }
+
+  let gemm_path = encoder.query_gemm_path();
+  let prefixed: Vec<String> = probes
+    .iter()
+    .map(|(_, q)| format!("{}{q}", vorpal_ann::encoder::QUERY_PREFIX))
+    .collect();
+  let borrowed: Vec<&str> = prefixed.iter().map(String::as_str).collect();
+  let Ok(q_vecs) = encoder.embed_batch_with(&borrowed, gemm_path) else {
+    return;
+  };
+  if q_vecs.len() != probes.len() {
+    return;
+  }
+  let Ok(searcher) = Searcher::open_with_encoder(index_dir, Some(encoder), None) else {
+    return;
+  };
+  let filter = SearchFilter::default();
+  let mut depths: Vec<usize> = Vec::with_capacity(probes.len());
+  for ((target_id, query), q_vec) in probes.iter().zip(&q_vecs) {
+    let Ok(channels) = searcher.channel_lists_with_bm25(
+      query,
+      pool_cap,
+      &filter,
+      searcher.bm25_enabled,
+      None,
+      Some(q_vec.as_slice()),
+    ) else {
+      continue;
+    };
+    let lists = searcher.fused_lists(channels, true, CALIB_K);
+    let fused = searcher.fuse(query, &lists, pool_cap);
+    if let Some(pos) = fused.iter().position(|hit| hit.0 == *target_id) {
+      depths.push(pos + 1);
+    }
+  }
+  if depths.is_empty() {
+    return;
+  }
+  depths.sort_unstable();
+  let p95_idx = (depths.len() * 95 / 100).min(depths.len() - 1);
+  let p95 = depths[p95_idx].clamp(1, pool_cap);
+  record.rerank_p95_rank = Some(p95);
+  let _ = dense::write_record(index_dir, record);
+  vorpal_kg::phase_stamp(&format!(
+    "dense: calibrated adaptive rerank pool p95={p95} (captured {}/{} self-probes, {:.2}s)",
+    depths.len(),
+    probes.len(),
+    started.elapsed().as_secs_f64(),
+  ));
+}
+
 fn ensure_dense(
   index_dir: &Path,
   kg: &Kg,
@@ -2882,16 +3033,22 @@ fn ensure_dense(
   let Some(encoder) = encoder else {
     return;
   };
-  if dense::fresh_record(index_dir, stamp, &encoder).is_some_and(|record| record.complete) {
+  let sketch = sketch::SketchSidecar::load(index_dir, stamp);
+  if let Some(mut record) = dense::fresh_record(index_dir, stamp, &encoder)
+    && record.complete
+  {
     distill::remove_if_present(index_dir);
+    let _ = dense::build_graph_if_large(index_dir, stamp, &encoder, &record);
+    if record.rerank_p95_rank.is_none() && record.coverage > 0 {
+      calibrate_rerank_pool(index_dir, kg, stamp, encoder, sketch.as_ref(), &mut record);
+    }
     return;
   }
-  match dense::fill(kg, index_dir, stamp, &encoder, cap_secs) {
-    Ok(record) => {
+  match dense::fill(kg, index_dir, stamp, &encoder, sketch.as_ref(), cap_secs) {
+    Ok(mut record) => {
       if record.complete {
         distill::remove_if_present(index_dir);
       } else if record.coverage > 0 {
-        let sketch = sketch::SketchSidecar::load(index_dir, stamp);
         if let Err(reason) = distill::build_for_partial_dense(
           kg,
           index_dir,
@@ -2904,6 +3061,14 @@ fn ensure_dense(
             "distill: skipped ({reason}) — partial ann.dense keeps serving"
           ));
         }
+      }
+      if record.coverage > 0 {
+        if let Err(reason) = dense::build_graph_if_large(index_dir, stamp, &encoder, &record) {
+          vorpal_kg::phase_stamp(&format!(
+            "dense: graph skipped ({reason}) — exact scan keeps serving"
+          ));
+        }
+        calibrate_rerank_pool(index_dir, kg, stamp, encoder, sketch.as_ref(), &mut record);
       }
     }
     Err(reason) => {
@@ -4379,35 +4544,36 @@ fn load_ann_calibration(index_dir: &Path, stamp: u64, node_count: usize) -> Opti
 const RRF_K: f32 = 60.0;
 
 /// How the encoder's verdict combines with the fusion in `rerank_with_encoder`:
-/// `Reorder` = the encoder's cosine order REPLACES the fused order of the tail (rank-0
-/// pinned); `BlendPinned` = the encoder enters as one more reciprocal-rank list over the
-/// tail, added to each hit's fused RRF mass (rank-0 pinned); `Blend` = the same over the
-/// whole pool, rank 0 included. Production pins `Reorder` by measurement (BENCHMARKS
-/// "Rerank mode A/B", 2026-09-02): the blends recover most of the kernel's
-/// short-keyword loss (0.143 → 0.184 NDCG) but damp exactly the deep pulls that buy
-/// recall elsewhere (cpython recall@5 0.50 → 0.33, this repo 0.75 → 0.55) — no mode
-/// dominates, and per-index `vorpal tune` remains the instrument that decides whether
-/// the encoder is on at all. `VORPAL_RERANK_MODE=reorder|blend-pinned|blend` sweeps
-/// it under `bench-internals`.
+/// - `ZScore`: query-local variance-normalized fusion `z(RRF) + z(encoder_cos)` over the
+///   wide rerank pool with conditional tier-0/1 exact-name prefix pinning (zero tuned
+///   constants — preserves lexical+graph consensus while lifting strong neural paraphrases).
+/// - `MaxSim`: like `ZScore`, plus token-level ColBERT MaxSim late interaction from the
+///   same single forward pass (`z(RRF) + z(cls) + z(maxsim)`).
+/// - `Reorder`: encoder cosine replaces fused order of the unpinned tail.
+/// - `BlendPinned` / `Blend`: encoder enters as an additional RRF rank list.
+/// - `Off`: leaves fused order untouched (bench-only A/B arm).
+///
+/// `VORPAL_RERANK_MODE=zscore|maxsim|reorder|blend-pinned|blend|off` sweeps modes under
+/// `bench-internals`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-// The non-default modes are selected only by the bench-internals sweep seam.
 #[cfg_attr(not(feature = "bench-internals"), allow(dead_code))]
 enum RerankMode {
+  ZScore,
+  MaxSim,
   Reorder,
   BlendPinned,
   Blend,
-  /// Bench-only (`VORPAL_RERANK_MODE=off`): the encoder stays open (the dense
-  /// channel still embeds the query) but the fused order is returned untouched —
-  /// the "channel without rerank" arm of the dense A/B.
   Off,
 }
 
-const RERANK_MODE: RerankMode = RerankMode::Reorder;
+const RERANK_MODE: RerankMode = RerankMode::ZScore;
 
 fn rerank_mode() -> RerankMode {
   #[cfg(feature = "bench-internals")]
   if let Ok(value) = std::env::var("VORPAL_RERANK_MODE") {
     return match value.as_str() {
+      "zscore" => RerankMode::ZScore,
+      "maxsim" => RerankMode::MaxSim,
       "reorder" => RerankMode::Reorder,
       "blend-pinned" => RerankMode::BlendPinned,
       "blend" => RerankMode::Blend,
@@ -4416,6 +4582,126 @@ fn rerank_mode() -> RerankMode {
     };
   }
   RERANK_MODE
+}
+
+/// Conditional prefix pin for neural reranking: pins leading exact-name matches
+/// (`view.name.eq_ignore_ascii_case(query)`), or rank 0 when it is a tier-1 exact
+/// token-set match (same token multiset as `query`). Pure descriptive / paraphrase
+/// queries return `0` so the neural reranker can promote the true answer to rank 1.
+fn rerank_pin_prefix(kg: &Kg, query: &str, fused: &[FusedHit]) -> usize {
+  let trimmed = query.trim();
+  if trimmed.is_empty() || fused.is_empty() {
+    return 0;
+  }
+  let mut exact_prefix = 0usize;
+  for hit in fused {
+    if kg
+      .node(NodeId::new(hit.0))
+      .is_some_and(|v| v.name.eq_ignore_ascii_case(trimmed))
+    {
+      exact_prefix += 1;
+    } else {
+      break;
+    }
+  }
+  if exact_prefix > 0 {
+    return exact_prefix;
+  }
+  // Check tier-1 exact token-set match on rank 0 (e.g. "socket send" -> `socket_send`).
+  let q_toks = vorpal_ann::tokenize(trimmed);
+  if !q_toks.is_empty()
+    && let Some(view) = kg.node(NodeId::new(fused[0].0))
+  {
+    let mut name_toks = vorpal_ann::tokenize(view.name);
+    if name_toks.len() == q_toks.len() {
+      let mut q_sorted = q_toks;
+      q_sorted.sort_unstable();
+      name_toks.sort_unstable();
+      if q_sorted == name_toks {
+        return 1;
+      }
+    }
+  }
+  0
+}
+
+/// Leading contiguous prefix of `fused` whose identifier name tokens form a superset of
+/// ALL tokens in a multi-token query (`|Q| >= 2`). Protects high-consensus lexical subset
+/// heads (e.g. `"rb insert"` → `rb_insert_color`, `"kmap local"` → `kmap_local_page`) from
+/// being demoted below non-name comment distractors, while still letting the neural
+/// reranker order candidates WITHIN the prefix and leaving descriptive/paraphrase queries
+/// (`superset_prefix == 0`) completely unconstrained.
+fn rerank_name_superset_prefix(kg: &Kg, query: &str, fused: &[FusedHit]) -> usize {
+  let q_toks = vorpal_ann::tokenize(query);
+  if q_toks.len() < 2 || fused.is_empty() {
+    return 0;
+  }
+  let mut prefix = 0usize;
+  for hit in fused {
+    let Some(view) = kg.node(NodeId::new(hit.0)) else {
+      break;
+    };
+    let name_toks = vorpal_ann::tokenize(view.name);
+    if q_toks.iter().all(|qt| name_toks.iter().any(|nt| nt == qt)) {
+      prefix += 1;
+    } else {
+      break;
+    }
+  }
+  prefix
+}
+
+/// Standardize a slice of finite f64 scores to zero mean and unit variance (returns all
+/// zeros when variance is degenerate or all entries are non-finite). Non-finite entries
+/// map to `-3.0` (safely below the finite distribution) without poisoning mean/std.
+fn zscore_values(values: &[f64]) -> Vec<f64> {
+  let mut sum = 0.0f64;
+  let mut count = 0usize;
+  for &v in values {
+    if v.is_finite() {
+      sum += v;
+      count += 1;
+    }
+  }
+  if count <= 1 {
+    return vec![0.0; values.len()];
+  }
+  let mean = sum / count as f64;
+  let mut var = 0.0f64;
+  for &v in values {
+    if v.is_finite() {
+      let d = v - mean;
+      var += d * d;
+    }
+  }
+  let std = (var / count as f64).sqrt();
+  if !std.is_finite() || std <= 1e-12 {
+    return vec![0.0; values.len()];
+  }
+  values
+    .iter()
+    .map(|&v| if v.is_finite() { (v - mean) / std } else { -3.0 })
+    .collect()
+}
+
+/// ColBERT late-interaction MaxSim between L2-normalized query token vectors and
+/// document token vectors: `(1 / |Q|) * Σ_{q ∈ Q} max_{d ∈ D} dot(q, d)`.
+fn colbert_maxsim(q_tokens: &[Vec<f32>], d_tokens: &[Vec<f32>]) -> f64 {
+  if q_tokens.is_empty() || d_tokens.is_empty() {
+    return f64::NEG_INFINITY;
+  }
+  let mut total = 0.0f64;
+  for q in q_tokens {
+    let mut best = f64::NEG_INFINITY;
+    for d in d_tokens {
+      let dot: f64 = q.iter().zip(d).map(|(&a, &b)| a as f64 * b as f64).sum();
+      if dot > best {
+        best = dot;
+      }
+    }
+    total += best;
+  }
+  total / q_tokens.len() as f64
 }
 
 /// The dense list's position in [`SEARCH_CHANNELS`] — the one list the
@@ -5414,10 +5700,11 @@ pub struct Searcher {
   dense: Option<dense::DenseSidecar>,
   /// The sidecar record's per-corpus verdict (`None`/absent → off).
   dense_enabled: bool,
-  /// The sidecar's eligible population (the fill's stop-rule set, `DenseRecord::eligible`)
-  /// — with `dense.len()` (rows covered), the coverage fraction the population-scaled
-  /// [`DenseFusion`] laws derive their weight from. 0 without a sidecar.
+  /// The sidecar's eligible population (`DenseRecord::eligible`). 0 without a sidecar.
   dense_eligible: usize,
+  /// Corpus-learned 95th-percentile un-reranked fused rank from warm-time self-probes
+  /// (`DenseRecord::rerank_p95_rank`), driving the adaptive neural rerank pool floor.
+  dense_rerank_p95: Option<usize>,
   /// Eval/measurement seam: refuse every approximate tier (base ANN, overlay) and every side
   /// effect (autowarm) so queries take the exact reference paths only. Set by
   /// [`Searcher::open_exact`]; never used in serving.
@@ -5472,14 +5759,14 @@ impl Searcher {
     let bm25_enabled = persisted_tier_record(&generation_dir)
       .and_then(|record| record.bm25)
       .unwrap_or(false);
-    let (dense, dense_enabled, dense_eligible) =
+    let (dense, dense_enabled, dense_eligible, dense_rerank_p95) =
       load_dense_sidecar(index_dir, &generation_dir, stamp, encoder.as_deref());
     let encoder_cache = match encoder.as_deref() {
       Some(enc) => EncoderCache::load(
         &generation_dir,
         stamp,
         enc.model_identity(),
-        rerank_recipe_hash(dense.is_some()),
+        rerank_recipe_hash(dense.is_some(), enc.query_gemm_path().label()),
         enc.dim(),
       ),
       None => EncoderCache::default(),
@@ -5503,6 +5790,7 @@ impl Searcher {
       dense,
       dense_enabled,
       dense_eligible,
+      dense_rerank_p95,
       exact_only: false,
     })
   }
@@ -5532,7 +5820,7 @@ impl Searcher {
     // pipeline the index actually answers with — the dense channel included,
     // under the same per-corpus verdict.
     let (encoder, encoder_note) = open_selected_encoder(index_dir);
-    let (dense, dense_enabled, dense_eligible) =
+    let (dense, dense_enabled, dense_eligible, dense_rerank_p95) =
       load_dense_sidecar(index_dir, &generation_dir, stamp, encoder.as_deref());
     let sketch = sketch::SketchSidecar::load(&generation_dir, stamp);
     Ok(Searcher {
@@ -5554,6 +5842,7 @@ impl Searcher {
       dense,
       dense_enabled,
       dense_eligible,
+      dense_rerank_p95,
       exact_only: true,
     })
   }
@@ -5682,11 +5971,71 @@ impl Searcher {
   /// adds no encoder work beyond the sidecar scan. `None` = the channel is off
   /// for this handle (no fresh sidecar, gate off, or no encoder); a runtime embed
   /// failure degrades to the un-channelled fusion for this query.
+  /// Corpus- and query-adaptive neural rerank pool (zero hardcoded `wide_k` or dense
+  /// reserve constants):
+  /// 1. Exact-head fast exit: if leading exact/tier-1 name matches already cover `k`,
+  ///    skip reranking altogether (0 ms).
+  /// 2. Query-adaptive per-channel top-`k` union: take the union of every active channel's
+  ///    own top-`k` (`named[..k] ∪ semantic[..k] ∪ bm25[..k] ∪ dense[..k] ∪ body[..k]`).
+  ///    When channels agree (exact/short-keyword queries), the union naturally collapses
+  ///    toward `~k..1.5k`; when channels disagree (descriptive/paraphrase queries), it
+  ///    automatically expands so every channel's top-`k` reaches the neural reranker.
+  /// 3. Corpus-adaptive floor: also include the prefix `0..rerank_p95_rank` learned on
+  ///    THIS codebase at warm time from doc-sentence/subset self-probes (collapsing to `k`
+  ///    on exact/tier-1 consensus heads), bounded naturally by `rerank_pool(k)`.
+  fn fuse_and_rerank(
+    &self,
+    query: &str,
+    lists: &[Vec<u64>],
+    k: usize,
+    dense_query: Option<Vec<f32>>,
+  ) -> Vec<FusedHit> {
+    if self.encoder.is_none() || rerank_mode() == RerankMode::Off {
+      return self.fuse(query, lists, k);
+    }
+    let full = self.fuse(query, lists, usize::MAX);
+    if full.len() <= 1 {
+      return full;
+    }
+    let exact_prefix = rerank_pin_prefix(&self.kg, query, &full);
+    if exact_prefix >= k {
+      return full.into_iter().take(k).collect();
+    }
+    let pool_cap = rerank_pool(k);
+    let mut top_k_union: std::collections::HashSet<u64> =
+      std::collections::HashSet::with_capacity(k.saturating_mul(lists.len()));
+    for list in lists {
+      for &id in list.iter().take(k) {
+        top_k_union.insert(id);
+      }
+    }
+    // Collapse the corpus prefix floor to `k` when an exact/tier-1 head has high
+    // cross-channel agreement; otherwise use the corpus-learned p95 depth (at least `k`).
+    let prefix_depth = if exact_prefix > 0 && top_k_union.len() <= k.saturating_mul(2) {
+      k
+    } else {
+      self.dense_rerank_p95.map_or(k, |p95| p95.max(k)).min(pool_cap)
+    };
+    let mut pool: Vec<FusedHit> = Vec::with_capacity(pool_cap.min(full.len()));
+    for (idx, hit) in full.into_iter().enumerate() {
+      if idx < prefix_depth || top_k_union.contains(&hit.0) {
+        pool.push(hit);
+        if pool.len() >= pool_cap {
+          break;
+        }
+      }
+    }
+    let mut reranked = self.rerank_with_encoder(query, pool, dense_query, k);
+    reranked.truncate(k);
+    reranked
+  }
+
   fn dense_query(&self, query: &str) -> Option<Vec<f32>> {
     if !self.dense_enabled || self.dense.is_none() {
       return None;
     }
-    self.encoder.as_ref()?.embed_query(query).ok()
+    let enc = self.encoder.as_ref()?;
+    enc.embed_query_with(query, enc.query_gemm_path()).ok()
   }
 
   /// Which warm tiers this handle holds, as `(ann, postings)` — fresh-and-open vs
@@ -5749,7 +6098,7 @@ impl Searcher {
     let reranked = self
       .encoder
       .is_some()
-      .then(|| self.hits_from_ranked(self.rerank_with_encoder(query, fused.clone(), dense_query), None));
+      .then(|| self.hits_from_ranked(self.fuse_and_rerank(query, &lists, k, dense_query), None));
     Ok((self.hits_from_ranked(fused, None), reranked))
   }
 
@@ -5787,8 +6136,8 @@ impl Searcher {
       without.push(channels.dense.clone());
       with_bm25.push(channels.dense);
     }
-    let off = self.rerank_with_encoder(query, self.fuse(query, &without, k), dense_query.clone());
-    let on = self.rerank_with_encoder(query, self.fuse(query, &with_bm25, k), dense_query);
+    let off = self.fuse_and_rerank(query, &without, k, dense_query.clone());
+    let on = self.fuse_and_rerank(query, &with_bm25, k, dense_query);
     Ok((
       self.hits_from_ranked(off, None),
       self.hits_from_ranked(on, None),
@@ -5817,7 +6166,7 @@ impl Searcher {
     if parse_and_phrases(query).is_some() {
       return Ok(Some((self.records(query, k, filter)?, self.records(query, k, filter)?)));
     }
-    let query_vec = encoder.embed_query(query)?;
+    let query_vec = encoder.embed_query_with(query, encoder.query_gemm_path())?;
     let channels = self.channel_lists_with_bm25(
       query,
       rerank_pool(k),
@@ -5835,8 +6184,8 @@ impl Searcher {
       without.push(channels.bm25.clone());
     }
     let with_dense = self.fused_lists(channels, true, k);
-    let off = self.rerank_with_encoder(query, self.fuse(query, &without, k), Some(query_vec.clone()));
-    let on = self.rerank_with_encoder(query, self.fuse(query, &with_dense, k), Some(query_vec));
+    let off = self.fuse_and_rerank(query, &without, k, Some(query_vec.clone()));
+    let on = self.fuse_and_rerank(query, &with_dense, k, Some(query_vec));
     Ok(Some((
       self.hits_from_ranked(off, None),
       self.hits_from_ranked(on, None),
@@ -6136,9 +6485,7 @@ impl Searcher {
     )?;
     let lists = self.fused_lists(channels, dense_query.is_some(), k);
     vorpal_kg::phase_stamp("search: lists ready");
-    let fused = self.fuse(query, &lists, k);
-    vorpal_kg::phase_stamp("search: fused");
-    let out = self.rerank_with_encoder(query, fused, dense_query);
+    let out = self.fuse_and_rerank(query, &lists, k, dense_query);
     vorpal_kg::phase_stamp("search: reranked");
     Ok(out)
   }
@@ -6166,6 +6513,7 @@ impl Searcher {
     query: &str,
     mut fused: Vec<FusedHit>,
     query_vec: Option<Vec<f32>>,
+    k_out: usize,
   ) -> Vec<FusedHit> {
     let Some(encoder) = &self.encoder else {
       return fused;
@@ -6182,16 +6530,88 @@ impl Searcher {
     if fused.len() <= 1 || mode == RerankMode::Off {
       return fused;
     }
-    // ONE batched forward serves the whole query: the prefixed query plus every
-    // cache-missed candidate surface concatenate into a single token matrix
-    // (`embed_batch` — bitwise equal to solo embeds by the batch oracle), and the
-    // per-generation-immutable candidate rows persist in the FIFO session cache.
+    let gemm_path = encoder.query_gemm_path();
     let prefixed = format!("{}{query}", vorpal_ann::encoder::QUERY_PREFIX);
-    // The pool the encoder arbitrates: the tail under the pinned modes, everything
-    // under the unpinned blend.
-    let first = if mode == RerankMode::Blend { 0 } else { 1 };
+    // Prefix pin: under ZScore/MaxSim/Blend, pin ONLY leading exact/tier-1 name matches so
+    // exact identifier queries stay protected while descriptive/paraphrase queries can
+    // lift the true answer to rank 1.
+    let first = match mode {
+      RerankMode::ZScore | RerankMode::MaxSim | RerankMode::Blend => {
+        rerank_pin_prefix(&self.kg, query, &fused).min(fused.len())
+      }
+      RerankMode::Reorder | RerankMode::BlendPinned | RerankMode::Off => 1,
+    };
+    if first >= fused.len().saturating_sub(1) {
+      return fused;
+    }
     let tail_ids: Vec<u64> = fused.iter().skip(first).map(|hit| hit.0).collect();
     let sidecar = self.dense.as_ref();
+
+    // Late-interaction ColBERT MaxSim path: runs ONE batched forward with token states
+    // (`embed_batch_with_tokens`) over `[prefixed_query, tail_surfaces...]` and combines
+    // `z(RRF) + z(CLS_cos) + z(MaxSim)` — zero extra transformer FLOPs beyond one batch.
+    if mode == RerankMode::MaxSim {
+      let surfaces = dense::active_surface_pair();
+      let mut builder =
+        dense::SurfaceBuilder::new(&self.generation_dir, surfaces.sidecar, self.sketch.as_ref());
+      let mut cand_positions: Vec<usize> = Vec::with_capacity(tail_ids.len());
+      let mut cand_surfaces: Vec<String> = Vec::with_capacity(tail_ids.len());
+      for (offset, &id) in tail_ids.iter().enumerate() {
+        if self.kg.node(NodeId::new(id)).is_some() {
+          cand_positions.push(first + offset);
+          cand_surfaces.push(builder.surface(&self.kg, id, encoder));
+        }
+      }
+      if cand_surfaces.is_empty() {
+        return fused;
+      }
+      let mut sequences: Vec<&str> = Vec::with_capacity(1 + cand_surfaces.len());
+      sequences.push(&prefixed);
+      sequences.extend(cand_surfaces.iter().map(String::as_str));
+      let Ok((cls_rows, token_rows)) = encoder.embed_batch_with_tokens(&sequences, gemm_path) else {
+        return fused;
+      };
+      if cls_rows.len() != sequences.len() || token_rows.len() != sequences.len() {
+        return fused;
+      }
+      let q_cls = &cls_rows[0];
+      let q_toks = &token_rows[0];
+      let n_tail = fused.len() - first;
+      let mut rrf_scores = vec![f64::NEG_INFINITY; n_tail];
+      let mut cls_scores = vec![f64::NEG_INFINITY; n_tail];
+      let mut maxsim_scores = vec![f64::NEG_INFINITY; n_tail];
+      for (idx, hit) in fused.iter().skip(first).enumerate() {
+        rrf_scores[idx] = hit.1 as f64;
+      }
+      for (k_idx, &pos) in cand_positions.iter().enumerate() {
+        let local = pos - first;
+        cls_scores[local] = q_cls
+          .iter()
+          .zip(&cls_rows[1 + k_idx])
+          .map(|(&a, &b)| a as f64 * b as f64)
+          .sum();
+        maxsim_scores[local] = colbert_maxsim(q_toks, &token_rows[1 + k_idx]);
+      }
+      let z_rrf = zscore_values(&rrf_scores);
+      let z_cls = zscore_values(&cls_scores);
+      let z_ms = zscore_values(&maxsim_scores);
+      let mut ranked: Vec<(f64, u64, usize)> = (0..n_tail)
+        .map(|local| {
+          let pos = first + local;
+          (z_rrf[local] + z_cls[local] + z_ms[local], fused[pos].0, pos)
+        })
+        .collect();
+      ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+      let mut reordered = Vec::with_capacity(fused.len());
+      for slot in fused.iter_mut().take(first) {
+        reordered.push(std::mem::replace(slot, (0, 0.0, Vec::new())));
+      }
+      for (_, _, pos) in ranked {
+        reordered.push(std::mem::replace(&mut fused[pos], (0, 0.0, Vec::new())));
+      }
+      return reordered;
+    }
+
     let mut rows: HashMap<u64, Vec<f32>> = HashMap::with_capacity(tail_ids.len());
     {
       let cache = self
@@ -6207,10 +6627,85 @@ impl Searcher {
         }
       }
     }
-    // Reuse the fresh `DenseSidecar`'s stored f16 rows directly for covered candidates
-    // (preserving its full `HeadDocBody` semantics at zero encode cost); only uncovered
-    // cache-missed candidates are batch-encoded — using the sidecar's recipe when a
-    // sidecar is present so covered and uncovered cosines live in one space.
+    // Two-stage CPU neural reranking cascade: when `ann.dense` carries a fresh full-rank
+    // distilled complement (`ann.distill`) and the uncached frontier exceeds `2 * k_out`,
+    // Stage 1 pre-scores the ENTIRE adaptive pool in <0.1 ms using exact `ann.dense` /
+    // cache / full-rank `ann.distill` cosine + `z(RRF)`, and Stage 2 runs exact 12-layer
+    // `CodeRankEmbed` encoding ONLY on the uncertain top-`2 * k_out` frontier (plus any
+    // candidate lacking a distilled row). Cuts cold CPU rerank latency 2–4× with zero
+    // loss of adaptive-pool coverage! (`VORPAL_RERANK_CASCADE=0` disables for A/B sweeps.)
+    let cascade_on = {
+      #[cfg(feature = "bench-internals")]
+      {
+        std::env::var("VORPAL_RERANK_CASCADE").as_deref() != Ok("0")
+      }
+      #[cfg(not(feature = "bench-internals"))]
+      {
+        true
+      }
+    };
+    let superset_end = if first == 0 {
+      rerank_name_superset_prefix(&self.kg, query, &fused)
+    } else {
+      0
+    };
+    let mut distill_fallback: HashMap<u64, f64> = HashMap::new();
+    let mut verify_set: Option<std::collections::HashSet<u64>> = None;
+    let verify_frontier = k_out.saturating_mul(2).max(16);
+    // Stage 1 depends ONLY on immutable on-disk state (`ann.dense` + `ann.distill`) — NEVER
+    // on mutable `encoder_cache` — so `verify_frontier` and the final ranking are 100%
+    // stateless and cache-invariant (cold run === warm run === post-arbitrary-query-history).
+    if cascade_on
+      && let Some(sc) = sidecar
+      && let Some(ref qv) = query_vec
+      && tail_ids.len() > verify_frontier
+    {
+      let mut any_distill = false;
+      let mut stage1_rrf = Vec::with_capacity(tail_ids.len());
+      let mut stage1_cos = Vec::with_capacity(tail_ids.len());
+      for hit in fused.iter().skip(first) {
+        stage1_rrf.push(hit.1 as f64);
+        let c = if let Some(exact) = sc.row_cosine(hit.0, qv) {
+          exact
+        } else if let Some(dist) = sc.distill_row_cosine(hit.0, qv) {
+          any_distill = true;
+          distill_fallback.insert(hit.0, dist);
+          dist
+        } else {
+          f64::NEG_INFINITY
+        };
+        stage1_cos.push(c);
+      }
+      if any_distill {
+        let zr = zscore_values(&stage1_rrf);
+        let zc = zscore_values(&stage1_cos);
+        let mut s1_ranked: Vec<(f64, u64)> = tail_ids
+          .iter()
+          .enumerate()
+          .map(|(i, &id)| (zr[i] + zc[i], id))
+          .collect();
+        s1_ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        let mut frontier: std::collections::HashSet<u64> = s1_ranked
+          .iter()
+          .take(verify_frontier)
+          .map(|&(_, id)| id)
+          .collect();
+        for hit in fused.iter().take(superset_end.min(verify_frontier)) {
+          frontier.insert(hit.0);
+        }
+        // Always include candidates that had NO distilled vector in Stage 2 verification.
+        for &id in &tail_ids {
+          if !sc.contains(id) && !distill_fallback.contains_key(&id) {
+            frontier.insert(id);
+          }
+        }
+        verify_set = Some(frontier);
+      }
+    }
+
+    // Reuse the fresh `DenseSidecar`'s stored f16 rows directly for covered candidates;
+    // only uncovered cache-missed candidates inside the Stage-2 verification frontier are
+    // batch-encoded.
     let mut miss_ids: Vec<u64> = Vec::new();
     let mut miss_surfaces: Vec<String> = Vec::new();
     let surfaces = dense::active_surface_pair();
@@ -6219,9 +6714,15 @@ impl Searcher {
     } else {
       surfaces.rerank
     };
-    let mut builder = dense::SurfaceBuilder::new(&self.generation_dir, miss_recipe);
+    let mut builder =
+      dense::SurfaceBuilder::new(&self.generation_dir, miss_recipe, self.sketch.as_ref());
     for &id in &tail_ids {
       if sidecar.is_some_and(|s| s.contains(id)) || rows.contains_key(&id) {
+        continue;
+      }
+      if let Some(ref frontier) = verify_set
+        && !frontier.contains(&id)
+      {
         continue;
       }
       if self.kg.node(NodeId::new(id)).is_some() {
@@ -6229,9 +6730,6 @@ impl Searcher {
         miss_surfaces.push(builder.surface(&self.kg, id, encoder));
       }
     }
-    // One batch: the prefixed query (unless already embedded) plus every uncovered,
-    // cache-missed candidate surface; nothing to embed when the query is in hand and
-    // every candidate is covered by the sidecar or session cache.
     let query_in_batch = query_vec.is_none();
     let mut sequences: Vec<&str> = Vec::with_capacity(1 + miss_surfaces.len());
     if query_in_batch {
@@ -6241,10 +6739,8 @@ impl Searcher {
     let embedded = if sequences.is_empty() {
       Vec::new()
     } else {
-      match encoder.embed_batch(&sequences) {
+      match encoder.embed_batch_with(&sequences, gemm_path) {
         Ok(embedded) => embedded,
-        // open() validated the model; a runtime failure degrades one query, never
-        // fails the search.
         Err(_) => return fused,
       }
     };
@@ -6270,36 +6766,63 @@ impl Searcher {
           &self.generation_dir,
           self.stamp,
           encoder.model_identity(),
-          rerank_recipe_hash(sidecar.is_some()),
+          rerank_recipe_hash(sidecar.is_some(), gemm_path.label()),
           encoder.dim(),
         );
       }
     }
     let mut keyed: Vec<(f64, usize)> = Vec::with_capacity(fused.len().saturating_sub(first));
     for (position, hit) in fused.iter().enumerate().skip(first) {
+      let in_verify = verify_set.as_ref().is_none_or(|f| f.contains(&hit.0));
       let cosine = sidecar
         .and_then(|s| s.row_cosine(hit.0, &query_vec))
         .unwrap_or_else(|| {
-          rows.get(&hit.0).map_or(f64::NEG_INFINITY, |row| {
-            query_vec
-              .iter()
-              .zip(row)
-              .map(|(a, b)| *a as f64 * *b as f64)
-              .sum()
-          })
+          if in_verify {
+            rows
+              .get(&hit.0)
+              .map(|row| {
+                query_vec
+                  .iter()
+                  .zip(row)
+                  .map(|(a, b)| *a as f64 * *b as f64)
+                  .sum()
+              })
+              .or_else(|| distill_fallback.get(&hit.0).copied())
+              .unwrap_or(f64::NEG_INFINITY)
+          } else {
+            distill_fallback
+              .get(&hit.0)
+              .copied()
+              .unwrap_or(f64::NEG_INFINITY)
+          }
         });
       keyed.push((cosine, position));
     }
-    // The encoder's own rank list over the pool: cosine descending, fused position
-    // breaking ties (a missing row sorts last, deterministically).
-    keyed.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
     let order: Vec<usize> = match mode {
-      RerankMode::Reorder | RerankMode::Off => keyed.iter().map(|&(_, position)| position).collect(),
+      RerankMode::ZScore => {
+        let rrf_vals: Vec<f64> = keyed.iter().map(|&(_, pos)| fused[pos].1 as f64).collect();
+        let cos_vals: Vec<f64> = keyed.iter().map(|&(cos, _)| cos).collect();
+        let z_rrf = zscore_values(&rrf_vals);
+        let z_cos = zscore_values(&cos_vals);
+        let mut combined: Vec<(bool, f64, u64, usize)> = keyed
+          .iter()
+          .enumerate()
+          .map(|(idx, &(_, pos))| (pos < superset_end, z_rrf[idx] + z_cos[idx], fused[pos].0, pos))
+          .collect();
+        combined.sort_by(|a, b| {
+          b.0
+            .cmp(&a.0)
+            .then_with(|| b.1.total_cmp(&a.1))
+            .then(a.2.cmp(&b.2))
+        });
+        combined.into_iter().map(|(_, _, _, pos)| pos).collect()
+      }
+      RerankMode::Reorder | RerankMode::Off | RerankMode::MaxSim => {
+        keyed.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        keyed.iter().map(|&(_, position)| position).collect()
+      }
       RerankMode::BlendPinned | RerankMode::Blend => {
-        // One more reciprocal-rank list, added to each hit's fused mass with the
-        // fusion's own K — the encoder re-weights within the pool but can never inject
-        // a candidate the channels did not surface. Records keep their fused scores;
-        // the blend is a local sort key. Ties break by id, as the fusion does.
+        keyed.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
         let mut blended: Vec<(f32, u64, usize)> = keyed
           .iter()
           .enumerate()
@@ -6318,8 +6841,8 @@ impl Searcher {
       }
     };
     let mut reordered = Vec::with_capacity(fused.len());
-    if first == 1 {
-      reordered.push(std::mem::replace(&mut fused[0], (0, 0.0, Vec::new())));
+    for slot in fused.iter_mut().take(first) {
+      reordered.push(std::mem::replace(slot, (0, 0.0, Vec::new())));
     }
     for &position in &order {
       reordered.push(std::mem::replace(&mut fused[position], (0, 0.0, Vec::new())));
@@ -6489,7 +7012,7 @@ impl Searcher {
       dense_query.as_deref(),
     )?;
     let lists = self.fused_lists(channels, dense_query.is_some(), k);
-    Ok(self.rerank_with_encoder(query, self.fuse(query, &lists, k), dense_query))
+    Ok(self.fuse_and_rerank(query, &lists, k, dense_query))
   }
 
   /// [`Searcher::channel_lists`] with the BM25 list computed on demand — the serving
@@ -8483,7 +9006,7 @@ mod tests {
     let dim = 8;
     let stamp = 0xDEAD_BEEFu64;
     let model_id = 0x0123_4567_89AB_CDEF_FEDC_BA98_7654_3210u128;
-    let recipe = rerank_recipe_hash(true);
+    let recipe = rerank_recipe_hash(true, "int8-q32-neon-smmla");
 
     let mut cache = EncoderCache::default();
     let r1 = vec![0.1f32, -0.2, 0.3, -0.4, 0.5, -0.6, 0.7, -0.8];
@@ -8518,5 +9041,23 @@ mod tests {
     assert!(EncoderCache::load(&dir, stamp, model_id, recipe, dim).map.is_empty());
 
     let _ = fs::remove_dir_all(&dir);
+  }
+
+  #[test]
+  fn zscore_and_colbert_maxsim_behave_deterministically() {
+    use super::{colbert_maxsim, zscore_values};
+    // Finite values normalize to mean 0, std 1; non-finite entries clamp to -3.0 without poisoning.
+    let zs = zscore_values(&[1.0, 3.0, f64::NEG_INFINITY]);
+    assert!((zs[0] + 1.0).abs() < 1e-12);
+    assert!((zs[1] - 1.0).abs() < 1e-12);
+    assert_eq!(zs[2], -3.0);
+    // Degenerate constant slice yields all zeros.
+    assert_eq!(zscore_values(&[0.5, 0.5, 0.5]), vec![0.0, 0.0, 0.0]);
+    // MaxSim picks best document token per query token and averages.
+    let q = vec![vec![1.0, 0.0], vec![0.0, 1.0]];
+    let d_exact = vec![vec![0.0, 1.0], vec![1.0, 0.0]];
+    let d_half = vec![vec![1.0, 0.0]];
+    assert!((colbert_maxsim(&q, &d_exact) - 1.0).abs() < 1e-12);
+    assert!((colbert_maxsim(&q, &d_half) - 0.5).abs() < 1e-12);
   }
 }

@@ -164,6 +164,13 @@ fn generated_table() -> String {
       "sidecar treated as absent → head-only surfaces → warm rebuilds",
     ),
     (
+      "doc-side dense encoder sidecar (`ann.dense`), a warm sidecar outside generation identity",
+      "VERSION",
+      "crates/index/src/dense.rs",
+      version_of("crates/index/src/dense.rs", "VERSION"),
+      "sidecar treated as absent → dense channel off → warm rebuilds",
+    ),
+    (
       "distilled dense complement (`ann.distill`), a warm sidecar outside generation identity",
       "VERSION",
       "crates/index/src/distill.rs",

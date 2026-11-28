@@ -82,7 +82,8 @@ migration, policy #1). The format is a property of a generation, never mixed wit
 | learned embedding model (`ann.model.bin`) | `LEARNED_MODEL_VERSION` (crates/ann/src/learned/persist.rs) | 4 | model unreadable/stale → lexical fallback stated in provenance → warm retrains |
 | text tier — trigram postings per file bucket (`trigrams/<k>.tri` + `trigrams/toc.bin`), a sidecar outside generation identity | `VERSION` (crates/kg/src/trigramstore.rs) | 1 | bucket treated as absent → its files scan exhaustively → the daemon's next warm heals it from source |
 | behaviour sketches (`sketch.bin`), a warm sidecar outside generation identity | `VERSION` (crates/index/src/sketch.rs) | 1 | sidecar treated as absent → head-only surfaces → warm rebuilds |
-| distilled dense complement (`ann.distill`), a warm sidecar outside generation identity | `VERSION` (crates/index/src/distill.rs) | 1 | sidecar treated as absent → partial `ann.dense` serves alone → warm rebuilds |
+| doc-side dense encoder sidecar (`ann.dense`), a warm sidecar outside generation identity | `VERSION` (crates/index/src/dense.rs) | 2 | sidecar treated as absent → dense channel off → warm rebuilds |
+| distilled dense complement (`ann.distill`), a warm sidecar outside generation identity | `VERSION` (crates/index/src/distill.rs) | 3 | sidecar treated as absent → partial `ann.dense` serves alone → warm rebuilds |
 | persistent reranker cache (`ann.rerank.cache`), a query-time cache outside generation identity | `RERANK_CACHE_VERSION` (crates/index/src/lib.rs) | 1 | cache ignored → starts empty, repopulated lazily on rerank misses |
 <!-- END GENERATED VERSION TABLE -->
 

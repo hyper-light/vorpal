@@ -28,66 +28,120 @@ mod forward;
 #[cfg(target_arch = "x86_64")]
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 mod gemm_x86;
+mod gemm_i4;
 mod gemm_i8;
+#[cfg(feature = "encoder-gpu")]
 mod gemm_wgpu;
 mod safetensors;
 mod tokenizer;
+mod tokenizer_bpe;
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use forward::{LayerWeights, ModelWeights};
+use gemm_i4::Int4Layer;
 use gemm_i8::Int8Layer;
 pub use f16::{f16_bits_to_f32, f32_to_f16_bits};
-pub use forward::{GemmPath, bench_gemm, l2_normalize, set_throughput_shards, throughput_shards};
+pub use forward::{
+  AttentionMask, GemmPath, NormKind, NormPlacement, PoolingKind, SequenceClassifierHead,
+  TokenBatch, TransformerSpec, bench_gemm, bench_gemm_i4, forward_batch_general, l2_normalize,
+  rms_norm, score_pairs, set_throughput_shards, throughput_shards,
+};
+pub use tokenizer_bpe::ByteLevelBpe;
+pub use gemm_i4::{
+  Int4Isa, QuantizedMatrixI4, detect_i4 as int4_kernel, gemm_i4, gemm_i4_under,
+  present_i4_kernels as int4_kernels_present,
+};
 pub use gemm_i8::{
   Int8Isa, QuantizedMatrix, detect as int8_kernel, gemm_i8, gemm_i8_under,
   present_kernels as int8_kernels_present,
 };
+#[cfg(feature = "encoder-gpu")]
 pub use gemm_wgpu::{GpuGemm, Tile, TransferReport};
 pub use safetensors::{convert_safetensors_f32_to_f16, safetensors_is_f16};
 
-/// The doc-side device ladder, chosen ONCE per model open (lazily, on the first
-/// doc-side use — the query-side rerank never pays for a GPU it does not use):
-/// `wgpu` compute (weights resident) → the platform sgemm (Accelerate on macOS,
-/// the fixed lanes elsewhere) → fixed-order lanes. Every rung produces
-/// embeddings inside the parity gate (cosine ≥ 0.9999 vs the fixed lanes, the
-/// gated oracles in `tests/encoder.rs`), so the sidecar's rows are admissible
-/// whichever rung built them — and its record names that rung
-/// ([`DocSideRung::label`], which also reflects a runtime retirement).
-/// `VORPAL_ENCODER_GPU=off` skips the GPU rung (operator escape hatch, stated
-/// as the refusal reason); `=software` additionally admits software adapters.
+/// The doc-side execution rung, chosen ONCE per model open (lazily on first
+/// doc-side use — the query-side rerank pays nothing).
+///
+/// Default builds are **100% CPU-only** across Linux, macOS, and Windows:
+/// - macOS: Apple Accelerate `cblas_sgemm` (`Throughput`), AMX-backed
+/// - x86-64 Linux/Windows: owned AVX-512F / AVX2+FMA (`Throughput`)
+/// - ARM64 Linux/Windows (where no vendor BLAS is linked): exact-integer NEON
+///   `smmla`/`sdot` (`Int8`), bit-identical across threads and 4× smaller
+///
+/// Opt-in `encoder-gpu` feature additionally probes a `wgpu` compute device.
 pub struct DocSideRung {
+  #[cfg(feature = "encoder-gpu")]
   gpu: Option<GpuGemm>,
+  cpu_path: GemmPath<'static>,
   refusal: Option<String>,
 }
 
 impl DocSideRung {
-  fn choose(encoder: &CodeEncoder) -> DocSideRung {
-    if std::env::var_os("VORPAL_ENCODER_GPU").is_some_and(|v| v == "off") {
-      return DocSideRung { gpu: None, refusal: Some("disabled by VORPAL_ENCODER_GPU=off".to_string()) };
+  fn default_cpu_path() -> GemmPath<'static> {
+    if let Ok(override_gemm) = std::env::var("VORPAL_DOC_GEMM") {
+      match override_gemm.as_str() {
+        "int4" => return GemmPath::Int4,
+        "int8" => return GemmPath::Int8,
+        "f32" | "fixed" => return GemmPath::FixedOrder,
+        "throughput" => return GemmPath::Throughput,
+        _ => {}
+      }
     }
-    match Self::open_gpu(encoder) {
-      Ok(gpu) => DocSideRung { gpu: Some(gpu), refusal: None },
-      Err(reason) => DocSideRung { gpu: None, refusal: Some(reason) },
+    if GemmPath::throughput_is_native() {
+      GemmPath::Throughput
+    } else if gemm_i8::detect() != Int8Isa::Portable {
+      GemmPath::Int8
+    } else {
+      GemmPath::FixedOrder
+    }
+  }
+
+  fn choose(encoder: &CodeEncoder) -> DocSideRung {
+    let cpu_path = Self::default_cpu_path();
+    #[cfg(feature = "encoder-gpu")]
+    {
+      if std::env::var_os("VORPAL_ENCODER_GPU").is_some_and(|v| v == "off") {
+        return DocSideRung {
+          gpu: None,
+          cpu_path,
+          refusal: Some("disabled by VORPAL_ENCODER_GPU=off".to_string()),
+        };
+      }
+      match Self::open_gpu(encoder) {
+        Ok(gpu) => DocSideRung { gpu: Some(gpu), cpu_path, refusal: None },
+        Err(reason) => DocSideRung { gpu: None, cpu_path, refusal: Some(reason) },
+      }
+    }
+    #[cfg(not(feature = "encoder-gpu"))]
+    {
+      let _ = encoder;
+      DocSideRung {
+        cpu_path,
+        refusal: Some("cpu-only build".to_string()),
+      }
     }
   }
 
   /// Open the device and make every layer matrix resident (≈453 MB for
   /// CodeRankEmbed — once per open, never per batch).
+  #[cfg(feature = "encoder-gpu")]
   fn open_gpu(encoder: &CodeEncoder) -> Result<GpuGemm, String> {
     encoder.open_gpu_with(None)
   }
 
   /// The GEMM path the fill should run under right now.
   pub fn path(&self) -> GemmPath<'_> {
-    match &self.gpu {
-      Some(gpu) => GemmPath::Gpu(gpu),
-      None => GemmPath::Throughput,
+    #[cfg(feature = "encoder-gpu")]
+    if let Some(gpu) = &self.gpu {
+      return GemmPath::Gpu(gpu);
     }
+    self.cpu_path
   }
 
   /// The GPU handle when that rung was chosen (retired or not).
+  #[cfg(feature = "encoder-gpu")]
   pub fn gpu(&self) -> Option<&GpuGemm> {
     self.gpu.as_ref()
   }
@@ -97,18 +151,19 @@ impl DocSideRung {
     self.refusal.as_deref()
   }
 
-  /// Provenance label for the sidecar record — the device-qualified GPU label,
-  /// with `→<next rung> (<fault>)` appended once a runtime fault retired it, or
-  /// the CPU rung's label with the GPU refusal stated.
+  /// Provenance label for the sidecar record.
   pub fn label(&self) -> String {
-    let cpu = GemmPath::Throughput.label();
-    match (&self.gpu, &self.refusal) {
-      (Some(gpu), _) => match gpu.fault() {
+    let cpu = self.cpu_path.label();
+    #[cfg(feature = "encoder-gpu")]
+    if let Some(gpu) = &self.gpu {
+      return match gpu.fault() {
         Some(fault) => format!("{}→{cpu} ({fault})", gpu.label()),
         None => gpu.label().to_string(),
-      },
-      (None, Some(reason)) => format!("{cpu} (gpu: {reason})"),
-      (None, None) => cpu.to_string(),
+      };
+    }
+    match &self.refusal {
+      Some(reason) => format!("{cpu} ({reason})"),
+      None => cpu.to_string(),
     }
   }
 }
@@ -140,6 +195,9 @@ pub struct CodeEncoder {
   /// The int8 projections, quantized at the first [`GemmPath::Int8`] embed
   /// (≈113 MB beside the mapped f32 weights); an error there is stable.
   int8: OnceLock<Result<Vec<Int8Layer>, String>>,
+  /// The group-32 int4 projections, quantized at the first [`GemmPath::Int4`]
+  /// embed (≈64 MB beside the mapped weights); an error there is stable.
+  int4: OnceLock<Result<Vec<Int4Layer>, String>>,
 }
 
 impl CodeEncoder {
@@ -233,9 +291,10 @@ impl CodeEncoder {
       identity,
       rung: OnceLock::new(),
       int8: OnceLock::new(),
+      int4: OnceLock::new(),
     };
     // Fail at open, not first embed: every tensor must exist with its exact shape.
-    encoder.model_weights(None)?;
+    encoder.model_weights(None, None)?;
     Ok(encoder)
   }
 
@@ -243,7 +302,7 @@ impl CodeEncoder {
   /// at first use — rows in parallel; ~113 M weights.
   fn int8_layers(&self) -> Result<&[Int8Layer], String> {
     let built = self.int8.get_or_init(|| {
-      let weights = self.model_weights(None)?;
+      let weights = self.model_weights(None, None)?;
       let (dim, inner) = (self.dim, self.inner);
       weights
         .layers
@@ -267,12 +326,45 @@ impl CodeEncoder {
     self.int8.get().and_then(|r| r.as_ref().ok()).map_or(0, |layers| layers.iter().map(Int8Layer::bytes).sum())
   }
 
-  fn model_weights<'a>(&'a self, int8: Option<&'a [Int8Layer]>) -> Result<ModelWeights<'a>, String> {
+  /// The group-32 int4 projections (`gemm_i4`), quantized once per handle at
+  /// first use — rows in parallel; ~64 MB for CodeRankEmbed-137M.
+  fn int4_layers(&self) -> Result<&[Int4Layer], String> {
+    let built = self.int4.get_or_init(|| {
+      let weights = self.model_weights(None, None)?;
+      let (dim, inner) = (self.dim, self.inner);
+      weights
+        .layers
+        .iter()
+        .map(|layer| {
+          Ok(Int4Layer {
+            wqkv: QuantizedMatrixI4::quantize(layer.wqkv, 3 * dim, dim)?,
+            out_proj: QuantizedMatrixI4::quantize(layer.out_proj, dim, dim)?,
+            fc11: QuantizedMatrixI4::quantize(layer.fc11, inner, dim)?,
+            fc12: QuantizedMatrixI4::quantize(layer.fc12, inner, dim)?,
+            fc2: QuantizedMatrixI4::quantize(layer.fc2, dim, inner)?,
+          })
+        })
+        .collect::<Result<Vec<_>, String>>()
+    });
+    built.as_deref().map_err(Clone::clone)
+  }
+
+  /// Bytes the group-32 int4 projections hold once built (0 before the first `Int4` embed).
+  pub fn int4_bytes(&self) -> usize {
+    self.int4.get().and_then(|r| r.as_ref().ok()).map_or(0, |layers| layers.iter().map(Int4Layer::bytes).sum())
+  }
+
+  fn model_weights<'a>(
+    &'a self,
+    int8: Option<&'a [Int8Layer]>,
+    int4: Option<&'a [Int4Layer]>,
+  ) -> Result<ModelWeights<'a>, String> {
     let mut layers = Vec::with_capacity(self.layers);
     for layer in 0..self.layers {
       let prefix = format!("encoder.layers.{layer}.");
       layers.push(LayerWeights {
         int8: int8.and_then(|layers| layers.get(layer)),
+        int4: int4.and_then(|layers| layers.get(layer)),
         wqkv: self
           .weights
           .matrix(&format!("{prefix}attn.Wqkv.weight"), 3 * self.dim, self.dim)?,
@@ -331,9 +423,10 @@ impl CodeEncoder {
   /// derived tile, or an explicit one: the bench sweep's seam) and every layer
   /// matrix made resident. The gated GPU oracles and `sweep_encoder` use it;
   /// the fill goes through [`CodeEncoder::doc_side_rung`].
+  #[cfg(feature = "encoder-gpu")]
   pub fn open_gpu_with(&self, tile: Option<Tile>) -> Result<GpuGemm, String> {
     let mut gpu = GpuGemm::open_with(&[self.dim, self.inner], tile)?;
-    let weights = self.model_weights(None)?;
+    let weights = self.model_weights(None, None)?;
     for layer in &weights.layers {
       for matrix in [layer.wqkv, layer.out_proj, layer.fc11, layer.fc12, layer.fc2] {
         gpu.make_resident(matrix)?;
@@ -345,7 +438,7 @@ impl CodeEncoder {
   /// The six GEMM shapes of one layer as `(dim_in, weight, rows_out)` — the
   /// bench's dispatch-only ceiling walks them with the resident weights.
   pub fn layer_gemm_shapes(&self, layer: usize) -> Result<Vec<GemmShape<'_>>, String> {
-    let weights = self.model_weights(None)?;
+    let weights = self.model_weights(None, None)?;
     let layer = weights
       .layers
       .get(layer)
@@ -423,7 +516,28 @@ impl CodeEncoder {
 
   /// CLS embedding BEFORE normalization — the reference-parity surface.
   pub fn embed_raw(&self, text: &str) -> Result<Vec<f32>, String> {
-    forward::forward(&self.model_weights(None)?, &self.clamped_ids(text))
+    forward::forward(&self.model_weights(None, None)?, &self.clamped_ids(text))
+  }
+
+  /// Query-side GEMM path: defaults to group-32 `Int8` (`Q8_0`, 0.9977 cosine
+  /// parity, 4–5× faster than fixed-order FP32, bit-identical across OSes/ISAs/
+  /// threads) whenever a SIMD int8 kernel is present, else `FixedOrder`.
+  /// Overridable via `VORPAL_QUERY_GEMM=int8|int4|throughput|f32` for A/B sweeps.
+  pub fn query_gemm_path(&self) -> GemmPath<'static> {
+    if let Ok(mode) = std::env::var("VORPAL_QUERY_GEMM") {
+      match mode.as_str() {
+        "int8" => return GemmPath::Int8,
+        "int4" => return GemmPath::Int4,
+        "throughput" => return GemmPath::Throughput,
+        "f32" | "fixed" => return GemmPath::FixedOrder,
+        _ => {}
+      }
+    }
+    if gemm_i8::detect() != Int8Isa::Portable {
+      GemmPath::Int8
+    } else {
+      GemmPath::FixedOrder
+    }
   }
 
   /// L2-normalized embeddings for a BATCH of texts in ONE forward pass (the
@@ -437,8 +551,9 @@ impl CodeEncoder {
   /// [`Self::embed_batch`] under a selected GEMM path. `Throughput` is the
   /// doc-side sidecar's entry (module doc): same tokenization, same forward,
   /// only the six GEMMs' summation order differs — parity pinned by the gated
-  /// oracle (cosine ≥ 0.9999 vs `FixedOrder` on the goldens). `Int8` swaps the
-  /// GEMMs for the int8 forms (weights quantized here at first use).
+  /// oracle (cosine ≥ 0.9999 vs `FixedOrder` on the goldens). `Int8` / `Int4`
+  /// swap the GEMMs for exact-integer quantized forms (weights quantized lazily
+  /// at first use, bit-identical across OSes and thread counts).
   pub fn embed_batch_with(&self, texts: &[&str], path: GemmPath<'_>) -> Result<Vec<Vec<f32>>, String> {
     let sequences: Vec<Vec<u32>> = texts.iter().map(|text| self.clamped_ids(text)).collect();
     let borrowed: Vec<&[u32]> = sequences.iter().map(Vec::as_slice).collect();
@@ -446,11 +561,41 @@ impl CodeEncoder {
       GemmPath::Int8 => Some(self.int8_layers()?),
       _ => None,
     };
-    let mut rows = forward::forward_batch_with(&self.model_weights(int8)?, &borrowed, path)?;
+    let int4 = match path {
+      GemmPath::Int4 => Some(self.int4_layers()?),
+      _ => None,
+    };
+    let mut rows = forward::forward_batch_with(&self.model_weights(int8, int4)?, &borrowed, path)?;
     for row in &mut rows {
       l2_normalize(row);
     }
     Ok(rows)
+  }
+
+  /// Like [`Self::embed_batch_with`], also returning per-text L2-normalized
+  /// content token vectors from the same single forward pass for ColBERT MaxSim
+  /// late-interaction scoring.
+  pub fn embed_batch_with_tokens(
+    &self,
+    texts: &[&str],
+    path: GemmPath<'_>,
+  ) -> Result<TokenBatch, String> {
+    let sequences: Vec<Vec<u32>> = texts.iter().map(|text| self.clamped_ids(text)).collect();
+    let borrowed: Vec<&[u32]> = sequences.iter().map(Vec::as_slice).collect();
+    let int8 = match path {
+      GemmPath::Int8 => Some(self.int8_layers()?),
+      _ => None,
+    };
+    let int4 = match path {
+      GemmPath::Int4 => Some(self.int4_layers()?),
+      _ => None,
+    };
+    let (mut cls_rows, token_rows) =
+      forward::forward_batch_with_tokens(&self.model_weights(int8, int4)?, &borrowed, path)?;
+    for row in &mut cls_rows {
+      l2_normalize(row);
+    }
+    Ok((cls_rows, token_rows))
   }
 
   /// L2-normalized document embedding (cosine-ready).
@@ -463,5 +608,14 @@ impl CodeEncoder {
   /// L2-normalized QUERY embedding — the model card's required task prefix applied.
   pub fn embed_query(&self, query: &str) -> Result<Vec<f32>, String> {
     self.embed(&format!("{QUERY_PREFIX}{query}"))
+  }
+
+  /// L2-normalized QUERY embedding under an explicit [`GemmPath`].
+  pub fn embed_query_with(&self, query: &str, path: GemmPath<'_>) -> Result<Vec<f32>, String> {
+    let prefixed = format!("{QUERY_PREFIX}{query}");
+    let mut rows = self.embed_batch_with(&[prefixed.as_str()], path)?;
+    rows
+      .pop()
+      .ok_or_else(|| "encoder: query batch returned no row (invariant)".to_string())
   }
 }

@@ -63,12 +63,106 @@ use vorpal_kg::{Kg, NodeId};
 
 pub(crate) const SIDECAR_FILE: &str = "ann.dense";
 pub(crate) const RECORD_FILE: &str = "ann.dense.json";
+pub(crate) const GRAPH_FILE: &str = "ann.dense.graph";
 const MAGIC: &[u8; 4] = b"VDNS";
-const VERSION: u32 = 1;
+pub(crate) const VERSION: u32 = 2;
 /// Fixed header: magic 4 + version 4 + stamp 8 + n 8 + dim 4 + pad 4.
 const HEADER_BYTES: usize = 32;
 /// Sequences per forward batch (module doc: the recorded sweep's saturation point).
 pub(crate) const BATCH_SEQUENCES: usize = 256;
+/// Length-bucketing lookahead window (4 micro-batches = 1024 rows) so equal-length
+/// sequences batch together without straggler skew while keeping budget caps responsive.
+const BUCKET_WINDOW: usize = BATCH_SEQUENCES * 4;
+
+/// Content hash of an encoded surface string for cross-generation carry (`VDNS` v2).
+#[inline]
+pub(crate) fn hash_surface(surface: &str) -> u64 {
+  xxhash_rust::xxh3::xxh3_64(surface.as_bytes())
+}
+
+/// Coherence stamp for the optional sub-ms dense Vamana graph (`ann.dense.graph`),
+/// binding `(kg_stamp, model_identity, dense_n, distill_n)`.
+pub(crate) fn dense_graph_stamp(
+  stamp: u64,
+  model_identity: u128,
+  dense_n: usize,
+  distill_n: usize,
+) -> u64 {
+  let mut h = xxhash_rust::xxh3::Xxh3::new();
+  h.update(b"VDNS-GRAPH-V1");
+  h.update(&stamp.to_le_bytes());
+  h.update(&model_identity.to_le_bytes());
+  h.update(&(dense_n as u64).to_le_bytes());
+  h.update(&(distill_n as u64).to_le_bytes());
+  h.digest()
+}
+
+/// Build and persist the optional sub-ms Vamana graph (`ann.dense.graph`) over the
+/// combined `ann.dense` + optional `ann.distill` neural vectors whenever total rows
+/// exceed `AnnConfig::for_n`'s structural floor (> 65,536 rows). Streams f16 halves
+/// directly into `QuantMatrix` via `AnnIndex::build_rows` (zero transient f32 matrix).
+pub(crate) fn build_graph_if_large(
+  dir: &Path,
+  stamp: u64,
+  encoder: &CodeEncoder,
+  record: &DenseRecord,
+) -> Result<(), String> {
+  let dense = DenseSidecar::load_with_distill(dir, stamp, Some(encoder), Some(record))
+    .ok_or_else(|| "dense graph: could not open ann.dense".to_string())?;
+  let dense_n = dense.n;
+  let distill_n = dense.distill.as_ref().map_or(0, |d| d.len());
+  let total_n = dense_n + distill_n;
+  if vorpal_ann::AnnConfig::for_n(total_n) != vorpal_ann::AnnConfig::Vamana {
+    let _ = fs::remove_file(dir.join(GRAPH_FILE));
+    return Ok(());
+  }
+  let g_stamp = dense_graph_stamp(stamp, encoder.model_identity(), dense_n, distill_n);
+  let graph_path = dir.join(GRAPH_FILE);
+  if let Ok(existing) = vorpal_ann::AnnIndex::load(&graph_path)
+    && existing.base_stamp() == g_stamp
+    && existing.len() == total_n
+    && existing.config() == vorpal_ann::AnnConfig::Vamana
+  {
+    return Ok(());
+  }
+  let started = std::time::Instant::now();
+  let dim = dense.dim;
+  let (_, _, _, _, dense_halves) = dense
+    .sections()
+    .ok_or_else(|| "dense graph: invalid ann.dense sections".to_string())?;
+  let distill_halves: Option<&[u16]> = match &dense.distill {
+    Some(d) => Some(
+      d.sections()
+        .ok_or_else(|| "dense graph: invalid ann.distill sections".to_string())?
+        .3,
+    ),
+    None => None,
+  };
+  let row_ids: Vec<u64> = (0..total_n as u64).collect();
+  let graph = vorpal_ann::AnnIndex::build_rows(dim, row_ids, |row, dst| {
+    let src = if row < dense_n {
+      &dense_halves[row * dim..(row + 1) * dim]
+    } else if let Some(dh) = distill_halves {
+      let local = row - dense_n;
+      &dh[local * dim..(local + 1) * dim]
+    } else {
+      dst.fill(0.0);
+      return;
+    };
+    for (slot, &h) in dst.iter_mut().zip(src) {
+      *slot = vorpal_ann::encoder::f16_bits_to_f32(h);
+    }
+  })
+  .with_base_stamp(g_stamp);
+  graph
+    .save(&graph_path)
+    .map_err(|e| format!("dense graph: save failed: {e}"))?;
+  vorpal_kg::phase_stamp(&format!(
+    "dense: built Vamana graph ({total_n} rows = {dense_n} dense + {distill_n} distill, {:.2}s)",
+    started.elapsed().as_secs_f64()
+  ));
+  Ok(())
+}
 
 /// What text a definition presents to the encoder. Two consumers, two fields
 /// ([`SurfacePair`]): the sidecar build embeds every covered definition once at
@@ -340,9 +434,10 @@ pub(crate) fn body_head(bytes: &[u8], span: (usize, usize)) -> String {
 /// unreadable file falls back to the head recipe for that definition, counted),
 /// cached per path for the builder's life (a build touches each covered file
 /// once per batch order; the corpus's covered files bound the cache).
-pub(crate) struct SurfaceBuilder {
+pub(crate) struct SurfaceBuilder<'a> {
   recipe: SurfaceRecipe,
   pack: Option<std::sync::Arc<crate::PackReader>>,
+  sketch: Option<&'a crate::sketch::SketchSidecar>,
   files: std::collections::HashMap<String, Option<Vec<u8>>>,
   /// Definitions that fell back to the head recipe (no span, no readable/verified
   /// source, unknown comment family AND empty body head).
@@ -351,11 +446,16 @@ pub(crate) struct SurfaceBuilder {
   pub truncations: usize,
 }
 
-impl SurfaceBuilder {
-  pub(crate) fn new(generation_dir: &Path, recipe: SurfaceRecipe) -> SurfaceBuilder {
+impl<'a> SurfaceBuilder<'a> {
+  pub(crate) fn new(
+    generation_dir: &Path,
+    recipe: SurfaceRecipe,
+    sketch: Option<&'a crate::sketch::SketchSidecar>,
+  ) -> SurfaceBuilder<'a> {
     SurfaceBuilder {
       recipe,
       pack: recipe.reads_source().then(|| crate::cached_pack(generation_dir)).flatten(),
+      sketch,
       files: std::collections::HashMap::new(),
       fallbacks: 0,
       truncations: 0,
@@ -377,7 +477,7 @@ impl SurfaceBuilder {
     self.files.get(path).and_then(|bytes| bytes.as_deref())
   }
 
-  /// The surface for node `id`, fitted to the token cap through `encoder`.
+  /// The surface for node `id`, fitted to [`SURFACE_TOKEN_CAP`] through `encoder`.
   pub(crate) fn surface(&mut self, kg: &Kg, id: u64, encoder: &CodeEncoder) -> String {
     let Some(view) = kg.node(NodeId::new(id)) else {
       return String::new();
@@ -402,45 +502,74 @@ impl SurfaceBuilder {
     }
     let (start, end) = (view.span.0 as usize, view.span.1 as usize);
     let (path, recipe) = (view.path.to_string(), self.recipe);
-    let extra = if end <= start {
-      None
+    let (mut extra, had_source) = if end <= start {
+      (String::new(), false)
     } else {
-      self.file_bytes(&path).map(|bytes| {
-        let mut extra = leading_comment(bytes, start, &path);
-        if recipe == SurfaceRecipe::HeadDocBody {
-          let body = body_head(bytes, (start, end));
-          if !body.is_empty() {
-            if !extra.is_empty() {
-              extra.push(' ');
+      match self.file_bytes(&path) {
+        Some(bytes) => {
+          let mut text = leading_comment(bytes, start, &path);
+          if recipe == SurfaceRecipe::HeadDocBody {
+            let body = body_head(bytes, (start, end));
+            if !body.is_empty() {
+              if !text.is_empty() {
+                text.push(' ');
+              }
+              text.push_str(&body);
             }
-            extra.push_str(&body);
           }
+          (text, true)
         }
-        extra
-      })
-    };
-    match extra {
-      Some(extra) if !extra.is_empty() => self.fit(encoder, head, extra),
-      _ => {
-        self.fallbacks += 1;
-        head
+        None => (String::new(), false),
       }
+    };
+    // Augment rich surfaces with non-hub callees + string literals from `sketch.bin`
+    // (especially valuable for thin wrappers / declarations where body_head is sparse).
+    // When verified source bytes are unavailable (e.g. file edited since indexing or
+    // index moved), preserve the FULL persisted `sketch.sketch(id)` — including its
+    // `doc_sentence` — so doc semantics survive without on-disk source verification.
+    if recipe == SurfaceRecipe::HeadDocBody
+      && let Some(sketch) = self.sketch
+    {
+      let full = sketch.sketch(id);
+      let append = if had_source {
+        let doc = sketch.doc_sentence(id);
+        full.strip_prefix(doc).unwrap_or(full).trim()
+      } else {
+        full.trim()
+      };
+      if !append.is_empty() {
+        if !extra.is_empty() {
+          extra.push(' ');
+        }
+        extra.push_str(append);
+      }
+    }
+    if !extra.is_empty() {
+      self.fit_cap(encoder, head, extra, SURFACE_TOKEN_CAP)
+    } else {
+      self.fallbacks += 1;
+      head
     }
   }
 
-  /// `head + extra` cut so the whole surface fits [`SURFACE_TOKEN_CAP`]: each
-  /// pass scales the extra text by the measured tokens-over-cap ratio (at a
-  /// char boundary) until it fits — converges in a few passes since the ratio
-  /// strictly shrinks the text.
-  fn fit(&mut self, encoder: &CodeEncoder, head: String, mut extra: String) -> String {
+  /// `head + extra` cut so the whole surface fits `token_cap`: each pass scales the
+  /// extra text by the measured tokens-over-cap ratio (at a char boundary) until it
+  /// fits — converges in a few passes since the ratio strictly shrinks the text.
+  fn fit_cap(
+    &mut self,
+    encoder: &CodeEncoder,
+    head: String,
+    mut extra: String,
+    token_cap: usize,
+  ) -> String {
     let mut surface = format!("{head} {extra}");
     let mut tokens = encoder.sequence_len(&surface);
-    if tokens <= SURFACE_TOKEN_CAP {
+    if tokens <= token_cap {
       return surface;
     }
     self.truncations += 1;
-    while tokens > SURFACE_TOKEN_CAP && !extra.is_empty() {
-      let keep = (extra.len() * SURFACE_TOKEN_CAP / tokens).min(extra.len().saturating_sub(1));
+    while tokens > token_cap && !extra.is_empty() {
+      let keep = (extra.len() * token_cap / tokens).min(extra.len().saturating_sub(1));
       let boundary = extra
         .char_indices()
         .map(|(at, _)| at)
@@ -502,6 +631,12 @@ pub(crate) struct DenseRecord {
   pub fill_secs: f64,
   /// Checkpoints committed over the sidecar's life.
   pub checkpoints: u64,
+  /// Rows carried verbatim from a prior generation's `VDNS` v2 sidecar via surface hash.
+  pub carried_rows: u64,
+  /// Corpus-learned 95th-percentile un-reranked fused rank from warm-time doc-sentence /
+  /// subset self-probes on this codebase (`None` if not yet calibrated). Drives the
+  /// adaptive neural rerank pool floor with zero hardcoded constants.
+  pub rerank_p95_rank: Option<usize>,
 }
 
 pub(crate) fn read_record(dir: &Path) -> Option<DenseRecord> {
@@ -552,6 +687,8 @@ pub(crate) fn read_record(dir: &Path) -> Option<DenseRecord> {
     surface_truncations: u64_of("surface_truncations").unwrap_or(0),
     fill_secs: f64_of("fill_secs").or_else(|| f64_of("build_secs"))?,
     checkpoints: u64_of("checkpoints").unwrap_or(0),
+    carried_rows: u64_of("carried_rows").unwrap_or(0),
+    rerank_p95_rank: u64_of("rerank_p95_rank").map(|n| n as usize),
   })
 }
 
@@ -580,6 +717,10 @@ pub(crate) fn write_record(dir: &Path, record: &DenseRecord) -> std::io::Result<
   fields.insert("surface_truncations", record.surface_truncations.into());
   fields.insert("fill_secs", record.fill_secs.into());
   fields.insert("checkpoints", record.checkpoints.into());
+  fields.insert("carried_rows", record.carried_rows.into());
+  if let Some(p95) = record.rerank_p95_rank {
+    fields.insert("rerank_p95_rank", (p95 as u64).into());
+  }
   fields.insert("version", VERSION.into());
   let json = serde_json::to_string(&fields).map_err(std::io::Error::other)?;
   let tmp = dir.join(format!("{RECORD_FILE}.tmp"));
@@ -644,12 +785,13 @@ pub(crate) fn coverage_order(kg: &Kg, rule: CoverageRule) -> Eligible {
   }
 }
 
-/// The sidecar's four sections as typed slices: `(ids, scales, codes, halves)`.
-type Sections<'a> = (&'a [u64], &'a [f32], &'a [i8], &'a [u16]);
+/// The sidecar's five sections as typed slices: `(ids, hashes, scales, codes, halves)`.
+type Sections<'a> = (&'a [u64], &'a [u64], &'a [f32], &'a [i8], &'a [u16]);
 
-/// Section offsets inside `ann.dense`, all 8-byte aligned.
+/// Section offsets inside `ann.dense` (`VDNS` v2), all 8-byte aligned.
 struct Layout {
   ids: usize,
+  hashes: usize,
   scales: usize,
   codes: usize,
   halves: usize,
@@ -659,16 +801,18 @@ struct Layout {
 fn layout(n: usize, dim: usize) -> Option<Layout> {
   let align = |at: usize| at.checked_add(7).map(|a| a & !7);
   let ids = HEADER_BYTES;
-  let scales = align(ids.checked_add(n.checked_mul(8)?)?)?;
+  let hashes = align(ids.checked_add(n.checked_mul(8)?)?)?;
+  let scales = align(hashes.checked_add(n.checked_mul(8)?)?)?;
   let codes = align(scales.checked_add(n.checked_mul(4)?)?)?;
   let halves = align(codes.checked_add(n.checked_mul(dim)?)?)?;
   let end = align(halves.checked_add(n.checked_mul(dim)?.checked_mul(2)?)?)?;
-  Some(Layout { ids, scales, codes, halves, end })
+  Some(Layout { ids, hashes, scales, codes, halves, end })
 }
 
 /// The rows a fill accumulates (and resumes from): parallel to the coverage order.
 struct Rows {
   ids: Vec<u64>,
+  hashes: Vec<u64>,
   scales: Vec<f32>,
   codes: Vec<i8>,
   halves: Vec<u16>,
@@ -680,27 +824,64 @@ impl Rows {
   }
 }
 
-/// Serialize `rows` as `ann.dense` (tmp + fsync + rename) — the checkpoint write.
-/// Returns the file size.
+/// Serialize `rows` as `ann.dense` (`VDNS` v2, tmp + fsync + rename) via streaming
+/// `BufWriter` (1 MiB buffer — zero giant contiguous staging buffer at multi-million
+/// scale). Returns the exact file size.
 fn write_sidecar(dir: &Path, stamp: u64, dim: usize, rows: &Rows) -> Result<usize, String> {
   let n = rows.len();
   let layout = layout(n, dim).ok_or("dense sidecar: size overflows the layout")?;
-  let mut bytes = vec![0u8; layout.end];
-  bytes[0..4].copy_from_slice(MAGIC);
-  bytes[4..8].copy_from_slice(&VERSION.to_le_bytes());
-  bytes[8..16].copy_from_slice(&stamp.to_le_bytes());
-  bytes[16..24].copy_from_slice(&(n as u64).to_le_bytes());
-  bytes[24..28].copy_from_slice(&(dim as u32).to_le_bytes());
-  bytes[layout.ids..layout.ids + n * 8].copy_from_slice(bytemuck::cast_slice(&rows.ids));
-  bytes[layout.scales..layout.scales + n * 4].copy_from_slice(bytemuck::cast_slice(&rows.scales));
-  bytes[layout.codes..layout.codes + n * dim].copy_from_slice(bytemuck::cast_slice(&rows.codes));
-  bytes[layout.halves..layout.halves + n * dim * 2]
-    .copy_from_slice(bytemuck::cast_slice(&rows.halves));
+  let mut header = [0u8; HEADER_BYTES];
+  header[0..4].copy_from_slice(MAGIC);
+  header[4..8].copy_from_slice(&VERSION.to_le_bytes());
+  header[8..16].copy_from_slice(&stamp.to_le_bytes());
+  header[16..24].copy_from_slice(&(n as u64).to_le_bytes());
+  header[24..28].copy_from_slice(&(dim as u32).to_le_bytes());
   let tmp = dir.join(format!("{SIDECAR_FILE}.tmp"));
   {
-    let mut file = fs::File::create(&tmp).map_err(|e| format!("dense sidecar: {e}"))?;
-    file.write_all(&bytes).map_err(|e| format!("dense sidecar: {e}"))?;
-    file.sync_all().map_err(|e| format!("dense sidecar: {e}"))?;
+    let file = fs::File::create(&tmp).map_err(|e| format!("dense sidecar: {e}"))?;
+    let mut w = std::io::BufWriter::with_capacity(1 << 20, file);
+    let mut written = 0usize;
+    let pad_to = |w: &mut std::io::BufWriter<fs::File>, pos: &mut usize, target: usize| -> Result<(), String> {
+      if target > *pos {
+        let zeros = [0u8; 8];
+        let mut rem = target - *pos;
+        while rem > 0 {
+          let step = rem.min(zeros.len());
+          w.write_all(&zeros[..step]).map_err(|e| format!("dense sidecar: {e}"))?;
+          rem -= step;
+        }
+        *pos = target;
+      }
+      Ok(())
+    };
+    w.write_all(&header).map_err(|e| format!("dense sidecar: {e}"))?;
+    written += header.len();
+    pad_to(&mut w, &mut written, layout.ids)?;
+    let ids_b: &[u8] = bytemuck::cast_slice(&rows.ids);
+    w.write_all(ids_b).map_err(|e| format!("dense sidecar: {e}"))?;
+    written += ids_b.len();
+    pad_to(&mut w, &mut written, layout.hashes)?;
+    let hashes_b: &[u8] = bytemuck::cast_slice(&rows.hashes);
+    w.write_all(hashes_b).map_err(|e| format!("dense sidecar: {e}"))?;
+    written += hashes_b.len();
+    pad_to(&mut w, &mut written, layout.scales)?;
+    let scales_b: &[u8] = bytemuck::cast_slice(&rows.scales);
+    w.write_all(scales_b).map_err(|e| format!("dense sidecar: {e}"))?;
+    written += scales_b.len();
+    pad_to(&mut w, &mut written, layout.codes)?;
+    let codes_b: &[u8] = bytemuck::cast_slice(&rows.codes);
+    w.write_all(codes_b).map_err(|e| format!("dense sidecar: {e}"))?;
+    written += codes_b.len();
+    pad_to(&mut w, &mut written, layout.halves)?;
+    let halves_b: &[u8] = bytemuck::cast_slice(&rows.halves);
+    w.write_all(halves_b).map_err(|e| format!("dense sidecar: {e}"))?;
+    written += halves_b.len();
+    pad_to(&mut w, &mut written, layout.end)?;
+    w.flush().map_err(|e| format!("dense sidecar: {e}"))?;
+    w.into_inner()
+      .map_err(|e| format!("dense sidecar: {e}"))?
+      .sync_all()
+      .map_err(|e| format!("dense sidecar: {e}"))?;
   }
   fs::rename(&tmp, dir.join(SIDECAR_FILE)).map_err(|e| format!("dense sidecar: {e}"))?;
   Ok(layout.end)
@@ -714,16 +895,64 @@ fn read_rows(dir: &Path, stamp: u64, dim: usize, order: &[u64]) -> Option<Rows> 
   if sidecar.dim != dim || sidecar.n > order.len() {
     return None;
   }
-  let (ids, scales, codes, halves) = sidecar.sections()?;
+  let (ids, hashes, scales, codes, halves) = sidecar.sections()?;
   if ids != &order[..ids.len()] {
     return None;
   }
   Some(Rows {
     ids: ids.to_vec(),
+    hashes: hashes.to_vec(),
     scales: scales.to_vec(),
     codes: codes.to_vec(),
     halves: halves.to_vec(),
   })
+}
+
+/// Discover the highest-coverage valid sibling generation `VDNS` v2 sidecar under
+/// `dir.parent()` matching `(model_identity, surface, rerank_surface, dim)` for
+/// zero-recompute content-addressed cross-generation carry. Deterministic tie-break:
+/// `(coverage desc, dir_name desc)` — zero filesystem mtime dependency.
+fn find_donor_sidecar(
+  dir: &Path,
+  model_identity: u128,
+  surface_label: &str,
+  rerank_label: &str,
+  dim: usize,
+) -> Option<DenseSidecar> {
+  let parent = dir.parent()?;
+  let self_name = dir.file_name();
+  let entries = fs::read_dir(parent).ok()?;
+  let mut candidates: Vec<(usize, String, std::path::PathBuf, u64)> = Vec::new();
+  for entry in entries.flatten() {
+    let path = entry.path();
+    if !path.is_dir() || path.file_name() == self_name {
+      continue;
+    }
+    let Some(rec) = read_record(&path) else {
+      continue;
+    };
+    if rec.model_identity != model_identity
+      || rec.surface != surface_label
+      || rec.rerank_surface != rerank_label
+      || rec.coverage == 0
+    {
+      continue;
+    }
+    let Some((n, file_dim)) = peek_header(&path.join(SIDECAR_FILE), rec.stamp) else {
+      continue;
+    };
+    if n == rec.coverage && file_dim == dim {
+      let name = entry.file_name().to_string_lossy().into_owned();
+      candidates.push((n, name, path, rec.stamp));
+    }
+  }
+  candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+  for (_, _, path, donor_stamp) in candidates {
+    if let Some(sidecar) = DenseSidecar::load(&path, donor_stamp) {
+      return Some(sidecar);
+    }
+  }
+  None
 }
 
 /// Commit a checkpoint: rows first, then the record (the record is the commit
@@ -756,26 +985,21 @@ pub(crate) fn fill(
   dir: &Path,
   stamp: u64,
   encoder: &CodeEncoder,
+  sketch: Option<&crate::sketch::SketchSidecar>,
   cap_secs: Option<f64>,
 ) -> Result<DenseRecord, String> {
   let round_started = std::time::Instant::now();
   let dim = encoder.dim();
-  // The device ladder (GPU → platform sgemm → fixed lanes), chosen once per
-  // encoder open; `rung.label()` is re-read at every checkpoint so the record
-  // names the rung that built the rows — including a mid-fill retirement.
   let rung = encoder.doc_side_rung();
   vorpal_kg::phase_stamp(&format!("dense: GEMM rung {}", rung.label()));
   let rule = active_coverage_rule();
   let Eligible { order, referenced: referenced_count, exported_only, population } =
     coverage_order(kg, rule);
-  // `referenced` below is the stop rule's whole population under `rule`.
   let referenced = order.len();
   let surfaces = active_surface_pair();
-  let mut builder = SurfaceBuilder::new(dir, surfaces.sidecar);
+  let mut builder = SurfaceBuilder::new(dir, surfaces.sidecar, sketch);
   let recipe = builder.recipe().label().to_string();
-  // Resume: a coherent checkpoint on this stamp/model/recipe-pair/rule continues
-  // (`fresh_record` demands both surface labels); anything else (older format,
-  // other recipe or rule, torn pair) starts over.
+  let rerank_label = surfaces.rerank.label().to_string();
   let resumed = fresh_record(dir, stamp, encoder)
     .filter(|record| record.coverage_rule == rule.label() && record.eligible == referenced)
     .and_then(|record| read_rows(dir, stamp, dim, &order).map(|rows| (record, rows)));
@@ -787,7 +1011,7 @@ pub(crate) fn fill(
         model_identity: encoder.model_identity(),
         weights_digest: encoder.weights_content_digest()?,
         surface: recipe.clone(),
-        rerank_surface: surfaces.rerank.label().to_string(),
+        rerank_surface: rerank_label.clone(),
         gemm_path: rung.label(),
         coverage: 0,
         eligible: referenced,
@@ -803,16 +1027,25 @@ pub(crate) fn fill(
         surface_truncations: 0,
         fill_secs: 0.0,
         checkpoints: 0,
+        carried_rows: 0,
+        rerank_p95_rank: None,
       },
-      Rows { ids: Vec::new(), scales: Vec::new(), codes: Vec::new(), halves: Vec::new() },
+      Rows {
+        ids: Vec::new(),
+        hashes: Vec::new(),
+        scales: Vec::new(),
+        codes: Vec::new(),
+        halves: Vec::new(),
+      },
     ),
   };
+  let donor = find_donor_sidecar(dir, encoder.model_identity(), &recipe, &rerank_label, dim);
   vorpal_kg::phase_stamp(&format!(
-    "dense: eligible {referenced} of {population} definitions ({:.1}%: {referenced_count} referenced + {exported_only} exported-only; rule {}), resuming at {} (sidecar recipe {recipe:?}, rerank recipe {:?}{})",
+    "dense: eligible {referenced} of {population} definitions ({:.1}%: {referenced_count} referenced + {exported_only} exported-only; rule {}), resuming at {}{} (sidecar recipe {recipe:?}, rerank recipe {rerank_label:?}{})",
     referenced as f64 * 100.0 / population.max(1) as f64,
     rule.label(),
     rows.len(),
-    surfaces.rerank.label(),
+    donor.as_ref().map_or(String::new(), |d| format!(", cross-gen donor {} rows", d.len())),
     cap_secs.map_or(String::new(), |cap| format!(", cap {}", crate::duration::render_duration(cap))),
   ));
   if rows.len() >= referenced {
@@ -828,84 +1061,111 @@ pub(crate) fn fill(
   let mut round_embed_secs = 0.0f64;
   let mut fastest_per_token = f64::INFINITY;
   let mut cursor = rows.len();
-  // Producer/consumer: while batch i runs its forward, batch i+1's surfaces are
-  // built and tokenized on a scoped thread (the builder is the producer's; its
-  // counters are folded in per batch), so the encoder never idles on surface
-  // construction, file reads, or tokenization. Finished rows quantize in
-  // parallel across rows (each row's quantization is independent — exact).
-  let prepare = |builder: &mut SurfaceBuilder, from: usize| -> (Vec<String>, u64, usize, usize) {
-    let end = (from + BATCH_SEQUENCES).min(referenced);
-    let surfaces: Vec<String> = order[from..end]
-      .iter()
-      .map(|&id| builder.surface(kg, id, encoder))
-      .collect();
-    let tokens: u64 = surfaces.iter().map(|text| encoder.sequence_len(text) as u64).sum();
-    let (fallbacks, truncations) = (builder.fallbacks, builder.truncations);
-    builder.fallbacks = 0;
-    builder.truncations = 0;
-    (surfaces, tokens, fallbacks, truncations)
-  };
-  let mut next = prepare(&mut builder, cursor);
-  loop {
-    let end = (cursor + BATCH_SEQUENCES).min(referenced);
-    let batch_ids = &order[cursor..end];
-    let (surfaces, batch_tokens, fallbacks, truncations) = next;
-    let texts: Vec<&str> = surfaces.iter().map(String::as_str).collect();
-    let batch_started = std::time::Instant::now();
-    let (embedded, prepared) = std::thread::scope(|scope| {
-      let producer = (end < referenced).then(|| {
-        let builder = &mut builder;
-        scope.spawn(move || prepare(builder, end))
-      });
-      let embedded = encoder.embed_batch_with(&texts, rung.path());
-      let prepared = producer.map(|handle| handle.join());
-      (embedded, prepared)
-    });
-    let embedded = embedded?;
-    let elapsed = batch_started.elapsed().as_secs_f64();
-    next = match prepared {
-      Some(Ok(prepared)) => prepared,
-      Some(Err(_)) => return Err("dense sidecar: surface producer panicked".to_string()),
-      None => (Vec::new(), 0, 0, 0),
+
+  // Windowed cross-generation carry + length-bucketed micro-batching:
+  // Each window builds surfaces, copies unchanged rows verbatim from any matching
+  // sibling generation (`VDNS` v2 `hashes`), sorts remaining misses by `(token_len, slot)`
+  // into length-matched `BATCH_SEQUENCES` micro-batches (eliminating Rayon attention
+  // stragglers and shrinking SwiGLU peak RAM), and scatters back into exact `coverage_order`.
+  while cursor < referenced {
+    let win_limit = if committed == 0 && round_batches < 2 {
+      BATCH_SEQUENCES
+    } else {
+      BUCKET_WINDOW
     };
-    if embedded.len() != batch_ids.len() {
-      return Err("dense sidecar: encoder returned a short batch (invariant)".to_string());
+    let win_end = (cursor + win_limit).min(referenced);
+    let win_ids = &order[cursor..win_end];
+    let win_len = win_ids.len();
+
+    let mut win_surfaces: Vec<String> = Vec::with_capacity(win_len);
+    let mut win_hashes: Vec<u64> = Vec::with_capacity(win_len);
+    let mut win_scales = vec![0.0f32; win_len];
+    let mut win_codes = vec![0i8; win_len * dim];
+    let mut win_halves = vec![0u16; win_len * dim];
+    // Miss entries: `(token_len, window_slot)` sorted for length-bucketed batching.
+    let mut misses: Vec<(usize, usize)> = Vec::new();
+    let mut win_carried = 0u64;
+    let mut win_tokens = 0u64;
+
+    for (slot, &id) in win_ids.iter().enumerate() {
+      let surface = builder.surface(kg, id, encoder);
+      let h = hash_surface(&surface);
+      win_hashes.push(h);
+      if let Some((scale, codes, halves)) = donor.as_ref().and_then(|d| d.copy_by_hash(h)) {
+        win_scales[slot] = scale;
+        win_codes[slot * dim..(slot + 1) * dim].copy_from_slice(codes);
+        win_halves[slot * dim..(slot + 1) * dim].copy_from_slice(halves);
+        win_carried += 1;
+        win_surfaces.push(String::new());
+      } else {
+        let tok_len = encoder.sequence_len(&surface);
+        win_tokens += tok_len as u64;
+        misses.push((tok_len, slot));
+        win_surfaces.push(surface);
+      }
     }
-    if embedded.iter().any(|row| row.len() != dim) {
-      return Err("dense sidecar: encoder row width disagrees with dim (invariant)".to_string());
+    let fallbacks = std::mem::take(&mut builder.fallbacks);
+    let truncations = std::mem::take(&mut builder.truncations);
+
+    // Sort misses by `(token_len, slot)` so each micro-batch encodes equal-length sequences.
+    misses.sort_unstable();
+    let mut win_embed_secs = 0.0f64;
+    for chunk in misses.chunks(BATCH_SEQUENCES) {
+      let texts: Vec<&str> = chunk.iter().map(|&(_, slot)| win_surfaces[slot].as_str()).collect();
+      let chunk_tokens: u64 = chunk.iter().map(|&(t, _)| t as u64).sum();
+      let batch_started = std::time::Instant::now();
+      let embedded = encoder.embed_batch_with(&texts, rung.path())?;
+      let elapsed = batch_started.elapsed().as_secs_f64();
+      if embedded.len() != chunk.len() {
+        return Err("dense sidecar: encoder returned a short batch (invariant)".to_string());
+      }
+      if embedded.iter().any(|row| row.len() != dim) {
+        return Err("dense sidecar: encoder row width disagrees with dim (invariant)".to_string());
+      }
+      let mut chunk_scales = vec![0.0f32; chunk.len()];
+      let mut chunk_codes = vec![0i8; chunk.len() * dim];
+      let mut chunk_halves = vec![0u16; chunk.len() * dim];
+      {
+        use rayon::prelude::*;
+        chunk_codes
+          .par_chunks_exact_mut(dim)
+          .zip(chunk_halves.par_chunks_exact_mut(dim))
+          .zip(chunk_scales.par_iter_mut())
+          .zip(embedded.par_iter())
+          .for_each(|(((codes, halves), scale), row)| {
+            *scale = quantize_row(row, codes);
+            row_to_f16(row, halves);
+          });
+      }
+      for (local, &(_, slot)) in chunk.iter().enumerate() {
+        win_scales[slot] = chunk_scales[local];
+        win_codes[slot * dim..(slot + 1) * dim]
+          .copy_from_slice(&chunk_codes[local * dim..(local + 1) * dim]);
+        win_halves[slot * dim..(slot + 1) * dim]
+          .copy_from_slice(&chunk_halves[local * dim..(local + 1) * dim]);
+      }
+      round_batches += 1;
+      win_embed_secs += elapsed;
+      if round_batches >= 2 && chunk_tokens > 0 {
+        fastest_per_token = fastest_per_token.min(elapsed / chunk_tokens as f64);
+        record.measured_s_per_token = fastest_per_token;
+      }
     }
-    let at = rows.codes.len();
-    let added = embedded.len();
-    rows.codes.resize(at + added * dim, 0);
-    rows.halves.resize(at + added * dim, 0);
-    let mut scales = vec![0.0f32; added];
-    {
-      use rayon::prelude::*;
-      rows.codes[at..]
-        .par_chunks_exact_mut(dim)
-        .zip(rows.halves[at..].par_chunks_exact_mut(dim))
-        .zip(scales.par_iter_mut())
-        .zip(embedded.par_iter())
-        .for_each(|(((codes, halves), scale), row)| {
-          *scale = quantize_row(row, codes);
-          row_to_f16(row, halves);
-        });
-    }
-    rows.scales.extend(scales);
-    rows.ids.extend_from_slice(batch_ids);
+
+    rows.ids.extend_from_slice(win_ids);
+    rows.hashes.extend_from_slice(&win_hashes);
+    rows.scales.extend_from_slice(&win_scales);
+    rows.codes.extend_from_slice(&win_codes);
+    rows.halves.extend_from_slice(&win_halves);
     record.surface_fallbacks += fallbacks as u64;
     record.surface_truncations += truncations as u64;
-    cursor = end;
-    round_batches += 1;
-    round_tokens += batch_tokens;
-    round_embed_secs += elapsed;
-    record.covered_tokens += batch_tokens;
-    record.fill_secs += elapsed;
-    // The second batch onward measures the rate (the first pays the weights' page-in).
-    if round_batches >= 2 {
-      fastest_per_token = fastest_per_token.min(elapsed / batch_tokens.max(1) as f64);
-      record.measured_s_per_token = fastest_per_token;
-    }
+    record.carried_rows += win_carried;
+    record.covered_tokens += win_tokens;
+    record.fill_secs += win_embed_secs;
+    round_tokens += win_tokens;
+    round_embed_secs += win_embed_secs;
+    cursor = win_end;
+
     let exhausted = cursor >= referenced;
     let capped = cap_secs.is_some_and(|cap| round_started.elapsed().as_secs_f64() >= cap);
     let due = rows.len() - committed >= committed.max(2 * BATCH_SEQUENCES);
@@ -916,11 +1176,12 @@ pub(crate) fn fill(
       let bytes = checkpoint(dir, stamp, dim, &rows, &mut record)?;
       committed = rows.len();
       vorpal_kg::phase_stamp(&format!(
-        "dense: checkpoint {} — {committed} of {referenced} rows ({:.1}%), {bytes} bytes, {:.0} tok/s this round, {:.1} tok/def{}",
+        "dense: checkpoint {} — {committed} of {referenced} rows ({:.1}%, {} carried), {bytes} bytes, {:.0} tok/s this round, {:.1} tok/def{}",
         record.checkpoints,
         committed as f64 * 100.0 / referenced.max(1) as f64,
+        record.carried_rows,
         round_tokens as f64 / round_embed_secs.max(1e-9),
-        record.covered_tokens as f64 / committed.max(1) as f64,
+        record.covered_tokens as f64 / (committed as u64).saturating_sub(record.carried_rows).max(1) as f64,
         if exhausted { " — complete" } else if capped { " — cap reached" } else { "" },
       ));
       if exhausted || capped {
@@ -995,12 +1256,19 @@ pub(crate) struct DenseSidecar {
   /// Lazy sorted `(node_id, row_index)` lookup table for O(log n) row access
   /// during rerank without re-encoding already-embedded definitions.
   id_index: std::sync::OnceLock<Vec<(u64, u32)>>,
+  /// Lazy sorted `(surface_hash, row_index)` lookup table for O(log n)
+  /// content-addressed cross-generation carry (`VDNS` v2).
+  hash_index: std::sync::OnceLock<Vec<(u64, u32)>>,
   /// Optional warm-distilled + anchored-retrofitted complement covering the
   /// remaining uncovered `eligible` definitions when `ann.dense` is partial.
   /// Queried during [`DenseSidecar::search_scored`], NEVER returned by
   /// [`DenseSidecar::contains`] or [`DenseSidecar::row_cosine`] (rerank stays 100%
   /// exact true encoder vectors).
   distill: Option<crate::distill::DistillSidecar>,
+  /// Optional zero-copy mmap Vamana graph (`ann.dense.graph`) accelerating neural
+  /// search to <1.5 ms at >65,536 combined rows (exact f16 rescore over the visited
+  /// beam; narrow scope filters fall back seamlessly to exact `scan_i8`).
+  graph: Option<vorpal_ann::AnnIndex>,
   /// The record's definition population (the `share` sweep point's numerator).
   #[cfg(feature = "bench-internals")]
   population: usize,
@@ -1043,13 +1311,25 @@ impl DenseSidecar {
       }
       _ => None,
     };
+    let graph = encoder.and_then(|enc| {
+      let distill_n = distill.as_ref().map_or(0, |d| d.len());
+      let total_n = n + distill_n;
+      let expected = dense_graph_stamp(stamp, enc.model_identity(), n, distill_n);
+      let loaded = vorpal_ann::AnnIndex::load(&dir.join(GRAPH_FILE)).ok()?;
+      (loaded.base_stamp() == expected
+        && loaded.len() == total_n
+        && loaded.config() == vorpal_ann::AnnConfig::Vamana)
+      .then_some(loaded)
+    });
     Some(DenseSidecar {
       store,
       n,
       dim,
       layout,
       id_index: std::sync::OnceLock::new(),
+      hash_index: std::sync::OnceLock::new(),
       distill,
+      graph,
       #[cfg(feature = "bench-internals")]
       population: read_record(dir).map_or(n, |record| record.population),
     })
@@ -1058,7 +1338,7 @@ impl DenseSidecar {
   /// Decode all stored f16 rows into f32 (row-major `n × dim`), used by warm-time
   /// distillation to pin covered rows as clamped anchors.
   pub(crate) fn decode_rows_f32(&self) -> Option<Vec<f32>> {
-    let (_, _, _, halves) = self.sections()?;
+    let (_, _, _, _, halves) = self.sections()?;
     Some(
       halves
         .iter()
@@ -1070,7 +1350,7 @@ impl DenseSidecar {
   /// Lazily built sorted `(node_id, row)` table for O(log n) lookup.
   fn id_table(&self) -> &[(u64, u32)] {
     self.id_index.get_or_init(|| {
-      let Some((ids, _, _, _)) = self.sections() else {
+      let Some((ids, _, _, _, _)) = self.sections() else {
         return Vec::new();
       };
       let mut table: Vec<(u64, u32)> = ids
@@ -1083,12 +1363,53 @@ impl DenseSidecar {
     })
   }
 
+  /// Lazily built sorted `(surface_hash, row)` table for O(log n) cross-generation carry.
+  fn hash_table(&self) -> &[(u64, u32)] {
+    self.hash_index.get_or_init(|| {
+      let Some((_, hashes, _, _, _)) = self.sections() else {
+        return Vec::new();
+      };
+      let mut table: Vec<(u64, u32)> = hashes
+        .iter()
+        .enumerate()
+        .filter_map(|(row, &h)| u32::try_from(row).ok().map(|r| (h, r)))
+        .collect();
+      table.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+      table
+    })
+  }
+
+  /// Look up a persisted `(scale, codes, halves)` row by its 64-bit `surface_hash`
+  /// for zero-recompute cross-generation carry.
+  pub(crate) fn copy_by_hash(&self, hash: u64) -> Option<(f32, &[i8], &[u16])> {
+    let table = self.hash_table();
+    let idx = table.partition_point(|&(h, _)| h < hash);
+    let &(found, row_u32) = table.get(idx)?;
+    if found != hash {
+      return None;
+    }
+    let row = row_u32 as usize;
+    let (_, _, scales, codes, halves) = self.sections()?;
+    let scale = *scales.get(row)?;
+    let code_row = codes.get(row * self.dim..(row + 1) * self.dim)?;
+    let half_row = halves.get(row * self.dim..(row + 1) * self.dim)?;
+    Some((scale, code_row, half_row))
+  }
+
   /// Whether `id` has a persisted embedding row in this sidecar.
   pub(crate) fn contains(&self, id: u64) -> bool {
     self
       .id_table()
       .binary_search_by_key(&id, |&(node_id, _)| node_id)
       .is_ok()
+  }
+
+  /// Cosine against the distilled complement (`ann.distill`) when present — kept strictly
+  /// separate from [`DenseSidecar::row_cosine`] (true contextual encoder rows only) so the
+  /// two-stage CPU reranking cascade can pre-score uncovered rows in 0.1 ms before exact
+  /// Stage-2 neural verification.
+  pub(crate) fn distill_row_cosine(&self, id: u64, query: &[f32]) -> Option<f64> {
+    self.distill.as_ref()?.row_cosine(id, query)
   }
 
   /// Exact f64-accumulated cosine between `query` and `id`'s stored f16 row
@@ -1103,7 +1424,7 @@ impl DenseSidecar {
       .binary_search_by_key(&id, |&(node_id, _)| node_id)
       .ok()?;
     let row = table[idx].1 as usize;
-    let (_, _, _, halves) = self.sections()?;
+    let (_, _, _, _, halves) = self.sections()?;
     let half = halves.get(row * self.dim..(row + 1) * self.dim)?;
     let dot: f64 = half
       .iter()
@@ -1113,8 +1434,7 @@ impl DenseSidecar {
     Some(dot)
   }
 
-  /// Row count — read by the bench-internals probes.
-  #[cfg_attr(not(feature = "bench-internals"), allow(dead_code))]
+  /// Row count — read by the bench-internals probes and cross-generation donor scan.
   pub(crate) fn len(&self) -> usize {
     self.n
   }
@@ -1134,11 +1454,15 @@ impl DenseSidecar {
     pool.saturating_mul(DENSE_DEPTH_FACTOR)
   }
 
-  /// The four sections as typed slices — `None` if the mapping is misaligned.
+  /// The five sections as typed slices — `None` if the mapping is misaligned.
   fn sections(&self) -> Option<Sections<'_>> {
     let bytes = self.store.as_bytes();
     let (n, dim) = (self.n, self.dim);
     let ids = bytemuck::try_cast_slice::<u8, u64>(&bytes[self.layout.ids..self.layout.ids + n * 8]).ok()?;
+    let hashes = bytemuck::try_cast_slice::<u8, u64>(
+      &bytes[self.layout.hashes..self.layout.hashes + n * 8],
+    )
+    .ok()?;
     let scales =
       bytemuck::try_cast_slice::<u8, f32>(&bytes[self.layout.scales..self.layout.scales + n * 4]).ok()?;
     let codes =
@@ -1146,7 +1470,7 @@ impl DenseSidecar {
     let halves =
       bytemuck::try_cast_slice::<u8, u16>(&bytes[self.layout.halves..self.layout.halves + n * dim * 2])
         .ok()?;
-    Some((ids, scales, codes, halves))
+    Some((ids, hashes, scales, codes, halves))
   }
 
   /// The channel's ranked node ids for a fixed-order query embedding: int8 scan
@@ -1178,12 +1502,50 @@ impl DenseSidecar {
       return Vec::new();
     }
     let dim = self.dim;
-    let Some((ids, scales, codes, halves)) = self.sections() else {
+    let Some((ids, _, scales, codes, halves)) = self.sections() else {
       return Vec::new();
     };
+    let take = pool.saturating_mul(RESCORE_OVERSAMPLE);
+    // Million-scale fast path: sub-ms Vamana beam traversal + exact f16 rescore over
+    // combined `ann.dense` + `ann.distill` rows; falls back seamlessly to exact `scan_i8`
+    // whenever a narrow scope filter rejects most beam candidates.
+    if let Some(graph) = &self.graph {
+      let distill_sections = self.distill.as_ref().and_then(|d| d.sections());
+      let beam_k = take.saturating_mul(2).clamp(256, graph.len());
+      let beam_hits = graph.search(query, beam_k);
+      let mut scored: Vec<(u64, f32)> = Vec::with_capacity(take);
+      let mut seen = std::collections::HashSet::with_capacity(beam_hits.len());
+      for (row_u64, _) in beam_hits {
+        let row = row_u64 as usize;
+        let (node_id, half_row) = if row < self.n {
+          (ids[row], &halves[row * dim..(row + 1) * dim])
+        } else if let Some((d_ids, _, _, d_halves)) = distill_sections {
+          let local = row - self.n;
+          if local >= d_ids.len() {
+            continue;
+          }
+          (d_ids[local], &d_halves[local * dim..(local + 1) * dim])
+        } else {
+          continue;
+        };
+        if !admit(node_id) || !seen.insert(node_id) {
+          continue;
+        }
+        let dot: f64 = half_row
+          .iter()
+          .zip(query)
+          .map(|(&h, &q)| vorpal_ann::encoder::f16_bits_to_f32(h) as f64 * q as f64)
+          .sum();
+        scored.push((node_id, dot as f32));
+      }
+      if scored.len() >= pool {
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        scored.truncate(take);
+        return scored;
+      }
+    }
     let mut q_codes = vec![0i8; dim];
     let q_scale = quantize_row(query, &mut q_codes);
-    let take = pool.saturating_mul(RESCORE_OVERSAMPLE);
     let candidates = scan_i8(codes, scales, dim, &q_codes, q_scale, take, |row| admit(ids[row]));
     let mut scored: Vec<(u64, f32)> = rescore_f16(halves, dim, query, &candidates)
       .into_iter()
@@ -1229,7 +1591,79 @@ mod record_tests {
       surface_truncations: 0,
       fill_secs: 1.5,
       checkpoints: 1,
+      carried_rows: 0,
+      rerank_p95_rank: None,
     }
+  }
+
+  #[test]
+  fn cross_generation_carry_reuses_unchanged_rows_bit_identically() {
+    use super::{
+      DenseSidecar, Rows, find_donor_sidecar, hash_surface, write_record, write_sidecar,
+    };
+    let root = std::env::temp_dir().join(format!("vorpal-dense-carry-{}", std::process::id()));
+    let gen1 = root.join("gen_001");
+    let gen2 = root.join("gen_002");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&gen1).unwrap();
+    std::fs::create_dir_all(&gen2).unwrap();
+
+    let dim = 4usize;
+    let h_a = hash_surface("fn alpha() a.rs");
+    let h_b = hash_surface("fn beta() b.rs");
+    let rows = Rows {
+      ids: vec![10, 20],
+      hashes: vec![h_a, h_b],
+      scales: vec![0.125, 0.25],
+      codes: vec![10, -20, 30, -40, 5, 15, -25, 35],
+      halves: vec![1, 2, 3, 4, 5, 6, 7, 8],
+    };
+    write_sidecar(&gen1, 100, dim, &rows).unwrap();
+    let mut rec = record(SurfaceRecipe::HeadDocBody.label(), SurfaceRecipe::Head.label());
+    rec.stamp = 100;
+    rec.model_identity = 0xAA;
+    rec.coverage = 2;
+    write_record(&gen1, &rec).unwrap();
+
+    // Matching sibling generation is discovered deterministically and returns exact bytes.
+    let donor = find_donor_sidecar(
+      &gen2,
+      0xAA,
+      SurfaceRecipe::HeadDocBody.label(),
+      SurfaceRecipe::Head.label(),
+      dim,
+    )
+    .expect("matching sibling donor found");
+    let (s, c, h) = donor.copy_by_hash(h_b).expect("unchanged surface hash hits");
+    assert_eq!(s.to_bits(), 0.25f32.to_bits());
+    assert_eq!(c, &[5, 15, -25, 35]);
+    assert_eq!(h, &[5, 6, 7, 8]);
+    assert!(donor.copy_by_hash(hash_surface("fn modified() b.rs")).is_none());
+
+    // Mismatched model identity or surface recipe refuses donor cleanly.
+    assert!(
+      find_donor_sidecar(
+        &gen2,
+        0xBB,
+        SurfaceRecipe::HeadDocBody.label(),
+        SurfaceRecipe::Head.label(),
+        dim,
+      )
+      .is_none()
+    );
+    assert!(
+      find_donor_sidecar(
+        &gen2,
+        0xAA,
+        SurfaceRecipe::Head.label(),
+        SurfaceRecipe::Head.label(),
+        dim,
+      )
+      .is_none()
+    );
+    // Loading directly verifies v2 round-trip.
+    assert_eq!(DenseSidecar::load(&gen1, 100).unwrap().len(), 2);
+    let _ = std::fs::remove_dir_all(&root);
   }
 
   #[test]
