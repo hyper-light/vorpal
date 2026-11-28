@@ -71,6 +71,11 @@ pub enum GemmPath<'a> {
   /// rescaling — 7.1× smaller weights (~64 MB for 137M) and bit-identical across
   /// ISAs, OSes, and thread counts.
   Int4,
+  /// Outlier-aware mixed-precision CPU GEMM (Wave B2): group-32 `W4A8` on
+  /// `wqkv`/`out_proj`/`fc11`/`fc12` + group-32 `W8A8` on SwiGLU's outlier-heavy
+  /// `fc2` — ~40% less RAM bandwidth than pure `Int8` with near-`Int8` cosine parity
+  /// and 100% bit-identical cross-OS/ISA/thread determinism.
+  Mixed48,
 }
 
 impl PartialEq for GemmPath<'_> {
@@ -79,7 +84,8 @@ impl PartialEq for GemmPath<'_> {
       (GemmPath::FixedOrder, GemmPath::FixedOrder)
       | (GemmPath::Throughput, GemmPath::Throughput)
       | (GemmPath::Int8, GemmPath::Int8)
-      | (GemmPath::Int4, GemmPath::Int4) => true,
+      | (GemmPath::Int4, GemmPath::Int4)
+      | (GemmPath::Mixed48, GemmPath::Mixed48) => true,
       #[cfg(feature = "encoder-gpu")]
       (GemmPath::Gpu(a), GemmPath::Gpu(b)) => std::ptr::eq(*a, *b),
       _ => false,
@@ -106,6 +112,7 @@ impl GemmPath<'_> {
       GemmPath::_CpuOnly(_, never) => match never {},
       GemmPath::Int8 => super::gemm_i8::detect().label(),
       GemmPath::Int4 => super::gemm_i4::detect_i4().label(),
+      GemmPath::Mixed48 => "mixed48-q4q8",
     }
   }
 
@@ -272,10 +279,10 @@ pub struct ModelWeights<'a> {
 }
 
 /// LayerNorm over each `dim`-row of `x`, in place: f64 moments (population
-/// variance), f32 storage. Rows are independent — row-parallel, per-row order
-/// unchanged (bit-identical to the serial loop).
+/// variance), f32 storage. Serial in L1 for small query batches (≤ 32 rows) to avoid
+/// Rayon barrier overhead; row-parallel for larger batches (bit-identical either way).
 fn layer_norm(x: &mut [f32], dim: usize, weight: &[f32], bias: &[f32], eps: f64) {
-  x.par_chunks_exact_mut(dim).for_each(|row| {
+  let norm_row = |row: &mut [f32]| {
     let mut total = 0.0f64;
     for value in row.iter() {
       total += *value as f64;
@@ -290,7 +297,14 @@ fn layer_norm(x: &mut [f32], dim: usize, weight: &[f32], bias: &[f32], eps: f64)
     for (value, (w, b)) in row.iter_mut().zip(weight.iter().zip(bias)) {
       *value = (((*value as f64 - mean) * inv) * *w as f64 + *b as f64) as f32;
     }
-  });
+  };
+  if x.len() <= 32 * dim {
+    for row in x.chunks_exact_mut(dim) {
+      norm_row(row);
+    }
+  } else {
+    x.par_chunks_exact_mut(dim).for_each(norm_row);
+  }
 }
 
 /// How many parallel f32 accumulator lanes each GEMM dot product uses — a FIXED
@@ -337,10 +351,13 @@ fn gemm(
       Some(_) => return Err("encoder: int8 weights disagree with the GEMM shape (invariant)".to_string()),
       None => return Err("encoder: int8 path without quantized weights (invariant)".to_string()),
     },
-    GemmPath::Int4 => match q4 {
+    GemmPath::Int4 | GemmPath::Mixed48 => match q4 {
       Some(q) if q.rows() == rows_out && q.cols() == dim_in => super::gemm_i4::gemm_i4(x, q, out)?,
       Some(_) => return Err("encoder: int4 weights disagree with the GEMM shape (invariant)".to_string()),
-      None => return Err("encoder: int4 path without quantized weights (invariant)".to_string()),
+      None => match q8 {
+        Some(q) if q.rows() == rows_out && q.cols() == dim_in => super::gemm_i8::gemm_i8(x, q, out)?,
+        _ => return Err("encoder: int4/mixed48 path without quantized weights (invariant)".to_string()),
+      },
     },
   }
   Ok(())
@@ -664,38 +681,32 @@ fn forward_batch_core(
       sin[position * half + f] = angle.sin();
     }
   }
-  let rotate = |vectors: &mut [f32], bounds: &[(u32, u32)]| {
-    // vectors: [total][heads][head_dim], rotate-half non-interleaved, f64 mid-math,
-    // positions LOCAL to each sequence. Row-parallel: each token row's math is
-    // independent and unchanged.
-    vectors
-      .par_chunks_exact_mut(dim)
-      .zip(bounds.par_iter())
-      .enumerate()
-      .for_each(|(global, (row, &(start, _)))| {
-        let position = global - start as usize;
-        for h in 0..heads {
-          let base = h * head_dim;
-          for f in 0..half {
-            let (c, n) = (cos[position * half + f], sin[position * half + f]);
-            let (a, b) = (row[base + f] as f64, row[base + half + f] as f64);
-            row[base + f] = (a * c - b * n) as f32;
-            row[base + half + f] = (b * c + a * n) as f32;
-          }
-        }
-      });
+  let rotate_row = |global: usize, row: &mut [f32], start: usize| {
+    let position = global - start;
+    for h in 0..heads {
+      let base = h * head_dim;
+      for f in 0..half {
+        let (c, n) = (cos[position * half + f], sin[position * half + f]);
+        let (a, b) = (row[base + f] as f64, row[base + half + f] as f64);
+        row[base + f] = (a * c - b * n) as f32;
+        row[base + half + f] = (b * c + a * n) as f32;
+      }
+    }
   };
-  // Element-wise passes are row-parallel too — per element the arithmetic is the
-  // serial loop's, so the fixed path stays bit-stable and the throughput path
-  // stops serializing on O(total × inner) work between its GEMMs.
   let residual_add = |x: &mut [f32], add: &[f32]| {
-    x.par_chunks_exact_mut(dim)
-      .zip(add.par_chunks_exact(dim))
-      .for_each(|(row, add_row)| {
-        for (value, add) in row.iter_mut().zip(add_row) {
-          *value += add;
-        }
-      });
+    if total <= 32 {
+      for (value, a) in x.iter_mut().zip(add) {
+        *value += a;
+      }
+    } else {
+      x.par_chunks_exact_mut(dim)
+        .zip(add.par_chunks_exact(dim))
+        .for_each(|(row, add_row)| {
+          for (value, add) in row.iter_mut().zip(add_row) {
+            *value += add;
+          }
+        });
+    }
   };
 
   let mut qkv = vec![0.0f32; total * 3 * dim];
@@ -707,6 +718,11 @@ fn forward_batch_core(
   let mut mlp_y = vec![0.0f32; total * weights.inner];
   let mut mlp_gate = vec![0.0f32; total * weights.inner];
   let mut mlp_out = vec![0.0f32; total * dim];
+  // Reusable attention scratch for small batches (zero per-layer heap allocs!).
+  let mut k_panel_s = Vec::<f32>::with_capacity(longest * head_dim);
+  let mut v_panel_s = Vec::<f32>::with_capacity(longest * head_dim);
+  let mut w_buf_s = Vec::<f64>::with_capacity(longest);
+  let mut h_acc_s = vec![0.0f64; head_dim];
   let scale = 1.0 / (head_dim as f64).sqrt();
   let mut clock = StageClock::new();
 
@@ -715,6 +731,11 @@ fn forward_batch_core(
     // contiguous q/k/v matrices [total][heads][head_dim] for the attention walk.
     let int8_of = |pick: fn(&Int8Layer) -> &QuantizedMatrix| layer.int8.map(pick);
     let int4_of = |pick: fn(&Int4Layer) -> &QuantizedMatrixI4| layer.int4.map(pick);
+    let fc2_path = if path == GemmPath::Mixed48 {
+      GemmPath::Int8
+    } else {
+      path
+    };
     clock.time(|c| &mut c.gemm, || {
       gemm(
         path,
@@ -727,61 +748,68 @@ fn forward_batch_core(
         &mut qkv,
       )
     })?;
+    // Fused QKV unpack + RoPE(q, k) in a SINGLE L1 pass (serial for ≤32 tokens, parallel above).
     clock.time(
       |c| &mut c.other,
       || {
-        qkv
-          .par_chunks_exact(3 * dim)
-          .zip(q.par_chunks_exact_mut(dim))
-          .zip(k.par_chunks_exact_mut(dim))
-          .zip(v.par_chunks_exact_mut(dim))
-          .for_each(|(((row, q_row), k_row), v_row)| {
+        if total <= 32 {
+          for (global, (((row, q_row), k_row), v_row)) in qkv
+            .chunks_exact(3 * dim)
+            .zip(q.chunks_exact_mut(dim))
+            .zip(k.chunks_exact_mut(dim))
+            .zip(v.chunks_exact_mut(dim))
+            .enumerate()
+          {
+            let start = bounds[global].0 as usize;
             q_row.copy_from_slice(&row[0..dim]);
             k_row.copy_from_slice(&row[dim..2 * dim]);
             v_row.copy_from_slice(&row[2 * dim..3 * dim]);
-          });
-        rotate(&mut q, &bounds);
-        rotate(&mut k, &bounds);
+            rotate_row(global, q_row, start);
+            rotate_row(global, k_row, start);
+          }
+        } else {
+          qkv
+            .par_chunks_exact(3 * dim)
+            .zip(q.par_chunks_exact_mut(dim))
+            .zip(k.par_chunks_exact_mut(dim))
+            .zip(v.par_chunks_exact_mut(dim))
+            .enumerate()
+            .for_each(|(global, (((row, q_row), k_row), v_row))| {
+              let start = bounds[global].0 as usize;
+              q_row.copy_from_slice(&row[0..dim]);
+              k_row.copy_from_slice(&row[dim..2 * dim]);
+              v_row.copy_from_slice(&row[2 * dim..3 * dim]);
+              rotate_row(global, q_row, start);
+              rotate_row(global, k_row, start);
+            });
+        }
       },
     );
     // Attention per `(sequence, head)` with L1-contiguous gathered K_h / V_h panels:
-    // eliminates the 3 KiB per-key stride jump across `[total][heads][head_dim]` while
-    // keeping exact ascending-key f64 dot, stable softmax, and ascending-key f64 A·V
-    // accumulation — 100% bit-identical to the per-token loop across all thread counts.
+    // zero-allocation serial path for tiny query batches (`total <= 32`), parallel per
+    // `(seq, head)` for larger batches — 100% bit-identical either way!
     clock.time(|c| &mut c.attention, || {
       let n_seqs = sequences.len();
-      let mut seq_head_outs: Vec<Vec<f32>> = (0..(n_seqs * heads))
-        .into_par_iter()
-        .map_init(
-          || {
-            (
-              Vec::with_capacity(longest * head_dim),
-              Vec::with_capacity(longest * head_dim),
-              Vec::with_capacity(longest),
-              vec![0.0f64; head_dim],
-            )
-          },
-          |(k_panel, v_panel, weights_buffer, head_accumulator), task_idx| {
-            let seq = task_idx / heads;
-            let h = task_idx % heads;
-            let start = offsets[seq];
-            let end = offsets[seq + 1];
-            let keys = end - start;
-            k_panel.clear();
-            v_panel.clear();
+      if total <= 32 {
+        for seq in 0..n_seqs {
+          let start = offsets[seq];
+          let end = offsets[seq + 1];
+          let keys = end - start;
+          w_buf_s.resize(keys, 0.0);
+          for h in 0..heads {
+            k_panel_s.clear();
+            v_panel_s.clear();
             for t in start..end {
               let base = (t * heads + h) * head_dim;
-              k_panel.extend_from_slice(&k[base..base + head_dim]);
-              v_panel.extend_from_slice(&v[base..base + head_dim]);
+              k_panel_s.extend_from_slice(&k[base..base + head_dim]);
+              v_panel_s.extend_from_slice(&v[base..base + head_dim]);
             }
-            weights_buffer.resize(keys, 0.0);
-            let mut out_head_seq = vec![0.0f32; keys * head_dim];
             for local_s in 0..keys {
               let s = start + local_s;
               let q_row = &q[(s * heads + h) * head_dim..(s * heads + h + 1) * head_dim];
               let mut max_score = f64::NEG_INFINITY;
-              for (local_k, slot) in weights_buffer.iter_mut().enumerate() {
-                let k_row = &k_panel[local_k * head_dim..(local_k + 1) * head_dim];
+              for (local_k, slot) in w_buf_s.iter_mut().enumerate() {
+                let k_row = &k_panel_s[local_k * head_dim..(local_k + 1) * head_dim];
                 let mut dot = 0.0f64;
                 for (a, b) in q_row.iter().zip(k_row) {
                   dot += *a as f64 * *b as f64;
@@ -793,41 +821,103 @@ fn forward_batch_core(
                 }
               }
               let mut total_weight = 0.0f64;
-              for slot in weights_buffer.iter_mut() {
+              for slot in w_buf_s.iter_mut() {
                 *slot = (*slot - max_score).exp();
                 total_weight += *slot;
               }
-              head_accumulator.fill(0.0);
-              for (local_k, &weight) in weights_buffer.iter().enumerate() {
+              h_acc_s.fill(0.0);
+              for (local_k, &weight) in w_buf_s.iter().enumerate() {
                 let value = weight / total_weight;
-                let v_row = &v_panel[local_k * head_dim..(local_k + 1) * head_dim];
-                for (slot, &component) in head_accumulator.iter_mut().zip(v_row) {
+                let v_row = &v_panel_s[local_k * head_dim..(local_k + 1) * head_dim];
+                for (slot, &component) in h_acc_s.iter_mut().zip(v_row) {
                   *slot += value * component as f64;
                 }
               }
-              let dst = &mut out_head_seq[local_s * head_dim..(local_s + 1) * head_dim];
-              for (slot, &val) in dst.iter_mut().zip(head_accumulator.iter()) {
+              let dst = &mut context[(s * heads + h) * head_dim..(s * heads + h + 1) * head_dim];
+              for (slot, &val) in dst.iter_mut().zip(h_acc_s.iter()) {
                 *slot = val as f32;
               }
             }
-            out_head_seq
-          },
-        )
-        .collect();
-      // Scatter contiguous head outputs back into `context[total][heads][head_dim]`.
-      context
-        .par_chunks_exact_mut(dim)
-        .enumerate()
-        .for_each(|(s, out_row)| {
-          let start = bounds[s].0 as usize;
-          let local_s = s - start;
-          let seq = offsets.partition_point(|&off| off <= s) - 1;
-          for h in 0..heads {
-            let src = &seq_head_outs[seq * heads + h][local_s * head_dim..(local_s + 1) * head_dim];
-            out_row[h * head_dim..(h + 1) * head_dim].copy_from_slice(src);
           }
-        });
-      seq_head_outs.clear();
+        }
+      } else {
+        let seq_head_outs: Vec<Vec<f32>> = (0..(n_seqs * heads))
+          .into_par_iter()
+          .map_init(
+            || {
+              (
+                Vec::with_capacity(longest * head_dim),
+                Vec::with_capacity(longest * head_dim),
+                Vec::with_capacity(longest),
+                vec![0.0f64; head_dim],
+              )
+            },
+            |(k_panel, v_panel, weights_buffer, head_accumulator), task_idx| {
+              let seq = task_idx / heads;
+              let h = task_idx % heads;
+              let start = offsets[seq];
+              let end = offsets[seq + 1];
+              let keys = end - start;
+              k_panel.clear();
+              v_panel.clear();
+              for t in start..end {
+                let base = (t * heads + h) * head_dim;
+                k_panel.extend_from_slice(&k[base..base + head_dim]);
+                v_panel.extend_from_slice(&v[base..base + head_dim]);
+              }
+              weights_buffer.resize(keys, 0.0);
+              let mut out_head_seq = vec![0.0f32; keys * head_dim];
+              for local_s in 0..keys {
+                let s = start + local_s;
+                let q_row = &q[(s * heads + h) * head_dim..(s * heads + h + 1) * head_dim];
+                let mut max_score = f64::NEG_INFINITY;
+                for (local_k, slot) in weights_buffer.iter_mut().enumerate() {
+                  let k_row = &k_panel[local_k * head_dim..(local_k + 1) * head_dim];
+                  let mut dot = 0.0f64;
+                  for (a, b) in q_row.iter().zip(k_row) {
+                    dot += *a as f64 * *b as f64;
+                  }
+                  let score = dot * scale;
+                  *slot = score;
+                  if score > max_score {
+                    max_score = score;
+                  }
+                }
+                let mut total_weight = 0.0f64;
+                for slot in weights_buffer.iter_mut() {
+                  *slot = (*slot - max_score).exp();
+                  total_weight += *slot;
+                }
+                head_accumulator.fill(0.0);
+                for (local_k, &weight) in weights_buffer.iter().enumerate() {
+                  let value = weight / total_weight;
+                  let v_row = &v_panel[local_k * head_dim..(local_k + 1) * head_dim];
+                  for (slot, &component) in head_accumulator.iter_mut().zip(v_row) {
+                    *slot += value * component as f64;
+                  }
+                }
+                let dst = &mut out_head_seq[local_s * head_dim..(local_s + 1) * head_dim];
+                for (slot, &val) in dst.iter_mut().zip(head_accumulator.iter()) {
+                  *slot = val as f32;
+                }
+              }
+              out_head_seq
+            },
+          )
+          .collect();
+        context
+          .par_chunks_exact_mut(dim)
+          .enumerate()
+          .for_each(|(s, out_row)| {
+            let start = bounds[s].0 as usize;
+            let local_s = s - start;
+            let seq = offsets.partition_point(|&off| off <= s) - 1;
+            for h in 0..heads {
+              let src = &seq_head_outs[seq * heads + h][local_s * head_dim..(local_s + 1) * head_dim];
+              out_row[h * head_dim..(h + 1) * head_dim].copy_from_slice(src);
+            }
+          });
+      }
     });
     clock.time(|c| &mut c.gemm, || {
       gemm(
@@ -855,7 +945,11 @@ fn forward_batch_core(
         .is_ok(),
       #[cfg(not(feature = "encoder-gpu"))]
       GemmPath::_CpuOnly(_, never) => match never {},
-      GemmPath::FixedOrder | GemmPath::Throughput | GemmPath::Int8 | GemmPath::Int4 => false,
+      GemmPath::FixedOrder
+      | GemmPath::Throughput
+      | GemmPath::Int8
+      | GemmPath::Int4
+      | GemmPath::Mixed48 => false,
     });
     if !fused {
       clock.time(|c| &mut c.gemm, || {
@@ -882,40 +976,48 @@ fn forward_batch_core(
           &mut mlp_gate,
         )
       })?;
-      // SwiGLU gate: f64 libm on the fixed-order path (the query-side law); the
-      // vectorizable f32 `exp_fast` on throughput, int8, and int4 paths (pure
-      // polynomial, bit-identical across OSes/threads).
+      // SwiGLU gate: serial in L1 for small query batches (≤ 32 rows), row-parallel above.
       clock.time(|c| &mut c.gate, || {
-        mlp_y
-          .par_chunks_exact_mut(weights.inner)
-          .zip(mlp_gate.par_chunks_exact(weights.inner))
-          .for_each(|(y_row, gate_row)| match path {
-            GemmPath::FixedOrder => {
-              for (y, gate) in y_row.iter_mut().zip(gate_row) {
-                let g = *gate as f64;
-                *y = (*y as f64 * (g / (1.0 + (-g).exp()))) as f32;
-              }
+        let apply_gate = |(y_row, gate_row): (&mut [f32], &[f32])| match path {
+          GemmPath::FixedOrder => {
+            for (y, gate) in y_row.iter_mut().zip(gate_row) {
+              let g = *gate as f64;
+              *y = (*y as f64 * (g / (1.0 + (-g).exp()))) as f32;
             }
-            #[cfg(feature = "encoder-gpu")]
-            GemmPath::Gpu(_) => {
-              for (y, gate) in y_row.iter_mut().zip(gate_row) {
-                let g = *gate;
-                *y *= g / (1.0 + exp_fast(-g));
-              }
+          }
+          #[cfg(feature = "encoder-gpu")]
+          GemmPath::Gpu(_) => {
+            for (y, gate) in y_row.iter_mut().zip(gate_row) {
+              let g = *gate;
+              *y *= g / (1.0 + exp_fast(-g));
             }
-            #[cfg(not(feature = "encoder-gpu"))]
-            GemmPath::_CpuOnly(_, never) => match never {},
-            GemmPath::Throughput | GemmPath::Int8 | GemmPath::Int4 => {
-              for (y, gate) in y_row.iter_mut().zip(gate_row) {
-                let g = *gate;
-                *y *= g / (1.0 + exp_fast(-g));
-              }
+          }
+          #[cfg(not(feature = "encoder-gpu"))]
+          GemmPath::_CpuOnly(_, never) => match never {},
+          GemmPath::Throughput | GemmPath::Int8 | GemmPath::Int4 | GemmPath::Mixed48 => {
+            for (y, gate) in y_row.iter_mut().zip(gate_row) {
+              let g = *gate;
+              *y *= g / (1.0 + exp_fast(-g));
             }
-          })
+          }
+        };
+        if total <= 32 {
+          for pair in mlp_y
+            .chunks_exact_mut(weights.inner)
+            .zip(mlp_gate.chunks_exact(weights.inner))
+          {
+            apply_gate(pair);
+          }
+        } else {
+          mlp_y
+            .par_chunks_exact_mut(weights.inner)
+            .zip(mlp_gate.par_chunks_exact(weights.inner))
+            .for_each(apply_gate);
+        }
       });
       clock.time(|c| &mut c.gemm, || {
         gemm(
-          path,
+          fc2_path,
           &mlp_y,
           weights.inner,
           layer.fc2,

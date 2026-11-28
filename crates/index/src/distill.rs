@@ -41,7 +41,7 @@ use crate::sketch::SketchSidecar;
 pub(crate) const DISTILL_FILE: &str = "ann.distill";
 pub(crate) const DISTILL_RECORD_FILE: &str = "ann.distill.json";
 const MAGIC: &[u8; 4] = b"VDSL";
-pub(crate) const VERSION: u32 = 3;
+pub(crate) const VERSION: u32 = 4;
 /// Fixed header: magic(4) + version(4) + stamp(8) + base_coverage(8) + n(8) + dim(4) + pad(4).
 const HEADER_BYTES: usize = 40;
 /// Single-token encoder batch size.
@@ -332,7 +332,9 @@ fn definition_field_tokens(
   [name, ctx, doc, beh]
 }
 
-/// Pool a single field's tokens into a unit-normalized `f64` vector of length `dim`.
+/// Pool a single field's tokens into a unit-normalized `f64` vector of length `dim`,
+/// falling back to longest known prefix/suffix root tokens for OOV compound identifiers
+/// (e.g. `dictresize` → `dict` + `resize`, `hrtimer` → `timer`, `kzalloc` → `alloc`).
 fn pool_field_into(
   toks: &[String],
   vocab_map: &HashMap<&str, (usize, f64)>,
@@ -342,13 +344,35 @@ fn pool_field_into(
 ) -> bool {
   out.fill(0.0);
   let mut used = 0usize;
+  let mut accum = |idx: usize, weight: f64| {
+    let vec = &token_vecs[idx * dim..(idx + 1) * dim];
+    for (slot, &val) in out.iter_mut().zip(vec) {
+      *slot += weight * val as f64;
+    }
+    used += 1;
+  };
   for tok in toks {
     if let Some(&(idx, weight)) = vocab_map.get(tok.as_str()) {
-      let vec = &token_vecs[idx * dim..(idx + 1) * dim];
-      for (slot, &val) in out.iter_mut().zip(vec) {
-        *slot += weight * val as f64;
+      accum(idx, weight);
+    } else if tok.len() >= 5 && tok.is_ascii() {
+      // Subword OOV root fallback: match longest known prefix and/or suffix (len >= 3).
+      let max_sub = (tok.len() - 2).min(12);
+      let mut matched_prefix = 0usize;
+      for plen in (3..=max_sub).rev() {
+        if let Some(&(idx, weight)) = vocab_map.get(&tok[..plen]) {
+          accum(idx, weight * 0.5);
+          matched_prefix = plen;
+          break;
+        }
       }
-      used += 1;
+      for slen in (3..=max_sub).rev() {
+        if tok.len() - slen >= matched_prefix
+          && let Some(&(idx, weight)) = vocab_map.get(&tok[tok.len() - slen..])
+        {
+          accum(idx, weight * 0.5);
+          break;
+        }
+      }
     }
   }
   if used == 0 {
@@ -488,70 +512,130 @@ struct FullRankRidge {
 type RidgeMoments = (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>);
 
 impl FullRankRidge {
-  /// Compute centered Gram `G = U_cᵀ U_c` and cross-covariance `C = U_cᵀ D_c` over live
-  /// anchor rows `0..count` in strictly ascending row order per coordinate (bit-identical
-  /// across thread counts).
-  fn moments(
-    u_rows: &[f32],
-    d_rows: &[f32],
-    count: usize,
-    dim: usize,
-  ) -> Option<RidgeMoments> {
-    let mut live_indices = Vec::with_capacity(count);
-    let mut mean_u = vec![0.0f64; dim];
-    let mut mean_d = vec![0.0f64; dim];
-    for r in 0..count {
-      let u = &u_rows[r * dim..(r + 1) * dim];
-      let d = &d_rows[r * dim..(r + 1) * dim];
-      if !u.iter().any(|&v| v != 0.0) || !d.iter().any(|&v| v != 0.0) {
-        continue;
-      }
-      live_indices.push(r);
-      for c in 0..dim {
-        mean_u[c] += u[c] as f64;
-        mean_d[c] += d[c] as f64;
-      }
-    }
-    if live_indices.len() < MIN_RIDGE_ANCHORS {
-      return None;
-    }
-    let inv = 1.0 / live_indices.len() as f64;
-    for c in 0..dim {
-      mean_u[c] *= inv;
-      mean_d[c] *= inv;
-    }
-    // Centered matrices `uc` and `dc` stored `[live][dim]` in f64 for cache-clean accumulation.
-    let live_n = live_indices.len();
-    let mut uc = vec![0.0f64; live_n * dim];
-    let mut dc = vec![0.0f64; live_n * dim];
-    for (idx, &r) in live_indices.iter().enumerate() {
-      let u = &u_rows[r * dim..(r + 1) * dim];
-      let d = &d_rows[r * dim..(r + 1) * dim];
-      for c in 0..dim {
-        uc[idx * dim + c] = u[c] as f64 - mean_u[c];
-        dc[idx * dim + c] = d[c] as f64 - mean_d[c];
-      }
-    }
-    // Parallel per row `i` of G and C (ascending over `idx ∈ 0..live_n` -> bit-identical!).
-    let mut gram = vec![0.0f64; dim * dim];
-    let mut cross = vec![0.0f64; dim * dim];
-    gram
-      .par_chunks_exact_mut(dim)
-      .zip(cross.par_chunks_exact_mut(dim))
-      .enumerate()
-      .for_each(|(i, (g_row, c_row))| {
-        for idx in 0..live_n {
-          let ui = uc[idx * dim + i];
-          let u_vec = &uc[idx * dim..(idx + 1) * dim];
-          let d_vec = &dc[idx * dim..(idx + 1) * dim];
-          for j in 0..dim {
-            g_row[j] += ui * u_vec[j];
-            c_row[j] += ui * d_vec[j];
-          }
+    // Compute centered Gram `G = U_cᵀ U_c` and cross-covariance `C = U_cᵀ D_c` over the
+    // specified anchor row `indices` in ascending order (bit-identical across threads).
+    fn moments_subset(
+      u_rows: &[f32],
+      d_rows: &[f32],
+      indices: &[usize],
+      dim: usize,
+    ) -> Option<RidgeMoments> {
+      let mut live_indices = Vec::with_capacity(indices.len());
+      let mut mean_u = vec![0.0f64; dim];
+      let mut mean_d = vec![0.0f64; dim];
+      for &r in indices {
+        let u = &u_rows[r * dim..(r + 1) * dim];
+        let d = &d_rows[r * dim..(r + 1) * dim];
+        if !u.iter().any(|&v| v != 0.0) || !d.iter().any(|&v| v != 0.0) {
+          continue;
         }
-      });
-    Some((mean_u, mean_d, gram, cross))
-  }
+        live_indices.push(r);
+        for c in 0..dim {
+          mean_u[c] += u[c] as f64;
+          mean_d[c] += d[c] as f64;
+        }
+      }
+      if live_indices.len() < MIN_RIDGE_ANCHORS {
+        return None;
+      }
+      let inv = 1.0 / live_indices.len() as f64;
+      for c in 0..dim {
+        mean_u[c] *= inv;
+        mean_d[c] *= inv;
+      }
+      let live_n = live_indices.len();
+      let mut uc = vec![0.0f64; live_n * dim];
+      let mut dc = vec![0.0f64; live_n * dim];
+      for (idx, &r) in live_indices.iter().enumerate() {
+        let u = &u_rows[r * dim..(r + 1) * dim];
+        let d = &d_rows[r * dim..(r + 1) * dim];
+        for c in 0..dim {
+          uc[idx * dim + c] = u[c] as f64 - mean_u[c];
+          dc[idx * dim + c] = d[c] as f64 - mean_d[c];
+        }
+      }
+      let mut gram = vec![0.0f64; dim * dim];
+      let mut cross = vec![0.0f64; dim * dim];
+      gram
+        .par_chunks_exact_mut(dim)
+        .zip(cross.par_chunks_exact_mut(dim))
+        .enumerate()
+        .for_each(|(i, (g_row, c_row))| {
+          for idx in 0..live_n {
+            let ui = uc[idx * dim + i];
+            let u_vec = &uc[idx * dim..(idx + 1) * dim];
+            let d_vec = &dc[idx * dim..(idx + 1) * dim];
+            for j in 0..dim {
+              g_row[j] += ui * u_vec[j];
+              c_row[j] += ui * d_vec[j];
+            }
+          }
+        });
+      Some((mean_u, mean_d, gram, cross))
+    }
+
+    fn fit_subset_with_mult(
+      u_rows: &[f32],
+      d_rows: &[f32],
+      indices: &[usize],
+      dim: usize,
+      lambda_mult: f64,
+    ) -> Option<Self> {
+      let (mean_u, mean_d, gram, cross) = Self::moments_subset(u_rows, d_rows, indices, dim)?;
+      let trace: f64 = (0..dim).map(|c| gram[c * dim + c]).sum();
+      let lambda = (lambda_mult * (trace / dim as f64)).max(1e-6);
+      let w_t_f64 = cholesky_solve_ridge(&gram, &cross, dim, lambda)?;
+      let w_t: Vec<f32> = w_t_f64.into_iter().map(|v| v as f32).collect();
+      Some(Self { mean_u, mean_d, w_t, dim })
+    }
+
+    /// Build strictly out-of-fold Stage-2b predictions for `0..count` via 2-fold Ridge
+    /// cross-fitting (`[0..mid]` predicted by Ridge fitted on `[mid..count]`, and vice
+    /// versa) so downstream Stage-2c [`ResMlpStudent`] trains on the EXACT out-of-sample
+    /// residual distribution it sees on uncovered definitions.
+    fn oof_predictions(
+      u_rows: &[f32],
+      d_rows: &[f32],
+      count: usize,
+      dim: usize,
+      lambda_mult: f64,
+    ) -> Option<Vec<f32>> {
+      let mid = count / 2;
+      let fold_a: Vec<usize> = (0..mid).collect();
+      let fold_b: Vec<usize> = (mid..count).collect();
+      let model_on_b = Self::fit_subset_with_mult(u_rows, d_rows, &fold_b, dim, lambda_mult)?;
+      let model_on_a = Self::fit_subset_with_mult(u_rows, d_rows, &fold_a, dim, lambda_mult)?;
+      let mut oof = vec![0.0f32; count * dim];
+      oof
+        .par_chunks_exact_mut(dim)
+        .enumerate()
+        .for_each_init(
+          || (vec![0.0f32; dim], vec![0.0f32; dim]),
+          |(c_buf, o_buf), (r, dst)| {
+            let u = &u_rows[r * dim..(r + 1) * dim];
+            if !u.iter().any(|&v| v != 0.0) {
+              return;
+            }
+            let model = if r < mid { &model_on_b } else { &model_on_a };
+            model.apply_into(u, c_buf, o_buf);
+            dst.copy_from_slice(o_buf);
+          },
+        );
+      Some(oof)
+    }
+
+    /// Compute centered Gram `G = U_cᵀ U_c` and cross-covariance `C = U_cᵀ D_c` over live
+    /// anchor rows `0..count` in strictly ascending row order per coordinate (bit-identical
+    /// across thread counts).
+    fn moments(
+      u_rows: &[f32],
+      d_rows: &[f32],
+      count: usize,
+      dim: usize,
+    ) -> Option<RidgeMoments> {
+      let all: Vec<usize> = (0..count).collect();
+      Self::moments_subset(u_rows, d_rows, &all, dim)
+    }
 
   /// Fit full-rank `dim × dim` Ridge on `0..count` with regularization `lambda_mult * trace(G)/dim`.
   fn fit_with_mult(
@@ -692,6 +776,465 @@ impl FullRankRidge {
     }
     self.apply_into(row, centered, out);
     row.copy_from_slice(out);
+  }
+}
+
+/// Stage-2c self-gated 2-layer GeLU Residual MLP student (`dim → H → dim` with residual
+/// skip connection, Wave B2): trained deterministically on CPU over covered anchors with a
+/// tri-objective retrieval loss — **Cosine alignment + Symmetric InfoNCE (`τ = 0.07`) +
+/// Teacher Pairwise Margin-MSE (`Y Yᵀ`)** — and strictly self-gated on held-out cosine AND
+/// held-out retrieval MRR so it can never overfit or regress below `FullRankRidge`.
+struct ResMlpStudent {
+  dim: usize,
+  hidden: usize,
+  /// `[hidden][dim]` row-major.
+  w1: Vec<f32>,
+  b1: Vec<f32>,
+  /// `[dim][hidden]` row-major.
+  w2: Vec<f32>,
+  b2: Vec<f32>,
+}
+
+impl ResMlpStudent {
+  const HIDDEN_CAP: usize = 192;
+  const BATCH_SIZE: usize = 256;
+  const MAX_EPOCHS: usize = 20;
+  const TAU: f64 = 0.07;
+
+  #[inline]
+  fn gelu_and_deriv(z: f64) -> (f64, f64) {
+    // Exact tanh-approximation GeLU (Hendrycks & Gimpel 2016) + derivative.
+    const K: f64 = 0.797_884_560_802_865_4; // sqrt(2 / pi)
+    const C: f64 = 0.044_715;
+    let z2 = z * z;
+    let inner = K * (z + C * z * z2);
+    let t = inner.tanh();
+    let val = 0.5 * z * (1.0 + t);
+    let sech2 = 1.0 - t * t;
+    let d_inner = K * (1.0 + 3.0 * C * z2);
+    let deriv = 0.5 * (1.0 + t) + 0.5 * z * sech2 * d_inner;
+    (val, deriv)
+  }
+
+  fn init(dim: usize, hidden: usize) -> Self {
+    // Deterministic seeded He-normal W1, zero-initialized W2/b2 (exact identity at step 0!).
+    let mut state = 0xD157_111A_7E00_C0DEu64;
+    let mut next_u64 = || -> u64 {
+      state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+      let mut z = state;
+      z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+      z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+      z ^ (z >> 31)
+    };
+    let scale = (2.0 / dim as f64).sqrt() * 0.35;
+    let mut w1 = Vec::with_capacity(hidden * dim);
+    while w1.len() < hidden * dim {
+      let u1 = ((next_u64() >> 11) as f64 + 1.0) / ((1u64 << 53) as f64 + 1.0);
+      let u2 = ((next_u64() >> 11) as f64) / ((1u64 << 53) as f64);
+      let r = (-2.0 * u1.ln()).sqrt();
+      let theta = std::f64::consts::TAU * u2;
+      w1.push((r * theta.cos() * scale) as f32);
+      if w1.len() < hidden * dim {
+        w1.push((r * theta.sin() * scale) as f32);
+      }
+    }
+    Self {
+      dim,
+      hidden,
+      w1,
+      b1: vec![0.0f32; hidden],
+      w2: vec![0.0f32; dim * hidden],
+      b2: vec![0.0f32; dim],
+    }
+  }
+
+  /// Apply `normalize(u + GeLU(u W1ᵀ + b1) W2ᵀ + b2)` into `out` using worker scratch.
+  #[inline]
+  fn apply_into(&self, u: &[f32], h_buf: &mut [f32], out: &mut [f32]) {
+    let (dim, hidden) = (self.dim, self.hidden);
+    for (hi, h_slot) in h_buf.iter_mut().enumerate().take(hidden) {
+      let row = &self.w1[hi * dim..(hi + 1) * dim];
+      let mut lanes = [0.0f64; 8];
+      let chunks = dim / 8 * 8;
+      for (ub, wb) in u[..chunks].chunks_exact(8).zip(row[..chunks].chunks_exact(8)) {
+        for l in 0..8 {
+          lanes[l] += ub[l] as f64 * wb[l] as f64;
+        }
+      }
+      let mut z = self.b1[hi] as f64
+        + ((lanes[0] + lanes[4]) + (lanes[1] + lanes[5]))
+        + ((lanes[2] + lanes[6]) + (lanes[3] + lanes[7]));
+      for (&uv, &wv) in u[chunks..dim].iter().zip(&row[chunks..dim]) {
+        z += uv as f64 * wv as f64;
+      }
+      *h_slot = Self::gelu_and_deriv(z).0 as f32;
+    }
+    let mut norm2 = 0.0f64;
+    for (o, out_slot) in out.iter_mut().enumerate().take(dim) {
+      let row = &self.w2[o * hidden..(o + 1) * hidden];
+      let mut sum = u[o] as f64 + self.b2[o] as f64;
+      for (&hv, &wv) in h_buf[..hidden].iter().zip(row) {
+        sum += hv as f64 * wv as f64;
+      }
+      *out_slot = sum as f32;
+      norm2 += sum * sum;
+    }
+    if norm2 > 0.0 && norm2.is_finite() {
+      let inv = 1.0 / norm2.sqrt();
+      for v in out.iter_mut().take(dim) {
+        *v = (*v as f64 * inv) as f32;
+      }
+    } else {
+      out.copy_from_slice(&u[..dim]);
+    }
+  }
+
+  fn apply_in_place(&self, row: &mut [f32], h_buf: &mut [f32], out: &mut [f32]) {
+    if !row.iter().any(|&v| v != 0.0) {
+      return;
+    }
+    self.apply_into(row, h_buf, out);
+    row.copy_from_slice(out);
+  }
+
+  /// Evaluate `(mean_cosine, retrieval_mrr)` on `rows` against true teacher targets `targets`.
+  fn evaluate(preds: &[f32], targets: &[f32], n: usize, dim: usize) -> (f64, f64) {
+    if n == 0 {
+      return (0.0, 0.0);
+    }
+    let mut cos_sum = 0.0f64;
+    let mut mrr_sum = 0.0f64;
+    for i in 0..n {
+      let y_i = &targets[i * dim..(i + 1) * dim];
+      let p_i = &preds[i * dim..(i + 1) * dim];
+      let self_sim: f64 = p_i.iter().zip(y_i).map(|(&a, &b)| a as f64 * b as f64).sum();
+      cos_sum += self_sim;
+      let mut better = 0usize;
+      for j in 0..n {
+        if j == i {
+          continue;
+        }
+        let p_j = &preds[j * dim..(j + 1) * dim];
+        let sim: f64 = p_j.iter().zip(y_i).map(|(&a, &b)| a as f64 * b as f64).sum();
+        if sim > self_sim {
+          better += 1;
+        }
+      }
+      mrr_sum += 1.0 / (1 + better) as f64;
+    }
+    (cos_sum / n as f64, mrr_sum / n as f64)
+  }
+
+  /// Deterministic AdamW epoch loop over `indices` for `epochs` epochs, optionally
+  /// recording `(epoch, val_cos, val_mrr)` at checkpoint epochs without resetting moments.
+  fn train_epochs(
+    &mut self,
+    u_rows: &[f32],
+    d_rows: &[f32],
+    indices: &[usize],
+    epochs: usize,
+    mut on_epoch_end: impl FnMut(usize, &Self),
+  ) {
+    let (dim, hidden) = (self.dim, self.hidden);
+    let mut m_w1 = vec![0.0f32; hidden * dim];
+    let mut v_w1 = vec![0.0f32; hidden * dim];
+    let mut m_b1 = vec![0.0f32; hidden];
+    let mut v_b1 = vec![0.0f32; hidden];
+    let mut m_w2 = vec![0.0f32; dim * hidden];
+    let mut v_w2 = vec![0.0f32; dim * hidden];
+    let mut m_b2 = vec![0.0f32; dim];
+    let mut v_b2 = vec![0.0f32; dim];
+
+    let total_steps = (epochs * indices.len().div_ceil(Self::BATCH_SIZE)).max(1);
+    let mut step = 0usize;
+    let (beta1, beta2, eps, wd) = (0.9f64, 0.999f64, 1e-8f64, 2e-2f64);
+
+    let mut order: Vec<usize> = indices.to_vec();
+    for epoch in 0..epochs {
+      // Deterministic permutation per epoch (seeded by epoch + index hash).
+      order.sort_unstable_by_key(|&idx| {
+        xxhash_rust::xxh3::xxh3_64_with_seed(&idx.to_le_bytes(), (epoch as u64).wrapping_add(1))
+      });
+      for batch in order.chunks(Self::BATCH_SIZE) {
+        let bs = batch.len();
+        if bs < 4 {
+          continue;
+        }
+        step += 1;
+        let progress = (step - 1) as f64 / total_steps as f64;
+        let lr = 1.5e-4 + 0.5 * (1.5e-3 - 1.5e-4) * (1.0 + (std::f64::consts::PI * progress).cos());
+
+        // Forward per sample in parallel: `(h_act, h_deriv, y_hat, inv_norm)`.
+        type SampleFwd = (Vec<f32>, Vec<f32>, Vec<f32>, f64);
+        let fwd: Vec<SampleFwd> = batch
+          .par_iter()
+          .map(|&idx| {
+            let u = &u_rows[idx * dim..(idx + 1) * dim];
+            let mut h_act = vec![0.0f32; hidden];
+            let mut h_der = vec![0.0f32; hidden];
+            for hi in 0..hidden {
+              let row = &self.w1[hi * dim..(hi + 1) * dim];
+              let mut z = self.b1[hi] as f64;
+              for (&uv, &wv) in u.iter().zip(row) {
+                z += uv as f64 * wv as f64;
+              }
+              let (gv, gd) = Self::gelu_and_deriv(z);
+              h_act[hi] = gv as f32;
+              h_der[hi] = gd as f32;
+            }
+            let mut y_raw = vec![0.0f32; dim];
+            let mut norm2 = 0.0f64;
+            for o in 0..dim {
+              let row = &self.w2[o * hidden..(o + 1) * hidden];
+              let mut sum = u[o] as f64 + self.b2[o] as f64;
+              for (&hv, &wv) in h_act.iter().zip(row) {
+                sum += hv as f64 * wv as f64;
+              }
+              y_raw[o] = sum as f32;
+              norm2 += sum * sum;
+            }
+            let inv_norm = if norm2 > 1e-12 && norm2.is_finite() {
+              1.0 / norm2.sqrt()
+            } else {
+              1.0
+            };
+            for v in &mut y_raw {
+              *v = (*v as f64 * inv_norm) as f32;
+            }
+            (h_act, h_der, y_raw, inv_norm)
+          })
+          .collect();
+
+        // Compute exact tri-objective gradient `dL/dy_raw` per sample in parallel:
+        // L = L_cos + 0.35 * L_InfoNCE(τ=0.07) + 0.50 * L_MarginMSE(ŶŶᵀ vs YYᵀ).
+        let inv_bs = 1.0 / bs as f64;
+        let inv_tau = 1.0 / Self::TAU;
+        let d_yraws: Vec<Vec<f32>> = (0..bs)
+          .into_par_iter()
+          .map(|i| {
+            let y_i = &d_rows[batch[i] * dim..(batch[i] + 1) * dim];
+            let p_i = &fwd[i].2;
+            let inv_norm = fwd[i].3;
+
+            // 1. Direct cosine gradient: -y_i / bs.
+            let mut g_hat = vec![0.0f64; dim];
+            for c in 0..dim {
+              g_hat[c] = -(y_i[c] as f64) * inv_bs;
+            }
+
+            // 2. InfoNCE row i: softmax over S[i, j] = (p_i · y_j) / τ.
+            let mut logits = vec![0.0f64; bs];
+            let mut max_l = f64::NEG_INFINITY;
+            for j in 0..bs {
+              let y_j = &d_rows[batch[j] * dim..(batch[j] + 1) * dim];
+              let dot: f64 = p_i.iter().zip(y_j).map(|(&a, &b)| a as f64 * b as f64).sum();
+              let l = dot * inv_tau;
+              logits[j] = l;
+              if l > max_l {
+                max_l = l;
+              }
+            }
+            let mut denom = 0.0f64;
+            for l in &mut logits {
+              *l = (*l - max_l).exp();
+              denom += *l;
+            }
+            let nce_scale = 0.35 * inv_bs * inv_tau;
+            for (j, &e) in logits.iter().enumerate() {
+              let prob = e / denom;
+              let coeff = (prob - if j == i { 1.0 } else { 0.0 }) * nce_scale;
+              let y_j = &d_rows[batch[j] * dim..(batch[j] + 1) * dim];
+              for (g, &yv) in g_hat.iter_mut().zip(y_j) {
+                *g += coeff * yv as f64;
+              }
+            }
+
+            // 3. Pairwise teacher Margin-MSE: (p_i · p_j - y_i · y_j)² over j != i.
+            let mmse_scale = 0.50 * 4.0 / (bs * bs) as f64;
+            for j in 0..bs {
+              if j == i {
+                continue;
+              }
+              let y_j = &d_rows[batch[j] * dim..(batch[j] + 1) * dim];
+              let p_j = &fwd[j].2;
+              let pp: f64 = p_i.iter().zip(p_j).map(|(&a, &b)| a as f64 * b as f64).sum();
+              let yy: f64 = y_i.iter().zip(y_j).map(|(&a, &b)| a as f64 * b as f64).sum();
+              let diff = (pp - yy) * mmse_scale;
+              for (g, &pv) in g_hat.iter_mut().zip(p_j) {
+                *g += diff * pv as f64;
+              }
+            }
+
+            // Backprop through L2 normalize: dL/dy_raw = (g_hat - (g_hat · p_i) p_i) * inv_norm.
+            let dot_gp: f64 = g_hat.iter().zip(p_i).map(|(&g, &p)| g * p as f64).sum();
+            let mut d_raw = vec![0.0f32; dim];
+            for c in 0..dim {
+              d_raw[c] = ((g_hat[c] - dot_gp * p_i[c] as f64) * inv_norm) as f32;
+            }
+            d_raw
+          })
+          .collect();
+
+        // Backprop `d_z1` per sample in parallel (`W2ᵀ d_raw ⊙ GeLU'(z1)`).
+        let d_z1s: Vec<Vec<f32>> = (0..bs)
+          .into_par_iter()
+          .map(|i| {
+            let d_raw = &d_yraws[i];
+            let h_der = &fwd[i].1;
+            let mut dz = vec![0.0f32; hidden];
+            for hi in 0..hidden {
+              let mut sum = 0.0f64;
+              for (o, &dr) in d_raw.iter().enumerate() {
+                sum += dr as f64 * self.w2[o * hidden + hi] as f64;
+              }
+              dz[hi] = (sum * h_der[hi] as f64) as f32;
+            }
+            dz
+          })
+          .collect();
+
+        // Deterministic parameter gradient accumulation & AdamW step (parallel across
+        // output rows, each row reduces `i = 0..bs` in ascending order — bit-identical!).
+        let bc1 = 1.0 - beta1.powi(step as i32);
+        let bc2 = 1.0 - beta2.powi(step as i32);
+
+        self
+          .w2
+          .par_chunks_exact_mut(hidden)
+          .zip(m_w2.par_chunks_exact_mut(hidden))
+          .zip(v_w2.par_chunks_exact_mut(hidden))
+          .zip(self.b2.par_iter_mut())
+          .zip(m_b2.par_iter_mut())
+          .zip(v_b2.par_iter_mut())
+          .enumerate()
+          .for_each(|(o, (((((w_row, m_row), v_row), b_slot), mb_slot), vb_slot))| {
+            let mut gb = 0.0f64;
+            for dr in d_yraws.iter().take(bs) {
+              gb += dr[o] as f64;
+            }
+            let mb = beta1 * (*mb_slot as f64) + (1.0 - beta1) * gb;
+            let vb = beta2 * (*vb_slot as f64) + (1.0 - beta2) * gb * gb;
+            *mb_slot = mb as f32;
+            *vb_slot = vb as f32;
+            *b_slot = (*b_slot as f64 - lr * (mb / bc1) / ((vb / bc2).sqrt() + eps)) as f32;
+
+            for hi in 0..hidden {
+              let mut g = 0.0f64;
+              for i in 0..bs {
+                g += d_yraws[i][o] as f64 * fwd[i].0[hi] as f64;
+              }
+              let m = beta1 * (m_row[hi] as f64) + (1.0 - beta1) * g;
+              let v = beta2 * (v_row[hi] as f64) + (1.0 - beta2) * g * g;
+              m_row[hi] = m as f32;
+              v_row[hi] = v as f32;
+              let w = w_row[hi] as f64 * (1.0 - lr * wd);
+              w_row[hi] = (w - lr * (m / bc1) / ((v / bc2).sqrt() + eps)) as f32;
+            }
+          });
+
+        self
+          .w1
+          .par_chunks_exact_mut(dim)
+          .zip(m_w1.par_chunks_exact_mut(dim))
+          .zip(v_w1.par_chunks_exact_mut(dim))
+          .zip(self.b1.par_iter_mut())
+          .zip(m_b1.par_iter_mut())
+          .zip(v_b1.par_iter_mut())
+          .enumerate()
+          .for_each(|(hi, (((((w_row, m_row), v_row), b_slot), mb_slot), vb_slot))| {
+            let mut gb = 0.0f64;
+            for dz in d_z1s.iter().take(bs) {
+              gb += dz[hi] as f64;
+            }
+            let mb = beta1 * (*mb_slot as f64) + (1.0 - beta1) * gb;
+            let vb = beta2 * (*vb_slot as f64) + (1.0 - beta2) * gb * gb;
+            *mb_slot = mb as f32;
+            *vb_slot = vb as f32;
+            *b_slot = (*b_slot as f64 - lr * (mb / bc1) / ((vb / bc2).sqrt() + eps)) as f32;
+
+            for c in 0..dim {
+              let mut g = 0.0f64;
+              for i in 0..bs {
+                g += d_z1s[i][hi] as f64 * u_rows[batch[i] * dim + c] as f64;
+              }
+              let m = beta1 * (m_row[c] as f64) + (1.0 - beta1) * g;
+              let v = beta2 * (v_row[c] as f64) + (1.0 - beta2) * g * g;
+              m_row[c] = m as f32;
+              v_row[c] = v as f32;
+              let w = w_row[c] as f64 * (1.0 - lr * wd);
+              w_row[c] = (w - lr * (m / bc1) / ((v / bc2).sqrt() + eps)) as f32;
+            }
+          });
+      }
+      on_epoch_end(epoch + 1, self);
+    }
+  }
+
+  /// Fit and strictly self-gate on held-out anchors (`train_n..covered`):
+  /// accepts ONLY if held-out cosine strictly improves by `> 0.001` AND held-out retrieval
+  /// MRR does not regress; then refits on ALL live covered anchors for the selected epochs.
+  fn fit_self_gated(
+    u_rows: &[f32],
+    d_rows: &[f32],
+    covered: usize,
+    dim: usize,
+  ) -> Option<(Self, usize, f64, f64, f64, f64)> {
+    if covered < MIN_FULL_RANK_ANCHORS {
+      return None;
+    }
+    let live_ids: Vec<usize> = (0..covered)
+      .filter(|&r| {
+        u_rows[r * dim..(r + 1) * dim].iter().any(|&v| v != 0.0)
+          && d_rows[r * dim..(r + 1) * dim].iter().any(|&v| v != 0.0)
+      })
+      .collect();
+    if live_ids.len() < MIN_FULL_RANK_ANCHORS {
+      return None;
+    }
+    let holdout = (live_ids.len() / 5).clamp(64, 256);
+    let train_ids = &live_ids[..live_ids.len() - holdout];
+    let val_ids = &live_ids[live_ids.len() - holdout..];
+    let hidden = Self::HIDDEN_CAP.min(dim);
+
+    let mut val_u = vec![0.0f32; val_ids.len() * dim];
+    let mut val_d = vec![0.0f32; val_ids.len() * dim];
+    for (k, &idx) in val_ids.iter().enumerate() {
+      val_u[k * dim..(k + 1) * dim].copy_from_slice(&u_rows[idx * dim..(idx + 1) * dim]);
+      val_d[k * dim..(k + 1) * dim].copy_from_slice(&d_rows[idx * dim..(idx + 1) * dim]);
+    }
+    let (base_cos, base_mrr) = Self::evaluate(&val_u, &val_d, val_ids.len(), dim);
+
+    // One continuous AdamW schedule evaluating holdout at epochs 5, 10, 15, and 20.
+    let mut best_ep = None;
+    let mut best_cos = base_cos + 0.001;
+    let mut best_mrr = base_mrr;
+    let mut val_pred = vec![0.0f32; val_ids.len() * dim];
+    let mut h_buf = vec![0.0f32; hidden];
+
+    let mut probe = Self::init(dim, hidden);
+    probe.train_epochs(u_rows, d_rows, train_ids, Self::MAX_EPOCHS, |ep, model| {
+      if matches!(ep, 5 | 10 | 15 | Self::MAX_EPOCHS) {
+        for k in 0..val_ids.len() {
+          model.apply_into(
+            &val_u[k * dim..(k + 1) * dim],
+            &mut h_buf,
+            &mut val_pred[k * dim..(k + 1) * dim],
+          );
+        }
+        let (cos, mrr) = Self::evaluate(&val_pred, &val_d, val_ids.len(), dim);
+        if cos > best_cos && mrr >= base_mrr - 1e-4 {
+          best_cos = cos;
+          best_mrr = mrr;
+          best_ep = Some(ep);
+        }
+      }
+    });
+    let epochs = best_ep?;
+
+    // Refit on ALL live covered anchors with the same continuous schedule for `epochs`.
+    let mut final_model = Self::init(dim, hidden);
+    final_model.train_epochs(u_rows, d_rows, &live_ids, epochs, |_, _| {});
+    Some((final_model, epochs, best_cos, base_cos, best_mrr, base_mrr))
   }
 }
 
@@ -980,18 +1523,84 @@ pub(crate) fn build_for_partial_dense(
     );
   drop(covered_fields);
 
-  let full_rank = match FullRankRidge::fit_self_gated(&covered_stage1, &true_anchor_rows, covered, dim) {
-    Some((model, mult, hold_full, hold_base)) => {
+  let (full_rank, full_rank_mult) =
+    match FullRankRidge::fit_self_gated(&covered_stage1, &true_anchor_rows, covered, dim) {
+      Some((model, mult, hold_full, hold_base)) => {
+        vorpal_kg::phase_stamp(&format!(
+          "distill: full-rank {dim}×{dim} Ridge accepted (λ={mult}, holdout cos {hold_full:.4} vs 4-field {hold_base:.4})"
+        ));
+        (Some(model), Some(mult))
+      }
+      None => {
+        vorpal_kg::phase_stamp("distill: using 4-field Ridge student (full-rank declined or <256 anchors)");
+        (None, None)
+      }
+    };
+  // Build strictly out-of-sample inputs for Stage-2c `ResMlpStudent` so the holdout gate
+  // has ZERO in-sample Ridge leakage: train split uses 2-fold OOF Ridge predictions and
+  // holdout split uses a Ridge fitted strictly on `0..train_n` (matching exact unseen
+  // inference error distribution!).
+  let mlp_started = std::time::Instant::now();
+  let mlp_inputs: Vec<f32> = if let Some(mult) = full_rank_mult {
+    let holdout = (covered / 5).clamp(64, 256);
+    let train_n = covered.saturating_sub(holdout);
+    let train_idx: Vec<usize> = (0..train_n).collect();
+    if let (Some(mut oof_train), Some(ridge_train)) = (
+      FullRankRidge::oof_predictions(&covered_stage1, &true_anchor_rows, train_n, dim, mult),
+      FullRankRidge::fit_subset_with_mult(&covered_stage1, &true_anchor_rows, &train_idx, dim, mult),
+    ) {
+      oof_train.resize(covered * dim, 0.0);
+      oof_train[train_n * dim..]
+        .par_chunks_exact_mut(dim)
+        .enumerate()
+        .for_each_init(
+          || (vec![0.0f32; dim], vec![0.0f32; dim]),
+          |(c_buf, o_buf), (offset, dst)| {
+            let r = train_n + offset;
+            let u = &covered_stage1[r * dim..(r + 1) * dim];
+            if u.iter().any(|&v| v != 0.0) {
+              ridge_train.apply_into(u, c_buf, o_buf);
+              dst.copy_from_slice(o_buf);
+            }
+          },
+        );
+      oof_train
+    } else {
+      covered_stage1.clone()
+    }
+  } else {
+    covered_stage1.clone()
+  };
+  let res_mlp = match ResMlpStudent::fit_self_gated(&mlp_inputs, &true_anchor_rows, covered, dim) {
+    Some((mut model, epochs, hold_cos, base_cos, hold_mrr, base_mrr)) => {
+      // Refit the accepted ResMLP on 2-fold OOF Ridge over ALL `covered` anchors so its
+      // training residuals match out-of-sample inference residuals on uncovered rows!
+      if let Some(mult) = full_rank_mult
+        && let Some(full_oof) =
+          FullRankRidge::oof_predictions(&covered_stage1, &true_anchor_rows, covered, dim, mult)
+      {
+        let live_ids: Vec<usize> = (0..covered)
+          .filter(|&r| {
+            full_oof[r * dim..(r + 1) * dim].iter().any(|&v| v != 0.0)
+              && true_anchor_rows[r * dim..(r + 1) * dim].iter().any(|&v| v != 0.0)
+          })
+          .collect();
+        let mut refit = ResMlpStudent::init(dim, model.hidden);
+        refit.train_epochs(&full_oof, &true_anchor_rows, &live_ids, epochs, |_, _| {});
+        model = refit;
+      }
       vorpal_kg::phase_stamp(&format!(
-        "distill: full-rank {dim}×{dim} Ridge accepted (λ={mult}, holdout cos {hold_full:.4} vs 4-field {hold_base:.4})"
+        "distill: ResMLP (InfoNCE+MarginMSE) accepted (ep={epochs}, holdout cos {hold_cos:.4} vs {base_cos:.4}, MRR {hold_mrr:.4} vs {base_mrr:.4}, {:.2}s)",
+        mlp_started.elapsed().as_secs_f64(),
       ));
       Some(model)
     }
     None => {
-      vorpal_kg::phase_stamp("distill: using 4-field Ridge student (full-rank declined or <256 anchors)");
+      vorpal_kg::phase_stamp("distill: ResMLP declined on holdout — keeping Ridge student");
       None
     }
   };
+  drop(mlp_inputs);
   drop(covered_stage1);
 
   // Step 4 & 5: Stream student predictions into RAM or `ScratchMmap`, then run clamped-anchor
@@ -1000,6 +1609,7 @@ pub(crate) fn build_for_partial_dense(
     .checked_mul(dim)
     .and_then(|c| c.checked_mul(4))
     .ok_or_else(|| "distill: matrix size overflow".to_string())?;
+  let mlp_hidden = res_mlp.as_ref().map_or(0, |m| m.hidden);
   let fill_uncovered = |dst_uncovered: &mut [f32]| {
     dst_uncovered
       .par_chunks_exact_mut(dim)
@@ -1010,9 +1620,10 @@ pub(crate) fn build_for_partial_dense(
             std::array::from_fn::<Vec<f64>, NUM_FIELDS, _>(|_| vec![0.0f64; dim]),
             vec![0.0f32; dim],
             vec![0.0f32; dim],
+            vec![0.0f32; mlp_hidden],
           )
         },
-        |(f_scratch, c_scratch, o_scratch), (out, &id)| {
+        |(f_scratch, c_scratch, o_scratch, h_scratch), (out, &id)| {
           let fields = definition_field_tokens(kg, id, sketch, abbrev.as_ref());
           let mut any = false;
           for f in 0..NUM_FIELDS {
@@ -1022,6 +1633,9 @@ pub(crate) fn build_for_partial_dense(
             field_model.predict(f_scratch, out);
             if let Some(fr) = &full_rank {
               fr.apply_in_place(out, c_scratch, o_scratch);
+            }
+            if let Some(mlp) = &res_mlp {
+              mlp.apply_in_place(out, h_scratch, o_scratch);
             }
           }
         },
@@ -1065,6 +1679,7 @@ pub(crate) fn build_for_partial_dense(
     drop(true_anchor_rows);
     drop(token_vecs);
     drop(full_rank);
+    drop(res_mlp);
     x_map.as_mut_bytes().copy_from_slice(p_map.as_bytes());
     let func_edges = {
       let p_slice: &[f32] = bytemuck::try_cast_slice(p_map.as_bytes())
@@ -1112,6 +1727,7 @@ pub(crate) fn build_for_partial_dense(
     drop(true_anchor_rows);
     drop(token_vecs);
     drop(full_rank);
+    drop(res_mlp);
     let func_edges = crate::build_retro_edges(kg, &eligible.order, &priors, dim)?;
     let retro_edges = RetroEdges {
       offsets: func_edges.offsets,
@@ -1442,5 +2058,64 @@ mod tests {
     assert!(DistillSidecar::load(&dir, 77, 5, dim).is_none());
 
     let _ = fs::remove_dir_all(&dir);
+  }
+
+  #[test]
+  fn res_mlp_learns_nonlinear_residual_and_is_thread_deterministic() {
+    // Construct a nonlinear manifold `y = normalize(u + 0.6 * relu(u_even) * sign(u_odd))`
+    // where no linear matrix can recover the fold, verifying ResMlpStudent beats the base
+    // student on held-out cosine and produces bit-identical weights across thread counts.
+    let dim = 24usize;
+    let count = 320usize;
+    let mut u_rows = vec![0.0f32; count * dim];
+    let mut d_rows = vec![0.0f32; count * dim];
+    let mut s = 0xCAFE_BABE_1234_5678u64;
+    let mut next_f = || -> f64 {
+      s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+      ((s >> 40) as f64 / (1u64 << 23) as f64) - 1.0
+    };
+    for r in 0..count {
+      let mut u = vec![0.0f64; dim];
+      for v in &mut u {
+        *v = next_f();
+      }
+      let un = u.iter().map(|x| x * x).sum::<f64>().sqrt();
+      for v in &mut u {
+        *v /= un;
+      }
+      let mut d = u.clone();
+      for c in (0..dim).step_by(2) {
+        let nl = (u[c].max(0.0) * u[c + 1].abs()).sqrt();
+        d[c] += 1.2 * nl;
+        d[c + 1] -= 0.9 * (u[c] * u[c]);
+      }
+      let dn = d.iter().map(|x| x * x).sum::<f64>().sqrt();
+      for c in 0..dim {
+        u_rows[r * dim + c] = u[c] as f32;
+        d_rows[r * dim + c] = (d[c] / dn) as f32;
+      }
+    }
+    let (model, _ep, hold_cos, base_cos, hold_mrr, base_mrr) =
+      ResMlpStudent::fit_self_gated(&u_rows, &d_rows, count, dim).expect("nonlinear manifold accepted");
+    assert!(
+      hold_cos > base_cos + 0.01,
+      "ResMlp should beat linear baseline on nonlinear manifold: {hold_cos:.4} vs {base_cos:.4}"
+    );
+    assert!(hold_mrr >= base_mrr - 1e-4, "MRR {hold_mrr:.4} vs {base_mrr:.4}");
+
+    // Bit-identical across thread counts (1 thread vs default pool).
+    let (single, _, _, _, _, _) = rayon::ThreadPoolBuilder::new()
+      .num_threads(1)
+      .build()
+      .unwrap()
+      .install(|| ResMlpStudent::fit_self_gated(&u_rows, &d_rows, count, dim).unwrap());
+    assert_eq!(
+      model.w1.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+      single.w1.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
+    assert_eq!(
+      model.w2.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+      single.w2.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
   }
 }

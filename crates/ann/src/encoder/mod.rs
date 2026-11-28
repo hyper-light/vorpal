@@ -526,6 +526,7 @@ impl CodeEncoder {
   pub fn query_gemm_path(&self) -> GemmPath<'static> {
     if let Ok(mode) = std::env::var("VORPAL_QUERY_GEMM") {
       match mode.as_str() {
+        "mixed48" => return GemmPath::Mixed48,
         "int8" => return GemmPath::Int8,
         "int4" => return GemmPath::Int4,
         "throughput" => return GemmPath::Throughput,
@@ -551,18 +552,18 @@ impl CodeEncoder {
   /// [`Self::embed_batch`] under a selected GEMM path. `Throughput` is the
   /// doc-side sidecar's entry (module doc): same tokenization, same forward,
   /// only the six GEMMs' summation order differs — parity pinned by the gated
-  /// oracle (cosine ≥ 0.9999 vs `FixedOrder` on the goldens). `Int8` / `Int4`
-  /// swap the GEMMs for exact-integer quantized forms (weights quantized lazily
-  /// at first use, bit-identical across OSes and thread counts).
+  /// oracle (cosine ≥ 0.9999 vs `FixedOrder` on the goldens). `Int8` / `Int4` /
+  /// `Mixed48` swap the GEMMs for exact-integer quantized forms (weights quantized
+  /// lazily at first use, bit-identical across OSes and thread counts).
   pub fn embed_batch_with(&self, texts: &[&str], path: GemmPath<'_>) -> Result<Vec<Vec<f32>>, String> {
     let sequences: Vec<Vec<u32>> = texts.iter().map(|text| self.clamped_ids(text)).collect();
     let borrowed: Vec<&[u32]> = sequences.iter().map(Vec::as_slice).collect();
     let int8 = match path {
-      GemmPath::Int8 => Some(self.int8_layers()?),
+      GemmPath::Int8 | GemmPath::Mixed48 => Some(self.int8_layers()?),
       _ => None,
     };
     let int4 = match path {
-      GemmPath::Int4 => Some(self.int4_layers()?),
+      GemmPath::Int4 | GemmPath::Mixed48 => Some(self.int4_layers()?),
       _ => None,
     };
     let mut rows = forward::forward_batch_with(&self.model_weights(int8, int4)?, &borrowed, path)?;
@@ -583,11 +584,11 @@ impl CodeEncoder {
     let sequences: Vec<Vec<u32>> = texts.iter().map(|text| self.clamped_ids(text)).collect();
     let borrowed: Vec<&[u32]> = sequences.iter().map(Vec::as_slice).collect();
     let int8 = match path {
-      GemmPath::Int8 => Some(self.int8_layers()?),
+      GemmPath::Int8 | GemmPath::Mixed48 => Some(self.int8_layers()?),
       _ => None,
     };
     let int4 = match path {
-      GemmPath::Int4 => Some(self.int4_layers()?),
+      GemmPath::Int4 | GemmPath::Mixed48 => Some(self.int4_layers()?),
       _ => None,
     };
     let (mut cls_rows, token_rows) =

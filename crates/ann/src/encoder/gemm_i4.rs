@@ -21,12 +21,18 @@ pub const Q4_BLOCK: usize = 32;
 const Q4_HALF: usize = Q4_BLOCK / 2;
 
 /// A `[rows][cols]` f32 weight matrix quantized per 32-element block into signed 4-bit
-/// nibbles + binary16 block scales.
+/// nibbles + binary16 block scales, plus pre-packed contiguous 4-row block-major panels
+/// (`packed_x4_nib` + `packed_x4_scales`) for sequential L1 streaming on query/mini-batches.
 pub struct QuantizedMatrixI4 {
   /// Packed nibbles: `rows * blocks_per_row * 16` bytes (row-major, block-major).
   nibbles: Vec<u8>,
   /// Per-block binary16 scales: `rows * blocks_per_row` entries.
   scales: Vec<u16>,
+  /// Pre-packed 4-row contiguous block-major panels: `(rows / 4) * blocks_per_row * 64` bytes.
+  /// Panel `p` holds rows `[4p..4p+4]` interleaved by block `b`: bytes `[b*64 + r*16 .. +16]`.
+  packed_x4_nib: Vec<u8>,
+  /// Pre-packed `f64` scales for `packed_x4_nib`: `(rows / 4) * blocks_per_row * 4` entries.
+  packed_x4_scales: Vec<f64>,
   rows: usize,
   cols: usize,
   blocks_per_row: usize,
@@ -81,9 +87,34 @@ impl QuantizedMatrixI4 {
         }
       });
 
+    // Pre-pack 4-row contiguous block-major panels once at quantization.
+    let panels = rows / 4;
+    let nib_stride = blocks_per_row * Q4_HALF;
+    let mut packed_x4_nib = vec![0u8; panels * blocks_per_row * 4 * Q4_HALF];
+    let mut packed_x4_scales = vec![0.0f64; panels * blocks_per_row * 4];
+    packed_x4_nib
+      .par_chunks_exact_mut(blocks_per_row * 4 * Q4_HALF)
+      .zip(packed_x4_scales.par_chunks_exact_mut(blocks_per_row * 4))
+      .enumerate()
+      .for_each(|(p, (pn, ps))| {
+        let r0 = p * 4;
+        for b in 0..blocks_per_row {
+          for r in 0..4 {
+            let row = r0 + r;
+            let src = &nibbles[row * nib_stride + b * Q4_HALF..row * nib_stride + (b + 1) * Q4_HALF];
+            let dst = &mut pn[(b * 4 + r) * Q4_HALF..(b * 4 + r + 1) * Q4_HALF];
+            dst.copy_from_slice(src);
+            let ws = scales[row * blocks_per_row + b];
+            ps[b * 4 + r] = if ws == 0 { 0.0 } else { f16_bits_to_f32(ws) as f64 };
+          }
+        }
+      });
+
     Ok(Self {
       nibbles,
       scales,
+      packed_x4_nib,
+      packed_x4_scales,
       rows,
       cols,
       blocks_per_row,
@@ -98,9 +129,12 @@ impl QuantizedMatrixI4 {
     self.cols
   }
 
-  /// Resident memory footprint in bytes (nibbles + f16 scales).
+  /// Resident memory footprint in bytes (nibbles + f16 scales + pre-packed panels).
   pub fn bytes(&self) -> usize {
-    self.nibbles.len() + self.scales.len() * 2
+    self.nibbles.len()
+      + self.scales.len() * 2
+      + self.packed_x4_nib.len()
+      + self.packed_x4_scales.len() * 8
   }
 }
 
@@ -264,61 +298,85 @@ unsafe fn row_dot_neon(
   total as f32
 }
 
-/// 4-output-row batched NEON W4A8 dot: reuses each activation block across 4 weight rows,
-/// hiding L2/L3 weight latency while producing identical f64 sums per row.
+/// Pre-packed 4-output-row × `MR` (1..=4) activation-row NEON W4A8 kernel:
+/// reads ONE contiguous 64-byte nibble stream + 4 `f64` scales per block and reuses each
+/// unpacked 4-bit weight vector across ALL `mr` activation rows in registers — cutting
+/// weight unpack & L2/RAM traffic by `mr×` while keeping exact ascending-block IEEE-754
+/// `f64` sums (bit-identical to `row_dot_portable`).
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon,dotprod")]
-unsafe fn row_dot_neon_x4(
+unsafe fn tile_neon_packed_x4<const MR: usize>(
   xq: &[i8],
   xs: &[f32],
-  w_nib: [&[u8]; 4],
-  w_scales: [&[u16]; 4],
+  p_nib: &[u8],
+  p_scales: &[f64],
   blocks: usize,
-) -> [f32; 4] {
+  out: &mut [f32],
+  ldc: usize,
+) {
   use std::arch::aarch64::*;
   let mask_0f = vdupq_n_u8(0x0F);
   let eight = vdupq_n_s8(8);
-  let mut totals = [0.0f64; 4];
+  let stride = blocks * Q4_BLOCK;
+  let mut totals = [[0.0f64; 4]; MR];
   for b in 0..blocks {
-    let as_ = xs[b];
-    if as_ == 0.0 {
+    let mut any_x = false;
+    let mut as64 = [0.0f64; MR];
+    for m in 0..MR {
+      let s = xs[m * blocks + b];
+      as64[m] = s as f64;
+      if s != 0.0 {
+        any_x = true;
+      }
+    }
+    if !any_x {
       continue;
     }
-    let as64 = as_ as f64;
-    let x_lo = unsafe { vld1q_s8(xq.as_ptr().add(b * Q4_BLOCK)) };
-    let x_hi = unsafe { vld1q_s8(xq.as_ptr().add(b * Q4_BLOCK + Q4_HALF)) };
+    let x_lo: [int8x16_t; MR] = std::array::from_fn(|m| unsafe {
+      vld1q_s8(xq.as_ptr().add(m * stride + b * Q4_BLOCK))
+    });
+    let x_hi: [int8x16_t; MR] = std::array::from_fn(|m| unsafe {
+      vld1q_s8(xq.as_ptr().add(m * stride + b * Q4_BLOCK + Q4_HALF))
+    });
+    let nib_base = b * 4 * Q4_HALF;
+    let scale_base = b * 4;
     for r in 0..4 {
-      let ws = w_scales[r][b];
-      if ws == 0 {
+      let ws64 = p_scales[scale_base + r];
+      if ws64 == 0.0 {
         continue;
       }
-      let raw = unsafe { vld1q_u8(w_nib[r].as_ptr().add(b * Q4_HALF)) };
+      // SAFETY: `p_nib` holds `blocks * 64` contiguous bytes.
+      let raw = unsafe { vld1q_u8(p_nib.as_ptr().add(nib_base + r * Q4_HALF)) };
       let w_lo = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(raw, mask_0f)), eight);
       let w_hi = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8::<4>(raw)), eight);
-      let mut acc = vdupq_n_s32(0);
-      unsafe {
-        std::arch::asm!(
-          ".arch_extension dotprod",
-          "sdot {acc:v}.4s, {x0:v}.16b, {w0:v}.16b",
-          "sdot {acc:v}.4s, {x1:v}.16b, {w1:v}.16b",
-          acc = inout(vreg) acc,
-          x0 = in(vreg) x_lo,
-          w0 = in(vreg) w_lo,
-          x1 = in(vreg) x_hi,
-          w1 = in(vreg) w_hi,
-          options(pure, nomem, nostack)
-        );
+      for m in 0..MR {
+        if as64[m] == 0.0 {
+          continue;
+        }
+        let mut acc = vdupq_n_s32(0);
+        unsafe {
+          std::arch::asm!(
+            ".arch_extension dotprod",
+            "sdot {acc:v}.4s, {x0:v}.16b, {w0:v}.16b",
+            "sdot {acc:v}.4s, {x1:v}.16b, {w1:v}.16b",
+            acc = inout(vreg) acc,
+            x0 = in(vreg) x_lo[m],
+            w0 = in(vreg) w_lo,
+            x1 = in(vreg) x_hi[m],
+            w1 = in(vreg) w_hi,
+            options(pure, nomem, nostack)
+          );
+        }
+        let dot = vaddvq_s32(acc);
+        totals[m][r] += dot as f64 * (as64[m] * ws64);
       }
-      let dot = vaddvq_s32(acc);
-      totals[r] += dot as f64 * (as64 * f16_bits_to_f32(ws) as f64);
     }
   }
-  [
-    totals[0] as f32,
-    totals[1] as f32,
-    totals[2] as f32,
-    totals[3] as f32,
-  ]
+  for m in 0..MR {
+    for r in 0..4 {
+      out[m * ldc + r] = totals[m][r] as f32;
+    }
+  }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -416,63 +474,174 @@ pub fn gemm_i4_under(
   let padded_cols = blocks * Q4_BLOCK;
   let mut xq = vec![0i8; rows * padded_cols];
   let mut xs = vec![0.0f32; rows * blocks];
-  xq.par_chunks_exact_mut(padded_cols)
-    .zip(xs.par_chunks_exact_mut(blocks))
-    .zip(x[..rows * dim_in].par_chunks_exact(dim_in))
-    .for_each(|((codes, scales), row)| quantize_act_row(row, dim_in, codes, scales));
+  if rows <= 32 {
+    for ((codes, scales), row) in xq
+      .chunks_exact_mut(padded_cols)
+      .zip(xs.chunks_exact_mut(blocks))
+      .zip(x[..rows * dim_in].chunks_exact(dim_in))
+    {
+      quantize_act_row(row, dim_in, codes, scales);
+    }
+  } else {
+    xq.par_chunks_exact_mut(padded_cols)
+      .zip(xs.par_chunks_exact_mut(blocks))
+      .zip(x[..rows * dim_in].par_chunks_exact(dim_in))
+      .for_each(|((codes, scales), row)| quantize_act_row(row, dim_in, codes, scales));
+  }
 
+  let max_threads = super::forward::throughput_shards().max(1);
+  // Column-sharded parallelism for small-M query/mini-batches (`rows < max_threads * 4`):
+  // every core reads a disjoint slice of the 4-bit weights ONCE instead of every core
+  // streaming the entire weight matrix redundantly!
+  if rows < max_threads.saturating_mul(4) && rows_out >= 8 {
+    let n_tiles = rows_out.div_ceil(4);
+    let n_shards = max_threads.min(n_tiles).max(1);
+    let cols_per_shard = n_tiles.div_ceil(n_shards) * 4;
+    let col_bands: Vec<(usize, usize)> = (0..rows_out)
+      .step_by(cols_per_shard)
+      .map(|c0| (c0, (c0 + cols_per_shard).min(rows_out)))
+      .collect();
+    let band_outs: Vec<(usize, usize, Vec<f32>)> = col_bands
+      .into_par_iter()
+      .map(|(col_start, col_end)| {
+        let band_cols = col_end - col_start;
+        let mut band = vec![0.0f32; rows * band_cols];
+        drive_i4_cols(isa, &xq, &xs, w, col_start, col_end, &mut band);
+        (col_start, band_cols, band)
+      })
+      .collect();
+    for (col_start, band_cols, band) in band_outs {
+      for r in 0..rows {
+        let dst = &mut out[r * rows_out + col_start..r * rows_out + col_start + band_cols];
+        let src = &band[r * band_cols..(r + 1) * band_cols];
+        dst.copy_from_slice(src);
+      }
+    }
+  } else {
+    let shards = max_threads.clamp(1, rows);
+    let shard_rows = rows.div_ceil(shards);
+    out
+      .par_chunks_mut(shard_rows * rows_out)
+      .enumerate()
+      .for_each(|(shard, out_shard)| {
+        let first = shard * shard_rows;
+        let count = out_shard.len() / rows_out;
+        let xq_s = &xq[first * padded_cols..(first + count) * padded_cols];
+        let xs_s = &xs[first * blocks..(first + count) * blocks];
+        drive_i4_cols(isa, xq_s, xs_s, w, 0, rows_out, out_shard);
+      });
+  }
+  Ok(())
+}
+
+fn drive_i4_cols(
+  isa: Int4Isa,
+  xq: &[i8],
+  xs: &[f32],
+  w: &QuantizedMatrixI4,
+  col_start: usize,
+  col_end: usize,
+  out: &mut [f32],
+) {
+  let blocks = w.blocks_per_row;
+  let padded_cols = blocks * Q4_BLOCK;
   let nib_stride = blocks * Q4_HALF;
-  out
-    .par_chunks_exact_mut(rows_out)
-    .enumerate()
-    .for_each(|(s, out_row)| {
-      let xq_row = &xq[s * padded_cols..(s + 1) * padded_cols];
-      let xs_row = &xs[s * blocks..(s + 1) * blocks];
-      match isa {
-        #[cfg(target_arch = "aarch64")]
-        Int4Isa::NeonDotprod => {
-          let mut o = 0usize;
-          while o + 4 <= rows_out {
-            let n0 = &w.nibbles[o * nib_stride..(o + 1) * nib_stride];
-            let n1 = &w.nibbles[(o + 1) * nib_stride..(o + 2) * nib_stride];
-            let n2 = &w.nibbles[(o + 2) * nib_stride..(o + 3) * nib_stride];
-            let n3 = &w.nibbles[(o + 3) * nib_stride..(o + 4) * nib_stride];
-            let s0 = &w.scales[o * blocks..(o + 1) * blocks];
-            let s1 = &w.scales[(o + 1) * blocks..(o + 2) * blocks];
-            let s2 = &w.scales[(o + 2) * blocks..(o + 3) * blocks];
-            let s3 = &w.scales[(o + 3) * blocks..(o + 4) * blocks];
-            // SAFETY: dotprod feature verified by caller / detect_i4.
-            let vals = unsafe { row_dot_neon_x4(xq_row, xs_row, [n0, n1, n2, n3], [s0, s1, s2, s3], blocks) };
-            out_row[o..o + 4].copy_from_slice(&vals);
-            o += 4;
+  let band_cols = col_end - col_start;
+  let rows = out.len() / band_cols;
+  match isa {
+    #[cfg(target_arch = "aarch64")]
+    Int4Isa::NeonDotprod => {
+      let mut col = col_start;
+      while col + 4 <= col_end && col.is_multiple_of(4) {
+        let p_idx = col / 4;
+        let p_nib = &w.packed_x4_nib[p_idx * blocks * 4 * Q4_HALF..(p_idx + 1) * blocks * 4 * Q4_HALF];
+        let p_scales = &w.packed_x4_scales[p_idx * blocks * 4..(p_idx + 1) * blocks * 4];
+        let local_col = col - col_start;
+        let mut r = 0usize;
+        while r + 4 <= rows {
+          // SAFETY: dotprod verified by caller; pre-packed 4-row panel bounds match.
+          unsafe {
+            tile_neon_packed_x4::<4>(
+              &xq[r * padded_cols..(r + 4) * padded_cols],
+              &xs[r * blocks..(r + 4) * blocks],
+              p_nib,
+              p_scales,
+              blocks,
+              &mut out[r * band_cols + local_col..],
+              band_cols,
+            );
           }
-          while o < rows_out {
-            let wn = &w.nibbles[o * nib_stride..(o + 1) * nib_stride];
-            let ws = &w.scales[o * blocks..(o + 1) * blocks];
-            // SAFETY: dotprod feature verified by caller / detect_i4.
-            out_row[o] = unsafe { row_dot_neon(xq_row, xs_row, wn, ws, blocks) };
-            o += 1;
+          r += 4;
+        }
+        if r + 2 <= rows {
+          unsafe {
+            tile_neon_packed_x4::<2>(
+              &xq[r * padded_cols..(r + 2) * padded_cols],
+              &xs[r * blocks..(r + 2) * blocks],
+              p_nib,
+              p_scales,
+              blocks,
+              &mut out[r * band_cols + local_col..],
+              band_cols,
+            );
+          }
+          r += 2;
+        }
+        if r < rows {
+          unsafe {
+            tile_neon_packed_x4::<1>(
+              &xq[r * padded_cols..(r + 1) * padded_cols],
+              &xs[r * blocks..(r + 1) * blocks],
+              p_nib,
+              p_scales,
+              blocks,
+              &mut out[r * band_cols + local_col..],
+              band_cols,
+            );
           }
         }
-        #[cfg(target_arch = "x86_64")]
-        Int4Isa::Avx2 => {
-          for (o, slot) in out_row.iter_mut().enumerate() {
-            let wn = &w.nibbles[o * nib_stride..(o + 1) * nib_stride];
-            let ws = &w.scales[o * blocks..(o + 1) * blocks];
-            // SAFETY: avx2 feature verified by caller / detect_i4.
-            *slot = unsafe { row_dot_avx2(xq_row, xs_row, wn, ws, blocks) };
-          }
+        col += 4;
+      }
+      while col < col_end {
+        let local_col = col - col_start;
+        let wn = &w.nibbles[col * nib_stride..(col + 1) * nib_stride];
+        let ws = &w.scales[col * blocks..(col + 1) * blocks];
+        for r in 0..rows {
+          let xq_row = &xq[r * padded_cols..(r + 1) * padded_cols];
+          let xs_row = &xs[r * blocks..(r + 1) * blocks];
+          // SAFETY: dotprod verified by caller.
+          out[r * band_cols + local_col] = unsafe { row_dot_neon(xq_row, xs_row, wn, ws, blocks) };
         }
-        _ => {
-          for (o, slot) in out_row.iter_mut().enumerate() {
-            let wn = &w.nibbles[o * nib_stride..(o + 1) * nib_stride];
-            let ws = &w.scales[o * blocks..(o + 1) * blocks];
-            *slot = row_dot_portable(xq_row, xs_row, wn, ws, blocks);
-          }
+        col += 1;
+      }
+    }
+    #[cfg(target_arch = "x86_64")]
+    Int4Isa::Avx2 => {
+      for col in col_start..col_end {
+        let local_col = col - col_start;
+        let wn = &w.nibbles[col * nib_stride..(col + 1) * nib_stride];
+        let ws = &w.scales[col * blocks..(col + 1) * blocks];
+        for r in 0..rows {
+          let xq_row = &xq[r * padded_cols..(r + 1) * padded_cols];
+          let xs_row = &xs[r * blocks..(r + 1) * blocks];
+          // SAFETY: avx2 verified by caller.
+          out[r * band_cols + local_col] = unsafe { row_dot_avx2(xq_row, xs_row, wn, ws, blocks) };
         }
       }
-    });
-  Ok(())
+    }
+    _ => {
+      for col in col_start..col_end {
+        let local_col = col - col_start;
+        let wn = &w.nibbles[col * nib_stride..(col + 1) * nib_stride];
+        let ws = &w.scales[col * blocks..(col + 1) * blocks];
+        for r in 0..rows {
+          let xq_row = &xq[r * padded_cols..(r + 1) * padded_cols];
+          let xs_row = &xs[r * blocks..(r + 1) * blocks];
+          out[r * band_cols + local_col] = row_dot_portable(xq_row, xs_row, wn, ws, blocks);
+        }
+      }
+    }
+  }
 }
 
 #[cfg(test)]
