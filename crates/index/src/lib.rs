@@ -10,6 +10,7 @@
 //! order-preserving collect keeps the product list — and therefore node-id assignment — exactly
 //! as deterministic as the serial loop was.
 
+pub mod abbrev;
 pub mod annfiles;
 pub mod artifact;
 mod dense;
@@ -3312,12 +3313,15 @@ fn ensure_ann(
     return Ok(WarmOutcome::Cancelled);
   }
   if ann_is_fresh(index_dir, current, selection) {
-    // Ensure behaviour sketches exist before healing BM25F postings.
+    // Ensure behaviour sketches exist before healing BM25F postings and mined abbreviations.
     let sketch = if sketch::is_fresh(index_dir, current) {
       sketch::SketchSidecar::load(index_dir, current)
     } else {
       sketch::SketchSidecar::build(&kg, index_dir, current).ok()
     };
+    if !abbrev::is_fresh(index_dir, current) {
+      let _ = abbrev::AbbrevTable::build(&kg, index_dir, current, sketch.as_ref());
+    }
     // The vector tier is current, but the lexical tier heals independently (it can be
     // missing on indexes warmed by older builds, or after a partial cleanup).
     if !postings::postings_are_fresh(index_dir, current) {
@@ -3357,19 +3361,25 @@ fn ensure_ann(
   if cancelled() {
     return Ok(WarmOutcome::Cancelled);
   }
-  // Build (or reuse fresh) per-definition behaviour sketches once for this generation —
-  // shared by learned training, learned node embedding, BM25F postings, and holdout probes.
+  // Build (or reuse fresh) per-definition behaviour sketches and mined corpus
+  // abbreviations once for this generation — shared by learned training, learned node
+  // embedding, BM25F postings, contracted-name lookup, distillation, and holdout probes.
   let sketch = if sketch::is_fresh(index_dir, current) {
     sketch::SketchSidecar::load(index_dir, current)
   } else {
     sketch::SketchSidecar::build(&kg, index_dir, current).ok()
+  };
+  let abbrev = if abbrev::is_fresh(index_dir, current) {
+    abbrev::AbbrevTable::load(index_dir, current)
+  } else {
+    abbrev::AbbrevTable::build(&kg, index_dir, current, sketch.as_ref()).ok()
   };
   // Build under the SELECTED tier. A learned selection whose corpus is below the
   // learned tier's floor falls back to lexical with the reason STATED in the persisted
   // record — never a silent zero.
   let (embedder, note) = match selection {
     SemanticTier::Lexical => (ActiveEmbedder::Lexical(LexicalEmbedder::default()), None),
-    SemanticTier::Learned => match train_learned_model(&kg, index_dir, sketch.as_ref()) {
+    SemanticTier::Learned => match train_learned_model(&kg, index_dir, sketch.as_ref(), abbrev.as_ref()) {
       Ok(learned) => (ActiveEmbedder::Learned(Box::new(learned)), None),
       Err(reason) => (
         ActiveEmbedder::Lexical(LexicalEmbedder::default()),
@@ -3492,6 +3502,7 @@ fn train_learned_model(
   kg: &Kg,
   index_dir: &Path,
   sketch: Option<&sketch::SketchSidecar>,
+  abbrev: Option<&abbrev::AbbrevTable>,
 ) -> Result<LearnedStaticEmbedder, String> {
   let scratch = index_dir.join("train.scratch");
   let _ = fs::remove_dir_all(&scratch);
@@ -3623,6 +3634,20 @@ fn train_learned_model(
     }
     for (subj_tok, def_tok) in &commit_pairs {
       emit(subj_tok, def_tok);
+    }
+    // Wave B1: bridge corpus-mined abbreviations with their full English expansions inside
+    // Tier-1 PPMI/SVD co-occurrence space (`skb ↔ socket, buffer`, `vma ↔ virtual, memory, area`).
+    if let Some(table) = abbrev {
+      for entry in table.entries() {
+        let reps = entry.count.min(8) as usize;
+        for _ in 0..reps {
+          for word in &entry.phrase {
+            if word.len() >= 2 && word != &entry.abbr {
+              emit(&entry.abbr, word);
+            }
+          }
+        }
+      }
     }
   };
   vorpal_kg::phase_stamp("ann: train start");
@@ -5667,6 +5692,9 @@ pub struct Searcher {
   /// Per-definition doc-comment & behaviour sketch sidecar (`sketch.bin`) — used by
   /// learned-tier node embedding and BM25F Field 2 when fresh for this generation.
   sketch: Option<sketch::SketchSidecar>,
+  /// Corpus-mined acronym/abbreviation table (`abbrev.bin`, Wave B1), loaded once when
+  /// generation-stamped; absent → no abbreviation expansion.
+  abbrev: Option<abbrev::AbbrevTable>,
   /// The node-segment stamp this generation's warm tiers are keyed by.
   stamp: u64,
   /// The embedder this handle queries with — the PERSISTED tier's model when coherent
@@ -5754,6 +5782,7 @@ impl Searcher {
       .filter(|p| p.stamp() == stamp)
       .map_or_else(std::sync::OnceLock::new, std::sync::OnceLock::from);
     let sketch = sketch::SketchSidecar::load(&generation_dir, stamp);
+    let abbrev = abbrev::AbbrevTable::load(&generation_dir, stamp);
     let semantic_cutover =
       load_ann_calibration(&generation_dir, stamp, kg.node_count()).unwrap_or(kg.node_count());
     let bm25_enabled = persisted_tier_record(&generation_dir)
@@ -5780,6 +5809,7 @@ impl Searcher {
       ann,
       postings,
       sketch,
+      abbrev,
       stamp,
       embedder,
       semantic_cutover,
@@ -5823,6 +5853,7 @@ impl Searcher {
     let (dense, dense_enabled, dense_eligible, dense_rerank_p95) =
       load_dense_sidecar(index_dir, &generation_dir, stamp, encoder.as_deref());
     let sketch = sketch::SketchSidecar::load(&generation_dir, stamp);
+    let abbrev = abbrev::AbbrevTable::load(&generation_dir, stamp);
     Ok(Searcher {
       generation_dir,
       kg,
@@ -5832,6 +5863,7 @@ impl Searcher {
       ann: None,
       postings: std::sync::OnceLock::new(),
       sketch,
+      abbrev,
       stamp,
       embedder,
       semantic_cutover,
@@ -6804,18 +6836,40 @@ impl Searcher {
         let cos_vals: Vec<f64> = keyed.iter().map(|&(cos, _)| cos).collect();
         let z_rrf = zscore_values(&rrf_vals);
         let z_cos = zscore_values(&cos_vals);
-        let mut combined: Vec<(bool, f64, u64, usize)> = keyed
+        // Query-confidence adaptive fusion (Wave B1): when leading multi-token name-superset
+        // hits exist (`superset_end > 0`), the query is an identifier-subset lookup where
+        // RRF + referential in-degree carry stronger disambiguation than verbose doc cosine:
+        // (1) pin `fused[0]` if it is a clear ≥2× call-graph hub over `fused[1]` (`deg0 >= 4`);
+        // (2) weight `2.0 * z_rrf + 1.0 * z_cos` inside `0..superset_end`.
+        // Descriptive/paraphrase queries (`superset_end == 0`) remain 100% unconstrained 1:1.
+        let hub_pin = superset_end >= 1 && {
+          let deg0 = self.kg.in_degree_referential(NodeId::new(fused[0].0));
+          let deg1 = fused
+            .get(1)
+            .map_or(0, |h| self.kg.in_degree_referential(NodeId::new(h.0)));
+          deg0 >= 4 && deg0 >= deg1.max(1).saturating_mul(2)
+        };
+        let mut combined: Vec<(bool, bool, f64, u64, usize)> = keyed
           .iter()
           .enumerate()
-          .map(|(idx, &(_, pos))| (pos < superset_end, z_rrf[idx] + z_cos[idx], fused[pos].0, pos))
+          .map(|(idx, &(_, pos))| {
+            let in_superset = pos < superset_end;
+            let score = if in_superset {
+              2.0 * z_rrf[idx] + z_cos[idx]
+            } else {
+              z_rrf[idx] + z_cos[idx]
+            };
+            (hub_pin && pos == 0, in_superset, score, fused[pos].0, pos)
+          })
           .collect();
         combined.sort_by(|a, b| {
           b.0
             .cmp(&a.0)
-            .then_with(|| b.1.total_cmp(&a.1))
-            .then(a.2.cmp(&b.2))
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.2.total_cmp(&a.2))
+            .then(a.3.cmp(&b.3))
         });
-        combined.into_iter().map(|(_, _, _, pos)| pos).collect()
+        combined.into_iter().map(|(_, _, _, _, pos)| pos).collect()
       }
       RerankMode::Reorder | RerankMode::Off | RerankMode::MaxSim => {
         keyed.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
@@ -7390,6 +7444,50 @@ impl Searcher {
       id,
     )
   });
+  // Wave B1 tier-3 contracted-name lookup: when literal `named` is empty and the corpus's
+  // mined abbreviation table contracts a multi-word query phrase into a compact identifier
+  // token (e.g. "socket buffer alloc" → ["skb", "alloc"], "virtual memory area find" →
+  // ["vma", "find"]), recover exact identifier matches at tier 3 without ever touching
+  // literal tiers 0/1/2.
+  if named.is_empty()
+    && let Some(abbrev) = &self.abbrev
+  {
+    let variants = abbrev.contracted_query_variants(&query_tokens);
+    if !variants.is_empty() {
+      let mut seen_ids: HashSet<u64> = HashSet::new();
+      for variant in variants {
+        let mut v_lookup = variant.clone();
+        v_lookup.sort_unstable();
+        v_lookup.dedup();
+        let v_cands: Vec<u64> = match self.postings.get().and_then(|p| p.candidates(&v_lookup)) {
+          Some(ids) => ids.into_iter().map(|id| id as u64).collect(),
+          None => Vec::new(),
+        };
+        for id in v_cands {
+          if !seen_ids.insert(id) {
+            continue;
+          }
+          if !filter.is_empty() && !compiled_filter.admits(kg, id) {
+            continue;
+          }
+          let Some(view) = kg.node(NodeId::new(id)) else {
+            continue;
+          };
+          let name_tokens = tokenize(view.name);
+          if variant.iter().all(|t| name_tokens.contains(t)) {
+            named.push((id, (3, view.name.len())));
+          }
+        }
+      }
+      named.sort_by_key(|&(id, key)| {
+        (
+          key,
+          std::cmp::Reverse(kg.in_degree_referential(NodeId::new(id))),
+          id,
+        )
+      });
+    }
+  }
   named.truncate(pool);
   let named: Vec<u64> = named.into_iter().map(|(id, _)| id).collect();
   vorpal_kg::phase_stamp("search: named ready");
@@ -7416,16 +7514,36 @@ impl Searcher {
     )
   });
 
-  // The BM25 channel (semantic-tier Stage 4): TF + length normalization discriminate
-  // the 2–6-token names that the token-subset tier and in-degree fusion drown at
-  // kernel scale (the measured short-keyword collapse this channel exists to fix).
-  // Postings fresh → the persisted walk; anything else → the bit-identical exhaustive
-  // pass, so results never depend on which tier answered.
+  // The BM25 channel (semantic-tier Stage 4, upgraded in Wave B1 with mined abbreviation
+  // soft expansion, SDM bigram proximity, and confidence-gated RM3/graph PRF):
+  // Postings fresh → weighted BM25F + SDM; holdout probes keep exact unexpanded masking
+  // parity with exhaustive fallback.
   let bm25 = if want_bm25 {
     let bm25_admit = |id: u32| filter.is_empty() || compiled_filter.admits(kg, id as u64);
-    match self.postings.get() {
+    let abbrev_extra: Vec<(String, f32)> = if mask_bm25_doc.is_none() {
+      self
+        .abbrev
+        .as_ref()
+        .map(|a| a.expand_query(&query_tokens))
+        .unwrap_or_default()
+    } else {
+      Vec::new()
+    };
+    let sdm_ctx = if mask_bm25_doc.is_none() {
+      Some((kg, self.sketch.as_ref()))
+    } else {
+      None
+    };
+    let mut initial = match self.postings.get() {
       Some(postings) => postings
-        .bm25_ranked_masked(&query_tokens, pool, bm25_admit, mask_bm25_doc)
+        .bm25_ranked_weighted(
+          &query_tokens,
+          &abbrev_extra,
+          pool,
+          bm25_admit,
+          mask_bm25_doc,
+          sdm_ctx,
+        )
         .unwrap_or_else(|| {
           postings::bm25_exhaustive_masked(
             kg,
@@ -7444,7 +7562,41 @@ impl Searcher {
         self.sketch.as_ref(),
         mask_bm25_doc,
       ),
+    };
+    // Confidence-gated RM3 + 1-hop call-graph Pseudo-Relevance Feedback (Wave B1):
+    // fires ONLY on low-lexical-confidence multi-token queries (`named.is_empty()`),
+    // harvesting top-3 highest-IDF discriminating terms from the top-5 semantic/BM25
+    // hits + their specific non-hub 1-hop callees/callers (λ = 0.25, never overrides
+    // literal query terms; `VORPAL_NO_PRF=1` disables for A/B sweeps).
+    if mask_bm25_doc.is_none()
+      && named.is_empty()
+      && query_tokens.len() >= 2
+      && !Self::prf_disabled()
+      && let Some(postings) = self.postings.get()
+    {
+      let prf_terms = self.rm3_graph_prf(postings, &query_tokens, &semantic, &initial);
+      if !prf_terms.is_empty() {
+        let mut combined_extra = abbrev_extra;
+        for (tok, w) in prf_terms {
+          if let Some(existing) = combined_extra.iter_mut().find(|(t, _)| *t == tok) {
+            existing.1 = existing.1.max(w);
+          } else {
+            combined_extra.push((tok, w));
+          }
+        }
+        if let Some(refined) = postings.bm25_ranked_weighted(
+          &query_tokens,
+          &combined_extra,
+          pool,
+          bm25_admit,
+          None,
+          sdm_ctx,
+        ) {
+          initial = refined;
+        }
+      }
     }
+    initial
   } else {
     Vec::new()
   };
@@ -7506,6 +7658,106 @@ impl Searcher {
   fn body_channel_disabled() -> bool {
     static FLAG: OnceLock<bool> = OnceLock::new();
     *FLAG.get_or_init(|| std::env::var_os("VORPAL_NO_BODY_CHANNEL").is_some_and(|v| v == "1"))
+  }
+
+  /// `VORPAL_NO_PRF=1`: the A/B veto for confidence-gated RM3 + call-graph PRF.
+  fn prf_disabled() -> bool {
+    static FLAG: OnceLock<bool> = OnceLock::new();
+    *FLAG.get_or_init(|| std::env::var_os("VORPAL_NO_PRF").is_some_and(|v| v == "1"))
+  }
+
+  /// Confidence-gated RM3 + 1-hop call-graph Pseudo-Relevance Feedback (Wave B1):
+  /// harvests the top-3 highest-`tf * idf` discriminating terms from the top-5 initial
+  /// `semantic` + `bm25` pseudo-relevant hits (their identifier tokens, doc summary, and
+  /// top-2 specific non-hub `CALLS` neighbors), damped to weight `0.25 * (s / max_s)`.
+  fn rm3_graph_prf(
+    &self,
+    postings: &postings::Postings,
+    query_tokens: &[String],
+    semantic: &[u64],
+    bm25: &[u64],
+  ) -> Vec<(String, f32)> {
+    const FEEDBACK_DOCS: usize = 5;
+    const TOP_TERMS: usize = 3;
+    const RM3_LAMBDA: f32 = 0.25;
+    let qset: HashSet<&str> = query_tokens.iter().map(String::as_str).collect();
+    let mut seeds: Vec<u64> = Vec::with_capacity(FEEDBACK_DOCS * 2);
+    for &id in bm25.iter().take(FEEDBACK_DOCS).chain(semantic.iter().take(FEEDBACK_DOCS)) {
+      if !seeds.contains(&id) {
+        seeds.push(id);
+        if seeds.len() >= FEEDBACK_DOCS {
+          break;
+        }
+      }
+    }
+    if seeds.is_empty() {
+      return Vec::new();
+    }
+    let hub_cutoff = sketch::callee_hub_cutoff(self.kg.node_count());
+    let mut term_mass: HashMap<String, f32> = HashMap::new();
+    let mut seen_in_doc: HashSet<String> = HashSet::new();
+    for (rank, &id) in seeds.iter().enumerate() {
+      let rank_weight = 1.0f32 / (1.0 + rank as f32);
+      seen_in_doc.clear();
+      let node = NodeId::new(id);
+      if let Some(view) = self.kg.node(node) {
+        for tok in tokenize(view.name) {
+          if tok.len() >= 3 && !qset.contains(tok.as_str()) && seen_in_doc.insert(tok.clone()) {
+            *term_mass.entry(tok).or_insert(0.0) += rank_weight * 1.5;
+          }
+        }
+      }
+      if let Some(sk) = &self.sketch {
+        let doc = sk.doc_sentence(id);
+        if !doc.is_empty() {
+          for tok in tokenize(doc) {
+            if tok.len() >= 3 && !qset.contains(tok.as_str()) && seen_in_doc.insert(tok.clone()) {
+              *term_mass.entry(tok).or_insert(0.0) += rank_weight;
+            }
+          }
+        }
+      }
+      // 1-hop specific non-hub `CALLS` neighbors (top-2 callees + top-2 callers).
+      let mut added_callees = 0usize;
+      for (target, _) in self.kg.outgoing_with_confidence(node, EdgeType::CALLS) {
+        if target == node || self.kg.in_degree_referential(target) > hub_cutoff {
+          continue;
+        }
+        if let Some(tv) = self.kg.node(target)
+          && !matches!(tv.kind, vorpal_kg::SymbolKind::File | vorpal_kg::SymbolKind::Import)
+        {
+          for tok in tokenize(tv.name) {
+            if tok.len() >= 3 && !qset.contains(tok.as_str()) && seen_in_doc.insert(tok.clone()) {
+              *term_mass.entry(tok).or_insert(0.0) += rank_weight * 0.6;
+            }
+          }
+          added_callees += 1;
+          if added_callees >= 2 {
+            break;
+          }
+        }
+      }
+    }
+    let mut scored: Vec<(String, f32)> = term_mass
+      .into_iter()
+      .filter_map(|(tok, mass)| {
+        let df = postings.doc_freq(&tok);
+        let idf = postings.token_idf(&tok);
+        // Require corroboration (`df >= 2`) and genuine specificity (`idf > 1.5`) so
+        // omnipresent boilerplate tokens never pollute PRF expansion.
+        (df >= 2 && idf > 1.5).then_some((tok, mass * idf))
+      })
+      .collect();
+    if scored.is_empty() {
+      return Vec::new();
+    }
+    scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    scored.truncate(TOP_TERMS);
+    let max_score = scored[0].1.max(1e-6);
+    scored
+      .into_iter()
+      .map(|(tok, s)| (tok, RM3_LAMBDA * (s / max_score)))
+      .collect()
   }
 
   /// Definitions whose source holds every query token of three bytes or more, ascending

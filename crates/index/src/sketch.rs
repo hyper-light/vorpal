@@ -35,18 +35,29 @@ use crate::dense::leading_comment;
 use crate::trigrams;
 
 const MAGIC: &[u8; 4] = b"VSKT";
-pub(crate) const VERSION: u32 = 1;
+pub(crate) const VERSION: u32 = 2;
 const FILE_NAME: &str = "sketch.bin";
 const HEADER_BYTES: usize = 24;
 
-/// Maximum tokens retained from a doc comment's first sentence.
-const MAX_DOC_TOKENS: usize = 24;
+/// Maximum tokens retained from a doc comment summary (up to 3 sentences — captures
+/// multi-sentence Python/Rust/Kerneldoc intent while stripping param/return boilerplate).
+const MAX_DOC_TOKENS: usize = 64;
+/// Maximum sentences retained in a doc summary.
+const MAX_DOC_SENTENCES: usize = 3;
+/// Maximum tokens retained from a file/module header comment for undocumented definitions.
+const MAX_FILE_DOC_TOKENS: usize = 20;
 /// Maximum non-hub callees retained per definition.
 const MAX_CALLEES: usize = 8;
+/// Maximum specific non-hub callers retained per definition (reverse domain context).
+const MAX_CALLERS: usize = 4;
+/// Maximum out-degree for a caller to be considered domain-specific (not a mega-dispatcher).
+const MAX_CALLER_OUT_DEGREE: usize = 32;
 /// Maximum distinct string-literal tokens retained per definition.
 const MAX_STRING_TOKENS: usize = 6;
 /// Maximum bytes scanned inside a single definition body for string literals / docstrings.
 const MAX_BODY_SCAN_BYTES: usize = 4096;
+/// Maximum bytes scanned at the top of a file for its module/file-header comment.
+const MAX_FILE_HEADER_BYTES: usize = 4096;
 
 /// Whether `path` looks like a test file across common repository layouts.
 pub(crate) fn is_test_path(path: &str) -> bool {
@@ -107,8 +118,9 @@ pub(crate) fn body_docstring(bytes: &[u8], span: (usize, usize)) -> String {
     .join(" ")
 }
 
-/// Clean a raw doc comment or docstring down to its first sentence (stripping Javadoc /
-/// Kerneldoc / Doxygen / Sphinx tag sections and bounding to [`MAX_DOC_TOKENS`] words).
+/// Clean a raw doc comment or docstring down to its concise summary (up to
+/// [`MAX_DOC_SENTENCES`] sentences, bounded to [`MAX_DOC_TOKENS`] words, stripping
+/// Javadoc / Kerneldoc / Doxygen / Sphinx tag sections).
 pub(crate) fn clean_doc_sentence(raw: &str) -> String {
   if raw.is_empty() {
     return String::new();
@@ -119,6 +131,7 @@ pub(crate) fn clean_doc_sentence(raw: &str) -> String {
     "@param", "@return", "@returns", "@throws", "@see", "@note", "\\param", "\\return",
     ":param", ":type", ":return", ":rtype", "Args:", "Arguments:", "Returns:", "Raises:",
     "Parameters:", "# Arguments", "# Returns", "# Panics", "# Safety", "# Examples",
+    "Return:", "Context:", "Note:",
   ] {
     if let Some(at) = clipped.find(marker) {
       clipped = clipped[..at].trim();
@@ -132,37 +145,173 @@ pub(crate) fn clean_doc_sentence(raw: &str) -> String {
     clipped = rest.trim();
   }
   // Kerneldoc first line often starts with `func_name() - actual summary`.
-  if let Some(dash) = clipped.find("() - ") {
-    if dash < 80 {
-      clipped = clipped[dash + 5..].trim();
-    }
+  if let Some(dash) = clipped.find("() - ")
+    && dash < 80
+  {
+    clipped = clipped[dash + 5..].trim();
   }
-  // Take up to the first sentence boundary (`. `, `? `, `! `) once past 24 bytes
-  // (avoids cutting on abbreviations like `e.g.` or `i.e.` or `v1.0`).
+  // Strip Kerneldoc parameter lines (`@arg_name: description`) — keep everything before them.
+  let cbytes = clipped.as_bytes();
+  let mut k = 0usize;
+  while k + 2 < cbytes.len() {
+    if cbytes[k] == b'@' && (k == 0 || cbytes[k - 1].is_ascii_whitespace()) {
+      let mut j = k + 1;
+      while j < cbytes.len() && (cbytes[j].is_ascii_alphanumeric() || cbytes[j] == b'_') {
+        j += 1;
+      }
+      if j > k + 1 && j < cbytes.len() && cbytes[j] == b':' {
+        clipped = clipped[..k].trim();
+        break;
+      }
+    }
+    k += 1;
+  }
+  // Take up to `MAX_DOC_SENTENCES` sentence boundaries (`. `, `? `, `! `) skipping common
+  // Latin abbreviations (`e.g.`, `i.e.`) and tiny prefixes.
   let bytes = clipped.as_bytes();
   let mut sentence_end = clipped.len();
+  let mut sentences = 0usize;
   for i in 12..bytes.len() {
     let b = bytes[i];
     if matches!(b, b'.' | b'?' | b'!')
       && (i + 1 == bytes.len() || bytes[i + 1].is_ascii_whitespace())
     {
-      // Skip common two-letter Latin abbreviations (`e.g.`, `i.e.`).
       if b == b'.' && i >= 2 && bytes[i - 2] == b'.' {
         continue;
       }
-      sentence_end = i + 1;
-      break;
+      sentences += 1;
+      if sentences >= MAX_DOC_SENTENCES {
+        sentence_end = i + 1;
+        break;
+      }
     }
   }
-  let sentence = clipped[..sentence_end].trim();
+  let summary = clipped[..sentence_end].trim();
   let mut out = String::new();
-  for word in sentence.split_whitespace().take(MAX_DOC_TOKENS) {
+  for word in summary.split_whitespace().take(MAX_DOC_TOKENS) {
     if !out.is_empty() {
       out.push(' ');
     }
     out.push_str(word);
   }
   out
+}
+
+/// Whether a file-header comment line looks like license/copyright boilerplate rather than
+/// domain description.
+fn is_license_boilerplate(line: &str) -> bool {
+  let lower = line.to_ascii_lowercase();
+  lower.contains("spdx-license")
+    || lower.contains("copyright")
+    || lower.contains("all rights reserved")
+    || lower.contains("licensed under")
+    || lower.contains("permission is hereby granted")
+    || lower.contains("gnu general public license")
+    || lower.contains("apache license")
+    || lower.contains("mit license")
+    || lower.contains("redistribution and use")
+    || lower.contains("without warranty")
+}
+
+/// Extract a concise file/module-level header summary (≤ [`MAX_FILE_DOC_TOKENS`] words)
+/// from the top of `bytes` — handles Rust `//!`, Python module docstrings, and leading
+/// C/JS/Go/shell header comments while skipping license/copyright boilerplate.
+pub(crate) fn file_header_doc(bytes: &[u8], path: &str) -> String {
+  let slice = &bytes[..bytes.len().min(MAX_FILE_HEADER_BYTES)];
+  let text = String::from_utf8_lossy(slice);
+  let trimmed_all = text.trim_start();
+  // Python top-of-file module docstring (skip optional `#!` / `# coding:` lines).
+  if path.ends_with(".py") || path.ends_with(".pyi") {
+    let mut rest = trimmed_all;
+    while rest.starts_with('#') {
+      match rest.find('\n') {
+        Some(nl) => rest = rest[nl + 1..].trim_start(),
+        None => break,
+      }
+    }
+    for delim in ["\"\"\"", "'''", "r\"\"\"", "r'''"] {
+      if let Some(after) = rest.strip_prefix(delim) {
+        let close = &delim[delim.len() - 3..];
+        let body = after.split(close).next().unwrap_or("");
+        let clean_lines: Vec<&str> = body
+          .lines()
+          .map(str::trim)
+          .filter(|l| !l.is_empty() && !is_license_boilerplate(l))
+          .collect();
+        let summary = clean_doc_sentence(&clean_lines.join(" "));
+        return summary
+          .split_whitespace()
+          .take(MAX_FILE_DOC_TOKENS)
+          .collect::<Vec<_>>()
+          .join(" ");
+      }
+    }
+  }
+  // General leading comment block at top of file (Rust `//!`, C `/* ... */`, `# ...`).
+  let mut lines: Vec<String> = Vec::new();
+  let mut started = false;
+  for raw_line in text.lines().take(48) {
+    let line = raw_line.trim();
+    if line.is_empty() {
+      if started && !lines.is_empty() {
+        break;
+      }
+      continue;
+    }
+    if line.starts_with("#!") {
+      continue;
+    }
+    let stripped = if let Some(s) = line.strip_prefix("//!") {
+      Some(s)
+    } else if let Some(s) = line.strip_prefix("///") {
+      Some(s)
+    } else if let Some(s) = line.strip_prefix("//") {
+      Some(s)
+    } else if let Some(s) = line.strip_prefix("/**") {
+      Some(s)
+    } else if let Some(s) = line.strip_prefix("/*") {
+      Some(s)
+    } else if line == "*/" {
+      if started {
+        break;
+      }
+      Some("")
+    } else if started && let Some(s) = line.strip_prefix('*') {
+      Some(s)
+    } else if (path.ends_with(".py")
+      || path.ends_with(".rb")
+      || path.ends_with(".sh")
+      || path.ends_with(".pl"))
+      && let Some(s) = line.strip_prefix('#')
+    {
+      Some(s)
+    } else {
+      None
+    };
+    let Some(content) = stripped else {
+      break;
+    };
+    started = true;
+    let clean = content
+      .trim_start_matches(['*', '!', '/', '#'])
+      .trim_end_matches("*/")
+      .trim();
+    if !clean.is_empty() && !is_license_boilerplate(clean) {
+      lines.push(clean.to_string());
+    }
+    if line.ends_with("*/") && !lines.is_empty() {
+      break;
+    }
+  }
+  if lines.is_empty() {
+    return String::new();
+  }
+  let summary = clean_doc_sentence(&lines.join(" "));
+  summary
+    .split_whitespace()
+    .take(MAX_FILE_DOC_TOKENS)
+    .collect::<Vec<_>>()
+    .join(" ")
 }
 
 /// Extract up to [`MAX_STRING_TOKENS`] distinct alphabetic tokens (len ≥ 3) from quoted
@@ -287,6 +436,47 @@ fn non_hub_callees(kg: &Kg, id: NodeId, hub_cutoff: usize) -> Vec<String> {
   out
 }
 
+/// Top specific non-hub callers of `id`: incoming `CALLS` sources with `out_degree <=
+/// MAX_CALLER_OUT_DEGREE` and `in_degree <= hub_cutoff`, providing reverse domain context
+/// for low-level helpers (`mro_internal`, `rb_erase`, `ingest_folded_stacks`).
+fn non_hub_callers(kg: &Kg, id: NodeId, self_name: &str, hub_cutoff: usize) -> Vec<String> {
+  let mut callers: Vec<(usize, u64, String)> = Vec::new();
+  for caller in kg.incoming_of(id, EdgeType::CALLS) {
+    if caller == id {
+      continue;
+    }
+    let out_deg = kg.out_degree(caller);
+    if out_deg > MAX_CALLER_OUT_DEGREE {
+      continue;
+    }
+    if kg.in_degree_referential(caller) > hub_cutoff {
+      continue;
+    }
+    let Some(view) = kg.node(caller) else {
+      continue;
+    };
+    if matches!(view.kind, SymbolKind::File | SymbolKind::Import)
+      || view.name.is_empty()
+      || view.name == self_name
+    {
+      continue;
+    }
+    callers.push((out_deg, caller.raw(), view.name.to_string()));
+  }
+  callers.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+  let mut out = Vec::with_capacity(MAX_CALLERS);
+  let mut seen: HashSet<String> = HashSet::new();
+  for (_, _, name) in callers {
+    if seen.insert(name.clone()) {
+      out.push(name);
+      if out.len() >= MAX_CALLERS {
+        break;
+      }
+    }
+  }
+  out
+}
+
 /// Corpus-derived hub cutoff for callees: `max(64, ⌈√node_count⌉)` — filters ubiquitous
 /// helpers (`kfree`, `printk`, `memcpy`) at kernel scale while preserving domain callees.
 pub(crate) fn callee_hub_cutoff(node_count: usize) -> usize {
@@ -357,6 +547,11 @@ impl SketchSidecar {
               Ok(crate::IndexedReadVerdict::Verified) | Ok(crate::IndexedReadVerdict::Unverified)
             );
           let bytes: Option<&[u8]> = has_bytes.then_some(buf.as_slice());
+          // Extract file/module-level header summary ONCE per file — inherited into
+          // `sketch` (never `doc_sentence`) by undocumented definitions in this file.
+          let file_doc = bytes
+            .map(|b| file_header_doc(b, &run.path))
+            .unwrap_or_default();
 
           for id in run.start..run.start + run.len as u64 {
             let node = NodeId::new(id);
@@ -388,6 +583,8 @@ impl SketchSidecar {
             };
 
             let callees = non_hub_callees(kg, node, hub_cutoff);
+            let self_name = kg.node_name(node).unwrap_or("");
+            let callers = non_hub_callers(kg, node, self_name, hub_cutoff);
             let str_tokens = if let Some(b) = bytes {
               if end > start {
                 extract_string_tokens(b, (start, end))
@@ -398,18 +595,40 @@ impl SketchSidecar {
               Vec::new()
             };
 
-            if doc.is_empty() && callees.is_empty() && str_tokens.is_empty() {
+            // Inherit concise file/module header when this definition has little or no
+            // own doc comment (< 5 words), giving terse C/Python/Rust helpers their
+            // module's domain context without diluting well-documented functions.
+            let inherit_file_doc = !file_doc.is_empty() && doc.split_whitespace().count() < 5;
+
+            if doc.is_empty()
+              && !inherit_file_doc
+              && callees.is_empty()
+              && callers.is_empty()
+              && str_tokens.is_empty()
+            {
               continue;
             }
             let mut sketch = String::new();
             if !doc.is_empty() {
               sketch.push_str(&doc);
             }
+            if inherit_file_doc {
+              if !sketch.is_empty() {
+                sketch.push(' ');
+              }
+              sketch.push_str(&file_doc);
+            }
             for callee in &callees {
               if !sketch.is_empty() {
                 sketch.push(' ');
               }
               sketch.push_str(callee);
+            }
+            for caller in &callers {
+              if !sketch.is_empty() {
+                sketch.push(' ');
+              }
+              sketch.push_str(caller);
             }
             for tok in &str_tokens {
               if !sketch.is_empty() {
@@ -563,12 +782,19 @@ mod tests {
       "Allocate a socket buffer."
     );
     assert_eq!(
-      clean_doc_sentence("@brief Shrink oversized text before display. Second sentence ignored."),
-      "Shrink oversized text before display."
+      clean_doc_sentence(
+        "@brief Shrink oversized text before display. Keeps second sentence. Keeps third sentence. Drops fourth sentence."
+      ),
+      "Shrink oversized text before display. Keeps second sentence. Keeps third sentence."
     );
     assert_eq!(
       clean_doc_sentence("Compute e.g. CRC32 over payload.\nArgs: buf"),
       "Compute e.g. CRC32 over payload."
+    );
+    let header = b"// SPDX-License-Identifier: GPL-2.0\n/* Copyright 2026 Kernel\n * Page reclaim daemon and LRU scanning.\n */\nint kswapd(void) {}\n";
+    assert_eq!(
+      file_header_doc(header, "mm/vmscan.c"),
+      "Page reclaim daemon and LRU scanning."
     );
   }
 
@@ -576,7 +802,7 @@ mod tests {
   fn python_docstring_and_string_tokens_extract_cleanly() {
     let py = b"def merge_runs(a, b):\n    \"\"\"Combine two sorted sequences.\n\n    Returns merged list.\n    \"\"\"\n    if not a:\n        raise ValueError(\"empty input sequence\")\n    return a + b\n";
     let doc = clean_doc_sentence(&body_docstring(py, (0, py.len())));
-    assert_eq!(doc, "Combine two sorted sequences.");
+    assert_eq!(doc, "Combine two sorted sequences. Returns merged list.");
     let toks = extract_string_tokens(py, (0, py.len()));
     assert!(toks.contains(&"empty".to_string()), "{toks:?}");
     assert!(toks.contains(&"input".to_string()), "{toks:?}");

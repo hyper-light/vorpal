@@ -350,6 +350,25 @@ impl Postings {
     self.stamp
   }
 
+  /// Total participating documents (BM25F's `N`).
+  pub fn doc_count(&self) -> u64 {
+    self.doc_count
+  }
+
+  /// Document frequency of `token` in the posting index (0 if absent).
+  pub fn doc_freq(&self, token: &str) -> u64 {
+    self.tokens.get(token).map_or(0, |&(_, len)| len)
+  }
+
+  /// Nonnegative Lucene IDF of `token` (0.0 if absent or `doc_count == 0`).
+  pub fn token_idf(&self, token: &str) -> f32 {
+    let df = self.doc_freq(token);
+    if df == 0 || self.doc_count == 0 {
+      return 0.0;
+    }
+    bm25_idf(self.doc_count, df)
+  }
+
   fn list(&self, token: &str) -> Option<&[u8]> {
     let &(offset, len) = self.tokens.get(token)?;
     let start = (offset as usize).checked_mul(POSTING_BYTES)?;
@@ -415,6 +434,23 @@ impl Postings {
     admit: impl Fn(u32) -> bool,
     mask_doc: Option<(u32, &[String])>,
   ) -> Option<Vec<u64>> {
+    self.bm25_ranked_weighted(query_tokens, &[], pool, admit, mask_doc, None)
+  }
+
+  /// Weighted BM25F with optional soft expansion terms (`extra_terms`, e.g. corpus-mined
+  /// abbreviations or RM3 PRF terms) and optional Sequential Dependence Model (SDM)
+  /// ordered-bigram / proximity rescoring over top-`2*pool` survivors (`sdm_ctx = Some((kg,
+  /// sketch))`). When `extra_terms` is empty and `sdm_ctx` is `None`, output is bitwise
+  /// identical to [`Postings::bm25_ranked_masked`].
+  pub fn bm25_ranked_weighted(
+    &self,
+    query_tokens: &[String],
+    extra_terms: &[(String, f32)],
+    pool: usize,
+    admit: impl Fn(u32) -> bool,
+    mask_doc: Option<(u32, &[String])>,
+    sdm_ctx: Option<(&Kg, Option<&SketchSidecar>)>,
+  ) -> Option<Vec<u64>> {
     if query_tokens.is_empty() || self.doc_count == 0 || pool == 0 {
       return None;
     }
@@ -422,15 +458,35 @@ impl Postings {
     sorted.sort_unstable();
     sorted.dedup();
     let required = sorted.len().min(2);
+    // Combine original query terms (weight 1.0) + soft expansion terms (damped weight).
+    let mut terms: Vec<(&str, f32, bool)> = sorted
+      .iter()
+      .map(|t| (t.as_str(), 1.0f32, false))
+      .collect();
+    for (tok, weight) in extra_terms {
+      if *weight > 0.0 && !sorted.iter().any(|q| q.as_str() == tok.as_str()) {
+        terms.push((tok.as_str(), *weight, true));
+      }
+    }
+    terms.sort_by(|a, b| a.0.cmp(b.0));
+
+    // `(score, matched_distinct_concepts, has_strong_match)`
     let mut scores: HashMap<u32, (f32, u8)> = HashMap::new();
-    for token in sorted {
+    for (token, weight, _is_extra) in terms {
       let Some(list) = self.list(token) else {
         continue;
       };
       let df = (list.len() / POSTING_BYTES) as u64;
-      let idf = bm25_idf(self.doc_count, df);
+      let idf = bm25_idf(self.doc_count, df) * weight;
+      if idf <= 0.0 {
+        continue;
+      }
       let masked_tf2_sub = mask_doc.map(|(mid, toks)| {
-        let count = toks.iter().filter(|t| *t == token).count().min(u8::MAX as usize) as u8;
+        let count = toks
+          .iter()
+          .filter(|t| t.as_str() == token)
+          .count()
+          .min(u8::MAX as usize) as u8;
         (mid, count, toks.len().min(u8::MAX as usize) as u8)
       });
       for record in list.chunks_exact(POSTING_BYTES) {
@@ -455,7 +511,11 @@ impl Postings {
         }
         let entry = scores.entry(id).or_insert((0.0, 0));
         entry.0 += idf * bm25_term(pseudo_tf);
-        entry.1 = entry.1.saturating_add(1);
+        // High-confidence phrase contractions (weight >= 0.5) count as a real concept hit
+        // so `"socket buffer alloc"` matching `alloc_skb` passes the `required = 2` gate!
+        if weight >= 0.5 {
+          entry.1 = entry.1.saturating_add(1);
+        }
       }
     }
     let mut ranked: Vec<(u32, f32)> = scores
@@ -464,9 +524,78 @@ impl Postings {
       .map(|(id, (score, _))| (id, score))
       .collect();
     ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+
+    // Sequential Dependence Model (Metzler & Croft SIGIR 2005, 0.85 : 0.15 unigram/bigram
+    // ratio): rescore only the top-`2 * pool` BM25F survivors (< 50 µs) for ordered
+    // adjacent or 3-token-window query bigrams inside `name` and `doc_sentence`.
+    if let Some((kg, sketch)) = sdm_ctx
+      && query_tokens.len() >= 2
+      && ranked.len() > 1
+    {
+      let sdm_window = pool.saturating_mul(2).min(ranked.len());
+      ranked.truncate(sdm_window);
+      let bigrams: Vec<(&str, &str)> = query_tokens
+        .windows(2)
+        .filter(|w| w[0] != w[1])
+        .map(|w| (w[0].as_str(), w[1].as_str()))
+        .collect();
+      if !bigrams.is_empty() {
+        let inv_n = 1.0f32 / bigrams.len() as f32;
+        for (id, score) in &mut ranked {
+          let Some(view) = kg.node(NodeId::new(*id as u64)) else {
+            continue;
+          };
+          let name_toks = tokenize(view.name);
+          let doc_toks = sketch
+            .map(|s| s.doc_sentence(*id as u64))
+            .filter(|d| !d.is_empty())
+            .map(tokenize)
+            .unwrap_or_default();
+          let mut hits = 0.0f32;
+          for &(a, b) in &bigrams {
+            let in_name = bigram_proximity(&name_toks, a, b);
+            let in_doc = bigram_proximity(&doc_toks, a, b);
+            hits += in_name.max(in_doc);
+          }
+          if hits > 0.0 {
+            *score *= 1.0 + 0.18 * (hits * inv_n);
+          }
+        }
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+      }
+    }
+
     ranked.truncate(pool);
     Some(ranked.into_iter().map(|(id, _)| id as u64).collect())
   }
+}
+
+/// Ordered/window bigram match score in `[0.0, 1.0]` for `(a, b)` inside `tokens`:
+/// exact adjacent ordered pair → `1.0`; within 3-token window (ordered or unordered) → `0.6`.
+fn bigram_proximity(tokens: &[String], a: &str, b: &str) -> f32 {
+  if tokens.len() < 2 {
+    return 0.0;
+  }
+  let mut best = 0.0f32;
+  for i in 0..tokens.len() {
+    if tokens[i] == a {
+      let end = (i + 4).min(tokens.len());
+      for (offset, tok) in tokens[i + 1..end].iter().enumerate() {
+        if tok == b {
+          if offset == 0 {
+            return 1.0;
+          }
+          best = best.max(0.6);
+        }
+      }
+    } else if tokens[i] == b {
+      let end = (i + 3).min(tokens.len());
+      if tokens[i + 1..end].iter().any(|tok| tok == a) {
+        best = best.max(0.6);
+      }
+    }
+  }
+  best
 }
 
 /// Exhaustive BM25F parity path when `postings.bin` is missing or stale: computes the

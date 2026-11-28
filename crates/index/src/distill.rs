@@ -286,6 +286,7 @@ fn definition_field_tokens(
   kg: &Kg,
   id: u64,
   sketch: Option<&SketchSidecar>,
+  abbrev: Option<&crate::abbrev::AbbrevTable>,
 ) -> [Vec<String>; NUM_FIELDS] {
   let Some(view) = kg.node(NodeId::new(id)) else {
     return Default::default();
@@ -298,6 +299,15 @@ fn definition_field_tokens(
   let containers = crate::postings::enclosing_container_names(kg, NodeId::new(id));
   if let Some(parent) = containers.first() {
     ctx.extend(vorpal_ann::tokenize(parent));
+  }
+  // Enrich context with corpus-mined abbreviation expansions for abbreviated identifier
+  // tokens (e.g. `alloc_skb` → `socket buffer`, `find_vma` → `virtual memory area`).
+  if let Some(table) = abbrev {
+    for tok in &name {
+      if let Some(phrase) = table.expand_identifier_token(tok) {
+        ctx.extend(phrase.iter().cloned());
+      }
+    }
   }
 
   let (doc, beh) = if let Some(s) = sketch {
@@ -855,6 +865,8 @@ pub(crate) fn build_for_partial_dense(
     return Err("distill: ann.dense row count disagrees with record coverage".to_string());
   }
 
+  let abbrev = crate::abbrev::AbbrevTable::load(dir, stamp);
+
   // Step 1: Zero-retention streaming token counts in 4,096-node chunks (O(vocab) RAM).
   let chunk_counts: Vec<(HashMap<String, u64>, u64)> = eligible
     .order
@@ -863,7 +875,7 @@ pub(crate) fn build_for_partial_dense(
       let mut local: HashMap<String, u64> = HashMap::new();
       let mut events = 0u64;
       for &id in chunk {
-        let fields = definition_field_tokens(kg, id, sketch);
+        let fields = definition_field_tokens(kg, id, sketch, abbrev.as_ref());
         for field in fields {
           events += field.len() as u64;
           for tok in field {
@@ -941,7 +953,7 @@ pub(crate) fn build_for_partial_dense(
   // Cholesky Ridge student on covered anchors `0..covered`.
   let covered_fields: Vec<[Vec<String>; NUM_FIELDS]> = eligible.order[..covered]
     .par_iter()
-    .map(|&id| definition_field_tokens(kg, id, sketch))
+    .map(|&id| definition_field_tokens(kg, id, sketch, abbrev.as_ref()))
     .collect();
   let field_model = FieldRidgeModel::fit(covered, dim, &true_anchor_rows, |row, out| {
     let mut any = false;
@@ -1001,7 +1013,7 @@ pub(crate) fn build_for_partial_dense(
           )
         },
         |(f_scratch, c_scratch, o_scratch), (out, &id)| {
-          let fields = definition_field_tokens(kg, id, sketch);
+          let fields = definition_field_tokens(kg, id, sketch, abbrev.as_ref());
           let mut any = false;
           for f in 0..NUM_FIELDS {
             any |= pool_field_into(&fields[f], &vocab_map, &token_vecs, dim, &mut f_scratch[f]);

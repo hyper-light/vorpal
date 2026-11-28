@@ -164,6 +164,13 @@ fn generated_table() -> String {
       "sidecar treated as absent → head-only surfaces → warm rebuilds",
     ),
     (
+      "mined corpus abbreviations (`abbrev.bin`), a warm sidecar outside generation identity",
+      "VERSION",
+      "crates/index/src/abbrev.rs",
+      version_of("crates/index/src/abbrev.rs", "VERSION"),
+      "sidecar treated as absent → no abbreviation expansion → warm rebuilds",
+    ),
+    (
       "doc-side dense encoder sidecar (`ann.dense`), a warm sidecar outside generation identity",
       "VERSION",
       "crates/index/src/dense.rs",
