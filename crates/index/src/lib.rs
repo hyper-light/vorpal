@@ -3039,7 +3039,7 @@ fn ensure_dense(
     && record.complete
   {
     distill::remove_if_present(index_dir);
-    let _ = dense::build_graph_if_large(index_dir, stamp, &encoder, &record);
+    let _ = dense::build_graph_if_large(index_dir, stamp, kg.node_count(), &encoder, &record);
     if record.rerank_p95_rank.is_none() && record.coverage > 0 {
       calibrate_rerank_pool(index_dir, kg, stamp, encoder, sketch.as_ref(), &mut record);
     }
@@ -3064,7 +3064,9 @@ fn ensure_dense(
         }
       }
       if record.coverage > 0 {
-        if let Err(reason) = dense::build_graph_if_large(index_dir, stamp, &encoder, &record) {
+        if let Err(reason) =
+          dense::build_graph_if_large(index_dir, stamp, kg.node_count(), &encoder, &record)
+        {
           vorpal_kg::phase_stamp(&format!(
             "dense: graph skipped ({reason}) — exact scan keeps serving"
           ));

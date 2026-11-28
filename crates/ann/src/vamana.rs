@@ -14,7 +14,7 @@
 use rayon::prelude::*;
 
 use crate::Rng;
-use crate::qmatrix::{QuantMatrix, QuantQuery};
+use crate::qmatrix::QuantSpace;
 
 pub(crate) struct Vamana {
   /// Out-neighbors as one fixed-capacity slab: node `i`'s row is
@@ -276,8 +276,8 @@ pub(crate) fn greedy_search(
 /// `include_existing`, a point's current out-edges join its candidate pool — the refinement
 /// pass's guarantee that re-pruning never silently drops an edge the fresh search missed.
 #[allow(clippy::too_many_arguments)]
-fn run_round(
-  matrix: &QuantMatrix,
+fn run_round<M: QuantSpace>(
+  matrix: &M,
   params: &BuildParams,
   l_search: usize,
   alpha: f32,
@@ -403,7 +403,7 @@ fn run_round(
 }
 
 impl Vamana {
-  pub fn build(matrix: &QuantMatrix, params: &BuildParams) -> Self {
+  pub fn build<M: QuantSpace>(matrix: &M, params: &BuildParams) -> Self {
     let n = matrix.len();
     if n == 0 {
       return Self {
@@ -416,26 +416,7 @@ impl Vamana {
     }
 
     // Approximate medoid: the point closest to the (dequantized) centroid.
-    let medoid = {
-      let dim = matrix.dim();
-      let mut centroid = vec![0.0f32; dim];
-      for i in 0..n as u32 {
-        let scale = matrix.scales[i as usize];
-        for (c, &q) in centroid.iter_mut().zip(matrix.row_codes(i)) {
-          *c += scale * q as f32;
-        }
-      }
-      for c in centroid.iter_mut() {
-        *c /= n as f32;
-      }
-      let query: QuantQuery = matrix.quantize_query(&centroid);
-      (0..n as u32)
-        .into_par_iter()
-        .map(|i| (matrix.dist_to_query(i, &query), i))
-        .reduce_with(|a, b| if a <= b { a } else { b })
-        .map(|(_, i)| i)
-        .unwrap_or(0)
-    };
+    let medoid = matrix.approx_medoid();
 
     // The under-construction graph is one contiguous slab of fixed-capacity rows (`r`
     // slots + a length byte per node): the per-row `Vec` form cost one heap allocation per
@@ -580,10 +561,80 @@ impl Vamana {
       hubness,
     }
   }
+
+  /// Deterministic BFS + optional community-affinity node permutation starting at `medoid`
+  /// (Wave B3): maps `medoid → 0`, clusters graph neighborhoods and call-graph communities
+  /// onto contiguous OS pages (reducing cold major page faults & warm TLB/L2 misses while
+  /// keeping the graph 100% isomorphic). Returns `new_to_old` (`new_row → old_row`).
+  pub fn reorder_bfs(&mut self, communities: Option<&[u32]>) -> Vec<u32> {
+    let n = self.lens.len();
+    if n <= 1 {
+      return (0..n as u32).collect();
+    }
+    let mut visited = vec![false; n];
+    let mut new_to_old = Vec::with_capacity(n);
+    let mut queue = std::collections::VecDeque::with_capacity(n);
+    let mut scratch = Vec::with_capacity(self.cap);
+    let comm_of = |row: u32| -> u32 {
+      communities
+        .and_then(|c| c.get(row as usize).copied())
+        .unwrap_or(0)
+    };
+
+    visited[self.medoid as usize] = true;
+    queue.push_back(self.medoid);
+    new_to_old.push(self.medoid);
+
+    while let Some(u) = queue.pop_front() {
+      let at = u as usize * self.cap;
+      scratch.clear();
+      for &nb in &self.flat[at..at + self.lens[u as usize] as usize] {
+        if !visited[nb as usize] {
+          visited[nb as usize] = true;
+          scratch.push(nb);
+        }
+      }
+      scratch.sort_unstable_by_key(|&v| (comm_of(v), v));
+      for &v in &scratch {
+        queue.push_back(v);
+        new_to_old.push(v);
+      }
+    }
+    // Sweep any unreachable disconnected tail deterministically grouped by community.
+    if new_to_old.len() < n {
+      let mut tail: Vec<u32> = (0..n as u32).filter(|&v| !visited[v as usize]).collect();
+      tail.sort_unstable_by_key(|&v| (comm_of(v), v));
+      new_to_old.extend(tail);
+    }
+    debug_assert_eq!(new_to_old.len(), n);
+
+    let mut old_to_new = vec![0u32; n];
+    for (new_idx, &old) in new_to_old.iter().enumerate() {
+      old_to_new[old as usize] = new_idx as u32;
+    }
+    let mut new_flat = vec![0u32; n * self.cap];
+    let mut new_lens = vec![0u8; n];
+    let mut new_hubness = vec![0.0f32; n];
+    for (new_idx, &old) in new_to_old.iter().enumerate() {
+      let old_len = self.lens[old as usize] as usize;
+      new_lens[new_idx] = old_len as u8;
+      new_hubness[new_idx] = self.hubness[old as usize];
+      let src = old as usize * self.cap;
+      let dst = new_idx * self.cap;
+      for k in 0..old_len {
+        new_flat[dst + k] = old_to_new[self.flat[src + k] as usize];
+      }
+    }
+    self.flat = new_flat;
+    self.lens = new_lens;
+    self.hubness = new_hubness;
+    self.medoid = old_to_new[self.medoid as usize];
+    new_to_old
+  }
 }
 
-fn robust_prune(
-  matrix: &QuantMatrix,
+fn robust_prune<M: QuantSpace>(
+  matrix: &M,
   p: u32,
   candidates: Vec<Scored>,
   alpha: f32,
@@ -596,8 +647,8 @@ fn robust_prune(
 /// DiskANN's robust prune with optional pre-prune CSLS local-neighborhood mean cosine
 /// (`r_T(p)` over the `CALIBRATION_K` closest distinct candidates before α-pruning
 /// discards local neighbors in favor of long-range highways).
-fn robust_prune_with_hubness(
-  matrix: &QuantMatrix,
+fn robust_prune_with_hubness<M: QuantSpace>(
+  matrix: &M,
   p: u32,
   mut candidates: Vec<Scored>,
   alpha: f32,

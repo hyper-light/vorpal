@@ -6,7 +6,7 @@ use std::path::Path;
 
 use vorpal_mem::PodColumn;
 
-use crate::qmatrix::QuantMatrix;
+use crate::qmatrix::{QuantMatrix, QuantMatrixQ4, QuantSpace};
 use crate::quant::SignQuantizer;
 use crate::vamana::{Adjacency, BuildParams, Vamana, VisitStamps, greedy_search};
 use crate::{l2_sq, normalize};
@@ -19,8 +19,11 @@ pub enum AnnConfig {
   FlatExact,
   /// Medium: 1-bit Hamming pre-filter over all codes, exact rerank of the candidate pool.
   FlatQuantized,
-  /// Large: Vamana beam search, exact rerank of the visited pool.
+  /// Large: Vamana beam search over per-row i8 codes, exact rerank of the visited pool.
   Vamana,
+  /// Large dense neural: Vamana beam search over 4-bit RaBitQ-rotated packed codes +
+  /// BFS/community-ordered node layout (2× smaller footprint, higher page locality).
+  VamanaQ4,
 }
 
 impl AnnConfig {
@@ -66,19 +69,17 @@ pub(crate) const CALIBRATION_K: usize = 10;
 /// contract with the DEFAULT multiplier regardless of the VORPAL_ANN_BEAM override, so the
 /// chosen rung never depends on the environment.
 pub(crate) const CALIBRATION_SEARCH_L: usize = 200;
-/// "ANN6" — v2 moved Vamana rows to per-row-scaled i8 codes; v3 dropped Import nodes;
-/// v4 laid out Vamana as aligned zero-copy mmap sections; v5 stamped the header with
-/// `base_stamp`; v6 adds `hubness: PodColumn<f32>` (pre-prune CSLS local mean cosine
-/// `r_T(x)` captured at zero extra distance cost during Vamana's final refinement pass)
-/// and `suffix_norm: PodColumn<f32>` (exact Cauchy–Schwarz early-abandon suffix bounds).
-/// Older files fail the magic check and rebuild automatically.
+/// "ANN6" — v6 (`i8` Vamana + hubness + suffix_norm); retained for backwards compatibility
+/// with existing Tier-1 `ann.bin` files.
 const MAGIC: u32 = 0x414E_4E36;
+/// "ANN7" — v7 (`VamanaQ4`: 4-bit RaBitQ-rotated packed codes + BFS/community-ordered layout).
+const MAGIC_V7: u32 = 0x414E_4E37;
 
 /// One calibration measurement: run the production-shaped beam search from the graph's
 /// medoid for every probe and report what fraction of the exact oracle pool it visited.
 /// Serial over ≤32 probes (milliseconds) — trivially deterministic.
-fn pool_recall(
-  quant: &QuantMatrix,
+fn pool_recall<M: QuantSpace>(
+  quant: &M,
   vamana: &Vamana,
   probes: &[u32],
   oracle: &[Vec<u32>],
@@ -135,8 +136,10 @@ pub struct AnnIndex {
   config: AnnConfig,
   codes: Vec<u64>,
   code_words: usize,
-  /// i8 rows + scale algebra — the Vamana tier's only vector storage.
+  /// i8 rows + scale algebra — the `Vamana` tier's vector storage.
   pub(crate) quant: Option<QuantMatrix>,
+  /// 4-bit RaBitQ-rotated rows + scale algebra — the `VamanaQ4` tier's vector storage.
+  pub(crate) quant_q4: Option<QuantMatrixQ4>,
   /// Pre-prune CSLS local-neighborhood mean cosine `r_T(x)` per Vamana row (`None` on
   /// flat tiers). Mapped zero-copy on load.
   pub(crate) hubness: Option<PodColumn<f32>>,
@@ -285,6 +288,13 @@ impl AnnIndex {
       drop(vectors);
       return Self::build_vamana(dim, ids, quant);
     }
+    if config == AnnConfig::VamanaQ4 {
+      let quant = QuantMatrixQ4::from_rows(n, dim, |i, row: &mut [f32]| {
+        row.copy_from_slice(&vectors[i * dim..(i + 1) * dim])
+      });
+      drop(vectors);
+      return Self::build_vamana_q4(dim, ids, quant, None);
+    }
 
     AnnIndex {
       base_stamp: 0,
@@ -295,6 +305,7 @@ impl AnnIndex {
       codes,
       code_words,
       quant: None,
+      quant_q4: None,
       hubness: None,
       graph: AnnGraphStore::Flat {
         flat: Vec::new(),
@@ -303,6 +314,110 @@ impl AnnIndex {
       },
       medoid: 0,
       calibration: None,
+      ids_sorted: std::sync::OnceLock::new(),
+    }
+  }
+
+  /// Build a 4-bit RaBitQ-rotated Vamana graph (`AnnConfig::VamanaQ4`, Wave B3) and permute
+  /// rows into deterministic **BFS + optional Louvain community** order from `medoid` so
+  /// graph neighborhoods sit on contiguous OS pages (2× smaller footprint than `i8` Vamana
+  /// and sharply fewer cold major page faults + warm TLB/L2 misses).
+  pub fn build_rows_q4_ordered<F: Fn(usize, &mut [f32]) + Sync>(
+    dim: usize,
+    ids: Vec<u64>,
+    communities: Option<&[u32]>,
+    fill: F,
+  ) -> AnnIndex {
+    let n = ids.len();
+    let t0 = std::time::Instant::now();
+    let quant = QuantMatrixQ4::from_rows(n, dim, fill);
+    crate::trace(&format!("ann: quantize-q4 {} rows: {:?}", n, t0.elapsed()));
+    Self::build_vamana_q4(dim, ids, quant, communities)
+  }
+
+  fn build_vamana_q4(
+    dim: usize,
+    ids: Vec<u64>,
+    quant: QuantMatrixQ4,
+    communities: Option<&[u32]>,
+  ) -> AnnIndex {
+    let n = quant.len();
+    let probe_count = CALIBRATION_PROBES.min(n);
+    let mut rng = crate::Rng::new(BUILD_SEED ^ 0x5EED_CA11_0B5E_7B01);
+    let mut probes: Vec<u32> = Vec::with_capacity(probe_count);
+    let mut chosen = std::collections::HashSet::new();
+    while probes.len() < probe_count {
+      let candidate = rng.below(n) as u32;
+      if chosen.insert(candidate) {
+        probes.push(candidate);
+      }
+    }
+    let oracle: Vec<Vec<u32>> = {
+      use rayon::prelude::*;
+      probes
+        .par_iter()
+        .map(|&probe| {
+          let mut best: Vec<(f32, u32)> = Vec::with_capacity(CALIBRATION_K + 1);
+          for row in 0..n as u32 {
+            if row == probe {
+              continue;
+            }
+            let key = (quant.dist_sq(probe, row), row);
+            if best.len() < CALIBRATION_K {
+              let at = best.partition_point(|entry| *entry < key);
+              best.insert(at, key);
+            } else if key < *best.last().expect("k > 0") {
+              let at = best.partition_point(|entry| *entry < key);
+              best.insert(at, key);
+              best.pop();
+            }
+          }
+          best.into_iter().map(|(_, row)| row).collect()
+        })
+        .collect()
+    };
+    let t_build = std::time::Instant::now();
+    let mut vamana = Vamana::build(
+      &quant,
+      &BuildParams {
+        r: VAMANA_R,
+        l_build: VAMANA_L_BUILD,
+        alpha: VAMANA_ALPHA,
+        seed: BUILD_SEED,
+      },
+    );
+    crate::trace(&format!("ann: vamana-q4 graph: {:?}", t_build.elapsed()));
+    let measured = pool_recall(&quant, &vamana, &probes, &oracle);
+    let calibration = Some((VAMANA_L_BUILD as u32, measured as f32));
+
+    // Reorder rows + adjacency into BFS + optional Louvain community locality order.
+    let t_order = std::time::Instant::now();
+    let new_to_old = vamana.reorder_bfs(communities);
+    let ordered_ids: Vec<u64> = new_to_old.iter().map(|&old| ids[old as usize]).collect();
+    let ordered_quant = quant.permute(&new_to_old);
+    crate::trace(&format!(
+      "ann: vamana-q4 bfs+community reorder: {:?} (pool recall {:.4})",
+      t_order.elapsed(),
+      measured
+    ));
+    AnnIndex {
+      base_stamp: 0,
+      dim,
+      vectors: Vec::new(),
+      ids: PodColumn::from_vec(ordered_ids),
+      config: AnnConfig::VamanaQ4,
+      codes: Vec::new(),
+      code_words: 0,
+      quant: None,
+      quant_q4: Some(ordered_quant),
+      hubness: Some(PodColumn::from_vec(vamana.hubness)),
+      graph: AnnGraphStore::Flat {
+        flat: vamana.flat,
+        lens: vamana.lens,
+        cap: vamana.cap,
+      },
+      medoid: vamana.medoid,
+      calibration,
       ids_sorted: std::sync::OnceLock::new(),
     }
   }
@@ -407,6 +522,7 @@ impl AnnIndex {
       codes: Vec::new(),
       code_words: 0,
       quant: Some(quant),
+      quant_q4: None,
       hubness: Some(PodColumn::from_vec(vamana.hubness)),
       graph: AnnGraphStore::Flat {
         flat: vamana.flat,
@@ -889,6 +1005,32 @@ impl AnnIndex {
           .map(|(i, d)| (self.ids[i as usize], d))
           .collect();
       }
+      AnnConfig::VamanaQ4 => {
+        let quant = self.quant_q4.as_ref().expect("vamana-q4 tier carries 4-bit codes");
+        let query = quant.quantize_query(&q);
+        let l = (k * ann_beam_mult()).clamp(64, n);
+        let mut stamps = VisitStamps::new(n);
+        let adjacency = self.graph.adjacency();
+        let mut pool = greedy_search(
+          &adjacency,
+          self.medoid,
+          l,
+          &mut stamps,
+          |i| quant.dist_to_query(i, &query),
+          |xs| quant.dist_to_query_x4(xs, &query),
+          |i| quant.prefetch_row(i),
+        );
+        pool.sort_by(|a, b| {
+          (a.1, a.0)
+            .partial_cmp(&(b.1, b.0))
+            .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        pool.truncate(k);
+        return pool
+          .into_iter()
+          .map(|(i, d)| (self.ids[i as usize], d))
+          .collect();
+      }
     };
 
     // Exact rerank: full-precision distances decide the final order, always.
@@ -918,13 +1060,19 @@ impl AnnIndex {
     let tmp = path.with_extension("bin.tmp");
     let file = fs::File::create(&tmp)?;
     let mut out = std::io::BufWriter::with_capacity(1 << 20, file);
-    out.write_all(&MAGIC.to_le_bytes())?;
+    let magic = if self.config == AnnConfig::VamanaQ4 {
+      MAGIC_V7
+    } else {
+      MAGIC
+    };
+    out.write_all(&magic.to_le_bytes())?;
     out.write_all(&(self.dim as u32).to_le_bytes())?;
     out.write_all(&(n as u64).to_le_bytes())?;
     let config_tag: u32 = match self.config {
       AnnConfig::FlatExact => 0,
       AnnConfig::FlatQuantized => 1,
       AnnConfig::Vamana => 2,
+      AnnConfig::VamanaQ4 => 3,
     };
     out.write_all(&config_tag.to_le_bytes())?;
     out.write_all(&(self.code_words as u32).to_le_bytes())?;
@@ -990,11 +1138,51 @@ impl AnnIndex {
         }
         out.write_all(bytemuck::cast_slice(&quant.codes))?;
       }
-      None => {
-        write_le(&mut out, &self.vectors, |x: &f32| x.to_le_bytes())?;
-        write_le(&mut out, &self.codes, |x: &u64| x.to_le_bytes())?;
-        // Flat tiers have no graph; the header's edge count is 0.
-      }
+      None => match &self.quant_q4 {
+        Some(quant_q4) => {
+          match &self.graph {
+            AnnGraphStore::Flat { lens, .. } => {
+              let mut offset = 0u64;
+              out.write_all(&offset.to_le_bytes())?;
+              for &len in lens {
+                offset += len as u64;
+                out.write_all(&offset.to_le_bytes())?;
+              }
+            }
+            AnnGraphStore::Csr { offsets, .. } => {
+              write_le(&mut out, offsets, |x: &u64| x.to_le_bytes())?;
+            }
+          }
+          write_le(&mut out, &quant_q4.scales, |x: &f32| x.to_le_bytes())?;
+          write_le(&mut out, &quant_q4.snorm, |x: &f32| x.to_le_bytes())?;
+          match &self.hubness {
+            Some(hubs) => write_le(&mut out, hubs, |x: &f32| x.to_le_bytes())?,
+            None => {
+              let zeros = vec![0.0f32; n];
+              write_le(&mut out, &zeros, |x: &f32| x.to_le_bytes())?;
+            }
+          }
+          match &self.graph {
+            AnnGraphStore::Flat { flat, lens, cap } => {
+              for (i, &len) in lens.iter().enumerate() {
+                let at = i * cap;
+                write_le(&mut out, &flat[at..at + len as usize], |x: &u32| {
+                  x.to_le_bytes()
+                })?;
+              }
+            }
+            AnnGraphStore::Csr { targets, .. } => {
+              write_le(&mut out, targets, |x: &u32| x.to_le_bytes())?;
+            }
+          }
+          out.write_all(bytemuck::cast_slice(&quant_q4.codes))?;
+        }
+        None => {
+          write_le(&mut out, &self.vectors, |x: &f32| x.to_le_bytes())?;
+          write_le(&mut out, &self.codes, |x: &u64| x.to_le_bytes())?;
+          // Flat tiers have no graph; the header's edge count is 0.
+        }
+      },
     }
     out.flush()?;
     drop(out);
@@ -1022,7 +1210,8 @@ impl AnnIndex {
         f.read_exact(&mut header)
       })
       .ok()?;
-    if u32::from_le_bytes(header[0..4].try_into().expect("4 bytes")) != MAGIC {
+    let file_magic = u32::from_le_bytes(header[0..4].try_into().expect("4 bytes"));
+    if file_magic != MAGIC && file_magic != MAGIC_V7 {
       return None;
     }
     Some((
@@ -1054,7 +1243,8 @@ impl AnnIndex {
         .map(|b| u64::from_le_bytes(b.try_into().expect("8 bytes")))
         .ok_or_else(|| io::Error::other("truncated ann index"))
     };
-    if take32(0)? != MAGIC {
+    let file_magic = take32(0)?;
+    if file_magic != MAGIC && file_magic != MAGIC_V7 {
       return Err(io::Error::other("bad ann index magic"));
     }
     let dim = take32(4)? as usize;
@@ -1063,6 +1253,7 @@ impl AnnIndex {
       0 => AnnConfig::FlatExact,
       1 => AnnConfig::FlatQuantized,
       2 => AnnConfig::Vamana,
+      3 if file_magic == MAGIC_V7 => AnnConfig::VamanaQ4,
       other => return Err(io::Error::other(format!("bad ann config tag {other}"))),
     };
     let code_words = take32(20)? as usize;
@@ -1102,6 +1293,37 @@ impl AnnIndex {
         codes: Vec::new(),
         code_words: 0,
         quant: Some(QuantMatrix::from_columns(dim, scales, snorm, suffix_norm, codes)),
+        quant_q4: None,
+        hubness: Some(hubness),
+        graph: AnnGraphStore::Csr { offsets, targets },
+        medoid,
+      });
+    }
+    if config == AnnConfig::VamanaQ4 {
+      let offsets =
+        PodColumn::from_mapped_le(&store, take((n + 1) * 8), (n + 1) * 8, u64::from_le_bytes)?;
+      let scales = PodColumn::from_mapped_le(&store, take(n * 4), n * 4, f32::from_le_bytes)?;
+      let snorm = PodColumn::from_mapped_le(&store, take(n * 4), n * 4, f32::from_le_bytes)?;
+      let hubness = PodColumn::from_mapped_le(&store, take(n * 4), n * 4, f32::from_le_bytes)?;
+      let targets =
+        PodColumn::from_mapped_le(&store, take(edges * 4), edges * 4, u32::from_le_bytes)?;
+      let packed_stride = dim.next_multiple_of(64) / 2;
+      let codes =
+        PodColumn::from_mapped_le(&store, take(n * packed_stride), n * packed_stride, |b: [u8; 1]| {
+          b[0]
+        })?;
+      return Ok(AnnIndex {
+        base_stamp,
+        calibration: None,
+        ids_sorted: std::sync::OnceLock::new(),
+        dim,
+        vectors: Vec::new(),
+        ids,
+        config,
+        codes: Vec::new(),
+        code_words: 0,
+        quant: None,
+        quant_q4: Some(QuantMatrixQ4::from_columns(dim, scales, snorm, codes)),
         hubness: Some(hubness),
         graph: AnnGraphStore::Csr { offsets, targets },
         medoid,
@@ -1130,6 +1352,7 @@ impl AnnIndex {
       codes,
       code_words,
       quant: None,
+      quant_q4: None,
       hubness: None,
       graph: AnnGraphStore::Flat {
         flat: Vec::new(),
@@ -1301,5 +1524,58 @@ mod range_scan_tests {
     assert_eq!(got_ranges, want_ranges, "scan_codes_ranges with prefix early-abandon must match scan_codes");
 
     let _ = fs::remove_file(&path);
+  }
+
+  #[test]
+  fn vamana_q4_bfs_community_layout_round_trips_and_recalls_accurately() {
+    let dim = 128;
+    let n = 600usize;
+    let rows: Vec<Vec<f32>> = (0..n).map(|i| vector_for(i as u64 + 10, dim)).collect();
+    let ids: Vec<u64> = (0..n as u64).map(|i| i * 5 + 3).collect();
+    let comms: Vec<u32> = (0..n).map(|i| (i % 7) as u32).collect();
+
+    let built = AnnIndex::build_rows_q4_ordered(dim, ids.clone(), Some(&comms), |i, dst| {
+      dst.copy_from_slice(&rows[i]);
+    })
+    .with_base_stamp(12345);
+    assert_eq!(built.config(), AnnConfig::VamanaQ4);
+    assert_eq!(built.medoid, 0, "BFS reordering places medoid at row 0");
+
+    // Persistence round-trip (ANN7 zero-copy mmap) + bit-identical search.
+    let path = std::env::temp_dir().join(format!("vorpal-q4-ann7-{}.bin", std::process::id()));
+    built.save(&path).unwrap();
+    let loaded = AnnIndex::load(&path).unwrap();
+    assert_eq!(loaded.config(), AnnConfig::VamanaQ4);
+    assert_eq!(loaded.base_stamp(), 12345);
+    assert_eq!(loaded.len(), n);
+
+    // Check file size is roughly half of an i8 Vamana file of equal dim & n.
+    let q4_bytes = fs::metadata(&path).unwrap().len();
+    let i8_path = std::env::temp_dir().join(format!("vorpal-i8-cmp-{}.bin", std::process::id()));
+    let i8_rows: Vec<(u64, Vec<f32>)> = ids.iter().copied().zip(rows.iter().cloned()).collect();
+    AnnIndex::build(dim, i8_rows, Some(AnnConfig::Vamana))
+      .save(&i8_path)
+      .unwrap();
+    let i8_bytes = fs::metadata(&i8_path).unwrap().len();
+    assert!(
+      q4_bytes < i8_bytes,
+      "ANN7 Q4 ({q4_bytes} B) must be smaller than ANN6 i8 ({i8_bytes} B)"
+    );
+
+    // Exact nearest-neighbor recall over 10 queries + built vs loaded bit-identity.
+    let mut hits = 0usize;
+    for q_idx in 0..10usize {
+      let query = &rows[q_idx * 37];
+      let got_built = built.search(query, 20);
+      let got_loaded = loaded.search(query, 20);
+      assert_eq!(got_built, got_loaded, "loaded ANN7 must match in-memory VamanaQ4 bit-for-bit");
+      let expected_id = ids[q_idx * 37];
+      if got_loaded.iter().take(5).any(|&(id, _)| id == expected_id) {
+        hits += 1;
+      }
+    }
+    assert_eq!(hits, 10, "self-query top-5 recall must be 10/10 under rotated 4-bit VamanaQ4");
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(&i8_path);
   }
 }
