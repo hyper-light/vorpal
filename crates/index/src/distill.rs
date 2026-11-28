@@ -73,7 +73,7 @@ const STREAM_CHUNK: usize = 4096;
 /// Threshold in bytes above which working matrices spill to `ScratchMmap`.
 const SCRATCH_THRESHOLD_BYTES: usize = 512 * 1024 * 1024;
 /// Trace-normalized regularization grid evaluated analytically on held-out anchors.
-const FULL_RANK_LAMBDA_GRID: [f64; 6] = [0.005, 0.02, 0.1, 0.5, 2.0, 10.0];
+pub(crate) const FULL_RANK_LAMBDA_GRID: [f64; 6] = [0.005, 0.02, 0.1, 0.5, 2.0, 10.0];
 
 #[derive(Clone, Debug)]
 pub(crate) struct DistillRecord {
@@ -553,15 +553,15 @@ fn eval_cos_and_mrr(preds: &[f32], targets: &[f32], n: usize, dim: usize) -> (f6
 ///
 /// Uses 100% of anchors with zero holdout waste and zero in-sample leakage. Returns
 /// `(w_t_f64, loo_unit_preds, loo_mean_cos, loo_mrr)`.
-struct AnalyticLooResult {
-  w_t: Vec<f64>,
-  loo_preds: Vec<f32>,
-  loo_cos: f64,
-  loo_mrr: f64,
+pub(crate) struct AnalyticLooResult {
+  pub(crate) w_t: Vec<f64>,
+  pub(crate) loo_preds: Vec<f32>,
+  pub(crate) loo_cos: f64,
+  pub(crate) loo_mrr: f64,
 }
 
 #[allow(clippy::too_many_arguments)]
-fn solve_ridge_with_exact_loo(
+pub(crate) fn solve_ridge_with_exact_loo(
   x_rows: &[f64],
   d_rows: &[f32],
   gram: &[f64],
@@ -628,7 +628,7 @@ fn solve_ridge_with_exact_loo(
 
 /// Compute `G = XᵀX` (`p × p`) and `C = XᵀD` (`p × dim`) in strictly deterministic row order
 /// across rayon workers (parallel over rows of `G`/`C`).
-fn gram_and_cross(x_rows: &[f64], d_rows: &[f32], n: usize, p: usize, dim: usize) -> (Vec<f64>, Vec<f64>) {
+pub(crate) fn gram_and_cross(x_rows: &[f64], d_rows: &[f32], n: usize, p: usize, dim: usize) -> (Vec<f64>, Vec<f64>) {
   let mut gram = vec![0.0f64; p * p];
   let mut cross = vec![0.0f64; p * dim];
   gram

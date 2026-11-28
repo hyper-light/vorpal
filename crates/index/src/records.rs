@@ -485,6 +485,8 @@ pub struct DeadFilter {
   /// Exclude test-classified paths — a test's local helpers are dead in production terms
   /// anyway, and test entry points are runner-invoked (always in-degree 0).
   pub exclude_tests: bool,
+  /// Optional caller working radius (`PathScope`): definitions outside it are excluded.
+  pub within: Option<crate::PathScope>,
 }
 
 /// Parse-damage suppression threshold: candidates in files with more than this fraction of
@@ -539,10 +541,12 @@ pub fn dead_records_page(
   // (both allocation-free; most definitions have semantic in-edges and die here) — and only
   // then the heap-string view for the path/export filters. At kernel scale this ordering is
   // the difference between 2.7M three-string view materializations and ~400K.
+  let active_scope = filter.within.as_ref().filter(|s| !s.is_empty());
   let needs_view = filter.exported_only
     || filter.exclude_tests
     || filter.path_prefix.is_some()
-    || filter.path_suffix.is_some();
+    || filter.path_suffix.is_some()
+    || active_scope.is_some();
   let node_count = kg.node_count() as u64;
   let kind_tags = kg.kind_tag_lookup();
   let candidates: Vec<u64> = (0..node_count)
@@ -574,13 +578,18 @@ pub fn dead_records_page(
       if filter.exclude_tests && crate::path_class(view.path) == crate::PathClass::Test {
         return false;
       }
+      if let Some(scope) = active_scope {
+        if !scope.admits_node(view.path, view.kind, view.exported) {
+          return false;
+        }
+      }
       if let Some(prefix) = filter.path_prefix.as_deref() {
-        if !view.path.starts_with(prefix) {
+        if !crate::path_matches_prefix_segment(view.path, prefix) {
           return false;
         }
       }
       match filter.path_suffix.as_deref() {
-        Some(suffix) => view.path.ends_with(suffix),
+        Some(suffix) => crate::path_matches_suffix_segment(view.path, suffix),
         None => true,
       }
     })
@@ -1373,6 +1382,124 @@ pub fn ring_split(
   (kept, frontier)
 }
 
+/// Render an already-scoped [`Selected<RelatedRecord>`] to human-readable text so scoped
+/// MCP `graph` responses NEVER leak out-of-scope symbols in their text channel.
+pub fn render_selected_related(
+  selected: &Selected<RelatedRecord>,
+  target_name: &str,
+  show_ids: bool,
+) -> String {
+  use std::fmt::Write;
+  match selected {
+    Selected::NoMatch => {
+      format!("(no results for '{target_name}' — no symbol matches that selector)\n")
+    }
+    Selected::Ambiguous(candidates) => {
+      let mut out = format!(
+        "ambiguous: '{target_name}' matches {} definitions — refine with --path/--kind/--id, or --all to merge:\n",
+        candidates.len()
+      );
+      for c in candidates {
+        let _ = writeln!(out, "  id {}  {} [{}] {}", c.id, c.name, c.kind, c.path);
+      }
+      out
+    }
+    Selected::Hits(hits) => {
+      if hits.is_empty() {
+        return format!("(no results for '{target_name}')\n");
+      }
+      let mut out = String::new();
+      for hit in hits {
+        if show_ids {
+          let _ = writeln!(
+            out,
+            "{} [{}] {} (id {}; {})",
+            hit.node.name, hit.node.kind, hit.node.path, hit.node.id, hit.grade
+          );
+        } else {
+          let _ = writeln!(out, "{} [{}] {}", hit.node.name, hit.node.kind, hit.node.path);
+        }
+      }
+      out
+    }
+  }
+}
+
+/// Render already-scoped reachability [`SelectedPage<ReachRecord>`] to text so scoped MCP
+/// `reachable` responses NEVER leak out-of-scope nodes in their text channel.
+pub fn render_selected_reach(
+  selected: &SelectedPage<ReachRecord>,
+  target_name: &str,
+  cap: usize,
+) -> String {
+  use std::fmt::Write;
+  match selected {
+    SelectedPage::NoMatch => {
+      format!("(no results for '{target_name}' — no symbol matches that selector)\n")
+    }
+    SelectedPage::Ambiguous(candidates) => {
+      let mut out = format!(
+        "ambiguous: '{target_name}' matches {} definitions — refine with --path/--kind/--id, or --all to merge:\n",
+        candidates.len()
+      );
+      for c in candidates.iter().take(cap) {
+        let _ = writeln!(out, "  id {}  {} [{}] {}", c.id, c.name, c.kind, c.path);
+      }
+      out
+    }
+    SelectedPage::Page { records, total, .. } => {
+      if records.is_empty() {
+        return format!("(nothing reachable from '{target_name}' under those filters)\n");
+      }
+      let mut out = String::new();
+      for rec in records.iter().take(cap) {
+        let flow = if rec.flow_exprs.is_empty() {
+          String::new()
+        } else {
+          format!(" [{}]", rec.flow_exprs.join(", "))
+        };
+        let _ = writeln!(
+          out,
+          "{} [{}] {} (id {}; depth {}; via id {} {}{} {})",
+          rec.node.name,
+          rec.node.kind,
+          rec.node.path,
+          rec.node.id,
+          rec.depth,
+          rec.via,
+          rec.relation,
+          flow,
+          rec.grade
+        );
+      }
+      if *total > records.len().min(cap) {
+        let _ = writeln!(
+          out,
+          "… {} more lines — page structuredContent",
+          total.saturating_sub(records.len().min(cap))
+        );
+      }
+      out
+    }
+  }
+}
+
+/// Render already-scoped `NodeRecord` listing to text (for `node` / `node(pattern)`).
+pub fn render_node_records(records: &[NodeRecord], cap: usize) -> String {
+  use std::fmt::Write;
+  if records.is_empty() {
+    return "(no matching symbols)\n".to_string();
+  }
+  let mut out = String::new();
+  for rec in records.iter().take(cap) {
+    let _ = writeln!(out, "  id {}  {} [{}] {}", rec.id, rec.name, rec.kind, rec.path);
+  }
+  if records.len() > cap {
+    let _ = writeln!(out, "… {} more lines — page structuredContent", records.len() - cap);
+  }
+  out
+}
+
 /// Drop the steps whose node lies outside `scope`, counting them. The traversal itself is
 /// untouched: an in-scope node reached through an out-of-scope one keeps its `via`.
 pub fn scope_steps(
@@ -1647,7 +1774,7 @@ pub fn code_search(
         return None;
       }
       if let Some(prefix) = path_prefix {
-        if !run.path.starts_with(prefix) {
+        if !crate::path_matches_prefix_segment(&run.path, prefix) {
           return None;
         }
       }
@@ -1861,7 +1988,7 @@ pub fn code_search(
           .iter()
           .filter(|run| {
             SgLang::from_path(&run.path).is_some_and(&lang_ok)
-              && path_prefix.is_none_or(|p| run.path.starts_with(p))
+              && path_prefix.is_none_or(|p| crate::path_matches_prefix_segment(&run.path, p))
               && within.is_none_or(|scope| scope.admits(&run.path))
           })
           .count() as u64,

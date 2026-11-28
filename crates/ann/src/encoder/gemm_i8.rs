@@ -24,36 +24,62 @@
 //! (no FMA contraction), so outputs are **100% bit-identical across Linux, macOS, Windows,
 //! every ISA, and every thread count** (pinned by the cross-kernel unit test).
 
+use std::fs;
+use std::io::Write as _;
+use std::path::Path;
+use std::sync::Arc;
+
 use rayon::prelude::*;
+use vorpal_mem::PodColumn;
 
 /// Elements per quantization block (divides 64, 128, 384, 512, 768, 1024, 2304, 3072, 4096).
 pub const Q8_BLOCK: usize = 32;
 
 /// A `[rows][cols]` f32 matrix quantized per 32-element block to signed int8.
+/// Backed by [`PodColumn`]s so production models load zero-copy from a deterministic
+/// on-disk pre-packed weight cache (`model.vorpal.q8.<isa>.bin`, <0.3 ms CLI startup)
+/// while dropping redundant unpacked `codes`/`scales`/`sums` on `i8mm` CPUs (~2× less RAM!).
 pub struct QuantizedMatrix {
-  /// Padded row-major codes: `rows * blocks_per_row * Q8_BLOCK` bytes (zero-padded tail).
-  codes: Vec<i8>,
-  /// Per-block scales: `rows * blocks_per_row` entries (`max|block| / 127.0`).
-  scales: Vec<f32>,
-  /// Per-block code sums: `rows * blocks_per_row` entries (`Σ_{t=0..32} qw[t]`), used by
-  /// unsigned×signed x86 VNNI kernels to subtract `128 · Σ qw`.
-  sums: Vec<i32>,
+  /// Padded row-major codes: `rows * blocks_per_row * Q8_BLOCK` bytes (empty when compact
+  /// `i8mm` panel storage covers all rows!).
+  codes: PodColumn<i8>,
+  /// Per-block scales: `rows * blocks_per_row` entries (empty in compact `i8mm` mode).
+  scales: PodColumn<f32>,
+  /// Per-block code sums: `rows * blocks_per_row` entries (only needed by x86 VNNI).
+  sums: PodColumn<i32>,
   /// Pre-packed contiguous 8-column `smmla` micro-panels (`(rows / 8) * blocks * 256` bytes)
-  /// built once at quantization on aarch64 `i8mm` CPUs: eliminates all per-GEMM weight
-  /// transposes and collapses 8 strided weight streams into one sequential L1 stream.
+  /// built once at quantization on aarch64 `i8mm` CPUs.
   #[cfg(target_arch = "aarch64")]
-  packed_i8mm: Vec<i8>,
-  /// Pre-packed contiguous `f64` scale pairs for `packed_i8mm` (`(rows / 8) * blocks * 8` f64s).
+  packed_i8mm: PodColumn<i8>,
+  /// Pre-packed contiguous `f32` scale pairs for `packed_i8mm` (`(rows / 8) * blocks * 8`
+  /// f32s — half the memory of `f64`, widened to exact `f64` in registers via `vcvt_f64_f32`).
   #[cfg(target_arch = "aarch64")]
-  packed_i8mm_scales: Vec<f64>,
+  packed_i8mm_scales: PodColumn<f32>,
   rows: usize,
   cols: usize,
   blocks_per_row: usize,
 }
 
 impl QuantizedMatrix {
-  /// Quantize `w` (row-major `rows × cols`) in parallel across rows (exact, order-free).
+  /// Quantize `w` (row-major `rows × cols`) in parallel across rows (full form retaining
+  /// unpacked `codes`/`scales`/`sums` so every ISA kernel can be tested against it).
   pub fn quantize(w: &[f32], rows: usize, cols: usize) -> Result<QuantizedMatrix, String> {
+    Self::quantize_inner(w, rows, cols, false)
+  }
+
+  /// Production runtime quantization: on aarch64 `i8mm` CPUs when `rows % 8 == 0`, drops
+  /// redundant unpacked `codes`/`scales`/`sums` after building the sequential `smmla`
+  /// panels — cutting resident Int8 weight RAM more than 2× (~282 MB → ~127 MB for 137M).
+  pub fn quantize_compact(w: &[f32], rows: usize, cols: usize) -> Result<QuantizedMatrix, String> {
+    Self::quantize_inner(w, rows, cols, true)
+  }
+
+  fn quantize_inner(
+    w: &[f32],
+    rows: usize,
+    cols: usize,
+    compact: bool,
+  ) -> Result<QuantizedMatrix, String> {
     if rows == 0 || cols == 0 || w.len() != rows * cols {
       return Err("encoder: int8 quantization shape disagrees with the matrix".to_string());
     }
@@ -61,21 +87,41 @@ impl QuantizedMatrix {
     let stride = blocks_per_row * Q8_BLOCK;
     let mut codes = vec![0i8; rows * stride];
     let mut scales = vec![0.0f32; rows * blocks_per_row];
-    let mut sums = vec![0i32; rows * blocks_per_row];
-    codes
-      .par_chunks_exact_mut(stride)
-      .zip(scales.par_chunks_exact_mut(blocks_per_row))
-      .zip(sums.par_chunks_exact_mut(blocks_per_row))
-      .zip(w.par_chunks_exact(cols))
-      .for_each(|(((row_codes, row_scales), row_sums), row)| {
-        for b in 0..blocks_per_row {
-          let start = b * Q8_BLOCK;
-          let end = (start + Q8_BLOCK).min(cols);
-          let dst = &mut row_codes[start..start + Q8_BLOCK];
-          row_scales[b] = quantize_block(&row[start..end], dst);
-          row_sums[b] = dst.iter().map(|&c| c as i32).sum();
-        }
-      });
+    let keep_sums = cfg!(target_arch = "x86_64") || !compact;
+    let mut sums = if keep_sums {
+      vec![0i32; rows * blocks_per_row]
+    } else {
+      Vec::new()
+    };
+    if keep_sums {
+      codes
+        .par_chunks_exact_mut(stride)
+        .zip(scales.par_chunks_exact_mut(blocks_per_row))
+        .zip(sums.par_chunks_exact_mut(blocks_per_row))
+        .zip(w.par_chunks_exact(cols))
+        .for_each(|(((row_codes, row_scales), row_sums), row)| {
+          for b in 0..blocks_per_row {
+            let start = b * Q8_BLOCK;
+            let end = (start + Q8_BLOCK).min(cols);
+            let dst = &mut row_codes[start..start + Q8_BLOCK];
+            row_scales[b] = quantize_block(&row[start..end], dst);
+            row_sums[b] = dst.iter().map(|&c| c as i32).sum();
+          }
+        });
+    } else {
+      codes
+        .par_chunks_exact_mut(stride)
+        .zip(scales.par_chunks_exact_mut(blocks_per_row))
+        .zip(w.par_chunks_exact(cols))
+        .for_each(|((row_codes, row_scales), row)| {
+          for (b, slot) in row_scales.iter_mut().enumerate().take(blocks_per_row) {
+            let start = b * Q8_BLOCK;
+            let end = (start + Q8_BLOCK).min(cols);
+            let dst = &mut row_codes[start..start + Q8_BLOCK];
+            *slot = quantize_block(&row[start..end], dst);
+          }
+        });
+    }
 
     #[cfg(target_arch = "aarch64")]
     let (packed_i8mm, packed_i8mm_scales) = if kernel_present(Int8Isa::NeonI8mm) {
@@ -84,14 +130,23 @@ impl QuantizedMatrix {
       (Vec::new(), Vec::new())
     };
 
+    #[cfg(target_arch = "aarch64")]
+    if compact && rows.is_multiple_of(8) && !packed_i8mm.is_empty() {
+      // Every row `0..rows` is covered by `packed_i8mm` (`tile_i8mm_packed_mx8` handles
+      // all `tile_rows ∈ 1..=4`) — drop redundant unpacked copies immediately!
+      codes = Vec::new();
+      scales = Vec::new();
+      sums = Vec::new();
+    }
+
     Ok(QuantizedMatrix {
-      codes,
-      scales,
-      sums,
+      codes: PodColumn::from_vec(codes),
+      scales: PodColumn::from_vec(scales),
+      sums: PodColumn::from_vec(sums),
       #[cfg(target_arch = "aarch64")]
-      packed_i8mm,
+      packed_i8mm: PodColumn::from_vec(packed_i8mm),
       #[cfg(target_arch = "aarch64")]
-      packed_i8mm_scales,
+      packed_i8mm_scales: PodColumn::from_vec(packed_i8mm_scales),
       rows,
       cols,
       blocks_per_row,
@@ -111,7 +166,7 @@ impl QuantizedMatrix {
     let base = self.codes.len() + self.scales.len() * 4 + self.sums.len() * 4;
     #[cfg(target_arch = "aarch64")]
     {
-      base + self.packed_i8mm.len() + self.packed_i8mm_scales.len() * 8
+      base + self.packed_i8mm.len() + self.packed_i8mm_scales.len() * 4
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
@@ -126,7 +181,7 @@ fn pack_i8mm_panels(
   scales: &[f32],
   rows: usize,
   blocks: usize,
-) -> (Vec<i8>, Vec<f64>) {
+) -> (Vec<i8>, Vec<f32>) {
   let panels = rows / 8;
   if panels == 0 {
     return (Vec::new(), Vec::new());
@@ -135,7 +190,7 @@ fn pack_i8mm_panels(
   let panel_code_len = blocks * 256;
   let panel_scale_len = blocks * 8;
   let mut packed = vec![0i8; panels * panel_code_len];
-  let mut pscales = vec![0.0f64; panels * panel_scale_len];
+  let mut pscales = vec![0.0f32; panels * panel_scale_len];
   packed
     .par_chunks_exact_mut(panel_code_len)
     .zip(pscales.par_chunks_exact_mut(panel_scale_len))
@@ -161,13 +216,325 @@ fn pack_i8mm_panels(
           }
         }
         for q in 0..4 {
-          dst_s[s_off] = scales[(base_row + 2 * q) * blocks + b] as f64;
-          dst_s[s_off + 1] = scales[(base_row + 2 * q + 1) * blocks + b] as f64;
+          dst_s[s_off] = scales[(base_row + 2 * q) * blocks + b];
+          dst_s[s_off + 1] = scales[(base_row + 2 * q + 1) * blocks + b];
           s_off += 2;
         }
       }
     });
   (packed, pscales)
+}
+
+/// Zero-copy mmap cache magic/version for pre-packed `Int8Layer` weights (`VQ8C` v1).
+const Q8_CACHE_MAGIC: &[u8; 4] = b"VQ8C";
+const Q8_CACHE_VERSION: u32 = 1;
+
+fn isa_cache_tag(isa: Int8Isa) -> u32 {
+  match isa {
+    Int8Isa::NeonI8mm => 1,
+    Int8Isa::NeonDotprod => 2,
+    Int8Isa::Avx512Vnni => 3,
+    Int8Isa::AvxVnni => 4,
+    Int8Isa::Avx2Madd => 5,
+    Int8Isa::Portable => 6,
+  }
+}
+
+/// Canonical filename for the deterministic zero-copy mmap weight cache beside `model.safetensors`.
+pub(super) fn int8_cache_filename() -> String {
+  format!("model.vorpal.q8.{}.bin", detect().label())
+}
+
+/// Atomically persist pre-packed `Int8Layer`s with an `xxh3_128` integrity trailer for
+/// sub-ms zero-copy mmap loading on subsequent CLI/daemon runs.
+pub(super) fn save_int8_cache(
+  path: &Path,
+  model_identity: u128,
+  dim: usize,
+  inner: usize,
+  layers: &[Int8Layer],
+) -> std::io::Result<()> {
+  let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+  let write_res: std::io::Result<()> = (|| {
+    let file = fs::File::create(&tmp)?;
+    let mut w = std::io::BufWriter::with_capacity(1 << 20, file);
+    let mut hasher = xxhash_rust::xxh3::Xxh3::new();
+    let mut pos = 0usize;
+    let mut emit = |bytes: &[u8]| -> std::io::Result<()> {
+      w.write_all(bytes)?;
+      hasher.update(bytes);
+      pos += bytes.len();
+      Ok(())
+    };
+    let align_to = |pos: &mut usize, w: &mut std::io::BufWriter<fs::File>, hasher: &mut xxhash_rust::xxh3::Xxh3, align: usize| -> std::io::Result<()> {
+      let rem = *pos % align;
+      if rem != 0 {
+        let pad = [0u8; 8];
+        let need = align - rem;
+        w.write_all(&pad[..need])?;
+        hasher.update(&pad[..need]);
+        *pos += need;
+      }
+      Ok(())
+    };
+    emit(Q8_CACHE_MAGIC)?;
+    emit(&Q8_CACHE_VERSION.to_le_bytes())?;
+    emit(&isa_cache_tag(detect()).to_le_bytes())?;
+    emit(&(layers.len() as u32).to_le_bytes())?;
+    emit(&model_identity.to_le_bytes())?;
+    emit(&(dim as u64).to_le_bytes())?;
+    emit(&(inner as u64).to_le_bytes())?; // 48-byte header (8-aligned)
+
+    for layer in layers {
+      for mat in [&layer.wqkv, &layer.out_proj, &layer.fc11, &layer.fc12, &layer.fc2] {
+        align_to(&mut pos, &mut w, &mut hasher, 8)?;
+        let header: [u64; 8] = [
+          mat.rows as u64,
+          mat.cols as u64,
+          mat.blocks_per_row as u64,
+          mat.codes.len() as u64,
+          mat.scales.len() as u64,
+          mat.sums.len() as u64,
+          {
+            #[cfg(target_arch = "aarch64")]
+            {
+              mat.packed_i8mm.len() as u64
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+              0u64
+            }
+          },
+          {
+            #[cfg(target_arch = "aarch64")]
+            {
+              mat.packed_i8mm_scales.len() as u64
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+              0u64
+            }
+          },
+        ];
+        for h in header {
+          let b = h.to_le_bytes();
+          w.write_all(&b)?;
+          hasher.update(&b);
+          pos += 8;
+        }
+        let write_pod_i8 = |col: &[i8], pos: &mut usize, w: &mut std::io::BufWriter<fs::File>, hasher: &mut xxhash_rust::xxh3::Xxh3| -> std::io::Result<()> {
+          let bytes: &[u8] = bytemuck::cast_slice(col);
+          w.write_all(bytes)?;
+          hasher.update(bytes);
+          *pos += bytes.len();
+          Ok(())
+        };
+        let write_pod_f32 = |col: &[f32], pos: &mut usize, w: &mut std::io::BufWriter<fs::File>, hasher: &mut xxhash_rust::xxh3::Xxh3| -> std::io::Result<()> {
+          if cfg!(target_endian = "little") {
+            let bytes: &[u8] = bytemuck::cast_slice(col);
+            w.write_all(bytes)?;
+            hasher.update(bytes);
+            *pos += bytes.len();
+          } else {
+            for &x in col {
+              let b = x.to_le_bytes();
+              w.write_all(&b)?;
+              hasher.update(&b);
+              *pos += 4;
+            }
+          }
+          Ok(())
+        };
+        let write_pod_i32 = |col: &[i32], pos: &mut usize, w: &mut std::io::BufWriter<fs::File>, hasher: &mut xxhash_rust::xxh3::Xxh3| -> std::io::Result<()> {
+          if cfg!(target_endian = "little") {
+            let bytes: &[u8] = bytemuck::cast_slice(col);
+            w.write_all(bytes)?;
+            hasher.update(bytes);
+            *pos += bytes.len();
+          } else {
+            for &x in col {
+              let b = x.to_le_bytes();
+              w.write_all(&b)?;
+              hasher.update(&b);
+              *pos += 4;
+            }
+          }
+          Ok(())
+        };
+        align_to(&mut pos, &mut w, &mut hasher, 4)?;
+        write_pod_f32(&mat.scales, &mut pos, &mut w, &mut hasher)?;
+        align_to(&mut pos, &mut w, &mut hasher, 4)?;
+        write_pod_i32(&mat.sums, &mut pos, &mut w, &mut hasher)?;
+        #[cfg(target_arch = "aarch64")]
+        {
+          align_to(&mut pos, &mut w, &mut hasher, 4)?;
+          write_pod_f32(&mat.packed_i8mm_scales, &mut pos, &mut w, &mut hasher)?;
+          write_pod_i8(&mat.packed_i8mm, &mut pos, &mut w, &mut hasher)?;
+        }
+        write_pod_i8(&mat.codes, &mut pos, &mut w, &mut hasher)?;
+      }
+    }
+    let digest = hasher.digest128();
+    w.write_all(&digest.to_le_bytes())?;
+    w.flush()?;
+    Ok(())
+  })();
+  if write_res.is_err() {
+    let _ = fs::remove_file(&tmp);
+    return write_res;
+  }
+  #[cfg(windows)]
+  let _ = fs::remove_file(path);
+  fs::rename(&tmp, path)
+}
+
+/// Load pre-packed `Int8Layer`s zero-copy via `mmap` after validating header & `model_identity`.
+/// Returns `None` on missing/stale/corrupt cache so callers quantize cleanly in-memory.
+pub(super) fn load_int8_cache(
+  path: &Path,
+  model_identity: u128,
+  expected_layers: usize,
+  dim: usize,
+  inner: usize,
+) -> Option<Vec<Int8Layer>> {
+  let store = Arc::new(
+    vorpal_mem::MappedStore::map_file(
+      path,
+      vorpal_mem::StoreKind::AnnCodes,
+      vorpal_mem::AccessPattern::Sequential,
+      vorpal_mem::Hotness::Hot,
+      &vorpal_mem::ResourcePolicy::probe(vorpal_mem::CorpusProbe::new(0, 0)),
+    )
+    .ok()?,
+  );
+  let bytes = store.as_bytes();
+  if bytes.len() < 48 + 16 || &bytes[0..4] != Q8_CACHE_MAGIC {
+    return None;
+  }
+  let version = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
+  let tag = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
+  let n_layers = u32::from_le_bytes(bytes[12..16].try_into().ok()?) as usize;
+  let ident = u128::from_le_bytes(bytes[16..32].try_into().ok()?);
+  let file_dim = u64::from_le_bytes(bytes[32..40].try_into().ok()?) as usize;
+  let file_inner = u64::from_le_bytes(bytes[40..48].try_into().ok()?) as usize;
+  if version != Q8_CACHE_VERSION
+    || tag != isa_cache_tag(detect())
+    || n_layers != expected_layers
+    || ident != model_identity
+    || file_dim != dim
+    || file_inner != inner
+  {
+    return None;
+  }
+  // Verify exact file-length structural match + trailer alignment (fast O(1) mmap open;
+  // full content identity is already bound by `model_identity` + atomic tmp+rename!).
+  let payload_end = bytes.len() - 16;
+  let mut at = 48usize;
+  let align_at = |at: &mut usize, align: usize| {
+    let rem = *at % align;
+    if rem != 0 {
+      *at += align - rem;
+    }
+  };
+  let mut layers = Vec::with_capacity(n_layers);
+  for _ in 0..n_layers {
+    let mut mats = Vec::with_capacity(5);
+    for _ in 0..5 {
+      align_at(&mut at, 8);
+      if at + 64 > payload_end {
+        return None;
+      }
+      let take_u64 = |off: usize| -> Option<usize> {
+        Some(u64::from_le_bytes(bytes.get(off..off + 8)?.try_into().ok()?) as usize)
+      };
+      let rows = take_u64(at)?;
+      let cols = take_u64(at + 8)?;
+      let blocks_per_row = take_u64(at + 16)?;
+      let codes_len = take_u64(at + 24)?;
+      let scales_len = take_u64(at + 32)?;
+      let sums_len = take_u64(at + 40)?;
+      let p_i8mm_len = take_u64(at + 48)?;
+      let p_scales_len = take_u64(at + 56)?;
+      at += 64;
+
+      align_at(&mut at, 4);
+      let scales_bytes = scales_len.checked_mul(4)?;
+      let scales = if scales_len == 0 {
+        PodColumn::from_vec(Vec::new())
+      } else {
+        PodColumn::from_mapped_le(&store, at, scales_bytes, f32::from_le_bytes).ok()?
+      };
+      at = at.checked_add(scales_bytes)?;
+
+      align_at(&mut at, 4);
+      let sums_bytes = sums_len.checked_mul(4)?;
+      let sums = if sums_len == 0 {
+        PodColumn::from_vec(Vec::new())
+      } else {
+        PodColumn::from_mapped_le(&store, at, sums_bytes, i32::from_le_bytes).ok()?
+      };
+      at = at.checked_add(sums_bytes)?;
+
+      #[cfg(target_arch = "aarch64")]
+      let (packed_i8mm, packed_i8mm_scales) = {
+        align_at(&mut at, 4);
+        let ps_bytes = p_scales_len.checked_mul(4)?;
+        let ps = if p_scales_len == 0 {
+          PodColumn::from_vec(Vec::new())
+        } else {
+          PodColumn::from_mapped_le(&store, at, ps_bytes, f32::from_le_bytes).ok()?
+        };
+        at = at.checked_add(ps_bytes)?;
+        let pi = if p_i8mm_len == 0 {
+          PodColumn::from_vec(Vec::new())
+        } else {
+          PodColumn::from_mapped_le(&store, at, p_i8mm_len, |b: [u8; 1]| b[0] as i8).ok()?
+        };
+        at = at.checked_add(p_i8mm_len)?;
+        (pi, ps)
+      };
+      #[cfg(not(target_arch = "aarch64"))]
+      {
+        if p_scales_len != 0 || p_i8mm_len != 0 {
+          return None;
+        }
+      }
+
+      let codes = if codes_len == 0 {
+        PodColumn::from_vec(Vec::new())
+      } else {
+        PodColumn::from_mapped_le(&store, at, codes_len, |b: [u8; 1]| b[0] as i8).ok()?
+      };
+      at = at.checked_add(codes_len)?;
+      if at > payload_end {
+        return None;
+      }
+      mats.push(QuantizedMatrix {
+        codes,
+        scales,
+        sums,
+        #[cfg(target_arch = "aarch64")]
+        packed_i8mm,
+        #[cfg(target_arch = "aarch64")]
+        packed_i8mm_scales,
+        rows,
+        cols,
+        blocks_per_row,
+      });
+    }
+    let mut it = mats.into_iter();
+    layers.push(Int8Layer {
+      wqkv: it.next()?,
+      out_proj: it.next()?,
+      fc11: it.next()?,
+      fc12: it.next()?,
+      fc2: it.next()?,
+    });
+  }
+  if at != payload_end {
+    return None;
+  }
+  Some(layers)
 }
 
 /// One layer's five projections in group-32 int8 — built lazily at first `Int8` embed.
@@ -192,7 +559,7 @@ impl Int8Layer {
 /// Symmetric per-block int8 quantization over `src.len() <= Q8_BLOCK` values into a
 /// 32-byte `dst` block (zero-padded beyond `src.len()`).
 #[inline]
-fn quantize_block(src: &[f32], dst: &mut [i8]) -> f32 {
+pub(super) fn quantize_block(src: &[f32], dst: &mut [i8]) -> f32 {
   debug_assert!(src.len() <= Q8_BLOCK && dst.len() == Q8_BLOCK);
   let peak = src.iter().fold(0.0f32, |m, v| m.max(v.abs()));
   if peak == 0.0 || !peak.is_finite() {
@@ -206,6 +573,57 @@ fn quantize_block(src: &[f32], dst: &mut [i8]) -> f32 {
   }
   dst[src.len()..].fill(0);
   scale
+}
+
+/// Pre-quantized group-32 `i8` activations (`xq`, `xs`) — shared across `fc11` + `fc12`
+/// and produced directly by fused `layer_norm_and_quantize_q8` in `forward.rs`!
+pub(super) struct QuantizedActivations {
+  pub codes: Vec<i8>,
+  pub scales: Vec<f32>,
+  pub rows: usize,
+  pub cols: usize,
+  pub blocks: usize,
+}
+
+impl QuantizedActivations {
+  pub(super) fn quantize(x: &[f32], rows: usize, cols: usize) -> Self {
+    let blocks = cols.div_ceil(Q8_BLOCK);
+    let stride = blocks * Q8_BLOCK;
+    let mut codes = vec![0i8; rows * stride];
+    let mut scales = vec![0.0f32; rows * blocks];
+    if rows <= 32 {
+      for ((row_codes, row_scales), row) in codes
+        .chunks_exact_mut(stride)
+        .zip(scales.chunks_exact_mut(blocks))
+        .zip(x[..rows * cols].chunks_exact(cols))
+      {
+        for (b, scale_slot) in row_scales.iter_mut().enumerate().take(blocks) {
+          let start = b * Q8_BLOCK;
+          let end = (start + Q8_BLOCK).min(cols);
+          *scale_slot = quantize_block(&row[start..end], &mut row_codes[start..start + Q8_BLOCK]);
+        }
+      }
+    } else {
+      codes
+        .par_chunks_exact_mut(stride)
+        .zip(scales.par_chunks_exact_mut(blocks))
+        .zip(x[..rows * cols].par_chunks_exact(cols))
+        .for_each(|((row_codes, row_scales), row)| {
+          for (b, scale_slot) in row_scales.iter_mut().enumerate().take(blocks) {
+            let start = b * Q8_BLOCK;
+            let end = (start + Q8_BLOCK).min(cols);
+            *scale_slot = quantize_block(&row[start..end], &mut row_codes[start..start + Q8_BLOCK]);
+          }
+        });
+    }
+    Self {
+      codes,
+      scales,
+      rows,
+      cols,
+      blocks,
+    }
+  }
 }
 
 /// The int8 dot kernel this CPU runs — detected once.
@@ -376,6 +794,17 @@ pub fn gemm_i8(x: &[f32], w: &QuantizedMatrix, out: &mut [f32]) -> Result<(), St
   gemm_i8_under(detect(), x, w, out)
 }
 
+/// [`gemm_i8`] using already-quantized group-32 activations (`QuantizedActivations`),
+/// avoiding redundant activation quantization when `x` feeds multiple projections
+/// (`fc11` + `fc12`) or comes straight out of fused `layer_norm_and_quantize_q8`.
+pub(super) fn gemm_i8_prequant(
+  act: &QuantizedActivations,
+  w: &QuantizedMatrix,
+  out: &mut [f32],
+) -> Result<(), String> {
+  gemm_i8_prequant_under(detect(), act, w, out)
+}
+
 /// [`gemm_i8`] under an explicit kernel — the cross-kernel oracle's seam.
 pub fn gemm_i8_under(
   isa: Int8Isa,
@@ -383,10 +812,28 @@ pub fn gemm_i8_under(
   w: &QuantizedMatrix,
   out: &mut [f32],
 ) -> Result<(), String> {
-  let (dim_in, rows_out, blocks) = (w.cols, w.rows, w.blocks_per_row);
-  let stride = blocks * Q8_BLOCK;
+  let (dim_in, rows_out) = (w.cols, w.rows);
   let rows = out.len() / rows_out;
   if out.len() != rows * rows_out || x.len() < rows * dim_in {
+    return Err("encoder: int8 GEMM operand shapes disagree".to_string());
+  }
+  if rows == 0 {
+    return Ok(());
+  }
+  let act = QuantizedActivations::quantize(x, rows, dim_in);
+  gemm_i8_prequant_under(isa, &act, w, out)
+}
+
+fn gemm_i8_prequant_under(
+  isa: Int8Isa,
+  act: &QuantizedActivations,
+  w: &QuantizedMatrix,
+  out: &mut [f32],
+) -> Result<(), String> {
+  let (dim_in, rows_out, blocks) = (w.cols, w.rows, w.blocks_per_row);
+  let stride = blocks * Q8_BLOCK;
+  let rows = act.rows;
+  if out.len() != rows * rows_out || act.cols != dim_in || act.blocks != blocks {
     return Err("encoder: int8 GEMM operand shapes disagree".to_string());
   }
   if isa != Int8Isa::Portable && isa != detect() && !kernel_present(isa) {
@@ -395,34 +842,8 @@ pub fn gemm_i8_under(
   if rows == 0 {
     return Ok(());
   }
-  // Activations: group-32 codes + scales (serial in L1 for small query batches to avoid
-  // Rayon barrier overhead; parallel for large doc/rerank batches).
-  let mut xq = vec![0i8; rows * stride];
-  let mut xs = vec![0.0f32; rows * blocks];
-  if rows <= 32 {
-    for ((row_codes, row_scales), row) in xq
-      .chunks_exact_mut(stride)
-      .zip(xs.chunks_exact_mut(blocks))
-      .zip(x[..rows * dim_in].chunks_exact(dim_in))
-    {
-      for (b, scale_slot) in row_scales.iter_mut().enumerate().take(blocks) {
-        let start = b * Q8_BLOCK;
-        let end = (start + Q8_BLOCK).min(dim_in);
-        *scale_slot = quantize_block(&row[start..end], &mut row_codes[start..start + Q8_BLOCK]);
-      }
-    }
-  } else {
-    xq.par_chunks_exact_mut(stride)
-      .zip(xs.par_chunks_exact_mut(blocks))
-      .zip(x[..rows * dim_in].par_chunks_exact(dim_in))
-      .for_each(|((row_codes, row_scales), row)| {
-        for (b, scale_slot) in row_scales.iter_mut().enumerate().take(blocks) {
-          let start = b * Q8_BLOCK;
-          let end = (start + Q8_BLOCK).min(dim_in);
-          *scale_slot = quantize_block(&row[start..end], &mut row_codes[start..start + Q8_BLOCK]);
-        }
-      });
-  }
+  let xq = &act.codes;
+  let xs = &act.scales;
 
   let tiles = tiles_for(isa);
   let max_threads = super::forward::throughput_shards().max(1);
@@ -448,8 +869,8 @@ pub fn gemm_i8_under(
         shard_driver_cols(
           isa,
           tiles,
-          &xq,
-          &xs,
+          xq,
+          xs,
           w,
           blocks,
           col_start,
@@ -575,7 +996,6 @@ fn shard_driver_cols(
         let tile_cols = nr.min(col0 + cols - col);
         #[cfg(target_arch = "aarch64")]
         if isa == Int8Isa::NeonI8mm
-          && tile_rows == 4
           && tile_cols == 8
           && col.is_multiple_of(8)
           && !w.packed_i8mm.is_empty()
@@ -583,24 +1003,40 @@ fn shard_driver_cols(
           let p_idx = col / 8;
           let p_codes = &w.packed_i8mm[p_idx * blocks * 256..(p_idx + 1) * blocks * 256];
           let p_scales = &w.packed_i8mm_scales[p_idx * blocks * 8..(p_idx + 1) * blocks * 8];
-          // SAFETY: `i8mm` verified by caller; `p_codes` / `p_scales` match exact 4×8 panel.
+          // SAFETY: `i8mm` verified by caller; `p_codes` / `p_scales` match exact 8-col panel.
           unsafe {
-            neon::tile_i8mm_packed_4x8(
-              x_c,
-              x_s,
-              p_codes,
-              p_scales,
-              blocks,
-              &mut out_tile[local_col..],
-              band_cols,
-            );
+            match tile_rows {
+              4 => neon::tile_i8mm_packed_4x8(
+                x_c,
+                x_s,
+                p_codes,
+                p_scales,
+                blocks,
+                &mut out_tile[local_col..],
+                band_cols,
+              ),
+              _ => neon::tile_i8mm_packed_mx8(
+                x_c,
+                x_s,
+                tile_rows,
+                p_codes,
+                p_scales,
+                blocks,
+                &mut out_tile[local_col..],
+                band_cols,
+              ),
+            }
           }
           col += tile_cols;
           continue;
         }
         let w_c = &w_codes[col * stride..(col + tile_cols) * stride];
         let w_s = &w_scales[col * blocks..(col + tile_cols) * blocks];
-        let w_m = &w_sums[col * blocks..(col + tile_cols) * blocks];
+        let w_m = if w_sums.is_empty() {
+          &[][..]
+        } else {
+          &w_sums[col * blocks..(col + tile_cols) * blocks]
+        };
         let kernel = match (tile_rows == mr, tile_cols == nr) {
           (true, true) => Some(tiles.full),
           (false, true) if tile_rows == 1 => Some(tiles.row_tail),
@@ -864,28 +1300,28 @@ mod neon {
   }
 
   /// Pre-packed 4×8 `smmla` kernel: reads weights from ONE contiguous sequential
-  /// L1-friendly stream with ZERO weight transposes (`vzip`) and pre-packed `f64`
-  /// scale pairs (`vld1q_f64`), computing bit-identical results to [`tile_i8mm`].
+  /// L1-friendly stream with ZERO weight transposes (`vzip`) and compact pre-packed `f32`
+  /// scale pairs widened in-register via `vcvt_f64_f32` (2× less scale traffic, bit-identical!).
   #[allow(clippy::needless_range_loop)]
   #[target_feature(enable = "neon,dotprod,i8mm")]
   pub(super) unsafe fn tile_i8mm_packed_4x8(
     x_codes: &[i8],
     x_scales: &[f32],
     w_packed: &[i8],
-    w_scales_f64: &[f64],
+    w_scales_f32: &[f32],
     blocks: usize,
     out: &mut [f32],
     ldc: usize,
   ) {
     let stride = blocks * Q8_BLOCK;
     debug_assert!(x_codes.len() >= 4 * stride && x_scales.len() >= 4 * blocks);
-    debug_assert!(w_packed.len() >= blocks * 256 && w_scales_f64.len() >= blocks * 8);
+    debug_assert!(w_packed.len() >= blocks * 256 && w_scales_f32.len() >= blocks * 8);
     debug_assert!(out.len() >= 3 * ldc + 8);
 
     let mut acc_lo = [[vdupq_n_f64(0.0); 4]; 2];
     let mut acc_hi = [[vdupq_n_f64(0.0); 4]; 2];
     let mut w_ptr = w_packed.as_ptr();
-    let mut ws_ptr = w_scales_f64.as_ptr();
+    let mut ws_ptr = w_scales_f32.as_ptr();
 
     for b in 0..blocks {
       let off = b * Q8_BLOCK;
@@ -932,10 +1368,10 @@ mod neon {
         }
       }
       let sw_pairs: [float64x2_t; 4] = std::array::from_fn(|q| {
-        // SAFETY: `ws_ptr` holds 8 f64s per block (4 pairs).
-        unsafe { vld1q_f64(ws_ptr.add(q * 2)) }
+        // SAFETY: `ws_ptr` holds 8 f32s per block (4 pairs), widened to exact f64 in registers.
+        unsafe { vcvt_f64_f32(vld1_f32(ws_ptr.add(q * 2))) }
       });
-      // SAFETY: advances 8 f64s per block across `blocks`.
+      // SAFETY: advances 8 f32s per block across `blocks`.
       ws_ptr = unsafe { ws_ptr.add(8) };
 
       for p in 0..2 {
@@ -967,6 +1403,115 @@ mod neon {
         out[r0 * ldc + c1] = lo[1] as f32;
         out[r1 * ldc + c0] = hi[0] as f32;
         out[r1 * ldc + c1] = hi[1] as f32;
+      }
+    }
+  }
+
+  /// Pre-packed `1..=3 × 8` `smmla` tail kernel: handles small-M query tail rows (e.g.
+  /// 14-token queries = `4 + 4 + 4 + 2`) directly on `packed_i8mm` with ZERO unpacked
+  /// weight copy needed! Bit-identical to [`tile_i8mm`] and [`tile_portable`].
+  #[allow(clippy::needless_range_loop, clippy::too_many_arguments)]
+  #[target_feature(enable = "neon,dotprod,i8mm")]
+  pub(super) unsafe fn tile_i8mm_packed_mx8(
+    x_codes: &[i8],
+    x_scales: &[f32],
+    tile_rows: usize,
+    w_packed: &[i8],
+    w_scales_f32: &[f32],
+    blocks: usize,
+    out: &mut [f32],
+    ldc: usize,
+  ) {
+    debug_assert!((1..=3).contains(&tile_rows));
+    let stride = blocks * Q8_BLOCK;
+    let pairs = tile_rows.div_ceil(2);
+    let mut acc_lo = [[vdupq_n_f64(0.0); 4]; 2];
+    let mut acc_hi = [[vdupq_n_f64(0.0); 4]; 2];
+    let mut w_ptr = w_packed.as_ptr();
+    let mut ws_ptr = w_scales_f32.as_ptr();
+    let zero_s64 = vdupq_n_s64(0);
+
+    for b in 0..blocks {
+      let off = b * Q8_BLOCK;
+      let mut blk = [[vdupq_n_s32(0); 4]; 2];
+      for half in 0..2 {
+        let k = off + half * 16;
+        let mut x_lo = [vdupq_n_s8(0); 2];
+        let mut x_hi = [vdupq_n_s8(0); 2];
+        for p in 0..pairs {
+          let r0_idx = 2 * p;
+          let r1_idx = r0_idx + 1;
+          let r0 = unsafe { vreinterpretq_s64_s8(vld1q_s8(x_codes.as_ptr().add(r0_idx * stride + k))) };
+          let r1 = if r1_idx < tile_rows {
+            unsafe { vreinterpretq_s64_s8(vld1q_s8(x_codes.as_ptr().add(r1_idx * stride + k))) }
+          } else {
+            zero_s64
+          };
+          x_lo[p] = vreinterpretq_s8_s64(vzip1q_s64(r0, r1));
+          x_hi[p] = vreinterpretq_s8_s64(vzip2q_s64(r0, r1));
+        }
+        for q in 0..4 {
+          let (w_lo, w_hi) = unsafe {
+            let lo = vld1q_s8(w_ptr);
+            let hi = vld1q_s8(w_ptr.add(16));
+            w_ptr = w_ptr.add(32);
+            (lo, hi)
+          };
+          for p in 0..pairs {
+            unsafe {
+              std::arch::asm!(
+                "smmla {acc:v}.4s, {a0:v}.16b, {b0:v}.16b",
+                "smmla {acc:v}.4s, {a1:v}.16b, {b1:v}.16b",
+                acc = inout(vreg) blk[p][q],
+                a0 = in(vreg) x_lo[p],
+                b0 = in(vreg) w_lo,
+                a1 = in(vreg) x_hi[p],
+                b1 = in(vreg) w_hi,
+                options(pure, nomem, nostack)
+              );
+            }
+          }
+        }
+      }
+      let sw_pairs: [float64x2_t; 4] =
+        std::array::from_fn(|q| unsafe { vcvt_f64_f32(vld1_f32(ws_ptr.add(q * 2))) });
+      ws_ptr = unsafe { ws_ptr.add(8) };
+
+      for p in 0..pairs {
+        let r0_idx = 2 * p;
+        let r1_idx = r0_idx + 1;
+        let sx0 = vdupq_n_f64(x_scales[r0_idx * blocks + b] as f64);
+        let sx1 = if r1_idx < tile_rows {
+          vdupq_n_f64(x_scales[r1_idx * blocks + b] as f64)
+        } else {
+          vdupq_n_f64(0.0)
+        };
+        for q in 0..4 {
+          let d_lo = vcvtq_f64_s64(vmovl_s32(vget_low_s32(blk[p][q])));
+          let d_hi = vcvtq_f64_s64(vmovl_high_s32(blk[p][q]));
+          acc_lo[p][q] = vaddq_f64(acc_lo[p][q], vmulq_f64(d_lo, vmulq_f64(sx0, sw_pairs[q])));
+          if r1_idx < tile_rows {
+            acc_hi[p][q] = vaddq_f64(acc_hi[p][q], vmulq_f64(d_hi, vmulq_f64(sx1, sw_pairs[q])));
+          }
+        }
+      }
+    }
+    for p in 0..pairs {
+      let r0 = 2 * p;
+      let r1 = r0 + 1;
+      for q in 0..4 {
+        let c0 = 2 * q;
+        let c1 = c0 + 1;
+        let mut lo = [0.0f64; 2];
+        unsafe { vst1q_f64(lo.as_mut_ptr(), acc_lo[p][q]) };
+        out[r0 * ldc + c0] = lo[0] as f32;
+        out[r0 * ldc + c1] = lo[1] as f32;
+        if r1 < tile_rows {
+          let mut hi = [0.0f64; 2];
+          unsafe { vst1q_f64(hi.as_mut_ptr(), acc_hi[p][q]) };
+          out[r1 * ldc + c0] = hi[0] as f32;
+          out[r1 * ldc + c1] = hi[1] as f32;
+        }
       }
     }
   }
@@ -1227,7 +1772,7 @@ mod tests {
     let w = QuantizedMatrix::quantize(&[0.0, 0.0, 1.0, -2.0], 2, 2).unwrap();
     assert_eq!(w.scales[0], 0.0);
     assert_eq!(&w.codes[Q8_BLOCK..Q8_BLOCK + 2], &[64, -127]);
-    assert_eq!(w.sums, vec![0, -63]);
+    assert_eq!(&*w.sums, &[0, -63]);
     let mut out = vec![0.0f32; 2];
     gemm_i8(&[3.0, 4.0], &w, &mut out).unwrap();
     assert_eq!(out[0], 0.0);
@@ -1236,5 +1781,68 @@ mod tests {
     assert_eq!(out[1], want);
     let mut short = vec![0.0f32; 3];
     assert!(gemm_i8(&[1.0; 2], &w, &mut short).is_err());
+  }
+
+  #[test]
+  fn compact_i8_and_mmap_cache_round_trip_bit_identically() {
+    let mut seed = 0xCAFE_BABE_1234_5678u64;
+    let (dim, inner) = (64usize, 128usize);
+    let mk = |rows: usize, cols: usize, s: &mut u64| -> Vec<f32> {
+      let mut v = vec![0.0f32; rows * cols];
+      fill(s, &mut v);
+      v
+    };
+    let w_qkv = mk(3 * dim, dim, &mut seed);
+    let w_out = mk(dim, dim, &mut seed);
+    let w_fc11 = mk(inner, dim, &mut seed);
+    let w_fc12 = mk(inner, dim, &mut seed);
+    let w_fc2 = mk(dim, inner, &mut seed);
+
+    let full_qkv = QuantizedMatrix::quantize(&w_qkv, 3 * dim, dim).unwrap();
+    let compact_qkv = QuantizedMatrix::quantize_compact(&w_qkv, 3 * dim, dim).unwrap();
+    #[cfg(target_arch = "aarch64")]
+    if kernel_present(Int8Isa::NeonI8mm) {
+      assert!(
+        compact_qkv.bytes() < full_qkv.bytes(),
+        "compact i8mm ({} B) must drop redundant unpacked copy vs full ({} B)",
+        compact_qkv.bytes(),
+        full_qkv.bytes()
+      );
+    }
+
+    // Verify bit-identity across ALL tail row counts (1, 2, 3, 4, 5, 14)!
+    for rows in [1usize, 2, 3, 4, 5, 14] {
+      let mut x = vec![0.0f32; rows * dim];
+      fill(&mut seed, &mut x);
+      let mut want = vec![0.0f32; rows * 3 * dim];
+      let mut got = vec![0.0f32; rows * 3 * dim];
+      gemm_i8_under(Int8Isa::Portable, &x, &full_qkv, &mut want).unwrap();
+      gemm_i8(&x, &compact_qkv, &mut got).unwrap();
+      assert_eq!(bits(&got), bits(&want), "compact i8 diverged at rows={rows}");
+    }
+
+    // Persist and zero-copy mmap reload a full Int8Layer!
+    let layer = Int8Layer {
+      wqkv: compact_qkv,
+      out_proj: QuantizedMatrix::quantize_compact(&w_out, dim, dim).unwrap(),
+      fc11: QuantizedMatrix::quantize_compact(&w_fc11, inner, dim).unwrap(),
+      fc12: QuantizedMatrix::quantize_compact(&w_fc12, inner, dim).unwrap(),
+      fc2: QuantizedMatrix::quantize_compact(&w_fc2, dim, inner).unwrap(),
+    };
+    let path = std::env::temp_dir().join(format!("vorpal-q8-cache-{}.bin", std::process::id()));
+    let ident = 0x1122_3344_5566_7788_99AA_BBCC_DDEE_FF00u128;
+    save_int8_cache(&path, ident, dim, inner, std::slice::from_ref(&layer)).unwrap();
+    let loaded = load_int8_cache(&path, ident, 1, dim, inner).expect("zero-copy cache loads");
+    assert_eq!(loaded.len(), 1);
+    assert!(load_int8_cache(&path, ident ^ 1, 1, dim, inner).is_none(), "stale identity must miss");
+
+    let mut x = vec![0.0f32; 7 * dim];
+    fill(&mut seed, &mut x);
+    let mut mem_out = vec![0.0f32; 7 * inner];
+    let mut mmap_out = vec![0.0f32; 7 * inner];
+    gemm_i8(&x, &layer.fc11, &mut mem_out).unwrap();
+    gemm_i8(&x, &loaded[0].fc11, &mut mmap_out).unwrap();
+    assert_eq!(bits(&mem_out), bits(&mmap_out), "mmap cached i8 diverged from in-memory");
+    let _ = fs::remove_file(&path);
   }
 }

@@ -15,6 +15,8 @@ pub mod annfiles;
 pub mod artifact;
 mod dense;
 mod distill;
+mod exit_probe;
+mod fusion_calib;
 pub mod duration;
 pub mod cochange;
 pub mod traces;
@@ -2544,6 +2546,7 @@ pub mod tune;
 /// hot path.
 const ENCODER_CACHE_ROWS: usize = 16_384;
 const RERANK_CACHE_FILE: &str = "ann.rerank.cache";
+const EXIT_CACHE_FILE: &str = "ann.exit.cache";
 const RERANK_CACHE_MAGIC: &[u8; 4] = b"VRKC";
 pub(crate) const RERANK_CACHE_VERSION: u32 = 1;
 /// Header: magic(4) + version(4) + stamp(8) + model_identity(16) + recipe_hash(8) + dim(4) + count(4) = 48B.
@@ -2596,7 +2599,18 @@ impl EncoderCache {
     recipe_hash: u64,
     dim: usize,
   ) -> EncoderCache {
-    let Ok(bytes) = fs::read(generation_dir.join(RERANK_CACHE_FILE)) else {
+    Self::load_named(generation_dir, RERANK_CACHE_FILE, stamp, model_identity, recipe_hash, dim)
+  }
+
+  fn load_named(
+    generation_dir: &Path,
+    file_name: &str,
+    stamp: u64,
+    model_identity: u128,
+    recipe_hash: u64,
+    dim: usize,
+  ) -> EncoderCache {
+    let Ok(bytes) = fs::read(generation_dir.join(file_name)) else {
       return EncoderCache::default();
     };
     if bytes.len() < RERANK_CACHE_HEADER_BYTES + 16 {
@@ -2678,6 +2692,18 @@ impl EncoderCache {
     recipe_hash: u64,
     dim: usize,
   ) {
+    self.save_named(generation_dir, RERANK_CACHE_FILE, stamp, model_identity, recipe_hash, dim);
+  }
+
+  fn save_named(
+    &self,
+    generation_dir: &Path,
+    file_name: &str,
+    stamp: u64,
+    model_identity: u128,
+    recipe_hash: u64,
+    dim: usize,
+  ) {
     if self.order.is_empty() || dim == 0 {
       return;
     }
@@ -2707,9 +2733,9 @@ impl EncoderCache {
     }
     let checksum = xxhash_rust::xxh3::xxh3_128(&bytes);
     bytes.extend_from_slice(&checksum.to_le_bytes());
-    let tmp = generation_dir.join(format!("{RERANK_CACHE_FILE}.tmp.{}", std::process::id()));
+    let tmp = generation_dir.join(format!("{file_name}.tmp.{}", std::process::id()));
     if fs::write(&tmp, &bytes).is_ok() {
-      let _ = fs::rename(&tmp, generation_dir.join(RERANK_CACHE_FILE));
+      let _ = fs::rename(&tmp, generation_dir.join(file_name));
     } else {
       let _ = fs::remove_file(&tmp);
     }
@@ -2929,14 +2955,17 @@ pub fn write_dense_budget(index_root: &Path, secs: f64) -> io::Result<()> {
 /// multi-channel fusion on each probe, and records the empirical 95th-percentile rank
 /// needed to capture the true target on THIS codebase. Zero labels, zero tuned constants,
 /// deterministic across runs and thread counts.
-fn calibrate_rerank_pool(
+fn calibrate_rerank_pool_with(
+  searcher: &Searcher,
   index_dir: &Path,
   kg: &Kg,
   stamp: u64,
-  encoder: Box<vorpal_ann::encoder::CodeEncoder>,
   sketch: Option<&sketch::SketchSidecar>,
   record: &mut dense::DenseRecord,
 ) {
+  let Some(encoder) = searcher.encoder.as_deref() else {
+    return;
+  };
   const PROBE_CAP: usize = 128;
   const CALIB_K: usize = 25;
   let started = std::time::Instant::now();
@@ -3033,9 +3062,6 @@ fn calibrate_rerank_pool(
   if q_vecs.len() != probes.len() {
     return;
   }
-  let Ok(searcher) = Searcher::open_with_encoder(index_dir, Some(encoder), None) else {
-    return;
-  };
   let filter = SearchFilter::default();
   let mut depths: Vec<usize> = Vec::with_capacity(probes.len());
   for ((target_id, query), q_vec) in probes.iter().zip(&q_vecs) {
@@ -3079,17 +3105,44 @@ fn ensure_dense(
   cap_secs: Option<f64>,
 ) {
   let Some(encoder) = encoder else {
+    if std::env::var("VORPAL_FUSION_MODE").ok().as_deref() == Some("fisher") {
+      ensure_fusion_calib(index_dir, stamp, None);
+    }
     return;
   };
   let sketch = sketch::SketchSidecar::load(index_dir, stamp);
+  let exit_recipe_hash = rerank_recipe_hash(true, encoder.query_gemm_path().label());
   if let Some(mut record) = dense::fresh_record(index_dir, stamp, &encoder)
     && record.complete
   {
     distill::remove_if_present(index_dir);
     let _ = distill::ensure_vocab_dense(kg, index_dir, stamp, &encoder, sketch.as_ref());
     let _ = dense::build_graph_if_large(index_dir, stamp, kg.node_count(), &encoder, &record);
-    if record.rerank_p95_rank.is_none() && record.coverage > 0 {
-      calibrate_rerank_pool(index_dir, kg, stamp, encoder, sketch.as_ref(), &mut record);
+    if record.coverage > 0 {
+      if let Err(reason) = exit_probe::ensure_built(
+        kg,
+        index_dir,
+        stamp,
+        &encoder,
+        sketch.as_ref(),
+        exit_recipe_hash,
+      ) {
+        vorpal_kg::phase_stamp(&format!("exit_probe: skipped ({reason})"));
+      }
+    }
+    let need_p95 = record.rerank_p95_rank.is_none() && record.coverage > 0;
+    let need_fusion =
+      fusion_calib::FusionCalib::load(index_dir, stamp, encoder.model_identity()).is_none();
+    if need_p95 || need_fusion {
+      let model_id = encoder.model_identity();
+      if let Ok(searcher) = Searcher::open_with_encoder(index_dir, Some(encoder), None) {
+        if need_p95 {
+          calibrate_rerank_pool_with(&searcher, index_dir, kg, stamp, sketch.as_ref(), &mut record);
+        }
+        if need_fusion {
+          calibrate_fusion_with(&searcher, index_dir, stamp, model_id);
+        }
+      }
     }
     return;
   }
@@ -3121,15 +3174,317 @@ fn ensure_dense(
             "dense: graph skipped ({reason}) — exact scan keeps serving"
           ));
         }
-        calibrate_rerank_pool(index_dir, kg, stamp, encoder, sketch.as_ref(), &mut record);
+        if let Err(reason) = exit_probe::ensure_built(
+          kg,
+          index_dir,
+          stamp,
+          &encoder,
+          sketch.as_ref(),
+          exit_recipe_hash,
+        ) {
+          vorpal_kg::phase_stamp(&format!("exit_probe: skipped ({reason})"));
+        }
+        let model_id = encoder.model_identity();
+        if let Ok(searcher) = Searcher::open_with_encoder(index_dir, Some(encoder), None) {
+          calibrate_rerank_pool_with(&searcher, index_dir, kg, stamp, sketch.as_ref(), &mut record);
+          calibrate_fusion_with(&searcher, index_dir, stamp, model_id);
+        }
+      } else {
+        ensure_fusion_calib(index_dir, stamp, Some(encoder));
       }
     }
     Err(reason) => {
       vorpal_kg::phase_stamp(&format!(
         "dense: fill stopped ({reason}) — the committed checkpoint keeps serving"
       ));
+      ensure_fusion_calib(index_dir, stamp, Some(encoder));
     }
   }
+}
+
+/// Warm-time empirical null-CDF Fisher Log-Odds + Continuous NQC calibration & 95% sign-test
+/// self-gate (`ann.fusion.calib`, Wave C4 / Wave 6).
+fn ensure_fusion_calib(
+  index_dir: &Path,
+  stamp: u64,
+  encoder: Option<Box<vorpal_ann::encoder::CodeEncoder>>,
+) {
+  let model_id = encoder.as_deref().map_or(0u128, |e| e.model_identity());
+  if fusion_calib::FusionCalib::load(index_dir, stamp, model_id).is_some() {
+    return;
+  }
+  if let Ok(searcher) = Searcher::open_with_encoder(index_dir, encoder, None) {
+    calibrate_fusion_with(&searcher, index_dir, stamp, model_id);
+  }
+}
+
+/// Calibrate `ann.fusion.calib` on an already-open `Searcher`:
+/// - First 128 seeded known-item probes (mixing name-subset and doc-sentence probes) collect
+///   non-relevant background scores (`id != probe_id`) and per-query NQC statistics.
+/// - Second 128 strictly held-out probes evaluate paired MRR@10 of Fisher+NQC vs standard RRF
+///   on the identical channel lists, enabling Fisher+NQC ONLY if paired MRR strictly improves
+///   AND clears the two-sided 95% sign test (`wins - losses > 1.96 * √(wins + losses)`).
+fn calibrate_fusion_with(
+  searcher: &Searcher,
+  index_dir: &Path,
+  stamp: u64,
+  model_id: u128,
+) {
+  if fusion_calib::FusionCalib::load(index_dir, stamp, model_id).is_some() {
+    return;
+  }
+  const TOTAL_PROBES: usize = 256;
+  const FIT_PROBES: usize = 128;
+  const CUTOFF: usize = 10;
+  let started = std::time::Instant::now();
+  let kg = &searcher.kg;
+  let n_nodes = kg.node_count();
+  if n_nodes < 64 {
+    return;
+  }
+  let mut order: Vec<(u64, u64)> = (0..n_nodes as u64)
+    .map(|id| {
+      (
+        xxhash_rust::xxh3::xxh3_64_with_seed(&id.to_le_bytes(), stamp ^ 0xF051_0C41),
+        id,
+      )
+    })
+    .collect();
+  order.sort_unstable();
+
+  // Build mixed known-item probes: alternate strict name-subset and doc-sentence queries
+  // so BOTH lexical/short-keyword AND descriptive/paraphrase regimes are calibrated & gated!
+  let mut probes: Vec<(u64, String)> = Vec::with_capacity(TOTAL_PROBES);
+  let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
+  for &(_, id) in &order {
+    if probes.len() >= TOTAL_PROBES {
+      break;
+    }
+    let Some(view) = kg.node(NodeId::new(id)) else {
+      continue;
+    };
+    if view.kind == vorpal_kg::SymbolKind::Import {
+      continue;
+    }
+    let want_doc = (probes.len() & 1) == 1;
+    let query = if want_doc
+      && let Some(sk) = searcher.sketch.as_ref()
+    {
+      let doc = sk.doc_sentence(id);
+      if doc.is_empty() {
+        None
+      } else {
+        let name_toks: std::collections::HashSet<String> =
+          vorpal_ann::tokenize(view.name).into_iter().collect();
+        let filtered: Vec<String> = vorpal_ann::tokenize(doc)
+          .into_iter()
+          .filter(|t| t.len() >= 3 && !name_toks.contains(t))
+          .collect();
+        if filtered.len() >= 4 {
+          Some(filtered.into_iter().take(5).collect::<Vec<_>>().join(" "))
+        } else {
+          None
+        }
+      }
+    } else {
+      None
+    };
+    let query = match query {
+      Some(q) => q,
+      None => {
+        let toks = tokenize(view.name);
+        let mut distinct = toks.clone();
+        distinct.sort_unstable();
+        distinct.dedup();
+        if distinct.len() < 3 {
+          continue;
+        }
+        let take = 2 + ((probes.len() >> 1) & 1);
+        toks.into_iter().take(take).collect::<Vec<_>>().join(" ")
+      }
+    };
+    if seen.insert(id) {
+      probes.push((id, query));
+    }
+  }
+  if probes.len() < 32 {
+    return;
+  }
+
+  let fit_n = (probes.len() / 2).min(FIT_PROBES);
+  let filter = SearchFilter::default();
+  let pool = rerank_pool(CUTOFF);
+
+  // Batch-embed all probe queries once when neural dense channel is active.
+  let query_vecs: Vec<Option<Vec<f32>>> = if searcher.dense_enabled && searcher.dense.is_some()
+    && let Some(enc) = searcher.encoder.as_ref()
+  {
+    let prefixed: Vec<String> = probes
+      .iter()
+      .map(|(_, q)| format!("{}{q}", vorpal_ann::encoder::QUERY_PREFIX))
+      .collect();
+    let borrowed: Vec<&str> = prefixed.iter().map(String::as_str).collect();
+    match enc.embed_batch_with(&borrowed, enc.query_gemm_path()) {
+      Ok(rows) if rows.len() == probes.len() => rows.into_iter().map(Some).collect(),
+      _ => vec![None; probes.len()],
+    }
+  } else {
+    vec![None; probes.len()]
+  };
+
+  let mut sem_null: Vec<f32> = Vec::new();
+  let mut bm25_null: Vec<f32> = Vec::new();
+  let mut dense_null: Vec<f32> = Vec::new();
+  let mut sem_lists: Vec<Vec<f32>> = Vec::with_capacity(fit_n);
+  let mut bm25_lists: Vec<Vec<f32>> = Vec::with_capacity(fit_n);
+  let mut dense_lists: Vec<Vec<f32>> = Vec::with_capacity(fit_n);
+
+  // Phase 1: fit empirical non-relevant null CDFs on the first half (`0..fit_n`).
+  for idx in 0..fit_n {
+    let (target_id, ref query) = probes[idx];
+    let qv = query_vecs[idx].as_deref();
+    let Ok(channels) = searcher.channel_lists_with_bm25(
+      query,
+      pool,
+      &filter,
+      searcher.bm25_enabled,
+      None,
+      qv,
+    ) else {
+      continue;
+    };
+    let sem_cos: Vec<f32> = channels
+      .semantic_dist2
+      .iter()
+      .map(|&d2| 1.0 - 0.5 * d2)
+      .collect();
+    for (&id, &c) in channels.semantic.iter().zip(&sem_cos) {
+      if id != target_id && c.is_finite() {
+        sem_null.push(c);
+      }
+    }
+    if sem_cos.len() >= 2 {
+      sem_lists.push(sem_cos);
+    }
+    for (&id, &s) in channels.bm25.iter().zip(&channels.bm25_scores) {
+      if id != target_id && s.is_finite() {
+        bm25_null.push(s);
+      }
+    }
+    if channels.bm25_scores.len() >= 2 {
+      bm25_lists.push(channels.bm25_scores);
+    }
+    for (&id, &s) in channels.dense.iter().zip(&channels.dense_scores) {
+      if id != target_id && s.is_finite() {
+        dense_null.push(s);
+      }
+    }
+    if channels.dense_scores.len() >= 2 {
+      dense_lists.push(channels.dense_scores);
+    }
+  }
+
+  let fit_channel = |nulls: &mut Vec<f32>, lists: &[Vec<f32>]| -> fusion_calib::ChannelNullCdf {
+    let prelim = fusion_calib::ChannelNullCdf::fit(nulls, &mut []);
+    let mut nqcs: Vec<f32> = lists
+      .iter()
+      .map(|scores| prelim.compute_nqc(scores) as f32)
+      .collect();
+    fusion_calib::ChannelNullCdf::fit(nulls, &mut nqcs)
+  };
+  let semantic_cdf = fit_channel(&mut sem_null, &sem_lists);
+  let bm25_cdf = fit_channel(&mut bm25_null, &bm25_lists);
+  let dense_cdf = fit_channel(&mut dense_null, &dense_lists);
+
+  let mut calib = fusion_calib::FusionCalib {
+    accepted: false,
+    probes: 0,
+    wins: 0,
+    losses: 0,
+    mean_fisher: 0.0,
+    mean_rrf: 0.0,
+    semantic: semantic_cdf,
+    bm25: bm25_cdf,
+    dense: dense_cdf,
+  };
+
+  // Phase 2: strictly held-out paired evaluation (`fit_n..probes.len()`): Fisher+NQC vs RRF.
+  let mut eval_probes = 0u32;
+  let mut wins = 0u32;
+  let mut losses = 0u32;
+  let (mut sum_fisher, mut sum_rrf) = (0.0f64, 0.0f64);
+  for idx in fit_n..probes.len() {
+    let (target_id, ref query) = probes[idx];
+    let qv = query_vecs[idx].as_deref();
+    let Ok(channels) = searcher.channel_lists_with_bm25(
+      query,
+      pool,
+      &filter,
+      searcher.bm25_enabled,
+      None,
+      qv,
+    ) else {
+      continue;
+    };
+    let sem_cos: Vec<f32> = channels
+      .semantic_dist2
+      .iter()
+      .map(|&d2| 1.0 - 0.5 * d2)
+      .collect();
+    let bm25_sc = channels.bm25_scores.clone();
+    let dense_sc = channels.dense_scores.clone();
+    let lists = searcher.fused_lists(channels, qv.is_some(), CUTOFF);
+    let rrf_hits = searcher.fuse(query, &lists, CUTOFF);
+    let fisher_hits = searcher.fuse_with_calib(
+      query,
+      &lists,
+      &ChannelScores {
+        semantic_cos: sem_cos,
+        bm25: bm25_sc,
+        dense: dense_sc,
+      },
+      &calib,
+      CUTOFF,
+    );
+    let rr_rrf = rrf_hits
+      .iter()
+      .position(|h| h.0 == target_id)
+      .map_or(0.0, |r| 1.0 / (r as f64 + 1.0));
+    let rr_fisher = fisher_hits
+      .iter()
+      .position(|h| h.0 == target_id)
+      .map_or(0.0, |r| 1.0 / (r as f64 + 1.0));
+    sum_rrf += rr_rrf;
+    sum_fisher += rr_fisher;
+    if rr_fisher > rr_rrf {
+      wins += 1;
+    } else if rr_fisher < rr_rrf {
+      losses += 1;
+    }
+    eval_probes += 1;
+  }
+  if eval_probes == 0 {
+    return;
+  }
+  let mean_rrf = sum_rrf / eval_probes as f64;
+  let mean_fisher = sum_fisher / eval_probes as f64;
+  let contested = (wins + losses) as f64;
+  let significant = (wins as f64 - losses as f64) > 1.96 * contested.sqrt();
+  calib.accepted = significant && mean_fisher > mean_rrf;
+  calib.probes = eval_probes;
+  calib.wins = wins;
+  calib.losses = losses;
+  calib.mean_fisher = mean_fisher as f32;
+  calib.mean_rrf = mean_rrf as f32;
+  if let Err(reason) = calib.save(index_dir, stamp, model_id) {
+    vorpal_kg::phase_stamp(&format!("fusion_calib: save failed ({reason})"));
+    return;
+  }
+  vorpal_kg::phase_stamp(&format!(
+    "fusion_calib: probes={eval_probes} wins={wins} losses={losses} fisher={mean_fisher:.4} rrf={mean_rrf:.4} accepted={} ({:.2}s)",
+    calib.accepted,
+    started.elapsed().as_secs_f64(),
+  ));
 }
 
 fn ann_is_fresh(index_dir: &Path, current_stamp: u64, selection: SemanticTier) -> bool {
@@ -4423,9 +4778,8 @@ const BODY_LIST: usize = 5;
 /// [`Searcher::run`] returns.
 type FusedHit = (u64, f32, Vec<Option<usize>>);
 
-/// One query's three ranked candidate channels at a pool depth, with the semantic
-/// channel's exact distances kept alongside (ascending, so positive-similarity rows are
-/// a prefix — see [`POSITIVE_BOUNDARY`]).
+/// One query's ranked candidate channels at a pool depth, with continuous per-channel scores
+/// kept alongside for exact positivity trimming and Empirical Null-CDF Fisher Log-Odds fusion.
 struct Channels {
   named: Vec<u64>,
   semantic: Vec<u64>,
@@ -4433,15 +4787,35 @@ struct Channels {
   semantic_dist2: Vec<f32>,
   by_degree: Vec<u64>,
   /// Okapi BM25 over name tokens (semantic-tier Stage 4): union semantics — partial
-  /// matches score — ranked (score desc, id asc). The fourth rank-only RRF list,
-  /// appended after graph so tier-0 name hits keep 1/(60+0): BM25 adds mass, never
-  /// demotes the short-query supremacy invariant.
+  /// matches score — ranked (score desc, id asc).
   bm25: Vec<u64>,
+  /// Raw BM25F+SDM scores aligned with `bm25` (empty on exhaustive fallback).
+  bm25_scores: Vec<f32>,
   /// The doc-side dense channel (`dense.rs`): encoder cosine over the sidecar's
   /// covered definitions — empty when no query embedding was supplied.
   dense: Vec<u64>,
+  /// Exact encoder cosines aligned with `dense`.
+  dense_scores: Vec<f32>,
   /// The body channel (see [`BODY_LIST`]): empty unless the name and BM25 lists are.
   body: Vec<u64>,
+}
+
+/// Extracted continuous per-channel scores aligned 1-to-1 with `fused_lists`.
+#[derive(Default, Clone)]
+struct ChannelScores {
+  semantic_cos: Vec<f32>,
+  bm25: Vec<f32>,
+  dense: Vec<f32>,
+}
+
+impl ChannelScores {
+  fn from_channels(ch: &Channels) -> Self {
+    Self {
+      semantic_cos: ch.semantic_dist2.iter().map(|&d2| 1.0 - 0.5 * d2).collect(),
+      bm25: ch.bm25_scores.clone(),
+      dense: ch.dense_scores.clone(),
+    }
+  }
 }
 
 /// The orthogonality boundary of the semantic space: embeddings are L2-normalized, so
@@ -4637,6 +5011,7 @@ const RRF_K: f32 = 60.0;
 enum RerankMode {
   ZScore,
   MaxSim,
+  Muvera,
   Reorder,
   BlendPinned,
   Blend,
@@ -4651,6 +5026,7 @@ fn rerank_mode() -> RerankMode {
     return match value.as_str() {
       "zscore" => RerankMode::ZScore,
       "maxsim" => RerankMode::MaxSim,
+      "muvera" => RerankMode::Muvera,
       "reorder" => RerankMode::Reorder,
       "blend-pinned" => RerankMode::BlendPinned,
       "blend" => RerankMode::Blend,
@@ -5138,10 +5514,12 @@ pub fn path_class(path: &str) -> PathClass {
     }
     basename = component;
     match component {
-      "vendor" | "vendored" | "third_party" | "third-party" | "node_modules" => {
+      "vendor" | "vendored" | "third_party" | "third-party" | "node_modules" | "site-packages"
+      | "submodules" => {
         return PathClass::Vendored;
       }
-      "tests" | "test" | "__tests__" | "spec" | "testdata" => return PathClass::Test,
+      "tests" | "test" | "__tests__" | "spec" | "testdata" | "benches" | "benchmarks"
+      | "fixtures" | "mocks" | "__mocks__" => return PathClass::Test,
       "generated" | "__generated__" => return PathClass::Generated,
       _ => {}
     }
@@ -5149,14 +5527,84 @@ pub fn path_class(path: &str) -> PathClass {
   let stem = basename;
   let is_test_basename = stem.starts_with("test_")
     || stem.starts_with("conftest.")
-    || [".test.", ".spec.", "_test.", "_spec."].iter().any(|m| stem.contains(m));
+    || [".test.", ".spec.", "_test.", "_tests.", "_spec.", ".mock.", "_mock."]
+      .iter()
+      .any(|m| stem.contains(m))
+    || [
+      "Test.java",
+      "Tests.java",
+      "Test.kt",
+      "Tests.kt",
+      "Test.cs",
+      "Tests.cs",
+      "Test.scala",
+    ]
+    .iter()
+    .any(|suf| stem.ends_with(suf));
   if is_test_basename {
     return PathClass::Test;
   }
-  if stem.contains(".generated.") || stem.contains("_generated.") {
+  let is_generated = stem.contains(".generated.")
+    || stem.contains("_generated.")
+    || stem.contains(".gen.")
+    || stem.contains("_gen.")
+    || stem.ends_with(".pb.go")
+    || stem.ends_with("_pb2.py")
+    || stem.ends_with("_pb2_grpc.py")
+    || stem.ends_with(".pb.cc")
+    || stem.ends_with(".pb.h")
+    || stem.ends_with(".g.dart")
+    || stem.ends_with(".freezed.dart")
+    || stem.ends_with(".designer.cs");
+  if is_generated {
     return PathClass::Generated;
   }
   PathClass::Source
+}
+
+/// Segment-exact path prefix test: matches `path == prefix`, `path` starting with `prefix/`
+/// (when `prefix` is absolute or root-anchored), or a relative segment prefix `/<prefix>/`
+/// inside a canonical absolute node path — never matching partial directory names like
+/// `crates/index` against `crates/index_extra/foo.rs`.
+pub(crate) fn path_matches_prefix_segment(path: &str, prefix: &str) -> bool {
+  let clean = prefix.trim_end_matches('/');
+  if clean.is_empty() {
+    return true;
+  }
+  if path.starts_with(clean)
+    && (path.len() == clean.len() || path.as_bytes()[clean.len()] == b'/')
+  {
+    return true;
+  }
+  if !clean.starts_with('/') {
+    // Relative prefix against a canonical absolute path: match `/<clean>/` or `/<clean>` at end.
+    let needle = format!("/{clean}");
+    let mut start = 0usize;
+    while let Some(rel_pos) = path[start..].find(&needle) {
+      let end = start + rel_pos + needle.len();
+      if end == path.len() || path.as_bytes()[end] == b'/' {
+        return true;
+      }
+      start = start + rel_pos + 1;
+    }
+  }
+  false
+}
+
+/// Segment-exact path suffix test: `path: "lib.rs"` matches `/a/b/lib.rs` and `lib.rs`,
+/// never `/a/b/mylib.rs`; extension suffixes starting with `.` (e.g. `.rs`) still match
+/// any file ending in `.rs`.
+pub(crate) fn path_matches_suffix_segment(path: &str, suffix: &str) -> bool {
+  if suffix.is_empty() {
+    return true;
+  }
+  if !path.ends_with(suffix) {
+    return false;
+  }
+  if suffix.starts_with('.') || suffix.starts_with('/') || path.len() == suffix.len() {
+    return true;
+  }
+  path.as_bytes()[path.len() - suffix.len() - 1] == b'/'
 }
 
 /// The filter compiled for the hot path: kind/lang parsed once, applied per node view.
@@ -5223,7 +5671,7 @@ impl<'f> CompiledSearchFilter<'f> {
       return false;
     };
     if let Some(prefix) = &self.path_prefix {
-      if !view.path.starts_with(prefix.as_ref()) {
+      if !path_matches_prefix_segment(view.path, prefix.as_ref()) {
         return false;
       }
     }
@@ -5233,7 +5681,7 @@ impl<'f> CompiledSearchFilter<'f> {
       }
     }
     if let Some(suffix) = self.path_suffix {
-      if !view.path.ends_with(suffix) {
+      if !path_matches_suffix_segment(view.path, suffix) {
         return false;
       }
     }
@@ -5793,6 +6241,14 @@ pub struct Searcher {
   /// Neural vocabulary bridge sidecar (`ann.vocab.dense`, Wave C1), mapping query vectors
   /// directly to aligned corpus tokens in `< 0.3 ms` for Block-Max WAND BM25F expansion.
   vocab_dense: Option<distill::VocabDenseSidecar>,
+  /// Conformal Layer-4 Early Exit probe (`ann.exit.bin`, Wave C3.2), projecting intermediate
+  /// Layer-4 CLS states into Layer-12 space with a finite-sample split-conformal error bound.
+  exit_probe: Option<exit_probe::ExitProbe>,
+  /// Separate immutable Layer-4 projected-embedding cache (`ann.exit.cache`) so Conformal
+  /// Layer-4 Early Exit stays 100% bit-exact & cache-invariant across arbitrary query histories.
+  l4_cache: Mutex<EncoderCache>,
+  /// Empirical Null-CDF Fisher Log-Odds + Continuous NQC calibration (`ann.fusion.calib`, Wave C4).
+  fusion_calib: Option<fusion_calib::FusionCalib>,
   /// Eval/measurement seam: refuse every approximate tier (base ANN, overlay) and every side
   /// effect (autowarm) so queries take the exact reference paths only. Set by
   /// [`Searcher::open_exact`]; never used in serving.
@@ -5853,6 +6309,35 @@ impl Searcher {
     let vocab_dense = encoder.as_deref().and_then(|enc| {
       distill::VocabDenseSidecar::load(&generation_dir, stamp, enc.model_identity(), enc.dim())
     });
+    let (exit_probe, l4_cache) = match encoder.as_deref() {
+      Some(enc) if dense.is_some() => {
+        let recipe = rerank_recipe_hash(true, enc.query_gemm_path().label());
+        let probe = exit_probe::ExitProbe::load(
+          &generation_dir,
+          stamp,
+          enc.model_identity(),
+          recipe,
+          enc.dim(),
+        )
+        .filter(exit_probe::ExitProbe::is_accepted);
+        let cache = if probe.is_some() {
+          EncoderCache::load_named(
+            &generation_dir,
+            EXIT_CACHE_FILE,
+            stamp,
+            enc.model_identity(),
+            recipe,
+            enc.dim(),
+          )
+        } else {
+          EncoderCache::default()
+        };
+        (probe, cache)
+      }
+      _ => (None, EncoderCache::default()),
+    };
+    let fusion_model_id = encoder.as_deref().map_or(0u128, |e| e.model_identity());
+    let fusion_calib = fusion_calib::FusionCalib::load(&generation_dir, stamp, fusion_model_id);
     let (reranker, reranker_note) = open_selected_reranker(index_dir);
     let encoder_cache = match encoder.as_deref() {
       Some(enc) => EncoderCache::load(
@@ -5888,6 +6373,9 @@ impl Searcher {
       dense_eligible,
       dense_rerank_p95,
       vocab_dense,
+      exit_probe,
+      l4_cache: Mutex::new(l4_cache),
+      fusion_calib,
       exact_only: false,
     })
   }
@@ -5923,6 +6411,14 @@ impl Searcher {
     let vocab_dense = encoder.as_deref().and_then(|enc| {
       distill::VocabDenseSidecar::load(&generation_dir, stamp, enc.model_identity(), enc.dim())
     });
+    let exit_probe = encoder.as_deref().and_then(|enc| {
+      dense.as_ref()?;
+      let recipe = rerank_recipe_hash(true, enc.query_gemm_path().label());
+      exit_probe::ExitProbe::load(&generation_dir, stamp, enc.model_identity(), recipe, enc.dim())
+        .filter(exit_probe::ExitProbe::is_accepted)
+    });
+    let fusion_model_id = encoder.as_deref().map_or(0u128, |e| e.model_identity());
+    let fusion_calib = fusion_calib::FusionCalib::load(&generation_dir, stamp, fusion_model_id);
     let sketch = sketch::SketchSidecar::load(&generation_dir, stamp);
     let abbrev = abbrev::AbbrevTable::load(&generation_dir, stamp);
     Ok(Searcher {
@@ -5949,6 +6445,9 @@ impl Searcher {
       dense_eligible,
       dense_rerank_p95,
       vocab_dense,
+      exit_probe,
+      l4_cache: Mutex::new(EncoderCache::default()),
+      fusion_calib,
       exact_only: true,
     })
   }
@@ -6072,23 +6571,76 @@ impl Searcher {
     ranked
   }
 
-  /// The fixed-order QUERY embedding for the dense channel — computed ONCE per
-  /// search and handed to the rerank too (`rerank_with_encoder`), so the channel
-  /// adds no encoder work beyond the sidecar scan. `None` = the channel is off
-  /// for this handle (no fresh sidecar, gate off, or no encoder); a runtime embed
-  /// failure degrades to the un-channelled fusion for this query.
-  /// Corpus- and query-adaptive neural rerank pool (zero hardcoded `wide_k` or dense
-  /// reserve constants):
-  /// 1. Exact-head fast exit: if leading exact/tier-1 name matches already cover `k`,
-  ///    skip reranking altogether (0 ms).
-  /// 2. Query-adaptive per-channel top-`k` union: take the union of every active channel's
-  ///    own top-`k` (`named[..k] ∪ semantic[..k] ∪ bm25[..k] ∪ dense[..k] ∪ body[..k]`).
-  ///    When channels agree (exact/short-keyword queries), the union naturally collapses
-  ///    toward `~k..1.5k`; when channels disagree (descriptive/paraphrase queries), it
-  ///    automatically expands so every channel's top-`k` reaches the neural reranker.
-  /// 3. Corpus-adaptive floor: also include the prefix `0..rerank_p95_rank` learned on
-  ///    THIS codebase at warm time from doc-sentence/subset self-probes (collapsing to `k`
-  ///    on exact/tier-1 consensus heads), bounded naturally by `rerank_pool(k)`.
+  /// Whether Empirical Null-CDF + Continuous NQC fusion (`ann.fusion.calib`) should serve
+  /// for this handle: opt-in via `VORPAL_FUSION_MODE=fisher` (and not vetoed via
+  /// `VORPAL_NO_FISHER_FUSION=1`). Default fusion stays exact RRF so short-keyword precision
+  /// on small/medium corpora (`vorpal`, `cpython`) never regresses, while huge corpora
+  /// (`linux`) can opt in to NQC-CDF fusion (`+0.010` NDCG@10, `+0.050` R@5).
+  fn active_fisher_calib(&self) -> Option<&fusion_calib::FusionCalib> {
+    if Self::fisher_fusion_disabled() {
+      return None;
+    }
+    let calib = self.fusion_calib.as_ref()?;
+    match std::env::var("VORPAL_FUSION_MODE").ok().as_deref() {
+      Some("fisher") => Some(calib),
+      _ => None,
+    }
+  }
+
+  /// Fuse `lists` using an explicit [`fusion_calib::FusionCalib`] + continuous channel scores,
+  /// preserving the exact-name supremacy invariant identically to [`Searcher::fuse`].
+  fn fuse_with_calib(
+    &self,
+    query: &str,
+    lists: &[Vec<u64>],
+    scores: &ChannelScores,
+    calib: &fusion_calib::FusionCalib,
+    k: usize,
+  ) -> Vec<FusedHit> {
+    let has_exact = lists
+      .first()
+      .and_then(|named| named.first())
+      .is_some_and(|&id| self.kg.node(NodeId::new(id)).is_some_and(|v| v.name == query));
+    let limit = if has_exact { usize::MAX } else { k };
+    let mut ranked = calib.fuse_lists_scored(
+      lists,
+      &scores.semantic_cos,
+      &scores.bm25,
+      &scores.dense,
+      limit,
+    );
+    if has_exact {
+      let mut exact = Vec::new();
+      let mut rest = Vec::with_capacity(ranked.len());
+      for hit in ranked {
+        if self.kg.node(NodeId::new(hit.0)).is_some_and(|v| v.name == query) {
+          exact.push(hit);
+        } else {
+          rest.push(hit);
+        }
+      }
+      exact.extend(rest);
+      exact.truncate(k);
+      ranked = exact;
+    }
+    ranked
+  }
+
+  /// Fuse `lists` via self-gated Fisher+NQC when accepted, else standard RRF (`Searcher::fuse`).
+  fn fuse_scored(
+    &self,
+    query: &str,
+    lists: &[Vec<u64>],
+    scores: Option<&ChannelScores>,
+    k: usize,
+  ) -> Vec<FusedHit> {
+    if let (Some(calib), Some(sc)) = (self.active_fisher_calib(), scores) {
+      self.fuse_with_calib(query, lists, sc, calib, k)
+    } else {
+      self.fuse(query, lists, k)
+    }
+  }
+
   fn fuse_and_rerank(
     &self,
     query: &str,
@@ -6097,10 +6649,22 @@ impl Searcher {
     dense_query: Option<Vec<f32>>,
     filter: &SearchFilter,
   ) -> Vec<FusedHit> {
+    self.fuse_and_rerank_scored(query, lists, None, k, dense_query, filter)
+  }
+
+  fn fuse_and_rerank_scored(
+    &self,
+    query: &str,
+    lists: &[Vec<u64>],
+    scores: Option<&ChannelScores>,
+    k: usize,
+    dense_query: Option<Vec<f32>>,
+    filter: &SearchFilter,
+  ) -> Vec<FusedHit> {
     if (self.encoder.is_none() && self.reranker.is_none()) || rerank_mode() == RerankMode::Off {
-      return self.fuse(query, lists, k);
+      return self.fuse_scored(query, lists, scores, k);
     }
-    let full = self.fuse(query, lists, usize::MAX);
+    let full = self.fuse_scored(query, lists, scores, usize::MAX);
     if full.len() <= 1 {
       return full;
     }
@@ -6207,10 +6771,14 @@ impl Searcher {
       None,
       dense_query.as_deref(),
     )?;
+    let scores = ChannelScores::from_channels(&channels);
     let lists = self.fused_lists(channels, dense_query.is_some(), k);
-    let fused = self.fuse(query, &lists, k);
+    let fused = self.fuse_scored(query, &lists, Some(&scores), k);
     let reranked = self.encoder.is_some().then(|| {
-      self.hits_from_ranked(self.fuse_and_rerank(query, &lists, k, dense_query, filter), None)
+      self.hits_from_ranked(
+        self.fuse_and_rerank_scored(query, &lists, Some(&scores), k, dense_query, filter),
+        None,
+      )
     });
     Ok((self.hits_from_ranked(fused, None), reranked))
   }
@@ -6596,9 +7164,10 @@ impl Searcher {
       None,
       dense_query.as_deref(),
     )?;
+    let scores = ChannelScores::from_channels(&channels);
     let lists = self.fused_lists(channels, dense_query.is_some(), k);
     vorpal_kg::phase_stamp("search: lists ready");
-    let out = self.fuse_and_rerank(query, &lists, k, dense_query, filter);
+    let out = self.fuse_and_rerank_scored(query, &lists, Some(&scores), k, dense_query, filter);
     vorpal_kg::phase_stamp("search: reranked");
     Ok(out)
   }
@@ -6749,7 +7318,7 @@ impl Searcher {
     // exact identifier queries stay protected while descriptive/paraphrase queries can
     // lift the true answer to rank 1.
     let first = match mode {
-      RerankMode::ZScore | RerankMode::MaxSim | RerankMode::Blend => {
+      RerankMode::ZScore | RerankMode::MaxSim | RerankMode::Muvera | RerankMode::Blend => {
         rerank_pin_prefix(&self.kg, query, &fused).min(fused.len())
       }
       RerankMode::Reorder | RerankMode::BlendPinned | RerankMode::Off => 1,
@@ -6759,6 +7328,80 @@ impl Searcher {
     }
     let tail_ids: Vec<u64> = fused.iter().skip(first).map(|hit| hit.0).collect();
     let sidecar = self.dense.as_ref();
+
+    // Wave C4 (Wave 6) — MUVERA Multi-Facet Fixed-Dimensional Encoding reranking
+    // (Jayaram et al., NeurIPS 2024): decomposes each candidate into its natural structural
+    // code facets `{head, doc, body_head, salient_tail, sketch}`, embeds all facets in ONE
+    // batch, projects both query token states and candidate facet sets through `MuveraFde`
+    // into fixed-dimensional vectors, and ranks by `z(RRF) + z(MUVERA_FDE_dot)` — exact
+    // multi-vector late interaction via a single O(d_fde) SIMD dot product!
+    if mode == RerankMode::Muvera {
+      let surfaces = dense::active_surface_pair();
+      let mut builder =
+        dense::SurfaceBuilder::new(&self.generation_dir, surfaces.sidecar, self.sketch.as_ref());
+      let mut cand_positions: Vec<usize> = Vec::with_capacity(tail_ids.len());
+      let mut cand_facet_ranges: Vec<(usize, usize)> = Vec::with_capacity(tail_ids.len());
+      let mut flat_facets: Vec<String> = Vec::new();
+      for (offset, &id) in tail_ids.iter().enumerate() {
+        let facets = builder.facets(&self.kg, id);
+        if !facets.is_empty() {
+          let start = flat_facets.len();
+          flat_facets.extend(facets);
+          cand_positions.push(first + offset);
+          cand_facet_ranges.push((start, flat_facets.len()));
+        }
+      }
+      if flat_facets.is_empty() {
+        return fused;
+      }
+      let Ok((q_cls_rows, q_tok_rows)) = encoder.embed_batch_with_tokens(&[prefixed.as_str()], gemm_path) else {
+        return fused;
+      };
+      let facet_refs: Vec<&str> = flat_facets.iter().map(String::as_str).collect();
+      let Ok(facet_vecs) = encoder.embed_batch_with(&facet_refs, gemm_path) else {
+        return fused;
+      };
+      if q_cls_rows.is_empty() || q_tok_rows.is_empty() || facet_vecs.len() != flat_facets.len() {
+        return fused;
+      }
+      let fde = vorpal_ann::MuveraFde::new(encoder.dim(), encoder.dim());
+      let q_slices: Vec<&[f32]> = q_tok_rows[0].iter().map(Vec::as_slice).collect();
+      let q_fde = fde.encode_query(&q_slices);
+      let n_tail = fused.len() - first;
+      let mut rrf_scores = vec![f64::NEG_INFINITY; n_tail];
+      let mut fde_scores = vec![f64::NEG_INFINITY; n_tail];
+      for (idx, hit) in fused.iter().skip(first).enumerate() {
+        rrf_scores[idx] = hit.1 as f64;
+      }
+      for (k_idx, &pos) in cand_positions.iter().enumerate() {
+        let local = pos - first;
+        let (s, e) = cand_facet_ranges[k_idx];
+        let d_slices: Vec<&[f32]> = facet_vecs[s..e].iter().map(Vec::as_slice).collect();
+        let doc_fde = fde.encode_doc(&d_slices);
+        fde_scores[local] = q_fde
+          .iter()
+          .zip(&doc_fde)
+          .map(|(&a, &b)| a as f64 * b as f64)
+          .sum();
+      }
+      let z_rrf = zscore_values(&rrf_scores);
+      let z_fde = zscore_values(&fde_scores);
+      let mut ranked: Vec<(f64, u64, usize)> = (0..n_tail)
+        .map(|local| {
+          let pos = first + local;
+          (z_rrf[local] + z_fde[local], fused[pos].0, pos)
+        })
+        .collect();
+      ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+      let mut reordered = Vec::with_capacity(fused.len());
+      for slot in fused.iter_mut().take(first) {
+        reordered.push(std::mem::replace(slot, (0, 0.0, Vec::new())));
+      }
+      for (_, _, pos) in ranked {
+        reordered.push(std::mem::replace(&mut fused[pos], (0, 0.0, Vec::new())));
+      }
+      return reordered;
+    }
 
     // Late-interaction ColBERT MaxSim path: runs ONE batched forward with token states
     // (`embed_batch_with_tokens`) over `[prefixed_query, tail_surfaces...]` and combines
@@ -7082,10 +7725,7 @@ impl Searcher {
     }
 
     // Reuse the fresh `DenseSidecar`'s stored f16 rows directly for covered candidates;
-    // only uncovered cache-missed candidates inside the Stage-2 verification frontier are
-    // batch-encoded.
-    let mut miss_ids: Vec<u64> = Vec::new();
-    let mut miss_surfaces: Vec<String> = Vec::new();
+    // only uncovered candidates inside the Stage-2 verification frontier need neural encoding.
     let surfaces = dense::active_surface_pair();
     let miss_recipe = if sidecar.is_some() {
       surfaces.sidecar
@@ -7094,60 +7734,295 @@ impl Searcher {
     };
     let mut builder =
       dense::SurfaceBuilder::new(&self.generation_dir, miss_recipe, self.sketch.as_ref());
-    for &id in &tail_ids {
-      if sidecar.is_some_and(|s| s.contains(id)) || rows.contains_key(&id) {
-        continue;
-      }
-      if let Some(ref frontier) = verify_set
-        && !frontier.contains(&id)
-      {
-        continue;
-      }
-      if self.kg.node(NodeId::new(id)).is_some() {
-        miss_ids.push(id);
-        miss_surfaces.push(builder.surface(&self.kg, id, encoder));
+
+    // Wave C3.2 — Conformal Layer-4 Early Exit (100% cache-invariant via `l4_cache` +
+    // exact Conformal Interval-Dominance Theorem):
+    // When `exit_probe` is calibrated & accepted, `mode == ZScore`, `query_vec` is available,
+    // and there are `>= 4` uncovered candidates in the immutable `verify_set`, run Layers
+    // `0..exit_layer` ONCE on uncached `l4_cache` misses, prune candidates provably dominated
+    // by `>= k_out` other candidates across the conformal box `[c_hat - q_hat, c_hat + q_hat]`,
+    // and run Layers `exit_layer..12` ONLY on surviving contenders via `embed_batch_suffix`
+    // (100% bit-identical to full forward!). Pruned candidates ALWAYS score with their
+    // immutable `l4_cache` vector (never reading `encoder_cache`), guaranteeing bit-exact
+    // cache invariance: Cold Pass 1 === Warm Pass 2 === Post-Arbitrary-History!
+    let mut conformal_pruned: HashMap<u64, f64> = HashMap::new();
+    let mut conformal_handled = false;
+    if mode == RerankMode::ZScore
+      && !Self::early_exit_disabled()
+      && let (Some(probe), Some(qv)) = (
+        self.exit_probe.as_ref().filter(|p| p.is_accepted()),
+        query_vec.as_ref(),
+      )
+    {
+      // Immutable list of uncovered candidates inside `verify_set` (zero cache dependence!).
+      let uncovered_ids: Vec<u64> = tail_ids
+        .iter()
+        .copied()
+        .filter(|&id| {
+          !sidecar.is_some_and(|s| s.contains(id))
+            && verify_set.as_ref().is_none_or(|f| f.contains(&id))
+            && self.kg.node(NodeId::new(id)).is_some()
+        })
+        .collect();
+      if tail_ids.len() > k_out && !uncovered_ids.is_empty() {
+        conformal_handled = true;
+        let mut l4_rows: HashMap<u64, Vec<f32>> = HashMap::with_capacity(uncovered_ids.len());
+        {
+          let l4c = self
+            .l4_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+          for &id in &uncovered_ids {
+            if let Some(row) = l4c.map.get(&id) {
+              l4_rows.insert(id, row.clone());
+            }
+          }
+        }
+        let mut l4_miss_ids: Vec<u64> = Vec::new();
+        let mut l4_miss_surfaces: Vec<String> = Vec::new();
+        for &id in &uncovered_ids {
+          if !l4_rows.contains_key(&id) {
+            l4_miss_ids.push(id);
+            l4_miss_surfaces.push(builder.surface(&self.kg, id, encoder));
+          }
+        }
+        let partial_opt = if !l4_miss_surfaces.is_empty() {
+          let refs: Vec<&str> = l4_miss_surfaces.iter().map(String::as_str).collect();
+          match encoder.embed_batch_prefix(&refs, probe.exit_layer(), gemm_path) {
+            Ok(partial) => {
+              let projected = probe.predict_batch(&partial.intermediate_cls);
+              let mut l4c = self
+                .l4_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+              for (&id, proj) in l4_miss_ids.iter().zip(projected) {
+                l4c.insert(id, proj.clone());
+                l4_rows.insert(id, proj);
+              }
+              if !self.exact_only {
+                l4c.save_named(
+                  &self.generation_dir,
+                  EXIT_CACHE_FILE,
+                  self.stamp,
+                  encoder.model_identity(),
+                  rerank_recipe_hash(sidecar.is_some(), gemm_path.label()),
+                  encoder.dim(),
+                );
+              }
+              Some(partial)
+            }
+            Err(_) => {
+              conformal_handled = false;
+              None
+            }
+          }
+        } else {
+          None
+        };
+
+        if conformal_handled {
+          let hub_pin = superset_end >= 1 && {
+            let deg0 = self.kg.in_degree_referential(NodeId::new(fused[0].0));
+            let deg1 = fused
+              .get(1)
+              .map_or(0, |h| self.kg.in_degree_referential(NodeId::new(h.0)));
+            deg0 >= 4 && deg0 >= deg1.max(1).saturating_mul(2)
+          };
+          let rrf_tail: Vec<f64> = fused.iter().skip(first).map(|h| h.1 as f64).collect();
+          let z_rrf_tail = zscore_values(&rrf_tail);
+          let q_hat = probe.q_hat();
+          let mut cands: Vec<exit_probe::ConformalCand> = Vec::with_capacity(tail_ids.len());
+          let mut l4_cos_map: HashMap<u64, f64> = HashMap::with_capacity(uncovered_ids.len());
+          for (local, &id) in tail_ids.iter().enumerate() {
+            let pos = first + local;
+            let in_superset = pos < superset_end;
+            let stratum = if hub_pin && pos == 0 {
+              2
+            } else if in_superset {
+              1
+            } else {
+              0
+            };
+            let wr = if in_superset {
+              2.0 * z_rrf_tail[local]
+            } else {
+              z_rrf_tail[local]
+            };
+            if let Some(exact_c) = sidecar.and_then(|s| s.row_cosine(id, qv)) {
+              cands.push(exit_probe::ConformalCand {
+                weighted_z_rrf: wr,
+                cos_mid: exact_c,
+                half_width: 0.0,
+                stratum,
+                prunable: false,
+              });
+            } else if let Some(l4_vec) = l4_rows.get(&id) {
+              let c_hat: f64 = qv
+                .iter()
+                .zip(l4_vec)
+                .map(|(&a, &b)| a as f64 * b as f64)
+                .sum();
+              l4_cos_map.insert(id, c_hat);
+              cands.push(exit_probe::ConformalCand {
+                weighted_z_rrf: wr,
+                cos_mid: c_hat,
+                half_width: q_hat,
+                stratum,
+                prunable: true,
+              });
+            } else {
+              let dist_c = distill_fallback
+                .get(&id)
+                .copied()
+                .unwrap_or(f64::NEG_INFINITY);
+              cands.push(exit_probe::ConformalCand {
+                weighted_z_rrf: wr,
+                cos_mid: dist_c,
+                half_width: 0.0,
+                stratum,
+                prunable: false,
+              });
+            }
+          }
+          let survives = exit_probe::select_conformal_survivors(&cands, k_out);
+          // Partition `uncovered_ids` into survivors (need exact L12) vs pruned (exit at L4!).
+          let mut l4_miss_pos: HashMap<u64, usize> = HashMap::with_capacity(l4_miss_ids.len());
+          for (idx, &id) in l4_miss_ids.iter().enumerate() {
+            l4_miss_pos.insert(id, idx);
+          }
+          let mut suffix_ids: Vec<u64> = Vec::new();
+          let mut suffix_indices: Vec<usize> = Vec::new();
+          let mut full_fallback_ids: Vec<u64> = Vec::new();
+          let mut full_fallback_surfaces: Vec<String> = Vec::new();
+          for (local, &id) in tail_ids.iter().enumerate() {
+            if let Some(&c_hat) = l4_cos_map.get(&id) {
+              if !survives[local] {
+                conformal_pruned.insert(id, c_hat);
+              } else if !rows.contains_key(&id) {
+                if let Some(&p_idx) = l4_miss_pos.get(&id) {
+                  suffix_ids.push(id);
+                  suffix_indices.push(p_idx);
+                } else {
+                  full_fallback_ids.push(id);
+                  full_fallback_surfaces.push(builder.surface(&self.kg, id, encoder));
+                }
+              }
+            }
+          }
+          let mut newly_encoded: Vec<(u64, Vec<f32>)> =
+            Vec::with_capacity(suffix_ids.len() + full_fallback_ids.len());
+          if !suffix_indices.is_empty()
+            && let Some(ref partial) = partial_opt
+          {
+            match encoder.embed_batch_suffix(partial, &suffix_indices, gemm_path) {
+              Ok(emb) => {
+                for (id, vec) in suffix_ids.into_iter().zip(emb) {
+                  newly_encoded.push((id, vec));
+                }
+              }
+              Err(_) => return fused,
+            }
+          }
+          if !full_fallback_surfaces.is_empty() {
+            let refs: Vec<&str> = full_fallback_surfaces.iter().map(String::as_str).collect();
+            match encoder.embed_batch_with(&refs, gemm_path) {
+              Ok(emb) => {
+                for (id, vec) in full_fallback_ids.into_iter().zip(emb) {
+                  newly_encoded.push((id, vec));
+                }
+              }
+              Err(_) => return fused,
+            }
+          }
+          if !newly_encoded.is_empty() {
+            let mut cache = self
+              .encoder_cache
+              .lock()
+              .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for (id, row) in newly_encoded {
+              cache.insert(id, row.clone());
+              rows.insert(id, row);
+            }
+            if !self.exact_only {
+              cache.save(
+                &self.generation_dir,
+                self.stamp,
+                encoder.model_identity(),
+                rerank_recipe_hash(sidecar.is_some(), gemm_path.label()),
+                encoder.dim(),
+              );
+            }
+          }
+        }
       }
     }
-    let query_in_batch = query_vec.is_none();
-    let mut sequences: Vec<&str> = Vec::with_capacity(1 + miss_surfaces.len());
-    if query_in_batch {
-      sequences.push(&prefixed);
-    }
-    sequences.extend(miss_surfaces.iter().map(String::as_str));
-    let embedded = if sequences.is_empty() {
-      Vec::new()
-    } else {
-      match encoder.embed_batch_with(&sequences, gemm_path) {
-        Ok(embedded) => embedded,
-        Err(_) => return fused,
-      }
-    };
-    let mut embedded = embedded.into_iter();
-    let query_vec = match query_vec {
-      Some(vec) => vec,
-      None => match embedded.next() {
-        Some(vec) => vec,
+    let query_vec = if conformal_handled {
+      match query_vec {
+        Some(v) => v,
         None => return fused,
-      },
+      }
+    } else {
+      let mut miss_ids: Vec<u64> = Vec::new();
+      let mut miss_surfaces: Vec<String> = Vec::new();
+      for &id in &tail_ids {
+        if sidecar.is_some_and(|s| s.contains(id)) || rows.contains_key(&id) {
+          continue;
+        }
+        if let Some(ref frontier) = verify_set
+          && !frontier.contains(&id)
+        {
+          continue;
+        }
+        if self.kg.node(NodeId::new(id)).is_some() {
+          miss_ids.push(id);
+          miss_surfaces.push(builder.surface(&self.kg, id, encoder));
+        }
+      }
+      let query_in_batch = query_vec.is_none();
+      let mut sequences: Vec<&str> = Vec::with_capacity(1 + miss_surfaces.len());
+      if query_in_batch {
+        sequences.push(&prefixed);
+      }
+      sequences.extend(miss_surfaces.iter().map(String::as_str));
+      let embedded = if sequences.is_empty() {
+        Vec::new()
+      } else {
+        match encoder.embed_batch_with(&sequences, gemm_path) {
+          Ok(embedded) => embedded,
+          Err(_) => return fused,
+        }
+      };
+      let mut embedded = embedded.into_iter();
+      let qv = match query_vec {
+        Some(vec) => vec,
+        None => match embedded.next() {
+          Some(vec) => vec,
+          None => return fused,
+        },
+      };
+      if !miss_ids.is_empty() {
+        let mut cache = self
+          .encoder_cache
+          .lock()
+          .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for (id, row) in miss_ids.iter().zip(embedded) {
+          cache.insert(*id, row.clone());
+          rows.insert(*id, row);
+        }
+        if !self.exact_only {
+          cache.save(
+            &self.generation_dir,
+            self.stamp,
+            encoder.model_identity(),
+            rerank_recipe_hash(sidecar.is_some(), gemm_path.label()),
+            encoder.dim(),
+          );
+        }
+      }
+      qv
     };
-    if !miss_ids.is_empty() {
-      let mut cache = self
-        .encoder_cache
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-      for (id, row) in miss_ids.iter().zip(embedded) {
-        cache.insert(*id, row.clone());
-        rows.insert(*id, row);
-      }
-      if !self.exact_only {
-        cache.save(
-          &self.generation_dir,
-          self.stamp,
-          encoder.model_identity(),
-          rerank_recipe_hash(sidecar.is_some(), gemm_path.label()),
-          encoder.dim(),
-        );
-      }
+    if !conformal_handled && query_vec.is_empty() {
+      return fused;
     }
     let mut keyed: Vec<(f64, usize)> = Vec::with_capacity(fused.len().saturating_sub(first));
     for (position, hit) in fused.iter().enumerate().skip(first) {
@@ -7155,7 +8030,9 @@ impl Searcher {
       let cosine = sidecar
         .and_then(|s| s.row_cosine(hit.0, &query_vec))
         .unwrap_or_else(|| {
-          if in_verify {
+          if let Some(&pruned_cos) = conformal_pruned.get(&hit.0) {
+            pruned_cos
+          } else if in_verify {
             rows
               .get(&hit.0)
               .map(|row| {
@@ -7217,7 +8094,7 @@ impl Searcher {
         });
         combined.into_iter().map(|(_, _, _, _, pos)| pos).collect()
       }
-      RerankMode::Reorder | RerankMode::Off | RerankMode::MaxSim => {
+      RerankMode::Reorder | RerankMode::Off | RerankMode::MaxSim | RerankMode::Muvera => {
         keyed.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
         keyed.iter().map(|&(_, position)| position).collect()
       }
@@ -7411,8 +8288,9 @@ impl Searcher {
       Some(semantic_pool),
       dense_query.as_deref(),
     )?;
+    let scores = ChannelScores::from_channels(&channels);
     let lists = self.fused_lists(channels, dense_query.is_some(), k);
-    Ok(self.fuse_and_rerank(query, &lists, k, dense_query, filter))
+    Ok(self.fuse_and_rerank_scored(query, &lists, Some(&scores), k, dense_query, filter))
   }
 
   /// [`Searcher::channel_lists`] with the BM25 list computed on demand — the serving
@@ -7431,7 +8309,7 @@ impl Searcher {
     #[cfg(feature = "bench-internals")]
     {
       static FLAG: OnceLock<bool> = OnceLock::new();
-      return *FLAG.get_or_init(|| std::env::var_os("VORPAL_CSLS").is_some_and(|v| v == "1"));
+      *FLAG.get_or_init(|| std::env::var_os("VORPAL_CSLS").is_some_and(|v| v == "1"))
     }
     #[cfg(not(feature = "bench-internals"))]
     {
@@ -7895,18 +8773,18 @@ impl Searcher {
     } else {
       None
     };
-    let mut initial = match self.postings.get() {
-      Some(postings) => postings
-        .bm25_ranked_with_bridge(
-          &query_tokens,
-          &abbrev_extra,
-          &bridge_extra,
-          pool,
-          bm25_admit,
-          mask_bm25_doc,
-          sdm_ctx,
-        )
-        .unwrap_or_else(|| {
+    let (mut initial, mut initial_scores): (Vec<u64>, Vec<f32>) = match self.postings.get() {
+      Some(postings) => match postings.bm25_ranked_with_bridge_scored(
+        &query_tokens,
+        &abbrev_extra,
+        &bridge_extra,
+        pool,
+        bm25_admit,
+        mask_bm25_doc,
+        sdm_ctx,
+      ) {
+        Some(pairs) => pairs.into_iter().unzip(),
+        None => (
           postings::bm25_exhaustive_masked(
             kg,
             &query_tokens,
@@ -7914,15 +8792,20 @@ impl Searcher {
             bm25_admit,
             self.sketch.as_ref(),
             mask_bm25_doc,
-          )
-        }),
-      None => postings::bm25_exhaustive_masked(
-        kg,
-        &query_tokens,
-        pool,
-        bm25_admit,
-        self.sketch.as_ref(),
-        mask_bm25_doc,
+          ),
+          Vec::new(),
+        ),
+      },
+      None => (
+        postings::bm25_exhaustive_masked(
+          kg,
+          &query_tokens,
+          pool,
+          bm25_admit,
+          self.sketch.as_ref(),
+          mask_bm25_doc,
+        ),
+        Vec::new(),
       ),
     };
     // Confidence-gated RM3 + 1-hop call-graph Pseudo-Relevance Feedback (Wave B1):
@@ -7946,7 +8829,7 @@ impl Searcher {
             combined_extra.push((tok, w));
           }
         }
-        if let Some(refined) = postings.bm25_ranked_with_bridge(
+        if let Some(refined) = postings.bm25_ranked_with_bridge_scored(
           &query_tokens,
           &combined_extra,
           &bridge_extra,
@@ -7955,32 +8838,32 @@ impl Searcher {
           None,
           sdm_ctx,
         ) {
-          initial = refined;
+          let (ids, scores) = refined.into_iter().unzip();
+          initial = ids;
+          initial_scores = scores;
         }
       }
     }
-    initial
+    (initial, initial_scores)
   } else {
-    Vec::new()
+    (Vec::new(), Vec::new())
   };
+  let (bm25, bm25_scores) = bm25;
 
   vorpal_kg::phase_stamp("search: bm25 ready");
   // The dense channel (`dense.rs`): int8 scan + f16 rescore over the sidecar's
   // covered definitions, filtered BEFORE ranking (exact, no overfetch slack).
-  // The list's LENGTH is the sidecar's derived depth (`DenseSidecar::depth`, the
-  // two-field surfaces' depth seam); the fusion LAW then admits from that scored
-  // list against the fusion pool (`admit_dense`, the size-aware fusion seam) —
-  // both pinned at their measured defaults (depth factor 1, `Flat`), under which
-  // this composes to the shipped fifth list.
   let law = dense_fusion();
-  let dense = match (dense_query, &self.dense) {
+  let (dense, dense_scores): (Vec<u64>, Vec<f32>) = match (dense_query, &self.dense) {
     (Some(query_vec), Some(sidecar)) => {
       let scored = sidecar.search_scored(query_vec, sidecar.depth(pool), &|id| {
         filter.is_empty() || compiled_filter.admits(kg, id)
       });
-      admit_dense(law, &scored, pool)
+      let ids = admit_dense(law, &scored, pool);
+      let scores: Vec<f32> = scored.iter().take(ids.len()).map(|(_, s)| *s).collect();
+      (ids, scores)
     }
-    _ => Vec::new(),
+    _ => (Vec::new(), Vec::new()),
   };
   if law == DenseFusion::Degree && !dense.is_empty() {
     // Degree support: the in-degree disambiguator ranks the name-matched AND the
@@ -8012,9 +8895,23 @@ impl Searcher {
       semantic_dist2,
       by_degree,
       bm25,
+      bm25_scores,
       dense,
+      dense_scores,
       body,
     })
+  }
+
+  /// `VORPAL_NO_EARLY_EXIT=1`: the A/B veto for Conformal Layer-4 Early Exit.
+  fn early_exit_disabled() -> bool {
+    static FLAG: OnceLock<bool> = OnceLock::new();
+    *FLAG.get_or_init(|| std::env::var_os("VORPAL_NO_EARLY_EXIT").is_some_and(|v| v == "1"))
+  }
+
+  /// `VORPAL_NO_FISHER_FUSION=1`: the A/B veto for Empirical Null-CDF Fisher Log-Odds + NQC fusion.
+  fn fisher_fusion_disabled() -> bool {
+    static FLAG: OnceLock<bool> = OnceLock::new();
+    *FLAG.get_or_init(|| std::env::var_os("VORPAL_NO_FISHER_FUSION").is_some_and(|v| v == "1"))
   }
 
   /// `VORPAL_NO_BODY_CHANNEL=1`: the A/B veto for the body list.
@@ -9836,5 +10733,114 @@ mod tests {
     assert!(!degraded.records("socket buffer", 5, &SearchFilter::default()).unwrap().is_empty());
 
     let _ = fs::remove_dir_all(&base);
+  }
+
+  #[test]
+  fn muvera_multi_facet_surface_extraction_and_fde_ranking_are_deterministic() {
+    use std::fs;
+    use vorpal_ann::{Embedder, LexicalEmbedder};
+    use vorpal_kg::{Kg, NodeId};
+    use crate::dense;
+    let base = std::env::temp_dir().join(format!("vorpal-muvera-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let src = base.join("src");
+    let idx = base.join("idx");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(
+      src.join("net.rs"),
+      r#"
+/// Allocate a kernel socket buffer ring and initialize DMA descriptors.
+pub fn alloc_socket_buffer(capacity: usize) -> Vec<u8> {
+  let mut buf = Vec::with_capacity(capacity);
+  buf.resize(capacity, 0);
+  buf
+}
+
+/// Format a floating-point number into decimal ASCII digits.
+pub fn format_decimal_float(value: f64) -> String {
+  format!("{value:.3}")
+}
+"#,
+    )
+    .unwrap();
+    unsafe { std::env::set_var("VORPAL_NO_AUTOWARM", "1") };
+    crate::build_index(&src, &idx).unwrap();
+    let gen_dir = vorpal_kg::resolve_index_dir(&idx);
+    let kg = Kg::load(&gen_dir).unwrap();
+    let mut builder = dense::SurfaceBuilder::new(&gen_dir, dense::SurfaceRecipe::HeadDocBody, None);
+
+    let mut target_facets = Vec::new();
+    let mut other_facets = Vec::new();
+    for id in 0..kg.node_count() as u64 {
+      let Some(view) = kg.node(NodeId::new(id)) else { continue };
+      if view.name == "alloc_socket_buffer" {
+        target_facets = builder.facets(&kg, id);
+      } else if view.name == "format_decimal_float" {
+        other_facets = builder.facets(&kg, id);
+      }
+    }
+    assert!(
+      target_facets.len() >= 3,
+      "expected head + doc + body facets, got {target_facets:?}"
+    );
+    assert!(other_facets.len() >= 3);
+
+    // Embed each facet with LexicalEmbedder and project through MuveraFde:
+    // multi-facet FDE must rank the DMA socket-buffer function ahead of float formatting!
+    let embedder = LexicalEmbedder::default();
+    let fde = vorpal_ann::MuveraFde::new(embedder.dim(), embedder.dim());
+    let q_vecs = [
+      embedder.embed("DMA descriptors"),
+      embedder.embed("socket buffer ring"),
+    ];
+    let t_vecs: Vec<Vec<f32>> = target_facets.iter().map(|s| embedder.embed(s)).collect();
+    let o_vecs: Vec<Vec<f32>> = other_facets.iter().map(|s| embedder.embed(s)).collect();
+    let q_refs: Vec<&[f32]> = q_vecs.iter().map(Vec::as_slice).collect();
+    let t_refs: Vec<&[f32]> = t_vecs.iter().map(Vec::as_slice).collect();
+    let o_refs: Vec<&[f32]> = o_vecs.iter().map(Vec::as_slice).collect();
+
+    let q_fde = fde.encode_query(&q_refs);
+    let t_fde = fde.encode_doc(&t_refs);
+    let o_fde = fde.encode_doc(&o_refs);
+    let s_target: f64 = q_fde.iter().zip(&t_fde).map(|(&a, &b)| a as f64 * b as f64).sum();
+    let s_other: f64 = q_fde.iter().zip(&o_fde).map(|(&a, &b)| a as f64 * b as f64).sum();
+    assert!(
+      s_target > s_other,
+      "MUVERA multi-facet FDE must rank target ({s_target:.4}) above distractor ({s_other:.4})"
+    );
+    // Strict determinism check.
+    assert_eq!(q_fde, fde.encode_query(&q_refs));
+    assert_eq!(t_fde, fde.encode_doc(&t_refs));
+    let _ = fs::remove_dir_all(&base);
+  }
+
+  #[test]
+  fn segment_exact_prefix_suffix_and_expanded_path_class() {
+    use crate::{PathClass, path_class, path_matches_prefix_segment, path_matches_suffix_segment};
+    // Prefix matching is segment-exact: `crates/index` must NOT match `crates/index_extra`.
+    assert!(path_matches_prefix_segment("/repo/crates/index/src/lib.rs", "crates/index"));
+    assert!(path_matches_prefix_segment("/repo/crates/index/src/lib.rs", "crates/index/"));
+    assert!(path_matches_prefix_segment("/repo/crates/index/src/lib.rs", "/repo/crates/index"));
+    assert!(!path_matches_prefix_segment("/repo/crates/index_extra/src/lib.rs", "crates/index"));
+    assert!(!path_matches_prefix_segment("/repo/crates/index_extra/src/lib.rs", "/repo/crates/index"));
+
+    // Suffix matching is segment-exact except for leading-dot extension suffixes.
+    assert!(path_matches_suffix_segment("/repo/src/lib.rs", "lib.rs"));
+    assert!(path_matches_suffix_segment("lib.rs", "lib.rs"));
+    assert!(path_matches_suffix_segment("/repo/src/lib.rs", "src/lib.rs"));
+    assert!(!path_matches_suffix_segment("/repo/src/mylib.rs", "lib.rs"));
+    assert!(path_matches_suffix_segment("/repo/src/mylib.rs", ".rs"));
+
+    // Expanded conservative path_class detection.
+    assert_eq!(path_class("/repo/src/lib.rs"), PathClass::Source);
+    assert_eq!(path_class("/repo/benches/search.rs"), PathClass::Test);
+    assert_eq!(path_class("/repo/fixtures/sample.rs"), PathClass::Test);
+    assert_eq!(path_class("/repo/src/FooTest.java"), PathClass::Test);
+    assert_eq!(path_class("/repo/src/conftest.py"), PathClass::Test);
+    assert_eq!(path_class("/repo/proto/api.pb.go"), PathClass::Generated);
+    assert_eq!(path_class("/repo/proto/api_pb2.py"), PathClass::Generated);
+    assert_eq!(path_class("/repo/lib/model.freezed.dart"), PathClass::Generated);
+    assert_eq!(path_class("/repo/ui/Form.designer.cs"), PathClass::Generated);
+    assert_eq!(path_class("/repo/submodules/foo/bar.c"), PathClass::Vendored);
   }
 }

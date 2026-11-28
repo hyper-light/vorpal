@@ -13,11 +13,108 @@
 //! are absolute and canonical. Matching is segment-exact: `fs` admits `fs/read_write.c` and
 //! never `fsnotify/…`; a file entry admits exactly that file.
 
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
+use regex::Regex;
 use serde::Serialize;
 use vorpal_kg::{Kg, NodeId};
+
+/// Compiled path glob (strictly iterative compilation, zero runtime recursion).
+#[derive(Clone, Debug)]
+struct CompiledGlob {
+  raw: String,
+  re: Regex,
+}
+
+impl PartialEq for CompiledGlob {
+  fn eq(&self, other: &Self) -> bool {
+    self.raw == other.raw
+  }
+}
+
+impl Eq for CompiledGlob {}
+
+/// Whether an entry uses glob metacharacters (`*`, `?`, `{`) rather than naming a literal path.
+fn is_glob_entry(entry: &str) -> bool {
+  entry.contains('*') || entry.contains('?') || (entry.contains('{') && entry.contains('}'))
+}
+
+/// Compile a git/shell-style path glob (`**`, `*`, `?`, `{a,b}`) into an anchored `Regex`
+/// using a strictly iterative linear scan (zero recursion).
+/// - `**/` matches zero or more directory segments.
+/// - `**` matches any characters including `/`.
+/// - `*` matches any non-`/` characters.
+/// - `?` matches any single non-`/` character.
+/// - `{a,b}` matches either literal branch (non-nested).
+fn compile_glob(entry: &str, root: Option<&Path>) -> Result<CompiledGlob, String> {
+  let normalized = entry.trim().replace('\\', "/");
+  let full_pattern = if normalized.starts_with('/') || normalized.starts_with("**/") {
+    normalized.clone()
+  } else if let Some(root) = root {
+    let mut r = root.to_string_lossy().replace('\\', "/");
+    while r.len() > 1 && r.ends_with('/') {
+      r.pop();
+    }
+    format!("{r}/{normalized}")
+  } else {
+    format!("**/{normalized}")
+  };
+
+  let chars: Vec<char> = full_pattern.chars().collect();
+  let mut rx = String::with_capacity(full_pattern.len() * 2 + 4);
+  rx.push('^');
+  let mut i = 0usize;
+  while i < chars.len() {
+    match chars[i] {
+      '*' => {
+        if i + 1 < chars.len() && chars[i + 1] == '*' {
+          if i + 2 < chars.len() && chars[i + 2] == '/' {
+            rx.push_str("(?:.*/)?");
+            i += 3;
+          } else {
+            rx.push_str(".*");
+            i += 2;
+          }
+        } else {
+          rx.push_str("[^/]*");
+          i += 1;
+        }
+      }
+      '?' => {
+        rx.push_str("[^/]");
+        i += 1;
+      }
+      '{' => {
+        if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == '}') {
+          let end = i + 1 + rel_end;
+          let inner: String = chars[i + 1..end].iter().collect();
+          rx.push_str("(?:");
+          for (idx, branch) in inner.split(',').enumerate() {
+            if idx > 0 {
+              rx.push('|');
+            }
+            rx.push_str(&regex::escape(branch));
+          }
+          rx.push(')');
+          i = end + 1;
+        } else {
+          rx.push_str("\\{");
+          i += 1;
+        }
+      }
+      c => {
+        let mut buf = [0u8; 4];
+        rx.push_str(&regex::escape(c.encode_utf8(&mut buf)));
+        i += 1;
+      }
+    }
+  }
+  rx.push('$');
+  let re = Regex::new(&rx).map_err(|e| format!("invalid glob pattern '{entry}': {e}"))?;
+  Ok(CompiledGlob { raw: full_pattern, re })
+}
 
 /// A resolved scope: the entries as given (echoed back on every scoped answer) and the
 /// absolute prefixes they resolve to, trailing slashes removed.
@@ -29,10 +126,19 @@ pub struct PathScope {
   /// Path classes admitted (`source`, `test`, `vendored`, `generated`); empty = all.
   #[serde(skip_serializing_if = "Vec::is_empty", default)]
   pub classes: Vec<String>,
+  /// Path classes explicitly excluded (e.g. `["test", "generated", "vendored"]`).
+  #[serde(rename = "excludeClasses", skip_serializing_if = "Vec::is_empty", default)]
+  pub exclude_classes: Vec<String>,
   #[serde(skip_serializing_if = "Option::is_none", default)]
   pub kind: Option<String>,
+  #[serde(skip_serializing_if = "Vec::is_empty", default)]
+  pub kinds: Vec<String>,
+  #[serde(rename = "exceptKinds", skip_serializing_if = "Vec::is_empty", default)]
+  pub except_kinds: Vec<String>,
   #[serde(skip_serializing_if = "Option::is_none", default)]
   pub lang: Option<String>,
+  #[serde(skip_serializing_if = "Vec::is_empty", default)]
+  pub langs: Vec<String>,
   #[serde(skip_serializing_if = "Option::is_none", default)]
   pub exported: Option<bool>,
   /// A git ref (or `"worktree"`): only files changed since it.
@@ -45,22 +151,37 @@ pub struct PathScope {
   prefixes: Vec<String>,
   #[serde(skip)]
   excludes: Vec<String>,
-  /// Anchor-relative entries (`@file`, `@dir`, `@package`) not yet bound to a symbol.
+  #[serde(skip)]
+  include_globs: Vec<CompiledGlob>,
+  #[serde(skip)]
+  exclude_globs: Vec<CompiledGlob>,
+  /// Anchor-relative entries (`@file`, `@dir`, `@package`) in `within`, not yet bound.
   #[serde(skip)]
   deferred: Vec<String>,
+  /// Anchor-relative entries (`@file`, `@dir`, `@package`) in `except`, not yet bound.
+  #[serde(skip)]
+  deferred_except: Vec<String>,
   #[serde(skip)]
   class_set: Vec<crate::PathClass>,
   #[serde(skip)]
-  kind_set: Option<vorpal_kg::SymbolKind>,
+  exclude_class_set: Vec<crate::PathClass>,
   #[serde(skip)]
-  lang_set: Option<String>,
+  kind_set: Vec<vorpal_kg::SymbolKind>,
+  #[serde(skip)]
+  except_kind_set: Vec<vorpal_kg::SymbolKind>,
+  #[serde(skip)]
+  lang_set: Vec<String>,
   /// Absolute paths changed since `changed_since`, sorted for binary search.
   #[serde(skip)]
   changed: Option<Vec<String>>,
+  /// Optional immutable ceiling scope intersected with this scope (`self.intersect(other)`).
+  /// Evaluated iteratively (zero recursion) in `admits` / `admits_node`.
+  #[serde(skip)]
+  ceiling: Option<Box<PathScope>>,
 }
 
-/// `(entries as spelled, absolute prefixes, deferred anchor-relative entries)`.
-type ResolvedEntries = (Vec<String>, Vec<String>, Vec<String>);
+/// `(entries as spelled, absolute prefixes, compiled globs, deferred anchor-relative entries)`.
+type ResolvedEntries = (Vec<String>, Vec<String>, Vec<CompiledGlob>, Vec<String>);
 
 /// A scope as a caller states it, before resolution against a source root.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -68,8 +189,12 @@ pub struct ScopeSpec {
   pub within: Vec<String>,
   pub except: Vec<String>,
   pub classes: Vec<String>,
+  pub exclude_classes: Vec<String>,
   pub kind: Option<String>,
+  pub kinds: Vec<String>,
+  pub except_kinds: Vec<String>,
   pub lang: Option<String>,
+  pub langs: Vec<String>,
   pub exported: Option<bool>,
   pub changed_since: Option<String>,
 }
@@ -79,8 +204,12 @@ impl ScopeSpec {
     self.within.is_empty()
       && self.except.is_empty()
       && self.classes.is_empty()
+      && self.exclude_classes.is_empty()
       && self.kind.is_none()
+      && self.kinds.is_empty()
+      && self.except_kinds.is_empty()
       && self.lang.is_none()
+      && self.langs.is_empty()
       && self.exported.is_none()
       && self.changed_since.is_none()
   }
@@ -130,9 +259,8 @@ impl PathScope {
     )
   }
 
-  /// Resolve one entry list to absolute prefixes. `@file` / `@dir` / `@package` bind to
-  /// `anchor` (the defining file of the symbol asked about) when one is given and are
-  /// returned as deferred otherwise.
+  /// Resolve one entry list to absolute prefixes, compiled globs, and deferred
+  /// anchor-relative entries (`@file`, `@dir`, `@package`).
   fn resolve_entries(
     entries: &[String],
     root: Option<&Path>,
@@ -140,6 +268,7 @@ impl PathScope {
     what: &str,
   ) -> Result<ResolvedEntries, String> {
     let mut prefixes = Vec::with_capacity(entries.len());
+    let mut globs = Vec::new();
     let mut spelled_entries = Vec::with_capacity(entries.len());
     let mut deferred = Vec::new();
     for raw in entries {
@@ -147,7 +276,20 @@ impl PathScope {
       if entry.is_empty() {
         return Err(format!("{what} entry is empty"));
       }
+      if is_glob_entry(entry) {
+        let compiled = compile_glob(entry, root)?;
+        if !globs.contains(&compiled) {
+          globs.push(compiled);
+          spelled_entries.push(entry.to_string());
+        }
+        continue;
+      }
       let lexical: PathBuf = if let Some(relative) = entry.strip_prefix('@') {
+        if !matches!(relative, "file" | "dir" | "package") {
+          return Err(format!(
+            "unknown anchor-relative scope entry '@{relative}' (one of: @file, @dir, @package)"
+          ));
+        }
         let Some(anchor) = anchor else {
           deferred.push(entry.to_string());
           continue;
@@ -160,11 +302,7 @@ impl PathScope {
           "package" => package_root(dir, root).ok_or_else(|| {
             format!("scope entry '@package': no package manifest above {}", dir.display())
           })?,
-          other => {
-            return Err(format!(
-              "unknown anchor-relative scope entry '@{other}' (one of: @file, @dir, @package)"
-            ));
-          }
+          _ => unreachable!(),
         }
       } else if Path::new(entry).is_absolute() {
         PathBuf::from(entry)
@@ -192,7 +330,7 @@ impl PathScope {
         spelled_entries.push(entry.to_string());
       }
     }
-    Ok((spelled_entries, prefixes, deferred))
+    Ok((spelled_entries, prefixes, globs, deferred))
   }
 
   /// Resolve a full spec against `root`, binding anchor-relative entries to `anchor`
@@ -200,33 +338,46 @@ impl PathScope {
   /// error at the call that made it. `changed_since` runs git once, now.
   pub fn from_spec(spec: &ScopeSpec, root: Option<&Path>, anchor: Option<&str>) -> Result<Self, String> {
     let root = root.map(|r| r.canonicalize().unwrap_or_else(|_| r.to_path_buf()));
-    let (within, prefixes, deferred) = Self::resolve_entries(&spec.within, root.as_deref(), anchor, "scope")?;
-    let (except, excludes, deferred_except) =
+    let (within, prefixes, include_globs, deferred) =
+      Self::resolve_entries(&spec.within, root.as_deref(), anchor, "scope")?;
+    let (except, excludes, exclude_globs, deferred_except) =
       Self::resolve_entries(&spec.except, root.as_deref(), anchor, "except")?;
-    if !deferred_except.is_empty() {
-      return Err("anchor-relative entries (@file, @dir, @package) are for `within`, not `except`".to_string());
-    }
     let class_set = spec.classes.iter().map(|c| parse_class(c)).collect::<Result<Vec<_>, _>>()?;
-    let kind_set = match spec.kind.as_deref() {
-      Some(text) => Some(
-        vorpal_kg::SymbolKind::parse(text).ok_or_else(|| format!("unknown symbol kind '{text}'"))?,
-      ),
-      None => None,
-    };
-    let lang_set = match spec.lang.as_deref() {
-      Some(text) => Some(
-        vorpal_ingest::canonical_language(text).ok_or_else(|| format!("unknown language '{text}'"))?,
-      ),
-      None => None,
-    };
+    let exclude_class_set = spec
+      .exclude_classes
+      .iter()
+      .map(|c| parse_class(c))
+      .collect::<Result<Vec<_>, _>>()?;
+    let mut kind_set: Vec<vorpal_kg::SymbolKind> = Vec::new();
+    for text in spec.kind.iter().chain(spec.kinds.iter()) {
+      let parsed =
+        vorpal_kg::SymbolKind::parse(text).ok_or_else(|| format!("unknown symbol kind '{text}'"))?;
+      if !kind_set.contains(&parsed) {
+        kind_set.push(parsed);
+      }
+    }
+    let mut except_kind_set: Vec<vorpal_kg::SymbolKind> = Vec::new();
+    for text in &spec.except_kinds {
+      let parsed =
+        vorpal_kg::SymbolKind::parse(text).ok_or_else(|| format!("unknown symbol kind '{text}'"))?;
+      if !except_kind_set.contains(&parsed) {
+        except_kind_set.push(parsed);
+      }
+    }
+    let mut lang_set: Vec<String> = Vec::new();
+    for text in spec.lang.iter().chain(spec.langs.iter()) {
+      let parsed =
+        vorpal_ingest::canonical_language(text).ok_or_else(|| format!("unknown language '{text}'"))?;
+      if !lang_set.contains(&parsed) {
+        lang_set.push(parsed);
+      }
+    }
     let (changed, changed_files) = match spec.changed_since.as_deref() {
       Some(reference) => {
         let Some(root) = &root else {
           return Err("changed_since needs a source root (a default-layout index)".to_string());
         };
         let since = (reference != "worktree").then_some(reference);
-        // git reports an untracked directory as one entry: expand it to its files, and
-        // never count the index's own directory (or git's) as a change.
         let mut paths: Vec<String> = Vec::new();
         for rel in crate::impact::changed_paths(root, since)? {
           let abs = root.join(rel.trim_end_matches('/'));
@@ -247,18 +398,28 @@ impl PathScope {
       within,
       except,
       classes: spec.classes.clone(),
+      exclude_classes: spec.exclude_classes.clone(),
       kind: spec.kind.clone(),
+      kinds: spec.kinds.clone(),
+      except_kinds: spec.except_kinds.clone(),
       lang: spec.lang.clone(),
+      langs: spec.langs.clone(),
       exported: spec.exported,
       changed_since: spec.changed_since.clone(),
       changed_files,
       prefixes,
       excludes,
+      include_globs,
+      exclude_globs,
       deferred,
+      deferred_except,
       class_set,
+      exclude_class_set,
       kind_set,
+      except_kind_set,
       lang_set,
       changed,
+      ceiling: None,
     })
   }
 
@@ -266,52 +427,186 @@ impl PathScope {
   pub fn spec(&self) -> ScopeSpec {
     ScopeSpec {
       within: self.within.iter().cloned().chain(self.deferred.iter().cloned()).collect(),
-      except: self.except.clone(),
+      except: self
+        .except
+        .iter()
+        .cloned()
+        .chain(self.deferred_except.iter().cloned())
+        .collect(),
       classes: self.classes.clone(),
+      exclude_classes: self.exclude_classes.clone(),
       kind: self.kind.clone(),
+      kinds: self.kinds.clone(),
+      except_kinds: self.except_kinds.clone(),
       lang: self.lang.clone(),
+      langs: self.langs.clone(),
       exported: self.exported,
       changed_since: self.changed_since.clone(),
     }
   }
 
-  /// Anchor-relative entries still waiting for a symbol (`@file`, `@dir`, `@package`).
-  pub fn deferred(&self) -> &[String] {
-    &self.deferred
+  /// Anchor-relative entries still waiting for a symbol (`@file`, `@dir`, `@package`),
+  /// across both `within` and `except`.
+  pub fn deferred(&self) -> Vec<String> {
+    self
+      .deferred
+      .iter()
+      .cloned()
+      .chain(self.deferred_except.iter().cloned())
+      .collect()
   }
 
-  /// Bind the deferred entries to `anchor`, keeping every other facet.
+  /// Whether any anchor-relative entries (`@file`, `@dir`, `@package`) are still unbound
+  /// in this scope or its intersected ceiling. Strictly iterative (zero recursion).
+  pub fn has_deferred(&self) -> bool {
+    let mut cur = Some(self);
+    while let Some(s) = cur {
+      if !s.deferred.is_empty() || !s.deferred_except.is_empty() {
+        return true;
+      }
+      cur = s.ceiling.as_deref();
+    }
+    false
+  }
+
+  /// Bind any deferred entries (`within` or `except`) to `anchor`, preserving every other
+  /// facet and any intersected ceiling. Strictly iterative (zero recursion).
   pub fn bind(&self, root: Option<&Path>, anchor: &str) -> Result<Self, String> {
-    if self.deferred.is_empty() {
+    if !self.has_deferred() {
       return Ok(self.clone());
     }
-    let mut bound = Self::from_spec(&self.spec(), root, Some(anchor))?;
-    // `changed_since` was resolved when the scope was set; keep that answer rather than
-    // running git again per call.
-    bound.changed = self.changed.clone();
-    bound.changed_files = self.changed_files;
-    Ok(bound)
+    // Collect the chain `[outermost .. innermost]` iteratively, bind each layer, and re-wrap.
+    let mut chain: Vec<&PathScope> = Vec::new();
+    let mut cur = Some(self);
+    while let Some(s) = cur {
+      chain.push(s);
+      cur = s.ceiling.as_deref();
+    }
+    let mut built: Option<PathScope> = None;
+    for s in chain.into_iter().rev() {
+      let mut bound = if s.deferred.is_empty() && s.deferred_except.is_empty() {
+        let mut copy = s.clone();
+        copy.ceiling = None;
+        copy
+      } else {
+        let mut b = Self::from_spec(&s.spec(), root, Some(anchor))?;
+        b.changed = s.changed.clone();
+        b.changed_files = s.changed_files;
+        b
+      };
+      bound.ceiling = built.map(Box::new);
+      built = Some(bound);
+    }
+    Ok(built.unwrap_or_default())
   }
 
-  /// Facets the semantic tier cannot generate candidates for (class, language, changed
-  /// set, kind, visibility): a query with any of them keeps its overfetch.
+  /// Monotonic scope narrowing (`self ∩ other`): admits a path/node iff **BOTH** `self`
+  /// (the ceiling) AND `other` (the narrower working scope) admit it. An agent working
+  /// under a ceiling scope can only tighten its view, never widen or escape it.
+  pub fn intersect(&self, other: &PathScope) -> PathScope {
+    if self.is_empty() {
+      return other.clone();
+    }
+    if other.is_empty() {
+      return self.clone();
+    }
+    let mut narrowed = other.clone();
+    // Attach `self` at the bottom of `narrowed`'s ceiling chain (strictly iterative).
+    let mut tail = &mut narrowed.ceiling;
+    loop {
+      match tail {
+        Some(inner) => tail = &mut inner.ceiling,
+        slot @ None => {
+          *slot = Some(Box::new(self.clone()));
+          break;
+        }
+      }
+    }
+    narrowed
+  }
+
+  /// Facets the semantic tier cannot generate candidates for via prefix ranges alone
+  /// (globs, class, language, changed set, kind, visibility). Strictly iterative.
   pub fn has_facets_beyond_prefixes(&self) -> bool {
-    !self.class_set.is_empty()
-      || self.lang_set.is_some()
-      || self.changed.is_some()
-      || self.kind_set.is_some()
-      || self.exported.is_some()
+    let mut cur = Some(self);
+    while let Some(s) = cur {
+      if !s.include_globs.is_empty()
+        || !s.exclude_globs.is_empty()
+        || !s.class_set.is_empty()
+        || !s.exclude_class_set.is_empty()
+        || !s.lang_set.is_empty()
+        || s.changed.is_some()
+        || !s.kind_set.is_empty()
+        || !s.except_kind_set.is_empty()
+        || s.exported.is_some()
+      {
+        return true;
+      }
+      cur = s.ceiling.as_deref();
+    }
+    false
   }
 
-  /// Row admission for a node: the path facets plus kind and visibility.
+  /// Single-layer path admission (prefixes, excludes, globs, classes, langs, changed_since).
+  fn admits_layer(&self, path: &str) -> bool {
+    if self.excludes.iter().any(|prefix| under(path, prefix)) {
+      return false;
+    }
+    if self.exclude_globs.iter().any(|g| g.re.is_match(path)) {
+      return false;
+    }
+    if !self.prefixes.is_empty() || !self.include_globs.is_empty() {
+      let in_prefix = self.prefixes.iter().any(|prefix| under(path, prefix));
+      let in_glob = !in_prefix && self.include_globs.iter().any(|g| g.re.is_match(path));
+      if !in_prefix && !in_glob {
+        return false;
+      }
+    }
+    if !self.class_set.is_empty() || !self.exclude_class_set.is_empty() {
+      let cls = crate::path_class(path);
+      if !self.class_set.is_empty() && !self.class_set.contains(&cls) {
+        return false;
+      }
+      if self.exclude_class_set.contains(&cls) {
+        return false;
+      }
+    }
+    if !self.lang_set.is_empty() {
+      let Some(lang) = vorpal_ingest::language_name_of(path) else {
+        return false;
+      };
+      if !self.lang_set.iter().any(|allowed| allowed == &lang) {
+        return false;
+      }
+    }
+    if let Some(changed) = &self.changed
+      && changed.binary_search_by(|p| p.as_str().cmp(path)).is_err()
+    {
+      return false;
+    }
+    true
+  }
+
+  /// Row admission for a node: all intersected layers' path facets plus kind and visibility.
+  /// Strictly iterative (zero runtime recursion).
   pub fn admits_node(&self, path: &str, kind: vorpal_kg::SymbolKind, exported: bool) -> bool {
-    if self.kind_set.is_some_and(|k| k != kind) {
-      return false;
+    let mut cur = Some(self);
+    while let Some(s) = cur {
+      if !s.kind_set.is_empty() && !s.kind_set.contains(&kind) {
+        return false;
+      }
+      if s.except_kind_set.contains(&kind) {
+        return false;
+      }
+      if s.exported.is_some_and(|want| want != exported) {
+        return false;
+      }
+      if !s.admits_layer(path) {
+        return false;
+      }
+      cur = s.ceiling.as_deref();
     }
-    if self.exported.is_some_and(|want| want != exported) {
-      return false;
-    }
-    self.admits(path)
+    true
   }
 
   /// [`PathScope::resolve`] with exclusions: rows under an `except` prefix are dropped even
@@ -339,11 +634,29 @@ impl PathScope {
 
   /// Nothing set at all: admits everything (the unscoped view). A scope whose only
   /// entries are still deferred is NOT empty — it must be bound before use.
+  /// Strictly iterative (zero recursion).
   pub fn is_empty(&self) -> bool {
-    self.prefixes.is_empty()
-      && self.excludes.is_empty()
-      && self.deferred.is_empty()
-      && !self.has_facets_beyond_prefixes()
+    let mut cur = Some(self);
+    while let Some(s) = cur {
+      let layer_non_empty = !s.prefixes.is_empty()
+        || !s.excludes.is_empty()
+        || !s.include_globs.is_empty()
+        || !s.exclude_globs.is_empty()
+        || !s.deferred.is_empty()
+        || !s.deferred_except.is_empty()
+        || !s.class_set.is_empty()
+        || !s.exclude_class_set.is_empty()
+        || !s.lang_set.is_empty()
+        || s.changed.is_some()
+        || !s.kind_set.is_empty()
+        || !s.except_kind_set.is_empty()
+        || s.exported.is_some();
+      if layer_non_empty {
+        return false;
+      }
+      cur = s.ceiling.as_deref();
+    }
+    true
   }
 
   /// The absolute prefixes this scope resolved to.
@@ -351,28 +664,15 @@ impl PathScope {
     &self.prefixes
   }
 
-  /// File-level admission: segment-exact prefix test (`path` is a `within` prefix or lies
-  /// below one, and under no `except` prefix), then the path facets (class, language,
-  /// changed set).
+  /// File-level admission across this scope and every intersected ceiling layer.
+  /// Strictly iterative (zero runtime recursion).
   pub fn admits(&self, path: &str) -> bool {
-    if self.excludes.iter().any(|prefix| under(path, prefix)) {
-      return false;
-    }
-    if !(self.prefixes.is_empty() || self.prefixes.iter().any(|prefix| under(path, prefix))) {
-      return false;
-    }
-    if !self.class_set.is_empty() && !self.class_set.contains(&crate::path_class(path)) {
-      return false;
-    }
-    if let Some(lang) = &self.lang_set
-      && vorpal_ingest::language_name_of(path).as_deref() != Some(lang.as_str())
-    {
-      return false;
-    }
-    if let Some(changed) = &self.changed
-      && changed.binary_search_by(|p| p.as_str().cmp(path)).is_err()
-    {
-      return false;
+    let mut cur = Some(self);
+    while let Some(s) = cur {
+      if !s.admits_layer(path) {
+        return false;
+      }
+      cur = s.ceiling.as_deref();
     }
     true
   }
@@ -567,18 +867,38 @@ impl FileTable {
     }
   }
 
-  /// The ranges `scope` covers: the union of its include prefixes minus its excludes.
-  /// `path_of` reads a file's path (by table index) from the graph.
-  pub fn ranges_for<'p>(&self, path_of: impl Fn(u32) -> &'p str, scope: &PathScope) -> ScopeRanges {
+  /// Intersect two sorted disjoint `ScopeRanges` sets in linear time (strictly iterative).
+  fn intersect_ranges(a: &ScopeRanges, b: &ScopeRanges) -> ScopeRanges {
+    let mut out = Vec::new();
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < a.ranges.len() && j < b.ranges.len() {
+      let ra = &a.ranges[i];
+      let rb = &b.ranges[j];
+      let start = ra.start.max(rb.start);
+      let end = ra.end.min(rb.end);
+      if start < end {
+        out.push(start..end);
+      }
+      if ra.end < rb.end {
+        i += 1;
+      } else {
+        j += 1;
+      }
+    }
+    ScopeRanges::from_ranges(out)
+  }
+
+  /// Single-layer dense-id ranges for one `PathScope` layer.
+  fn ranges_for_layer<'p>(&self, path_of: &impl Fn(u32) -> &'p str, scope: &PathScope) -> ScopeRanges {
     let mut include = Vec::new();
-    if scope.prefixes().is_empty() {
-      // Excludes only: everything, minus them.
+    if scope.prefixes().is_empty() || !scope.include_globs.is_empty() {
+      // No include prefixes OR glob includes present: start from all files, then subtract literal excludes.
       for file in 0..self.starts.len() {
         include.push(self.starts[file]..self.ends[file]);
       }
     } else {
       for prefix in scope.prefixes() {
-        self.runs_under(&path_of, prefix, &mut include);
+        self.runs_under(path_of, prefix, &mut include);
       }
     }
     let included = ScopeRanges::from_ranges(include);
@@ -587,7 +907,7 @@ impl FileTable {
     }
     let mut exclude = Vec::new();
     for prefix in scope.excludes() {
-      self.runs_under(&path_of, prefix, &mut exclude);
+      self.runs_under(path_of, prefix, &mut exclude);
     }
     let excluded = ScopeRanges::from_ranges(exclude);
     let mut out = Vec::new();
@@ -610,6 +930,22 @@ impl FileTable {
       }
     }
     ScopeRanges::from_ranges(out)
+  }
+
+  /// The ranges `scope` covers across this scope and every intersected ceiling layer
+  /// (strictly iterative, zero recursion).
+  pub fn ranges_for<'p>(&self, path_of: impl Fn(u32) -> &'p str, scope: &PathScope) -> ScopeRanges {
+    let mut acc = self.ranges_for_layer(&path_of, scope);
+    let mut cur = scope.ceiling.as_deref();
+    while let Some(layer) = cur {
+      let next = self.ranges_for_layer(&path_of, layer);
+      acc = Self::intersect_ranges(&acc, &next);
+      if acc.is_empty() {
+        break;
+      }
+      cur = layer.ceiling.as_deref();
+    }
+    acc
   }
 
   /// [`FileTable::ranges_for`] reading paths from `kg` (the table's own generation).
@@ -676,6 +1012,42 @@ fn under(path: &str, prefix: &str) -> bool {
   path.len() >= prefix.len()
     && path.starts_with(prefix)
     && (path.len() == prefix.len() || path.as_bytes()[prefix.len()] == b'/')
+}
+
+/// Tally out-of-scope file paths by top-level directory relative to `source_root` (e.g.
+/// `{"tests": 12, "crates/cli": 4}` — first two segments when under a container dir like
+/// `crates/`/`packages/`/`src/`, or top segment otherwise), giving agents visibility into
+/// WHERE hidden impact lives without exposing raw paths/lines that tempt out-of-scope edits.
+pub fn outside_dir_summary<'a>(
+  paths: impl IntoIterator<Item = &'a str>,
+  source_root: Option<&Path>,
+) -> BTreeMap<String, usize> {
+  let root_str = source_root.map(|r| {
+    let mut s = r.to_string_lossy().into_owned();
+    while s.len() > 1 && s.ends_with('/') {
+      s.pop();
+    }
+    s
+  });
+  let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+  for path in paths {
+    let rel = root_str
+      .as_deref()
+      .and_then(|r| path.strip_prefix(r))
+      .and_then(|rest| rest.strip_prefix('/'))
+      .unwrap_or(path.trim_start_matches('/'));
+    let bucket = match rel.split_once('/') {
+      Some((first, rest)) => match rest.split_once('/') {
+        Some((second, _)) if matches!(first, "crates" | "packages" | "apps" | "libs" | "modules" | "drivers") => {
+          format!("{first}/{second}")
+        }
+        _ => first.to_string(),
+      },
+      None => ".".to_string(),
+    };
+    *counts.entry(bucket).or_insert(0) += 1;
+  }
+  counts
 }
 
 /// The number of leading directory segments `path` shares with `anchor_dir` — the path
@@ -836,5 +1208,191 @@ mod tests {
     assert_eq!(shared_dir_segments("/r/mm/a.c", "/r/fs"), 1);
     assert_eq!(shared_dir_segments("/x/a.c", "/r/fs"), 0);
     assert_eq!(shared_dir_segments("a.c", "/r/fs"), 0);
+  }
+
+  #[test]
+  fn globs_in_within_and_except_match_iteratively() {
+    let base = tree("globs");
+    let at = |rel: &str| base.join(rel).to_string_lossy().into_owned();
+    let scope = PathScope::from_spec(
+      &ScopeSpec {
+        within: vec!["{fs,mm}/*.?".to_string()],
+        except: vec!["**/*.h".to_string()],
+        ..ScopeSpec::default()
+      },
+      Some(&base),
+      None,
+    )
+    .unwrap();
+    assert!(scope.has_facets_beyond_prefixes());
+    assert!(scope.admits(&at("fs/read_write.c")));
+    assert!(scope.admits(&at("mm/slab.c")));
+    assert!(!scope.admits(&at("mm/slab.h")), "except glob must exclude headers");
+    assert!(!scope.admits(&at("fsnotify/mark.c")), "brace glob only admits fs and mm");
+    assert!(!scope.admits(&at("fs/nested/deep.c")), "single * must not cross /");
+
+    let recursive = PathScope::from_spec(
+      &ScopeSpec {
+        within: vec!["**/*.c".to_string()],
+        ..ScopeSpec::default()
+      },
+      Some(&base),
+      None,
+    )
+    .unwrap();
+    assert!(recursive.admits(&at("fs/read_write.c")));
+    assert!(recursive.admits(&at("fs/nested/deep.c")));
+    assert!(!recursive.admits(&at("mm/slab.h")));
+    let _ = std::fs::remove_dir_all(&base);
+  }
+
+  #[test]
+  fn anchor_tokens_work_in_except_and_bind_iteratively() {
+    let base = tree("anchor-except");
+    let at = |rel: &str| base.join(rel).to_string_lossy().into_owned();
+    let anchor = at("fs/read_write.c");
+
+    // Deferred `@file` and `@dir` in `except` must stay non-empty and report as deferred until bound.
+    let deferred = PathScope::from_spec(
+      &ScopeSpec {
+        except: vec!["@dir".to_string()],
+        ..ScopeSpec::default()
+      },
+      Some(&base),
+      None,
+    )
+    .unwrap();
+    assert!(!deferred.is_empty());
+    assert!(deferred.has_deferred());
+    assert_eq!(deferred.deferred(), vec!["@dir".to_string()]);
+
+    let bound = deferred.bind(Some(&base), &anchor).unwrap();
+    assert!(!bound.has_deferred());
+    assert!(!bound.admits(&at("fs/read_write.c")));
+    assert!(!bound.admits(&at("fs/other.c")));
+    assert!(bound.admits(&at("mm/slab.c")));
+    assert!(bound.admits(&at("fsnotify/mark.c")));
+
+    // Direct binding with `@file` in `except` excludes only the anchor file itself.
+    let except_file = PathScope::from_spec(
+      &ScopeSpec {
+        except: vec!["@file".to_string()],
+        ..ScopeSpec::default()
+      },
+      Some(&base),
+      Some(&anchor),
+    )
+    .unwrap();
+    assert!(!except_file.admits(&anchor));
+    assert!(except_file.admits(&at("fs/other.c")));
+    assert!(except_file.admits(&at("mm/slab.c")));
+    let _ = std::fs::remove_dir_all(&base);
+  }
+
+  #[test]
+  fn multi_valued_kinds_except_kinds_langs_and_exclude_classes() {
+    let base = tree("multi-facets");
+    let at = |rel: &str| base.join(rel).to_string_lossy().into_owned();
+    let scope = PathScope::from_spec(
+      &ScopeSpec {
+        exclude_classes: vec!["test".to_string(), "generated".to_string()],
+        kinds: vec!["Function".to_string(), "Struct".to_string()],
+        except_kinds: vec!["Struct".to_string()],
+        langs: vec!["c".to_string(), "rust".to_string()],
+        ..ScopeSpec::default()
+      },
+      Some(&base),
+      None,
+    )
+    .unwrap();
+    assert!(scope.admits_node(&at("fs/read_write.c"), vorpal_kg::SymbolKind::Function, true));
+    assert!(
+      !scope.admits_node(&at("fs/read_write.c"), vorpal_kg::SymbolKind::Struct, true),
+      "except_kinds overrides kinds"
+    );
+    assert!(
+      !scope.admits_node(&at("fs/read_write.c"), vorpal_kg::SymbolKind::Enum, true),
+      "Enum not in kinds"
+    );
+    assert!(
+      !scope.admits_node(&at("tests/read_write.c"), vorpal_kg::SymbolKind::Function, true),
+      "exclude_classes drops test files"
+    );
+    assert!(
+      !scope.admits_node(&at("fs/foo.pb.go"), vorpal_kg::SymbolKind::Function, true),
+      "exclude_classes drops generated files and langs drops go"
+    );
+    assert!(
+      !scope.admits_node(&at("fs/script.py"), vorpal_kg::SymbolKind::Function, true),
+      "langs drops python"
+    );
+
+    // Unknown class or kind errors loudly.
+    assert!(
+      PathScope::from_spec(
+        &ScopeSpec { exclude_classes: vec!["bogus".to_string()], ..ScopeSpec::default() },
+        Some(&base),
+        None
+      )
+      .is_err()
+    );
+    assert!(
+      PathScope::from_spec(
+        &ScopeSpec { except_kinds: vec!["NotAKind".to_string()], ..ScopeSpec::default() },
+        Some(&base),
+        None
+      )
+      .is_err()
+    );
+    let _ = std::fs::remove_dir_all(&base);
+  }
+
+  #[test]
+  fn intersect_enforces_monotonic_narrowing_on_paths_nodes_and_ranges() {
+    let ceiling = synthetic(&["fs"], &["fs/ext4"]);
+    let narrower = synthetic(&["fs/a.c"], &[]);
+    let wider_attempt = synthetic(&["mm"], &[]);
+
+    let tight = ceiling.intersect(&narrower);
+    assert!(tight.admits("/r/fs/a.c"));
+    assert!(!tight.admits("/r/fs/b.c"));
+    assert!(!tight.admits("/r/fs/ext4/b.c"));
+
+    // Intersecting with a disjoint directory yields the empty set (never widens past ceiling).
+    let disjoint = ceiling.intersect(&wider_attempt);
+    assert!(!disjoint.admits("/r/mm/slab.c"));
+    assert!(!disjoint.admits("/r/fs/a.c"));
+
+    // FileTable::ranges_for respects the intersected ceiling too.
+    let rows = [
+      ("/r/fs/a.c", 0, 10),
+      ("/r/fs/b.c", 10, 20),
+      ("/r/fs/ext4/c.c", 20, 30),
+      ("/r/mm/slab.c", 30, 50),
+    ];
+    let table = FileTable::from_rows(&rows);
+    let path_of = |f: u32| rows[f as usize].0;
+    assert_eq!(table.ranges_for(path_of, &tight).ranges(), &[0..10]);
+    assert!(table.ranges_for(path_of, &disjoint).is_empty());
+  }
+
+  #[test]
+  fn outside_dir_summary_buckets_by_top_dir_and_workspace_container() {
+    let root = Path::new("/repo");
+    let counts = outside_dir_summary(
+      [
+        "/repo/crates/index/src/lib.rs",
+        "/repo/crates/index/src/scope.rs",
+        "/repo/crates/cli/src/main.rs",
+        "/repo/tests/integration.rs",
+        "/repo/lib.rs",
+      ],
+      Some(root),
+    );
+    assert_eq!(counts.get("crates/index"), Some(&2));
+    assert_eq!(counts.get("crates/cli"), Some(&1));
+    assert_eq!(counts.get("tests"), Some(&1));
+    assert_eq!(counts.get("."), Some(&1));
+    assert_eq!(counts.len(), 4);
   }
 }

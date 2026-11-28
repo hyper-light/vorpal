@@ -1417,3 +1417,213 @@ fn client_roots_become_the_default_scope() {
   assert_eq!(still["total"], 1, "{still}");
   let _ = fs::remove_dir_all(src.parent().unwrap());
 }
+
+/// End-to-end scope guardrail verification:
+/// 1. Text channel (`graph`, `reachable`, `node`) NEVER leaks out-of-scope symbols (even in `prose`),
+///    while surfacing `outsideScopeByDir` both in structuredContent and text footer.
+/// 2. Session scope covers `node`, `node(pattern)`, `dead_code`, `structural_search`,
+///    `rule_search`, `data_flow`, and `graph(..., mentions: true)`.
+/// 3. `scope(lock: true)` engages a one-way ratchet (`clear: true` refused with `scope-locked`;
+///    `scope: {}` cannot escape; out-of-scope `fetch_span`/`snippet` refused with `outside-scope`).
+/// 4. Immutable `Server::with_policy_scope` cannot be cleared or widened by any tool call.
+#[test]
+fn scope_closes_text_leaks_covers_all_tools_and_enforces_policy_and_lock() {
+  let (src, idx) = scoped_tree("guardrails");
+  // Add uncalled functions + unattributed textual mentions + a test file.
+  fs::write(
+    src.join("a.rs"),
+    "use b::target;\n\npub fn caller() -> i32 {\n    target()\n}\n\npub fn dead_in_root() -> i32 { 1 }\n",
+  )
+  .unwrap();
+  fs::write(
+    src.join("sub").join("c.rs"),
+    "use b::target;\n\npub fn caller2() -> i32 {\n    target()\n}\n\npub fn outer() -> i32 {\n    caller2()\n}\n\npub fn dead_in_sub() -> i32 { 2 }\n",
+  )
+  .unwrap();
+  fs::create_dir_all(src.join("tests")).unwrap();
+  fs::write(
+    src.join("tests").join("extra_test.rs"),
+    "// textual mention of target in test file\nuse b::target;\npub fn test_caller() -> i32 { target() }\n",
+  )
+  .unwrap();
+  fs::write(
+    src.join("notes.rs"),
+    "// unattributed mention of target outside sub\npub fn unrelated() -> i32 { 0 }\n",
+  )
+  .unwrap();
+  fs::write(
+    src.join("sub").join("notes_sub.rs"),
+    "// unattributed mention of target inside sub\npub fn unrelated_sub() -> i32 { 0 }\n",
+  )
+  .unwrap();
+
+  let mut server = Server::new(idx.clone());
+  let (text, is_err) = call_tool(&mut server, 1, "index", json!({"src": src.to_str().unwrap()}));
+  assert!(!is_err, "{text}");
+
+  // 1. Leak #1 check: prose text of `graph` and `reachable` MUST NOT name out-of-scope rows.
+  let graph_resp = request(
+    &mut server,
+    2,
+    "tools/call",
+    json!({"name": "graph", "arguments": {"relation": "callers", "name": "target", "within": ["sub"], "format": "prose"}}),
+  );
+  let graph_text = graph_resp["result"]["content"][0]["text"].as_str().unwrap();
+  let graph_sc = &graph_resp["result"]["structuredContent"];
+  assert!(graph_text.contains("caller2"), "in-scope caller present: {graph_text}");
+  assert!(!graph_text.contains("a.rs"), "out-of-scope a.rs must NEVER appear in prose text: {graph_text}");
+  assert!(!graph_text.contains("test_caller"), "out-of-scope test_caller must NEVER appear in prose text: {graph_text}");
+  assert_eq!(graph_sc["total"], 1, "{graph_sc}");
+  assert_eq!(graph_sc["outsideScope"], 2, "{graph_sc}");
+  assert_eq!(graph_sc["outsideScopeByDir"]["."], 1, "{graph_sc}");
+  assert_eq!(graph_sc["outsideScopeByDir"]["tests"], 1, "{graph_sc}");
+  assert!(graph_text.contains("outside scope: 2 rows not listed (within: sub) ["), "{graph_text}");
+
+  let reach_resp = request(
+    &mut server,
+    3,
+    "tools/call",
+    json!({"name": "reachable", "arguments": {"name": "target", "direction": "in", "within": ["sub"], "format": "prose"}}),
+  );
+  let reach_text = reach_resp["result"]["content"][0]["text"].as_str().unwrap();
+  let reach_sc = &reach_resp["result"]["structuredContent"];
+  assert!(reach_text.contains("caller2"), "{reach_text}");
+  assert!(!reach_text.contains("a.rs"), "reachable prose text must NOT leak a.rs: {reach_text}");
+  assert!(!reach_text.contains("test_caller"), "reachable prose text must NOT leak test_caller: {reach_text}");
+  assert_eq!(reach_sc["outsideScopeByDir"]["."], 1, "{reach_sc}");
+  assert_eq!(reach_sc["outsideScopeByDir"]["tests"], 1, "{reach_sc}");
+
+  // New facets: glob + exclude_classes + except: ["@file"].
+  let no_tests = structured(
+    &mut server,
+    4,
+    "graph",
+    json!({"relation": "callers", "name": "target", "scope": {"within": ["**/*.rs"], "exclude_classes": ["test"]}}),
+  );
+  assert_eq!(no_tests["total"], 2, "glob + exclude_classes keeps a.rs & sub/c.rs: {no_tests}");
+  assert_eq!(no_tests["outsideScope"], 1, "{no_tests}");
+
+  // Grab node ids for `caller` (in a.rs) and `caller2` (in sub/c.rs) before setting scope.
+  let caller_node = structured(&mut server, 5, "node", json!({"name": "caller"}));
+  let caller_id = caller_node["records"][0]["id"].as_u64().unwrap();
+  let caller2_node = structured(&mut server, 6, "node", json!({"name": "caller2"}));
+  let caller2_id = caller2_node["records"][0]["id"].as_u64().unwrap();
+
+  // 2. Leak #2 check: session scope `within: ["sub"]` enforced across ALL tools.
+  let set = structured(&mut server, 7, "scope", json!({"within": ["sub"]}));
+  assert_eq!(set["outcome"], "scoped", "{set}");
+
+  // `node` (exact name) and `node(pattern)` both honor session scope.
+  let scoped_node = structured(&mut server, 8, "node", json!({"name": "caller"}));
+  assert_eq!(scoped_node["total"], 0, "caller in a.rs is outside sub: {scoped_node}");
+  assert_eq!(scoped_node["outsideScope"], 1, "{scoped_node}");
+  let scoped_pat = structured(&mut server, 9, "node", json!({"pattern": "^caller"}));
+  assert_eq!(scoped_pat["total"], 1, "only caller2 matches inside sub: {scoped_pat}");
+  assert_eq!(scoped_pat["records"][0]["name"], "caller2", "{scoped_pat}");
+  assert_eq!(scoped_pat["outsideScope"], 1, "{scoped_pat}");
+
+  // `dead_code` honors session scope.
+  let dead = structured(&mut server, 10, "dead_code", json!({}));
+  let dead_names: Vec<&str> = dead["records"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .filter_map(|r| r["name"].as_str())
+    .collect();
+  assert!(dead_names.contains(&"dead_in_sub"), "{dead_names:?}");
+  assert!(!dead_names.contains(&"dead_in_root"), "dead_code must not leak a.rs: {dead_names:?}");
+
+  // `structural_search` and `rule_search` honor session scope.
+  let ss = structured(
+    &mut server,
+    11,
+    "structural_search",
+    json!({"pattern": "target()", "lang": "rust"}),
+  );
+  assert_eq!(ss["total"], 1, "structural_search restricted to sub: {ss}");
+  assert!(abs_path(&ss, 0).ends_with("/sub/c.rs"), "{ss}");
+
+  let rule = "id: t\nlanguage: rust\nrule:\n  pattern: target()\n";
+  let rs = structured(&mut server, 12, "rule_search", json!({"rule": rule}));
+  assert_eq!(rs["total"], 1, "rule_search restricted to sub: {rs}");
+  assert!(abs_path(&rs, 0).ends_with("/sub/c.rs"), "{rs}");
+
+  // `graph(..., mentions: true)` only scans unattributed mentions inside scope.
+  let gm = structured(
+    &mut server,
+    13,
+    "graph",
+    json!({"relation": "callers", "name": "target", "mentions": true}),
+  );
+  let mention_recs = gm["mentions"]["records"].as_array().unwrap();
+  assert_eq!(mention_recs.len(), 1, "only sub/notes_sub.rs mention: {gm}");
+  assert!(
+    mention_recs[0]["path"].as_str().unwrap().ends_with("/sub/notes_sub.rs"),
+    "{mention_recs:?}"
+  );
+
+  // 3. Leak #3a: `scope(lock: true)` one-way ratchet + fetch_span/snippet ceiling refusal.
+  let locked = structured(&mut server, 14, "scope", json!({"lock": true}));
+  assert_eq!(locked["locked"], true, "{locked}");
+
+  // Cannot clear a locked scope.
+  let clear_err = request(&mut server, 15, "tools/call", json!({"name": "scope", "arguments": {"clear": true}}));
+  assert_eq!(clear_err["result"]["isError"], true, "{clear_err}");
+  assert_eq!(clear_err["result"]["structuredContent"]["code"], "scope-locked", "{clear_err}");
+
+  // Cannot escape locked scope via `scope: {}` or a disjoint `within`.
+  let escape_empty = structured(
+    &mut server,
+    16,
+    "graph",
+    json!({"relation": "callers", "name": "target", "scope": {}}),
+  );
+  assert_eq!(escape_empty["total"], 1, "scope:{{}} must NOT escape locked scope: {escape_empty}");
+  let escape_other = structured(
+    &mut server,
+    17,
+    "graph",
+    json!({"relation": "callers", "name": "target", "within": ["a.rs"]}),
+  );
+  assert_eq!(escape_other["total"], 0, "sub ∩ a.rs must be empty: {escape_other}");
+  assert_eq!(escape_other["outsideScope"], 3, "{escape_other}");
+
+  // Out-of-scope fetch_span and snippet are refused with `outside-scope`; in-scope succeed.
+  let span_err = request(&mut server, 18, "tools/call", json!({"name": "fetch_span", "arguments": {"id": caller_id}}));
+  assert_eq!(span_err["result"]["isError"], true, "{span_err}");
+  assert_eq!(span_err["result"]["structuredContent"]["code"], "outside-scope", "{span_err}");
+  let (_, span_ok_err) = call_tool(&mut server, 19, "fetch_span", json!({"id": caller2_id}));
+  assert!(!span_ok_err, "in-scope fetch_span must succeed");
+
+  let snip_err = request(&mut server, 20, "tools/call", json!({"name": "snippet", "arguments": {"name": "caller"}}));
+  assert_eq!(snip_err["result"]["isError"], true, "{snip_err}");
+  assert_eq!(snip_err["result"]["structuredContent"]["code"], "outside-scope", "{snip_err}");
+  let (_, snip_ok_err) = call_tool(&mut server, 21, "snippet", json!({"name": "caller2"}));
+  assert!(!snip_ok_err, "in-scope snippet must succeed");
+
+  // 4. Leak #3b: immutable `Server::with_policy_scope` cannot be cleared or bypassed.
+  drop(server);
+  let policy = vorpal_index::PathScope::resolve(&["sub".to_string()], Some(&src.canonicalize().unwrap())).unwrap();
+  let mut policed = Server::new(idx).with_policy_scope(policy);
+
+  // `scope(clear: true)` leaves the immutable policy intact.
+  let still_policed = structured(&mut policed, 1, "scope", json!({"clear": true}));
+  assert_eq!(still_policed["outcome"], "scoped", "{still_policed}");
+  assert_eq!(still_policed["hasPolicyCeiling"], true, "{still_policed}");
+
+  let policed_graph = structured(
+    &mut policed,
+    2,
+    "graph",
+    json!({"relation": "callers", "name": "target", "scope": {}}),
+  );
+  assert_eq!(policed_graph["total"], 1, "policy ceiling enforces sub even on scope:{{}}: {policed_graph}");
+  assert_eq!(policed_graph["outsideScope"], 2, "{policed_graph}");
+
+  let policed_span = request(&mut policed, 3, "tools/call", json!({"name": "fetch_span", "arguments": {"id": caller_id}}));
+  assert_eq!(policed_span["result"]["isError"], true, "{policed_span}");
+  assert_eq!(policed_span["result"]["structuredContent"]["code"], "outside-scope", "{policed_span}");
+
+  drop(policed);
+  let _ = fs::remove_dir_all(src.parent().unwrap());
+}

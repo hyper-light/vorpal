@@ -22,6 +22,7 @@ pub mod encoder;
 mod index;
 mod kernels;
 pub mod learned;
+pub mod muvera;
 mod overlay;
 pub mod retrofit;
 mod qmatrix;
@@ -31,6 +32,7 @@ mod vamana;
 
 pub use embed::{Embedder, LEXICAL_EMBED_VERSION, LexicalEmbedder, ModelProvenance, tokenize};
 pub use index::{AnnConfig, AnnIndex, beam_width};
+pub use muvera::MuveraFde;
 pub use overlay::AnnOverlay;
 pub use quant::SignQuantizer;
 pub use scan::exhaustive_semantic;

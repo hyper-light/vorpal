@@ -195,9 +195,16 @@ pub struct Server {
   /// that passes no `within` of its own, and stamped on the answer as `scope.source =
   /// "session"`. A view over answers, never over traversal (see `vorpal_index::PathScope`).
   scope: Option<vorpal_index::PathScope>,
-  /// Where the session scope came from: `"session"` (the `scope` tool) or `"roots"` (the
-  /// client's workspace roots). A `scope` call replaces a roots-derived default; a roots
-  /// change never replaces a scope a person set.
+  /// Optional immutable operator/harness policy ceiling (loaded from `<index_dir>/scope.policy.json`,
+  /// `VORPAL_SCOPE_POLICY`, or [`Server::with_policy_scope`]). Every call scope and session scope
+  /// is monotonically intersected with this ceiling — agents can narrow inside it, never widen or clear it.
+  policy_scope: Option<vorpal_index::PathScope>,
+  /// One-way session ratchet (`scope(lock: true)`): once locked, `scope(clear: true)` is refused
+  /// and further `scope` calls can only intersect (narrow) the active boundary.
+  scope_locked: bool,
+  /// Where the session scope came from: `"session"` (the `scope` tool), `"roots"` (the
+  /// client's workspace roots), or `"policy"`. A `scope` call replaces a roots-derived
+  /// default; a roots change never replaces a scope a person set.
   scope_source: &'static str,
   /// The client declared the `roots` capability at initialize.
   client_roots: bool,
@@ -616,10 +623,13 @@ impl Server {
       structural_pages: PageCache::default(),
       rule_pages: PageCache::default(),
       scope: None,
+      policy_scope: None,
+      scope_locked: false,
       scope_source: "session",
       client_roots: false,
       radius: Radius::default(),
     };
+    server.load_policy_scope();
     // The overlay is the serving architecture, not an optimization to warm lazily: start
     // building it the moment the daemon exists (its own gates decline when there is no
     // generation yet, a committer is mid-write, or the environment is custom).
@@ -639,6 +649,77 @@ impl Server {
       });
     }
     server
+  }
+
+  /// Pin an immutable policy ceiling on this server: every tool call's scope is
+  /// monotonically intersected with `policy`, and agents can never clear or widen past it.
+  pub fn with_policy_scope(mut self, policy: vorpal_index::PathScope) -> Self {
+    self.policy_scope = (!policy.is_empty()).then_some(policy);
+    self
+  }
+
+  /// Load an optional operator/harness policy ceiling from `VORPAL_SCOPE_POLICY` (JSON
+  /// object using the `scope` schema) or `<index_dir>/scope.policy.json`.
+  fn load_policy_scope(&mut self) {
+    let raw = std::env::var("VORPAL_SCOPE_POLICY")
+      .ok()
+      .filter(|s| !s.trim().is_empty())
+      .or_else(|| std::fs::read_to_string(self.index_dir.join("scope.policy.json")).ok());
+    let Some(text) = raw else {
+      return;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&text) else {
+      return;
+    };
+    let wrapped = if val.get("scope").is_some() {
+      val
+    } else {
+      json!({"scope": val})
+    };
+    if let Ok(Some(spec)) = Self::scope_spec(&wrapped)
+      && !spec.is_empty()
+      && let Ok(scope) = self.resolve_spec(&spec, None)
+      && !scope.has_deferred()
+      && !scope.is_empty()
+    {
+      self.policy_scope = Some(scope);
+    }
+  }
+
+  /// Active hard ceiling that cannot be bypassed (operator `policy_scope`, the session's
+  /// locked scope when `scope(lock: true)` has been engaged, or their monotonic intersection
+  /// when both are present).
+  fn hard_ceiling(&self) -> Option<vorpal_index::PathScope> {
+    match (&self.policy_scope, self.scope_locked, &self.scope) {
+      (Some(policy), true, Some(session)) => Some(policy.intersect(session)),
+      (Some(policy), _, _) => Some(policy.clone()),
+      (None, true, Some(session)) => Some(session.clone()),
+      _ => None,
+    }
+  }
+
+  /// Bind the active hard ceiling (if any) to `anchor`, refusing if deferred `@…` entries
+  /// remain unbound.
+  fn bound_hard_ceiling(&self, anchor: Option<&str>) -> Result<Option<vorpal_index::PathScope>, ToolError> {
+    let Some(ceiling) = self.hard_ceiling() else {
+      return Ok(None);
+    };
+    let bound = match anchor {
+      Some(a) => ceiling
+        .bind(self.source_root().as_deref(), a)
+        .map_err(|message| ToolError::coded("bad-argument", message))?,
+      None => ceiling,
+    };
+    if bound.has_deferred() {
+      return Err(ToolError::coded(
+        "bad-argument",
+        format!(
+          "scope entries {} bind to a symbol: query a symbol first before reading spans/snippets",
+          bound.deferred().join(", ")
+        ),
+      ));
+    }
+    Ok(Some(bound))
   }
 
   /// Retire the live tier because the served graph advanced WITHOUT an eid-churn ledger
@@ -2318,12 +2399,26 @@ impl Server {
           min_confidence,
         );
         let (steps, frontier) = vorpal_index::records::ring_split(steps, bound);
-        let (steps, outside) = match &scoped {
+        let (steps, outside, outside_by_dir) = match &scoped {
           Some((scope, _)) => {
-            let (kept, outside) = vorpal_index::records::scope_steps(kg, steps, scope);
-            (kept, Some(outside))
+            let mut dropped_paths: Vec<&str> = Vec::new();
+            let mut kept = Vec::with_capacity(steps.len());
+            for s in steps {
+              if let Some(v) = kg.node(vorpal_kg::NodeId::new(s.node as u64)) {
+                if scope.admits_node(v.path, v.kind, v.exported) {
+                  kept.push(s);
+                } else {
+                  dropped_paths.push(v.path);
+                }
+              }
+            }
+            let summary = vorpal_index::scope::outside_dir_summary(
+              dropped_paths.iter().copied(),
+              self.source_root().as_deref(),
+            );
+            (kept, Some(dropped_paths.len()), Some(summary))
           }
-          None => (steps, None),
+          None => (steps, None, None),
         };
         let report = vorpal_index::records::impact_page_from_steps(
           kg,
@@ -2352,7 +2447,7 @@ impl Server {
         if report.end < report.total {
           data["nextCursor"] = json!(format!("o:{}", report.end));
         }
-        stamp_scope(&mut data, scoped.as_ref(), outside);
+        stamp_scope_with_summary(&mut data, scoped.as_ref(), outside, outside_by_dir.as_ref());
         Ok((text, data))
       }
       "coverage" => {
@@ -2370,18 +2465,39 @@ impl Server {
       }
       "node" | "callers" | "callees" | "references" | "importers" | "implementors"
       | "type_users" | "similar" => {
-        // Pattern listing (node only): regex over names, matches ARE the answer.
+        // Pattern listing (node only): regex over names, matches ARE the answer (scope-enforced).
         if tool == "node" {
           if let Some(pattern) = args.get("pattern").and_then(Value::as_str) {
+            let scoped = self.scope_for_call(args, self.radius.anchor_path.as_deref())?;
+            let src_root = self.source_root();
             self.kg()?;
             let Some(kg) = self.kg.as_deref() else {
-          return Err(ToolError::coded("index-unavailable", "no graph is loaded — run the 'index' tool first"));
-        };
-            let text =
-              vorpal_index::pattern_query_on(kg, pattern, 200).map_err(|err| err.to_string())?;
-            let records =
+              return Err(ToolError::coded("index-unavailable", "no graph is loaded — run the 'index' tool first"));
+            };
+            let all_records =
               vorpal_index::records::pattern_records(kg, pattern).map_err(ToolError::from)?;
-            let data = paged(records, args, "hits")?;
+            let (records, outside, outside_by_dir) = match &scoped {
+              Some((scope, _)) => {
+                let mut kept = Vec::with_capacity(all_records.len());
+                let mut dropped: Vec<String> = Vec::new();
+                for rec in all_records {
+                  if vorpal_index::records::scope_admits_record(scope, &rec) {
+                    kept.push(rec);
+                  } else {
+                    dropped.push(rec.path);
+                  }
+                }
+                let summary = vorpal_index::scope::outside_dir_summary(
+                  dropped.iter().map(String::as_str),
+                  src_root.as_deref(),
+                );
+                (kept, Some(dropped.len()), Some(summary))
+              }
+              None => (all_records, None, None),
+            };
+            let text = vorpal_index::records::render_node_records(&records, 200);
+            let mut data = paged(records, args, "hits")?;
+            stamp_scope_with_summary(&mut data, scoped.as_ref(), outside, outside_by_dir.as_ref());
             return Ok((text, data));
           }
         }
@@ -2394,49 +2510,44 @@ impl Server {
           "references" => "refs",
           other => other,
         };
-        // `self.kg()` keeps the daemon contract: freshness revalidation, the warm cached
-        // graph, and the "run the 'index' tool first" error when nothing is indexed yet.
         let dir = self.kg_dir.clone();
+        let src_root = self.source_root();
         self.kg()?;
         let Some(kg) = self.kg.as_deref() else {
           return Err(ToolError::coded("index-unavailable", "no graph is loaded — run the 'index' tool first"));
         };
-        let data = if tool == "node" {
-          let records =
+        let (mut text, data) = if tool == "node" {
+          let scoped = self.scope_for_call(args, self.radius.anchor_path.as_deref())?;
+          let all_records =
             vorpal_index::records::listing_records(kg, &target).map_err(ToolError::from)?;
-          paged(records, args, "hits")?
+          let (records, outside, outside_by_dir) = match &scoped {
+            Some((scope, _)) => {
+              let mut kept = Vec::with_capacity(all_records.len());
+              let mut dropped: Vec<String> = Vec::new();
+              for rec in all_records {
+                if vorpal_index::records::scope_admits_record(scope, &rec) {
+                  kept.push(rec);
+                } else {
+                  dropped.push(rec.path);
+                }
+              }
+              let summary = vorpal_index::scope::outside_dir_summary(
+                dropped.iter().map(String::as_str),
+                src_root.as_deref(),
+              );
+              (kept, Some(dropped.len()), Some(summary))
+            }
+            None => (all_records, None, None),
+          };
+          let rendered = vorpal_index::records::render_node_records(&records, 200);
+          let mut data = paged(records, args, "hits")?;
+          stamp_scope_with_summary(&mut data, scoped.as_ref(), outside, outside_by_dir.as_ref());
+          (rendered, data)
         } else {
-          // Rows carry the call site (line + text) so "who calls X" and "what does X
-          // call" need no snippet. A file whose stamp outran the pinned generation is
-          // verified against the served extraction (overlay) before its line is sliced.
           let overlay = self.overlay.as_ref();
           let verify = move |path: &str| overlay.and_then(|overlay| overlay.verified_source(path));
-          // Rows first, sites last: the scope drops rows before their call-site lines are
-          // read, so a scoped answer costs the files it keeps, never the whole answer.
           let selected = vorpal_index::records::related_records(kg, verb, &target)
             .map_err(ToolError::from)?;
-          // `mentions: true` on an inbound verb adds the absence proof: whole-word textual
-          // mentions of the name in files the graph's answer does not cover (text tier).
-          let mentions = if args.get("mentions").and_then(Value::as_bool).unwrap_or(false)
-            && !matches!(verb, "callees" | "similar")
-            && let vorpal_index::records::Selected::Hits(hits) = &selected
-          {
-            let mut attributed: std::collections::HashSet<&str> = hits.iter().map(|h| h.node.path.as_str()).collect();
-            let own: Vec<String> = vorpal_index::resolve_target(kg, &target)
-              .ok()
-              .into_iter()
-              .flatten()
-              .filter_map(|id| kg.node(id).map(|v| v.path.to_string()))
-              .collect();
-            attributed.extend(own.iter().map(String::as_str));
-            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(100) as usize;
-            Some(vorpal_index::textsearch::unattributed_mentions(kg, dir.as_deref(), &target.name, &attributed, limit).map_err(ToolError::from)?)
-          } else {
-            None
-          };
-          // The caller's scope is a view over the rows (counted, never traversed around),
-          // and the rows come nearest file first so a page truncated by `limit` drops the
-          // far edge of the answer. `similar` keeps its similarity order.
           let anchor = vorpal_index::resolve_target(kg, &target)
             .ok()
             .and_then(|ids| ids.first().copied())
@@ -2445,17 +2556,56 @@ impl Server {
             self.radius.anchor_path = anchor.clone();
           }
           let scoped = self.scope_for_call(args, anchor.as_deref())?;
+          // `mentions: true` on an inbound verb runs strictly INSIDE `scoped` so unattributed
+          // textual mentions never scan or leak out-of-scope files.
+          let mentions = if args.get("mentions").and_then(Value::as_bool).unwrap_or(false)
+            && !matches!(verb, "callees" | "similar")
+            && let vorpal_index::records::Selected::Hits(hits) = &selected
+          {
+            let mut attributed: std::collections::HashSet<&str> =
+              hits.iter().map(|h| h.node.path.as_str()).collect();
+            let own: Vec<String> = vorpal_index::resolve_target(kg, &target)
+              .ok()
+              .into_iter()
+              .flatten()
+              .filter_map(|id| kg.node(id).map(|v| v.path.to_string()))
+              .collect();
+            attributed.extend(own.iter().map(String::as_str));
+            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(100) as usize;
+            Some(
+              vorpal_index::textsearch::unattributed_mentions_scoped(
+                kg,
+                dir.as_deref(),
+                &target.name,
+                &attributed,
+                limit,
+                scoped.as_ref().map(|(s, _)| s),
+              )
+              .map_err(ToolError::from)?,
+            )
+          } else {
+            None
+          };
           let mut outside = None;
+          let mut outside_by_dir = None;
           let selected = match selected {
             vorpal_index::records::Selected::Hits(hits) => {
               let mut hits = match &scoped {
                 Some((scope, _)) => {
-                  let before = hits.len();
-                  let kept: Vec<_> = hits
-                    .into_iter()
-                    .filter(|hit| vorpal_index::records::scope_admits_record(scope, &hit.node))
-                    .collect();
-                  outside = Some(before - kept.len());
+                  let mut kept = Vec::with_capacity(hits.len());
+                  let mut dropped: Vec<String> = Vec::new();
+                  for hit in hits {
+                    if vorpal_index::records::scope_admits_record(scope, &hit.node) {
+                      kept.push(hit);
+                    } else {
+                      dropped.push(hit.node.path);
+                    }
+                  }
+                  outside_by_dir = Some(vorpal_index::scope::outside_dir_summary(
+                    dropped.iter().map(String::as_str),
+                    src_root.as_deref(),
+                  ));
+                  outside = Some(dropped.len());
                   kept
                 }
                 None => hits,
@@ -2471,16 +2621,19 @@ impl Server {
             }
             other => other,
           };
+          // Render text strictly from the ALREADY-SCOPED records (zero out-of-scope leak in text!).
+          let rendered = vorpal_index::records::render_selected_related(
+            &selected,
+            &target.name,
+            target.show_ids,
+          );
           let mut data = selected_data(selected, args)?;
-          stamp_scope(&mut data, scoped.as_ref(), outside);
+          stamp_scope_with_summary(&mut data, scoped.as_ref(), outside, outside_by_dir.as_ref());
           if let Some(mentions) = mentions {
             data["mentions"] = serde_json::to_value(&mentions).unwrap_or(Value::Null);
           }
-          data
+          (rendered, data)
         };
-        let mut text = vorpal_index::graph_query_on(kg, verb, &target)
-          .map_err(|err| err.to_string())
-          .map_err(ToolError::from)?;
         if let Some(m) = data.get("mentions") {
           let files = m.get("unattributedFiles").and_then(Value::as_u64).unwrap_or(0);
           let complete = m.get("complete").and_then(Value::as_bool).unwrap_or(false);
@@ -2591,9 +2744,17 @@ impl Server {
                <src>/.vorpal/index location)",
             )
           })?;
+        let scoped = self.scope_for_call(args, self.radius.anchor_path.as_deref())?;
         let tier = self.text_tier_for(&root);
         let walk_epoch = self.walk_epoch();
-        let page_key = self.page_key("structural_search", args, walk_epoch);
+        let page_key = format!(
+          "{}|{}",
+          self.page_key("structural_search", args, walk_epoch),
+          scoped
+            .as_ref()
+            .map(|(s, _)| serde_json::to_string(s).unwrap_or_default())
+            .unwrap_or_default()
+        );
         let (hits, stats) = match self.structural_pages.take_if_key(&page_key, args) {
           Some(cached) => cached,
           None => crate::tools::structural_search(
@@ -2601,6 +2762,7 @@ impl Server {
             &vorpal_core::matcher::PatternSpec { pattern: &pattern, selector, context },
             &lang,
             path,
+            scoped.as_ref().map(|(s, _)| s),
             tier.as_ref(),
             walk_epoch,
           )
@@ -2608,6 +2770,7 @@ impl Server {
         };
         let total = hits.len();
         let mut data = paged_slice(&hits, args, "hits")?;
+        stamp_scope(&mut data, scoped.as_ref(), None);
         self.structural_pages.put(page_key, hits, stats);
         let page: Vec<crate::tools::StructuralHit> = data["records"]
           .as_array()
@@ -2662,15 +2825,32 @@ impl Server {
                <src>/.vorpal/index location)",
             )
           })?;
+        let scoped = self.scope_for_call(args, self.radius.anchor_path.as_deref())?;
         let tier = self.text_tier_for(&root);
         let walk_epoch = self.walk_epoch();
-        let page_key = self.page_key("rule_search", args, walk_epoch);
+        let page_key = format!(
+          "{}|{}",
+          self.page_key("rule_search", args, walk_epoch),
+          scoped
+            .as_ref()
+            .map(|(s, _)| serde_json::to_string(s).unwrap_or_default())
+            .unwrap_or_default()
+        );
         let (hits, stats) = match self.rule_pages.take_if_key(&page_key, args) {
           Some(cached) => cached,
-          None => crate::tools::rule_search(&root, &rule, path, tier.as_ref(), walk_epoch).map_err(ToolError::from)?,
+          None => crate::tools::rule_search(
+            &root,
+            &rule,
+            path,
+            scoped.as_ref().map(|(s, _)| s),
+            tier.as_ref(),
+            walk_epoch,
+          )
+          .map_err(ToolError::from)?,
         };
         let total = hits.len();
         let mut data = paged_slice(&hits, args, "hits")?;
+        stamp_scope(&mut data, scoped.as_ref(), None);
         self.rule_pages.put(page_key, hits, stats);
         let page: Vec<crate::tools::RuleHit> = data["records"]
           .as_array()
@@ -2720,11 +2900,21 @@ impl Server {
           .and_then(Value::as_u64)
           .unwrap_or(16_384) as usize;
         // Slice against the pinned generation's digests: stale offsets refuse, never guess.
+        let ceiling = self.bound_hard_ceiling(self.radius.anchor_path.as_deref())?;
         self.kg()?;
         let dir = self.kg_dir.clone();
         let Some(kg) = self.kg.as_deref() else {
           return Err(ToolError::coded("index-unavailable", "no graph is loaded — run the 'index' tool first"));
         };
+        if let Some(ref policy) = ceiling
+          && let Some(view) = kg.node(vorpal_kg::NodeId::new(id))
+          && !policy.admits_node(view.path, view.kind, view.exported)
+        {
+          return Err(ToolError::coded(
+            "outside-scope",
+            format!("node {id} ({}) lies outside the active policy/locked scope", view.path),
+          ));
+        }
         crate::tools::fetch_span(kg, dir.as_deref(), id, max_bytes.clamp(64, 262_144))
           .map(|text| (text, json!({})))
           .map_err(|err| match err {
@@ -2735,12 +2925,14 @@ impl Server {
           })
       }
       "dead_code" => {
+        let scoped = self.scope_for_call(args, self.radius.anchor_path.as_deref())?;
         let filter = vorpal_index::records::DeadFilter {
           kind: args.get("kind").and_then(Value::as_str).map(str::to_string),
           path_prefix: args.get("prefix").and_then(Value::as_str).map(str::to_string),
           path_suffix: args.get("path").and_then(Value::as_str).map(str::to_string),
           exported_only: args.get("exported").and_then(Value::as_bool).unwrap_or(false),
           exclude_tests: args.get("exclude_tests").and_then(Value::as_bool).unwrap_or(false),
+          within: scoped.as_ref().map(|(scope, _)| scope.clone()),
         };
         self.kg()?;
         let dir = self.kg_dir.clone();
@@ -2770,14 +2962,12 @@ impl Server {
         if report.end < report.total {
           data["nextCursor"] = json!(format!("o:{}", report.end));
         }
+        stamp_scope(&mut data, scoped.as_ref(), None);
         Ok((text, data))
       }
       "data_flow" => {
-        // Outgoing data-flow rows (G-M3): which arguments flow from this definition into
-        // which callees, from the dataflow.bin sidecar. Absence of rows is NOT proof of no
-        // flows — the sidecar covers the typefacts launch languages, and older generations
-        // have no sidecar at all (said explicitly in the response).
         let target = graph_target(args, str_arg("name")?);
+        let src_root = self.source_root();
         self.kg()?;
         let dir = self
           .kg_dir
@@ -2786,8 +2976,32 @@ impl Server {
         let Some(kg) = self.kg.as_ref() else {
           return Err(ToolError::coded("index-unavailable", "no graph is loaded — run the 'index' tool first"));
         };
-        let (records, sidecar_present) =
+        let anchor = vorpal_index::resolve_target(kg, &target)
+          .ok()
+          .and_then(|ids| ids.first().copied())
+          .and_then(|id| kg.node(id).map(|view| view.path.to_string()));
+        let scoped = self.scope_for_call(args, anchor.as_deref())?;
+        let (all_records, sidecar_present) =
           vorpal_index::records::flow_records(kg, &dir, &target).map_err(ToolError::from)?;
+        let (records, outside, outside_by_dir) = match &scoped {
+          Some((scope, _)) => {
+            let mut kept = Vec::with_capacity(all_records.len());
+            let mut dropped: Vec<String> = Vec::new();
+            for r in all_records {
+              if scope.admits(&r.to_path) {
+                kept.push(r);
+              } else {
+                dropped.push(r.to_path);
+              }
+            }
+            let summary = vorpal_index::scope::outside_dir_summary(
+              dropped.iter().map(String::as_str),
+              src_root.as_deref(),
+            );
+            (kept, Some(dropped.len()), Some(summary))
+          }
+          None => (all_records, None, None),
+        };
         let mut lines = Vec::new();
         if !sidecar_present {
           lines.push(
@@ -2810,10 +3024,9 @@ impl Server {
             r.to_path
           ));
         }
-        Ok((
-          lines.join("\n") + "\n",
-          json!({"records": records, "sidecarPresent": sidecar_present}),
-        ))
+        let mut data = json!({"records": records, "sidecarPresent": sidecar_present});
+        stamp_scope_with_summary(&mut data, scoped.as_ref(), outside, outside_by_dir.as_ref());
+        Ok((lines.join("\n") + "\n", data))
       }
       "observed" => {
         // Runtime-observed calls (ADOPTION #26): rows from ingested traces, each flagged
@@ -2916,6 +3129,7 @@ impl Server {
           .and_then(Value::as_u64)
           .unwrap_or(16_384)
           .clamp(64, 262_144) as usize;
+        let ceiling = self.bound_hard_ceiling(self.radius.anchor_path.as_deref())?;
         self.kg()?;
         let dir = self.kg_dir.clone();
         let Some(kg) = self.kg.as_deref() else {
@@ -2934,6 +3148,37 @@ impl Server {
           }
           vorpal_index::records::SnippetError::Other(message) => ToolError::from(message),
         })?;
+        // When a hard policy ceiling or locked scope is active, never leak source snippets
+        // outside that boundary.
+        let selected = match (&ceiling, selected) {
+          (Some(policy), vorpal_index::records::Selected::Hits(hits)) => {
+            let kept: Vec<_> = hits
+              .into_iter()
+              .filter(|h| vorpal_index::records::scope_admits_record(policy, &h.node))
+              .collect();
+            if kept.is_empty() {
+              return Err(ToolError::coded(
+                "outside-scope",
+                format!("'{}' lies outside the active policy/locked scope", target.name),
+              ));
+            }
+            vorpal_index::records::Selected::Hits(kept)
+          }
+          (Some(policy), vorpal_index::records::Selected::Ambiguous(cands)) => {
+            let kept: Vec<_> = cands
+              .into_iter()
+              .filter(|c| vorpal_index::records::scope_admits_record(policy, c))
+              .collect();
+            if kept.is_empty() {
+              return Err(ToolError::coded(
+                "outside-scope",
+                format!("'{}' lies outside the active policy/locked scope", target.name),
+              ));
+            }
+            vorpal_index::records::Selected::Ambiguous(kept)
+          }
+          (_, other) => other,
+        };
         let text = match &selected {
           vorpal_index::records::Selected::NoMatch => {
             format!("(no results for '{}' — no symbol matches that selector)\n", target.name)
@@ -2981,23 +3226,92 @@ impl Server {
         Ok((text, data))
       }
       "scope" => {
-        // The session's default radius: the `scope` object fields (or the `within`
-        // shorthand) set it, `clear` clears it, neither shows it. Entries resolve against
-        // the source root now, so a typo is an error here rather than a silent empty
-        // answer later; `@file`/`@dir`/`@package` stay deferred until a symbol binds them.
+        // The session's default radius: the `scope` object fields (or top-level fields) set
+        // it, `clear` clears it (unless locked), `lock: true` engages a one-way session ratchet,
+        // and any active `policy_scope` acts as an immutable ceiling via `intersect`.
         if args.get("clear").and_then(Value::as_bool).unwrap_or(false) {
+          if self.scope_locked {
+            return Err(ToolError::coded(
+              "scope-locked",
+              "session scope is locked and cannot be cleared",
+            ));
+          }
           self.scope = None;
-          self.scope_source = "session";
-        } else if let Some(spec) = Self::scope_spec(args)? {
-          let scope = self.resolve_spec(&spec, None)?;
-          self.scope = (!scope.is_empty()).then_some(scope);
-          self.scope_source = "session";
+          self.scope_source = if self.policy_scope.is_some() { "policy" } else { "session" };
+        } else {
+          // Support both `scope: { ... }` and flat top-level fields (`within`, `except`,
+          // `classes`, `exclude_classes`, `kind`, `kinds`, `except_kinds`, `lang`, `langs`,
+          // `exported`, `changed_since`) on the `scope` tool itself.
+          let mut flat_args = args.clone();
+          if let Some(obj) = flat_args.as_object_mut() {
+            let mut inner = obj
+              .get("scope")
+              .and_then(Value::as_object)
+              .cloned()
+              .unwrap_or_default();
+            for key in [
+              "within",
+              "except",
+              "classes",
+              "exclude_classes",
+              "excludeClasses",
+              "kind",
+              "kinds",
+              "except_kinds",
+              "exceptKinds",
+              "lang",
+              "langs",
+              "exported",
+              "changed_since",
+              "changedSince",
+            ] {
+              if let Some(v) = obj.get(key) {
+                inner.insert(key.to_string(), v.clone());
+              }
+            }
+            if !inner.is_empty() {
+              obj.insert("scope".to_string(), Value::Object(inner));
+              obj.remove("within");
+            }
+          }
+          if let Some(spec) = Self::scope_spec(&flat_args)? {
+            let next = self.resolve_spec(&spec, None)?;
+            let next = (!next.is_empty()).then_some(next);
+            if self.scope_locked {
+              self.scope = match (&self.scope, next) {
+                (Some(prev), Some(n)) => Some(prev.intersect(&n)),
+                (Some(prev), None) => Some(prev.clone()),
+                (None, other) => other,
+              };
+            } else {
+              self.scope = next;
+            }
+            self.scope_source = "session";
+          }
         }
+        if args.get("lock").and_then(Value::as_bool).unwrap_or(false) {
+          if self.scope.is_none() && self.policy_scope.is_none() {
+            return Err(ToolError::coded(
+              "bad-argument",
+              "cannot lock an empty scope — set `within`/`except`/facets first",
+            ));
+          }
+          self.scope_locked = true;
+        }
+        let effective = match (&self.policy_scope, &self.scope) {
+          (Some(policy), Some(session)) => Some((policy.intersect(session), "policy+session")),
+          (Some(policy), None) => Some((policy.clone(), "policy")),
+          (None, Some(session)) => Some((session.clone(), self.scope_source)),
+          (None, None) => None,
+        };
         let root = self.source_root().map(|root| root.to_string_lossy().into_owned());
-        Ok(match &self.scope {
-          Some(scope) => {
-            let mut echo = serde_json::to_value(scope).unwrap_or_else(|_| json!({}));
-            echo["source"] = json!(self.scope_source);
+        Ok(match effective {
+          Some((scope, source)) => {
+            let mut echo = serde_json::to_value(&scope).unwrap_or_else(|_| json!({}));
+            echo["source"] = json!(source);
+            if self.scope_locked {
+              echo["locked"] = json!(true);
+            }
             let deferred = scope.deferred();
             (
               format!(
@@ -3008,13 +3322,14 @@ impl Server {
               json!({
                 "outcome": "scoped",
                 "scope": echo,
+                "locked": self.scope_locked,
+                "hasPolicyCeiling": self.policy_scope.is_some(),
                 "prefixes": scope.prefixes(),
                 "excludes": scope.excludes(),
                 "deferred": deferred,
                 "root": root,
-                // A scope still waiting for a symbol has no population yet.
                 "population": deferred.is_empty().then(|| {
-                  vorpal_index::scope_population(&self.index_dir, scope)
+                  vorpal_index::scope_population(&self.index_dir, &scope)
                     .ok()
                     .map(|(rows, ranges, files)| json!({"rows": rows, "ranges": ranges, "files": files}))
                 }).flatten(),
@@ -3023,7 +3338,7 @@ impl Server {
           }
           None => (
             "scope: none — every answer is repository-wide\n".to_string(),
-            json!({"outcome": "unscoped", "root": root}),
+            json!({"outcome": "unscoped", "locked": self.scope_locked, "root": root}),
           ),
         })
       }
@@ -3092,16 +3407,15 @@ impl Server {
         if anchor.is_some() {
           self.radius.anchor_path = anchor.clone();
         }
+        let src_root = self.source_root();
         let scoped = self.scope_for_call(args, anchor.as_deref())?;
-        // Page-materialized: the BFS runs whole (that IS the deterministic vector), but
-        // record construction is paid per page — an undirected kernel walk reaches 200K+
-        // nodes and building all their records to serve one page dominated this tool.
         let page = vorpal_index::records::PageRequest {
           cursor: args.get("cursor").and_then(Value::as_str),
           limit: args.get("limit").and_then(Value::as_u64),
         };
         let mut frontier = 0usize;
         let mut outside = None;
+        let mut outside_by_dir = None;
         let selected = match vorpal_index::records::reach_steps(
           kg,
           &target,
@@ -3121,8 +3435,22 @@ impl Server {
             frontier = beyond;
             let steps = match &scoped {
               Some((scope, _)) => {
-                let (kept, excluded) = vorpal_index::records::scope_steps(kg, steps, scope);
-                outside = Some(excluded);
+                let mut kept = Vec::with_capacity(steps.len());
+                let mut dropped: Vec<&str> = Vec::new();
+                for s in steps {
+                  if let Some(v) = kg.node(vorpal_kg::NodeId::new(s.node as u64)) {
+                    if scope.admits_node(v.path, v.kind, v.exported) {
+                      kept.push(s);
+                    } else {
+                      dropped.push(v.path);
+                    }
+                  }
+                }
+                outside_by_dir = Some(vorpal_index::scope::outside_dir_summary(
+                  dropped.iter().copied(),
+                  src_root.as_deref(),
+                ));
+                outside = Some(dropped.len());
                 kept
               }
               None => steps,
@@ -3131,23 +3459,14 @@ impl Server {
               .map_err(ToolError::from)?
           }
         };
+        // Render text directly from the ALREADY-SCOPED page (zero out-of-scope leak in text!).
+        const TEXT_CAP: usize = 200;
+        let text = vorpal_index::records::render_selected_reach(&selected, &target.name, TEXT_CAP);
         let mut data = vorpal_index::records::selected_page_value(selected, page.cursor, page.limit)
           .map_err(|message| ToolError::coded("bad-argument", message))?;
         data["maxDepth"] = json!(bound.unwrap_or(0));
         data["frontier"] = json!(frontier);
-        stamp_scope(&mut data, scoped.as_ref(), outside);
-        // Text stays human-shaped but capped: a full undirected closure renders tens of MB.
-        let text = vorpal_index::reachable_query_on(kg, flows_dir.as_deref(), &target, dir, &relations, bound, min_confidence)
-          .map_err(|err| err.to_string())
-          .map_err(ToolError::from)?;
-        const TEXT_CAP: usize = 200;
-        let text = match text.match_indices('\n').nth(TEXT_CAP - 1) {
-          Some((at, _)) if at + 1 < text.len() => {
-            let lines = text.lines().count();
-            format!("{}… {} more lines — page structuredContent\n", &text[..at + 1], lines - TEXT_CAP)
-          }
-          _ => text,
-        };
+        stamp_scope_with_summary(&mut data, scoped.as_ref(), outside, outside_by_dir.as_ref());
         Ok((text, data))
       }
       // `serves` gates every entry, so an unknown name here is a drift between the
@@ -3206,15 +3525,21 @@ impl Server {
           "within" => spec.within.extend(strings(value, "within")?),
           "except" => spec.except = strings(value, "except")?,
           "classes" => spec.classes = strings(value, "classes")?,
+          "exclude_classes" | "excludeClasses" => {
+            spec.exclude_classes = strings(value, "exclude_classes")?
+          }
           "kind" => spec.kind = value.as_str().map(str::to_string),
+          "kinds" => spec.kinds = strings(value, "kinds")?,
+          "except_kinds" | "exceptKinds" => spec.except_kinds = strings(value, "except_kinds")?,
           "lang" => spec.lang = value.as_str().map(str::to_string),
+          "langs" => spec.langs = strings(value, "langs")?,
           "exported" => spec.exported = value.as_bool(),
           "changed_since" | "changedSince" => spec.changed_since = value.as_str().map(str::to_string),
           other => {
             return Err(ToolError::coded(
               "bad-argument",
               format!(
-                "unknown scope field '{other}' (within, except, classes, kind, lang, exported, changed_since)"
+                "unknown scope field '{other}' (within, except, classes, exclude_classes, kind, kinds, except_kinds, lang, langs, exported, changed_since)"
               ),
             ));
           }
@@ -3235,34 +3560,84 @@ impl Server {
       .map_err(|message| ToolError::coded("bad-argument", message))
   }
 
-  /// The scope in force for one call, with where it came from: the call's own scope (an
-  /// empty one means unscoped, explicitly), else the session default bound to this call's
-  /// anchor. A scope whose `@…` entries have nothing to bind to is an error, never a
-  /// silently unscoped answer.
+  /// The scope in force for one call, with where it came from:
+  /// - When an immutable `policy_scope` (or locked session scope) is active, NO call can
+  ///   escape or widen past it — passing `scope: {}` reverts to the ceiling, and any
+  ///   call-specific scope is monotonically intersected (`ceiling.intersect(&call_scope)`).
+  /// - Without a ceiling, an explicit empty `scope: {}` overrides the session scope to
+  ///   unscoped as before.
   fn scope_for_call(
     &self,
     args: &Value,
     anchor: Option<&str>,
   ) -> Result<Option<(vorpal_index::PathScope, &'static str)>, ToolError> {
-    let (scope, source) = match Self::scope_spec(args)? {
+    let ceiling = self.hard_ceiling();
+    let bound_ceiling = match (ceiling, anchor) {
+      (Some(c), Some(a)) => Some(
+        c.bind(self.source_root().as_deref(), a)
+          .map_err(|message| ToolError::coded("bad-argument", message))?,
+      ),
+      (Some(c), None) => Some(c),
+      (None, _) => None,
+    };
+    let explicit_spec = Self::scope_spec(args)?;
+    let combined: Option<(vorpal_index::PathScope, &'static str)> = match explicit_spec {
       Some(spec) => {
         if spec.is_empty() {
-          return Ok(None);
+          // Empty explicit scope: unscoped only when no policy/locked ceiling is active.
+          bound_ceiling.map(|ceil| {
+            let label = match (self.policy_scope.is_some(), self.scope_locked) {
+              (true, true) => "policy+locked",
+              (true, false) => "policy",
+              (false, true) => "locked",
+              (false, false) => "session",
+            };
+            (ceil, label)
+          })
+        } else {
+          let call = self.resolve_spec(&spec, anchor)?;
+          match bound_ceiling {
+            Some(ceil) => {
+              let label = if self.policy_scope.is_some() {
+                "policy+call"
+              } else {
+                "locked+call"
+              };
+              Some((ceil.intersect(&call), label))
+            }
+            None => Some((call, "call")),
+          }
         }
-        (self.resolve_spec(&spec, anchor)?, "call")
       }
-      None => match (&self.scope, anchor) {
-        (Some(scope), Some(anchor)) => (
-          scope
-            .bind(self.source_root().as_deref(), anchor)
-            .map_err(|message| ToolError::coded("bad-argument", message))?,
-          self.scope_source,
-        ),
-        (Some(scope), None) => (scope.clone(), self.scope_source),
-        (None, _) => return Ok(None),
+      None => match (&self.policy_scope, self.scope_locked, &self.scope) {
+        (Some(_), true, Some(_)) => bound_ceiling.map(|c| (c, "policy+locked")),
+        (Some(_), false, Some(session)) => {
+          let bound_session = match anchor {
+            Some(a) => session
+              .bind(self.source_root().as_deref(), a)
+              .map_err(|message| ToolError::coded("bad-argument", message))?,
+            None => session.clone(),
+          };
+          bound_ceiling.map(|ceil| (ceil.intersect(&bound_session), "policy+session"))
+        }
+        (Some(_), _, None) => bound_ceiling.map(|c| (c, "policy")),
+        (None, true, Some(_)) => bound_ceiling.map(|c| (c, "locked")),
+        (None, false, Some(session)) => {
+          let bound_session = match anchor {
+            Some(a) => session
+              .bind(self.source_root().as_deref(), a)
+              .map_err(|message| ToolError::coded("bad-argument", message))?,
+            None => session.clone(),
+          };
+          Some((bound_session, self.scope_source))
+        }
+        _ => None,
       },
     };
-    if !scope.deferred().is_empty() {
+    let Some((scope, source)) = combined else {
+      return Ok(None);
+    };
+    if scope.has_deferred() {
       return Err(ToolError::coded(
         "bad-argument",
         format!(
@@ -3398,15 +3773,12 @@ pub(crate) fn tool_declarations(profile: Profile) -> Vec<Value> {
     tool("schema", "Kinds, relations, grades, and tier state in this index, with counts.", json!({}), &[]),
     tool(
       "scope",
-      "Set, show, or clear the session's default scope (within/except paths incl. @file/@dir/@package, classes, kind, lang, exported, changed_since).",
+      "Set, show, lock, or clear session scope (paths/globs/@file/@dir/@package; scope object supports classes, exclude_classes, kinds, except_kinds, langs, exported, changed_since).",
       json!({
         "within": {"type": "array", "items": {"type": "string"}},
         "except": {"type": "array", "items": {"type": "string"}},
-        "classes": {"type": "array", "items": {"type": "string"}},
-        "kind": {"type": "string"},
-        "lang": {"type": "string"},
-        "exported": {"type": "boolean"},
-        "changed_since": {"type": "string"},
+        "scope": {"type": "object"},
+        "lock": {"type": "boolean"},
         "clear": {"type": "boolean"}
       }),
       &[],
@@ -3655,12 +4027,28 @@ fn stamp_scope(
   scoped: Option<&(vorpal_index::PathScope, &'static str)>,
   outside: Option<usize>,
 ) {
+  stamp_scope_with_summary(data, scoped, outside, None);
+}
+
+/// [`stamp_scope`] with an optional top-level directory breakdown of out-of-scope rows
+/// (`outsideScopeByDir`), letting agents see where hidden impact lives without leaking paths.
+fn stamp_scope_with_summary(
+  data: &mut Value,
+  scoped: Option<&(vorpal_index::PathScope, &'static str)>,
+  outside: Option<usize>,
+  outside_by_dir: Option<&std::collections::BTreeMap<String, usize>>,
+) {
   if let Some((scope, source)) = scoped {
     let mut echo = serde_json::to_value(scope).unwrap_or_else(|_| json!({}));
     echo["source"] = json!(source);
     data["scope"] = echo;
     if let Some(outside) = outside {
       data["outsideScope"] = json!(outside);
+    }
+    if let Some(by_dir) = outside_by_dir
+      && !by_dir.is_empty()
+    {
+      data["outsideScopeByDir"] = json!(by_dir);
     }
   }
 }
@@ -3691,17 +4079,42 @@ fn with_scope_footer(mut text: String, data: &Value) -> String {
       list("within"),
       list("except"),
       list("classes"),
+      list("excludeClasses"),
       scalar("kind", "kind"),
+      list("kinds"),
+      list("exceptKinds"),
       scalar("lang", "lang"),
+      list("langs"),
       scalar("changedSince", "changed since"),
     ]
     .into_iter()
     .flatten()
     .collect();
+    let dir_summary = data
+      .get("outsideScopeByDir")
+      .and_then(Value::as_object)
+      .filter(|m| !m.is_empty())
+      .map(|m| {
+        let mut pairs: Vec<(&str, u64)> = m
+          .iter()
+          .filter_map(|(k, v)| v.as_u64().map(|n| (k.as_str(), n)))
+          .collect();
+        pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        let rendered: Vec<String> = pairs
+          .into_iter()
+          .take(6)
+          .map(|(dir, n)| format!("{dir}: {n}"))
+          .collect();
+        format!(" [{}]", rendered.join(", "))
+      })
+      .unwrap_or_default();
     if !text.ends_with('\n') {
       text.push('\n');
     }
-    text.push_str(&format!("outside scope: {outside} rows not listed ({})\n", parts.join("; ")));
+    text.push_str(&format!(
+      "outside scope: {outside} rows not listed ({}){dir_summary}\n",
+      parts.join("; ")
+    ));
   }
   let frontier = data.get("frontier").and_then(Value::as_u64).unwrap_or(0);
   if frontier > 0 {

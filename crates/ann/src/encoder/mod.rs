@@ -30,6 +30,7 @@ mod forward;
 mod gemm_x86;
 mod gemm_i4;
 mod gemm_i8;
+mod gemm_tmac;
 #[cfg(feature = "encoder-gpu")]
 mod gemm_wgpu;
 mod reranker;
@@ -43,12 +44,13 @@ use std::sync::OnceLock;
 use forward::{LayerWeights, ModelWeights};
 use gemm_i4::Int4Layer;
 use gemm_i8::Int8Layer;
+use gemm_tmac::TmacLayer;
 pub use f16::{f16_bits_to_f32, f32_to_f16_bits};
 pub use forward::{
-  AttentionMask, GemmPath, NormKind, NormPlacement, PoolingKind, SequenceClassifierHead,
-  TokenBatch, TransformerSpec, bench_gemm, bench_gemm_i4, forward_batch_cached_prefix,
-  forward_batch_general, l2_normalize, rms_norm, score_pairs, score_pairs_cached_prefix,
-  set_throughput_shards, throughput_shards,
+  AttentionMask, GemmPath, NormKind, NormPlacement, PartialForward, PoolingKind,
+  SequenceClassifierHead, TokenBatch, TransformerSpec, bench_gemm, bench_gemm_i4, bench_gemm_tmac,
+  forward_batch_cached_prefix, forward_batch_general, l2_normalize, rms_norm, score_pairs,
+  score_pairs_cached_prefix, set_throughput_shards, throughput_shards,
 };
 pub use reranker::CrossEncoder;
 pub use tokenizer_bpe::ByteLevelBpe;
@@ -59,6 +61,9 @@ pub use gemm_i4::{
 pub use gemm_i8::{
   Int8Isa, QuantizedMatrix, detect as int8_kernel, gemm_i8, gemm_i8_under,
   present_kernels as int8_kernels_present,
+};
+pub use gemm_tmac::{
+  QuantizedMatrixTmac, TmacIsa, detect_tmac, gemm_tmac, gemm_tmac_under, present_tmac_kernels,
 };
 #[cfg(feature = "encoder-gpu")]
 pub use gemm_wgpu::{GpuGemm, Tile, TransferReport};
@@ -85,6 +90,7 @@ impl DocSideRung {
   fn default_cpu_path() -> GemmPath<'static> {
     if let Ok(override_gemm) = std::env::var("VORPAL_DOC_GEMM") {
       match override_gemm.as_str() {
+        "tmac" => return GemmPath::Tmac,
         "int4" => return GemmPath::Int4,
         "int8" => return GemmPath::Int8,
         "f32" | "fixed" => return GemmPath::FixedOrder,
@@ -195,12 +201,14 @@ pub struct CodeEncoder {
   identity: u128,
   /// The doc-side ladder, chosen on first use (see [`DocSideRung`]).
   rung: OnceLock<DocSideRung>,
-  /// The int8 projections, quantized at the first [`GemmPath::Int8`] embed
-  /// (≈113 MB beside the mapped f32 weights); an error there is stable.
+  /// The int8 projections, quantized at the first [`GemmPath::Int8`] embed (or loaded
+  /// zero-copy via mmap from `model.vorpal.q8.<isa>.bin`, ~127 MB on `i8mm`).
   int8: OnceLock<Result<Vec<Int8Layer>, String>>,
   /// The group-32 int4 projections, quantized at the first [`GemmPath::Int4`]
   /// embed (≈64 MB beside the mapped weights); an error there is stable.
   int4: OnceLock<Result<Vec<Int4Layer>, String>>,
+  /// QuIP# 2-bit `T-MAC` LUT projections (~32 MB beside the mapped weights).
+  tmac: OnceLock<Result<Vec<TmacLayer>, String>>,
 }
 
 impl CodeEncoder {
@@ -295,31 +303,42 @@ impl CodeEncoder {
       rung: OnceLock::new(),
       int8: OnceLock::new(),
       int4: OnceLock::new(),
+      tmac: OnceLock::new(),
     };
     // Fail at open, not first embed: every tensor must exist with its exact shape.
-    encoder.model_weights(None, None)?;
+    encoder.model_weights(None, None, None)?;
     Ok(encoder)
   }
 
-  /// The int8 projections (module doc of `gemm_i8`), quantized once per handle
-  /// at first use — rows in parallel; ~113 M weights.
+  /// The int8 projections (module doc of `gemm_i8`): loads zero-copy via mmap from
+  /// `model.vorpal.q8.<isa>.bin` when coherent (<0.3 ms CLI startup), else quantizes
+  /// compactly in parallel (`~127 MB` on `i8mm` — dropping redundant unpacked copies)
+  /// and atomically persists the cache beside `model.safetensors` when writable.
   fn int8_layers(&self) -> Result<&[Int8Layer], String> {
     let built = self.int8.get_or_init(|| {
-      let weights = self.model_weights(None, None)?;
+      let cache_path = self.weights_path.with_file_name(gemm_i8::int8_cache_filename());
+      if let Some(loaded) =
+        gemm_i8::load_int8_cache(&cache_path, self.identity, self.layers, self.dim, self.inner)
+      {
+        return Ok(loaded);
+      }
+      let weights = self.model_weights(None, None, None)?;
       let (dim, inner) = (self.dim, self.inner);
-      weights
+      let layers = weights
         .layers
         .iter()
         .map(|layer| {
           Ok(Int8Layer {
-            wqkv: QuantizedMatrix::quantize(layer.wqkv, 3 * dim, dim)?,
-            out_proj: QuantizedMatrix::quantize(layer.out_proj, dim, dim)?,
-            fc11: QuantizedMatrix::quantize(layer.fc11, inner, dim)?,
-            fc12: QuantizedMatrix::quantize(layer.fc12, inner, dim)?,
-            fc2: QuantizedMatrix::quantize(layer.fc2, dim, inner)?,
+            wqkv: QuantizedMatrix::quantize_compact(layer.wqkv, 3 * dim, dim)?,
+            out_proj: QuantizedMatrix::quantize_compact(layer.out_proj, dim, dim)?,
+            fc11: QuantizedMatrix::quantize_compact(layer.fc11, inner, dim)?,
+            fc12: QuantizedMatrix::quantize_compact(layer.fc12, inner, dim)?,
+            fc2: QuantizedMatrix::quantize_compact(layer.fc2, dim, inner)?,
           })
         })
-        .collect::<Result<Vec<_>, String>>()
+        .collect::<Result<Vec<_>, String>>()?;
+      let _ = gemm_i8::save_int8_cache(&cache_path, self.identity, dim, inner, &layers);
+      Ok(layers)
     });
     built.as_deref().map_err(Clone::clone)
   }
@@ -333,7 +352,7 @@ impl CodeEncoder {
   /// first use — rows in parallel; ~64 MB for CodeRankEmbed-137M.
   fn int4_layers(&self) -> Result<&[Int4Layer], String> {
     let built = self.int4.get_or_init(|| {
-      let weights = self.model_weights(None, None)?;
+      let weights = self.model_weights(None, None, None)?;
       let (dim, inner) = (self.dim, self.inner);
       weights
         .layers
@@ -357,10 +376,38 @@ impl CodeEncoder {
     self.int4.get().and_then(|r| r.as_ref().ok()).map_or(0, |layers| layers.iter().map(Int4Layer::bytes).sum())
   }
 
+  /// QuIP# 2-bit `T-MAC` LUT projections (~32 MB total for 137M params).
+  fn tmac_layers(&self) -> Result<&[TmacLayer], String> {
+    let built = self.tmac.get_or_init(|| {
+      let weights = self.model_weights(None, None, None)?;
+      let (dim, inner) = (self.dim, self.inner);
+      weights
+        .layers
+        .iter()
+        .map(|layer| {
+          Ok(TmacLayer {
+            wqkv: QuantizedMatrixTmac::quantize(layer.wqkv, 3 * dim, dim)?,
+            out_proj: QuantizedMatrixTmac::quantize(layer.out_proj, dim, dim)?,
+            fc11: QuantizedMatrixTmac::quantize(layer.fc11, inner, dim)?,
+            fc12: QuantizedMatrixTmac::quantize(layer.fc12, inner, dim)?,
+            fc2: QuantizedMatrixTmac::quantize(layer.fc2, dim, inner)?,
+          })
+        })
+        .collect::<Result<Vec<_>, String>>()
+    });
+    built.as_deref().map_err(Clone::clone)
+  }
+
+  /// Bytes the QuIP# 2-bit `T-MAC` projections hold once built.
+  pub fn tmac_bytes(&self) -> usize {
+    self.tmac.get().and_then(|r| r.as_ref().ok()).map_or(0, |layers| layers.iter().map(TmacLayer::bytes).sum())
+  }
+
   fn model_weights<'a>(
     &'a self,
     int8: Option<&'a [Int8Layer]>,
     int4: Option<&'a [Int4Layer]>,
+    tmac: Option<&'a [TmacLayer]>,
   ) -> Result<ModelWeights<'a>, String> {
     let mut layers = Vec::with_capacity(self.layers);
     for layer in 0..self.layers {
@@ -368,6 +415,7 @@ impl CodeEncoder {
       layers.push(LayerWeights {
         int8: int8.and_then(|layers| layers.get(layer)),
         int4: int4.and_then(|layers| layers.get(layer)),
+        tmac: tmac.and_then(|layers| layers.get(layer)),
         wqkv: self
           .weights
           .matrix(&format!("{prefix}attn.Wqkv.weight"), 3 * self.dim, self.dim)?,
@@ -429,7 +477,7 @@ impl CodeEncoder {
   #[cfg(feature = "encoder-gpu")]
   pub fn open_gpu_with(&self, tile: Option<Tile>) -> Result<GpuGemm, String> {
     let mut gpu = GpuGemm::open_with(&[self.dim, self.inner], tile)?;
-    let weights = self.model_weights(None, None)?;
+    let weights = self.model_weights(None, None, None)?;
     for layer in &weights.layers {
       for matrix in [layer.wqkv, layer.out_proj, layer.fc11, layer.fc12, layer.fc2] {
         gpu.make_resident(matrix)?;
@@ -441,7 +489,7 @@ impl CodeEncoder {
   /// The six GEMM shapes of one layer as `(dim_in, weight, rows_out)` — the
   /// bench's dispatch-only ceiling walks them with the resident weights.
   pub fn layer_gemm_shapes(&self, layer: usize) -> Result<Vec<GemmShape<'_>>, String> {
-    let weights = self.model_weights(None, None)?;
+    let weights = self.model_weights(None, None, None)?;
     let layer = weights
       .layers
       .get(layer)
@@ -519,16 +567,17 @@ impl CodeEncoder {
 
   /// CLS embedding BEFORE normalization — the reference-parity surface.
   pub fn embed_raw(&self, text: &str) -> Result<Vec<f32>, String> {
-    forward::forward(&self.model_weights(None, None)?, &self.clamped_ids(text))
+    forward::forward(&self.model_weights(None, None, None)?, &self.clamped_ids(text))
   }
 
   /// Query-side GEMM path: defaults to group-32 `Int8` (`Q8_0`, 0.9977 cosine
   /// parity, 4–5× faster than fixed-order FP32, bit-identical across OSes/ISAs/
   /// threads) whenever a SIMD int8 kernel is present, else `FixedOrder`.
-  /// Overridable via `VORPAL_QUERY_GEMM=int8|int4|throughput|f32` for A/B sweeps.
+  /// Overridable via `VORPAL_QUERY_GEMM=int8|tmac|int4|mixed48|throughput|f32` for A/B sweeps.
   pub fn query_gemm_path(&self) -> GemmPath<'static> {
     if let Ok(mode) = std::env::var("VORPAL_QUERY_GEMM") {
       match mode.as_str() {
+        "tmac" => return GemmPath::Tmac,
         "mixed48" => return GemmPath::Mixed48,
         "int8" => return GemmPath::Int8,
         "int4" => return GemmPath::Int4,
@@ -544,6 +593,22 @@ impl CodeEncoder {
     }
   }
 
+  fn weights_for_path<'a>(&'a self, path: GemmPath<'_>) -> Result<ModelWeights<'a>, String> {
+    let int8 = match path {
+      GemmPath::Int8 | GemmPath::Mixed48 => Some(self.int8_layers()?),
+      _ => None,
+    };
+    let int4 = match path {
+      GemmPath::Int4 | GemmPath::Mixed48 => Some(self.int4_layers()?),
+      _ => None,
+    };
+    let tmac = match path {
+      GemmPath::Tmac => Some(self.tmac_layers()?),
+      _ => None,
+    };
+    self.model_weights(int8, int4, tmac)
+  }
+
   /// L2-normalized embeddings for a BATCH of texts in ONE forward pass (the
   /// reranker's shape — every GEMM runs at full width over the concatenated token
   /// matrix). Per-text results are bitwise identical to [`Self::embed`], pinned
@@ -556,20 +621,96 @@ impl CodeEncoder {
   /// doc-side sidecar's entry (module doc): same tokenization, same forward,
   /// only the six GEMMs' summation order differs — parity pinned by the gated
   /// oracle (cosine ≥ 0.9999 vs `FixedOrder` on the goldens). `Int8` / `Int4` /
-  /// `Mixed48` swap the GEMMs for exact-integer quantized forms (weights quantized
-  /// lazily at first use, bit-identical across OSes and thread counts).
+  /// `Mixed48` / `Tmac` swap the GEMMs for exact-integer quantized forms (weights
+  /// quantized lazily at first use, bit-identical across OSes and thread counts).
   pub fn embed_batch_with(&self, texts: &[&str], path: GemmPath<'_>) -> Result<Vec<Vec<f32>>, String> {
     let sequences: Vec<Vec<u32>> = texts.iter().map(|text| self.clamped_ids(text)).collect();
     let borrowed: Vec<&[u32]> = sequences.iter().map(Vec::as_slice).collect();
-    let int8 = match path {
-      GemmPath::Int8 | GemmPath::Mixed48 => Some(self.int8_layers()?),
-      _ => None,
-    };
-    let int4 = match path {
-      GemmPath::Int4 | GemmPath::Mixed48 => Some(self.int4_layers()?),
-      _ => None,
-    };
-    let mut rows = forward::forward_batch_with(&self.model_weights(int8, int4)?, &borrowed, path)?;
+    let weights = self.weights_for_path(path)?;
+    let mut rows = forward::forward_batch_with(&weights, &borrowed, path)?;
+    for row in &mut rows {
+      l2_normalize(row);
+    }
+    Ok(rows)
+  }
+
+  /// Single-pass multi-checkpoint `(checkpoint_cls_per_layer, full_cls)` normalized embeddings
+  /// (zero extra FLOPs over a single full forward — used to analytically select the fastest
+  /// conformal early-exit depth `l* ∈ {L/3, L/2, 2L/3}` at warm time).
+  #[allow(clippy::type_complexity)]
+  pub fn embed_batch_checkpoints_and_full(
+    &self,
+    texts: &[&str],
+    checkpoints: &[usize],
+    path: GemmPath<'_>,
+  ) -> Result<(Vec<Vec<Vec<f32>>>, Vec<Vec<f32>>), String> {
+    let sequences: Vec<Vec<u32>> = texts.iter().map(|text| self.clamped_ids(text)).collect();
+    let borrowed: Vec<&[u32]> = sequences.iter().map(Vec::as_slice).collect();
+    let weights = self.weights_for_path(path)?;
+    let (mut snaps, mut full) =
+      forward::forward_batch_checkpoints_and_full(&weights, &borrowed, checkpoints, path)?;
+    for snap in &mut snaps {
+      for row in snap {
+        l2_normalize(row);
+      }
+    }
+    for row in &mut full {
+      l2_normalize(row);
+    }
+    Ok((snaps, full))
+  }
+
+  /// Single-pass `(layer_k_cls, full_cls)` normalized embeddings (used at warm time to
+  /// fit the Conformal Layer-4 Early-Exit Ridge probe and split-conformal quantile).
+  #[allow(clippy::type_complexity)]
+  pub fn embed_batch_prefix_and_full(
+    &self,
+    texts: &[&str],
+    stop_layer: usize,
+    path: GemmPath<'_>,
+  ) -> Result<(Vec<Vec<f32>>, Vec<Vec<f32>>), String> {
+    let sequences: Vec<Vec<u32>> = texts.iter().map(|text| self.clamped_ids(text)).collect();
+    let borrowed: Vec<&[u32]> = sequences.iter().map(Vec::as_slice).collect();
+    let weights = self.weights_for_path(path)?;
+    let (mut mid, mut full) =
+      forward::forward_batch_prefix_and_full(&weights, &borrowed, stop_layer, path)?;
+    for row in &mut mid {
+      l2_normalize(row);
+    }
+    for row in &mut full {
+      l2_normalize(row);
+    }
+    Ok((mid, full))
+  }
+
+  /// Run Layers `0..stop_layer` on `texts` and return a [`PartialForward`] with
+  /// L2-normalized `intermediate_cls` vectors for Conformal Early Exit pruning.
+  pub fn embed_batch_prefix(
+    &self,
+    texts: &[&str],
+    stop_layer: usize,
+    path: GemmPath<'_>,
+  ) -> Result<PartialForward, String> {
+    let sequences: Vec<Vec<u32>> = texts.iter().map(|text| self.clamped_ids(text)).collect();
+    let borrowed: Vec<&[u32]> = sequences.iter().map(Vec::as_slice).collect();
+    let weights = self.weights_for_path(path)?;
+    let mut partial = forward::forward_batch_prefix(&weights, &borrowed, stop_layer, path)?;
+    for row in &mut partial.intermediate_cls {
+      l2_normalize(row);
+    }
+    Ok(partial)
+  }
+
+  /// Continue Layers `stop_layer..layers` ONLY on `survivors` from a [`PartialForward`],
+  /// returning L2-normalized Layer-12 embeddings **bit-identical** to `embed_batch_with`.
+  pub fn embed_batch_suffix(
+    &self,
+    partial: &PartialForward,
+    survivors: &[usize],
+    path: GemmPath<'_>,
+  ) -> Result<Vec<Vec<f32>>, String> {
+    let weights = self.weights_for_path(path)?;
+    let mut rows = forward::forward_batch_suffix(&weights, partial, survivors, path)?;
     for row in &mut rows {
       l2_normalize(row);
     }
@@ -586,16 +727,8 @@ impl CodeEncoder {
   ) -> Result<TokenBatch, String> {
     let sequences: Vec<Vec<u32>> = texts.iter().map(|text| self.clamped_ids(text)).collect();
     let borrowed: Vec<&[u32]> = sequences.iter().map(Vec::as_slice).collect();
-    let int8 = match path {
-      GemmPath::Int8 | GemmPath::Mixed48 => Some(self.int8_layers()?),
-      _ => None,
-    };
-    let int4 = match path {
-      GemmPath::Int4 | GemmPath::Mixed48 => Some(self.int4_layers()?),
-      _ => None,
-    };
-    let (mut cls_rows, token_rows) =
-      forward::forward_batch_with_tokens(&self.model_weights(int8, int4)?, &borrowed, path)?;
+    let weights = self.weights_for_path(path)?;
+    let (mut cls_rows, token_rows) = forward::forward_batch_with_tokens(&weights, &borrowed, path)?;
     for row in &mut cls_rows {
       l2_normalize(row);
     }

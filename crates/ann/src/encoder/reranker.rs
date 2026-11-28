@@ -328,6 +328,7 @@ impl CrossEncoder {
       layers.push(LayerWeights {
         int8: int8.and_then(|l| l.get(layer)),
         int4: None,
+        tmac: None,
         wqkv: self
           .weights
           .matrix(&format!("{prefix}attn.Wqkv.weight"), qkv_out, self.dim)?,

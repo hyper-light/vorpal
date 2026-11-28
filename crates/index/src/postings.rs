@@ -1577,6 +1577,32 @@ impl Postings {
     mask_doc: Option<(u32, &[String])>,
     sdm_ctx: Option<(&Kg, Option<&SketchSidecar>)>,
   ) -> Option<Vec<u64>> {
+    self
+      .bm25_ranked_with_bridge_scored(
+        query_tokens,
+        extra_terms,
+        bridge_terms,
+        pool,
+        admit,
+        mask_doc,
+        sdm_ctx,
+      )
+      .map(|pairs| pairs.into_iter().map(|(id, _)| id).collect())
+  }
+
+  /// Like [`Postings::bm25_ranked_with_bridge`], returning `(node_id, bm25f_sdm_score)`
+  /// pairs for Empirical Null-CDF Fisher Log-Odds Fusion + Continuous NQC (`ann.fusion.calib`).
+  #[allow(clippy::too_many_arguments)]
+  pub fn bm25_ranked_with_bridge_scored(
+    &self,
+    query_tokens: &[String],
+    extra_terms: &[(String, f32)],
+    bridge_terms: &[(String, f32)],
+    pool: usize,
+    admit: impl Fn(u32) -> bool,
+    mask_doc: Option<(u32, &[String])>,
+    sdm_ctx: Option<(&Kg, Option<&SketchSidecar>)>,
+  ) -> Option<Vec<(u64, f32)>> {
     if query_tokens.is_empty() || self.doc_count == 0 || pool == 0 {
       return None;
     }
@@ -1866,7 +1892,7 @@ impl Postings {
     }
 
     ranked.truncate(pool);
-    Some(ranked.into_iter().map(|(id, _)| id as u64).collect())
+    Some(ranked.into_iter().map(|(id, score)| (id as u64, score)).collect())
   }
 }
 

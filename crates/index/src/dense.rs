@@ -659,6 +659,67 @@ impl<'a> SurfaceBuilder<'a> {
     }
   }
 
+  /// Decompose definition `id` into distinct structural code facets for MUVERA Fixed-Dimensional
+  /// Encodings (`vorpal_ann::MuveraFde`, Wave C4 / Wave 6): `[head, doc_comment, body_head,
+  /// salient_tail, sketch]`, omitting empty facets so every facet vector carries distinct
+  /// semantic evidence without drowning out fine-grained matches in one pooled CLS vector.
+  pub(crate) fn facets(&mut self, kg: &Kg, id: u64) -> Vec<String> {
+    let Some(view) = kg.node(NodeId::new(id)) else {
+      return Vec::new();
+    };
+    let mut head = surface_of(&view);
+    if matches!(
+      view.kind,
+      vorpal_kg::SymbolKind::Method
+        | vorpal_kg::SymbolKind::Constructor
+        | vorpal_kg::SymbolKind::Field
+        | vorpal_kg::SymbolKind::Property
+    ) {
+      let containers = crate::postings::enclosing_container_names(kg, NodeId::new(id));
+      if let Some(parent) = containers.first()
+        && !view.name.contains(parent.as_str())
+      {
+        head = format!("{parent} {head}");
+      }
+    }
+    let mut out = vec![head];
+    let (start, end) = (view.span.0 as usize, view.span.1 as usize);
+    let (path, recipe) = (view.path.to_string(), self.recipe);
+    let mut had_source = false;
+    if recipe.reads_source() && end > start
+      && let Some(bytes) = self.file_bytes(&path)
+    {
+      had_source = true;
+      let doc = leading_comment(bytes, start, &path);
+      if !doc.is_empty() {
+        out.push(doc);
+      }
+      if recipe == SurfaceRecipe::HeadDocBody {
+        let body = body_head(bytes, (start, end));
+        if !body.is_empty() {
+          out.push(body);
+        }
+        let tail = body_salient_tail(bytes, (start, end));
+        if !tail.is_empty() {
+          out.push(tail);
+        }
+      }
+    }
+    if let Some(sketch) = self.sketch {
+      let full = sketch.sketch(id);
+      let extra = if had_source {
+        let doc = sketch.doc_sentence(id);
+        full.strip_prefix(doc).unwrap_or(full).trim()
+      } else {
+        full.trim()
+      };
+      if !extra.is_empty() {
+        out.push(extra.to_string());
+      }
+    }
+    out
+  }
+
   /// `head + extra` cut so the whole surface fits `token_cap`: each pass scales the
   /// extra text by the measured tokens-over-cap ratio (at a char boundary) until it
   /// fits — converges in a few passes since the ratio strictly shrinks the text.
@@ -1162,6 +1223,11 @@ pub(crate) fn fill(
     checkpoint(dir, stamp, dim, &rows, &mut record)?;
     return Ok(record);
   }
+  if rows.len() > 0
+    && cap_secs.is_some_and(|cap| round_started.elapsed().as_secs_f64() >= cap)
+  {
+    return Ok(record);
+  }
   let mut committed = rows.len();
   let mut round_batches = 0usize;
   let mut round_tokens = 0u64;
@@ -1549,6 +1615,16 @@ impl DenseSidecar {
   /// Row count — read by the bench-internals probes and cross-generation donor scan.
   pub(crate) fn len(&self) -> usize {
     self.n
+  }
+
+  /// Embedding width of persisted rows (`dim`).
+  pub(crate) fn dim(&self) -> usize {
+    self.dim
+  }
+
+  /// Contiguous slice of covered node IDs in coverage order.
+  pub(crate) fn ids_slice(&self) -> Option<&[u64]> {
+    self.sections().map(|(ids, _, _, _, _)| ids)
   }
 
   /// The dense list's length for a fusion pool of `pool` rows — see

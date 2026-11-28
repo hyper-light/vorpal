@@ -99,6 +99,7 @@ fn scope_spec(options: &ScopeOptions) -> vorpal_index::ScopeSpec {
     lang: options.lang.clone(),
     exported: options.exported,
     changed_since: options.changed_since.clone(),
+    ..Default::default()
   }
 }
 

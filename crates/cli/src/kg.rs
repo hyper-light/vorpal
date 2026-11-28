@@ -981,12 +981,22 @@ pub fn run_graph(arg: GraphArg) -> Result<ExitCode> {
       .map_err(|err| anyhow::anyhow!(err.to_string()))
       .with_context(|| missing_index_hint(&dir))?;
     let gen_dir = vorpal_index::resolve_index_dir(&dir);
+    let within = cli_scope(
+      &dir,
+      &arg.within,
+      &arg.except,
+      &arg.classes,
+      false,
+      arg.changed_since.as_deref(),
+      None,
+    )?;
     let filter = vorpal_index::records::DeadFilter {
       kind: arg.kind,
       path_prefix: arg.prefix,
       path_suffix: arg.path,
       exported_only: arg.exported,
       exclude_tests: arg.no_tests,
+      within,
     };
     match arg.format {
       OutputFormat::Text => {

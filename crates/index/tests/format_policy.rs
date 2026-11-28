@@ -198,6 +198,20 @@ fn generated_table() -> String {
       version_of("crates/index/src/lib.rs", "RERANK_CACHE_VERSION"),
       "cache ignored → starts empty, repopulated lazily on rerank misses",
     ),
+    (
+      "conformal Layer-4 early-exit probe (`ann.exit.bin`), a warm sidecar outside generation identity",
+      "VERSION",
+      "crates/index/src/exit_probe.rs",
+      version_of("crates/index/src/exit_probe.rs", "VERSION"),
+      "sidecar treated as absent → reranker runs full 12-layer forward → warm rebuilds",
+    ),
+    (
+      "empirical null-CDF Fisher log-odds fusion calibration (`ann.fusion.calib`), a warm sidecar outside generation identity",
+      "VERSION",
+      "crates/index/src/fusion_calib.rs",
+      version_of("crates/index/src/fusion_calib.rs", "VERSION"),
+      "sidecar treated as absent → fusion serves standard RRF → warm recalibrates",
+    ),
   ];
 
   let mut table = String::from("| Artifact | Constant | Value | On mismatch |\n|---|---|---|---|\n");

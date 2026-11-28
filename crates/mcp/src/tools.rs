@@ -368,6 +368,7 @@ pub fn structural_search(
   spec: &PatternSpec<'_>,
   lang: &str,
   path_suffix: Option<&str>,
+  within: Option<&vorpal_index::PathScope>,
   tier: Option<&TextTier>,
   walk_epoch: Option<u64>,
 ) -> Result<(Vec<StructuralHit>, WalkStats), String> {
@@ -378,6 +379,16 @@ pub fn structural_search(
   let prefilter = Prefilter::for_pattern(&pattern);
   let candidates = tier.and_then(|t| t.index.candidates_for_literals(&pattern.required_literals()));
   let files = files_of_cached(root, lang, path_suffix, walk_epoch);
+  let files = match within.filter(|s| !s.is_empty()) {
+    Some(scope) => std::sync::Arc::new(
+      files
+        .iter()
+        .filter(|path| scope.admits(&path.to_string_lossy()))
+        .cloned()
+        .collect(),
+    ),
+    None => files,
+  };
   vorpal_kg::phase_stamp("structural: files listed");
   let shape = vorpal_index::callsite::shape_of(spec, lang);
   // A record from a call reference's span: line and column counted from the bytes (the
@@ -430,6 +441,7 @@ pub fn rule_search(
   root: &Path,
   rule_yaml: &str,
   path_suffix: Option<&str>,
+  within: Option<&vorpal_index::PathScope>,
   tier: Option<&TextTier>,
   walk_epoch: Option<u64>,
 ) -> Result<(Vec<RuleHit>, WalkStats), String> {
@@ -467,6 +479,16 @@ pub fn rule_search(
     let prefilter = Prefilter::from_literals(literals.clone());
     let candidates = tier.and_then(|t| t.index.candidates_for_literals(&literals));
     let files = files_of_cached(root, lang, path_suffix, walk_epoch);
+    let files = match within.filter(|s| !s.is_empty()) {
+      Some(scope) => std::sync::Arc::new(
+        files
+          .iter()
+          .filter(|path| scope.admits(&path.to_string_lossy()))
+          .cloned()
+          .collect(),
+      ),
+      None => files,
+    };
     let bare_spec = bare.as_deref().map(PatternSpec::plain);
     let shape = bare_spec.as_ref().and_then(|spec| vorpal_index::callsite::shape_of(spec, lang));
     let rule_id = config.id.clone();

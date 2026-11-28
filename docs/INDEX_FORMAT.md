@@ -87,6 +87,8 @@ migration, policy #1). The format is a property of a generation, never mixed wit
 | distilled dense complement (`ann.distill`), a warm sidecar outside generation identity | `VERSION` (crates/index/src/distill.rs) | 5 | sidecar treated as absent → partial `ann.dense` serves alone → warm rebuilds |
 | neural vocabulary bridge (`ann.vocab.dense`), a warm sidecar outside generation identity | `VOCAB_VERSION` (crates/index/src/distill.rs) | 1 | sidecar treated as absent → BM25F runs without neural vocab bridging → warm rebuilds |
 | persistent reranker cache (`ann.rerank.cache`), a query-time cache outside generation identity | `RERANK_CACHE_VERSION` (crates/index/src/lib.rs) | 1 | cache ignored → starts empty, repopulated lazily on rerank misses |
+| conformal Layer-4 early-exit probe (`ann.exit.bin`), a warm sidecar outside generation identity | `VERSION` (crates/index/src/exit_probe.rs) | 2 | sidecar treated as absent → reranker runs full 12-layer forward → warm rebuilds |
+| empirical null-CDF Fisher log-odds fusion calibration (`ann.fusion.calib`), a warm sidecar outside generation identity | `VERSION` (crates/index/src/fusion_calib.rs) | 2 | sidecar treated as absent → fusion serves standard RRF → warm recalibrates |
 <!-- END GENERATED VERSION TABLE -->
 
 The ANN tier itself (`ann.bin` + `ann.files` + `ann.stamp`) is freshness-gated by the

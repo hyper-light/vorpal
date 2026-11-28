@@ -159,7 +159,7 @@ pub fn text_search(
         return None;
       }
       if let Some(prefix) = q.prefix
-        && !run.path.starts_with(prefix)
+        && !crate::path_matches_prefix_segment(&run.path, prefix)
       {
         return None;
       }
@@ -254,16 +254,21 @@ pub fn text_search(
   let (per_file, population): (Vec<Option<Outcome>>, u64) = match &admitted_runs {
     Some(idx) => {
       // The in-scope population, for the pruned count: per-language totals from the run
-      // index when there is no prefix (no per-query walk of every run), a walk otherwise.
-      let population = match (&run_index, q.prefix) {
-        (Some(index), None) => index.count_where(|lang| match (q.lang, lang) {
+      // index when there is no prefix or scope (no per-query walk of every run), a walk otherwise.
+      let unscoped = q.within.is_none_or(crate::PathScope::is_empty);
+      let population = match (&run_index, q.prefix, unscoped) {
+        (Some(index), None, true) => index.count_where(|lang| match (q.lang, lang) {
           (None, _) => true,
           (Some(filter), Some(lang)) => format!("{lang:?}").eq_ignore_ascii_case(filter) || lang.to_string() == filter,
           (Some(_), None) => false,
         }),
         _ => runs
           .iter()
-          .filter(|run| lang_ok(&run.path) && q.prefix.is_none_or(|p| run.path.starts_with(p)))
+          .filter(|run| {
+            lang_ok(&run.path)
+              && q.prefix.is_none_or(|p| crate::path_matches_prefix_segment(&run.path, p))
+              && q.within.is_none_or(|scope| scope.admits(&run.path))
+          })
           .count() as u64,
       };
       (
@@ -365,7 +370,10 @@ fn symbol_scoped(
     if view.kind == vorpal_kg::SymbolKind::File || view.span.1 <= view.span.0 {
       continue;
     }
-    if q.within.is_some_and(|scope| !scope.admits(view.path)) {
+    if q
+      .within
+      .is_some_and(|scope| !scope.admits_node(view.path, view.kind, view.exported))
+    {
       continue;
     }
     if let Some(lang) = q.lang
@@ -491,6 +499,19 @@ pub fn unattributed_mentions(
   attributed: &std::collections::HashSet<&str>,
   max_results: usize,
 ) -> Result<MentionReport, String> {
+  unattributed_mentions_scoped(kg, artifacts_dir, name, attributed, max_results, None)
+}
+
+/// [`unattributed_mentions`] bounded by an optional [`crate::PathScope`] so `mentions: true`
+/// on scoped `graph` queries never scans or leaks files outside the caller's radius.
+pub fn unattributed_mentions_scoped(
+  kg: &Kg,
+  artifacts_dir: Option<&Path>,
+  name: &str,
+  attributed: &std::collections::HashSet<&str>,
+  max_results: usize,
+  within: Option<&crate::PathScope>,
+) -> Result<MentionReport, String> {
   let pattern = format!(r"\b{}\b", regex::escape(name));
   let q = TextQuery {
     pattern: &pattern,
@@ -499,7 +520,7 @@ pub fn unattributed_mentions(
     prefix: None,
     max_results: MAX_RESULTS_CAP,
     symbol: None,
-    within: None,
+    within,
   };
   let report = text_search(kg, artifacts_dir, &q)?;
   let mut records: Vec<TextMatchRecord> = report

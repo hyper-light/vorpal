@@ -36,7 +36,10 @@
 use rayon::prelude::*;
 
 use super::gemm_i4::{Int4Layer, QuantizedMatrixI4};
-use super::gemm_i8::{Int8Layer, QuantizedMatrix};
+use super::gemm_i8::{
+  Int8Layer, Q8_BLOCK, QuantizedActivations, QuantizedMatrix, gemm_i8_prequant, quantize_block,
+};
+use super::gemm_tmac::{QuantizedMatrixTmac, TmacLayer};
 #[cfg(feature = "encoder-gpu")]
 use super::gemm_wgpu::GpuGemm;
 
@@ -76,6 +79,10 @@ pub enum GemmPath<'a> {
   /// `fc2` — ~40% less RAM bandwidth than pure `Int8` with near-`Int8` cosine parity
   /// and 100% bit-identical cross-OS/ISA/thread determinism.
   Mixed48,
+  /// QuIP# block-64 signed Walsh–Hadamard incoherence + 2-bit bit-plane `T-MAC` LUT
+  /// GEMM (Wave C3: ~32 MB weights for 137M, pure `vqtbl1q_s8` / `vpshufb` / scalar,
+  /// 100% bit-identical across OSes, ISAs, and thread counts).
+  Tmac,
 }
 
 impl PartialEq for GemmPath<'_> {
@@ -85,7 +92,8 @@ impl PartialEq for GemmPath<'_> {
       | (GemmPath::Throughput, GemmPath::Throughput)
       | (GemmPath::Int8, GemmPath::Int8)
       | (GemmPath::Int4, GemmPath::Int4)
-      | (GemmPath::Mixed48, GemmPath::Mixed48) => true,
+      | (GemmPath::Mixed48, GemmPath::Mixed48)
+      | (GemmPath::Tmac, GemmPath::Tmac) => true,
       #[cfg(feature = "encoder-gpu")]
       (GemmPath::Gpu(a), GemmPath::Gpu(b)) => std::ptr::eq(*a, *b),
       _ => false,
@@ -113,6 +121,7 @@ impl GemmPath<'_> {
       GemmPath::Int8 => super::gemm_i8::detect().label(),
       GemmPath::Int4 => super::gemm_i4::detect_i4().label(),
       GemmPath::Mixed48 => "mixed48-q4q8",
+      GemmPath::Tmac => super::gemm_tmac::detect_tmac().label(),
     }
   }
 
@@ -252,6 +261,9 @@ pub struct LayerWeights<'a> {
   /// The group-32 int4 forms of the five projections — present only under
   /// [`GemmPath::Int4`] (quantized lazily by the encoder handle).
   pub int4: Option<&'a Int4Layer>,
+  /// QuIP# 2-bit `T-MAC` LUT forms of the five projections — present only under
+  /// [`GemmPath::Tmac`].
+  pub tmac: Option<&'a TmacLayer>,
   pub wqkv: &'a [f32],
   pub out_proj: &'a [f32],
   pub norm1_weight: &'a [f32],
@@ -307,6 +319,65 @@ fn layer_norm(x: &mut [f32], dim: usize, weight: &[f32], bias: &[f32], eps: f64)
   }
 }
 
+/// Fused `LayerNorm` + group-32 `Int8` activation quantization in ONE L1-resident pass
+/// per row (Wave C3): writes the exact same normalized `f32` values into `x` AND emits
+/// bit-identical group-32 `QuantizedActivations` while the 3 KB row is hot in L1 cache.
+fn layer_norm_and_quantize_q8(
+  x: &mut [f32],
+  dim: usize,
+  weight: &[f32],
+  bias: &[f32],
+  eps: f64,
+) -> QuantizedActivations {
+  let rows = x.len() / dim;
+  let blocks = dim.div_ceil(Q8_BLOCK);
+  let stride = blocks * Q8_BLOCK;
+  let mut codes = vec![0i8; rows * stride];
+  let mut scales = vec![0.0f32; rows * blocks];
+  let norm_and_q = |row: &mut [f32], row_codes: &mut [i8], row_scales: &mut [f32]| {
+    let mut total = 0.0f64;
+    for value in row.iter() {
+      total += *value as f64;
+    }
+    let mean = total / dim as f64;
+    let mut spread = 0.0f64;
+    for value in row.iter() {
+      let diff = *value as f64 - mean;
+      spread += diff * diff;
+    }
+    let inv = 1.0 / (spread / dim as f64 + eps).sqrt();
+    for (value, (w, b)) in row.iter_mut().zip(weight.iter().zip(bias)) {
+      *value = (((*value as f64 - mean) * inv) * *w as f64 + *b as f64) as f32;
+    }
+    for (b, scale_slot) in row_scales.iter_mut().enumerate().take(blocks) {
+      let start = b * Q8_BLOCK;
+      let end = (start + Q8_BLOCK).min(dim);
+      *scale_slot = quantize_block(&row[start..end], &mut row_codes[start..start + Q8_BLOCK]);
+    }
+  };
+  if rows <= 32 {
+    for ((row, rc), rs) in x
+      .chunks_exact_mut(dim)
+      .zip(codes.chunks_exact_mut(stride))
+      .zip(scales.chunks_exact_mut(blocks))
+    {
+      norm_and_q(row, rc, rs);
+    }
+  } else {
+    x.par_chunks_exact_mut(dim)
+      .zip(codes.par_chunks_exact_mut(stride))
+      .zip(scales.par_chunks_exact_mut(blocks))
+      .for_each(|((row, rc), rs)| norm_and_q(row, rc, rs));
+  }
+  QuantizedActivations {
+    codes,
+    scales,
+    rows,
+    cols: dim,
+    blocks,
+  }
+}
+
 /// How many parallel f32 accumulator lanes each GEMM dot product uses — a FIXED
 /// structural constant of the reduction order (part of the numeric layout the
 /// parity oracle pins), sized to fill a 256-bit vector unit.
@@ -324,6 +395,22 @@ fn gemm(
   w: &[f32],
   q8: Option<&QuantizedMatrix>,
   q4: Option<&QuantizedMatrixI4>,
+  rows_out: usize,
+  out: &mut [f32],
+) -> Result<(), String> {
+  gemm_full(path, x, None, dim_in, w, q8, q4, None, rows_out, out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gemm_full(
+  path: GemmPath<'_>,
+  x: &[f32],
+  prequant: Option<&QuantizedActivations>,
+  dim_in: usize,
+  w: &[f32],
+  q8: Option<&QuantizedMatrix>,
+  q4: Option<&QuantizedMatrixI4>,
+  qt: Option<&QuantizedMatrixTmac>,
   rows_out: usize,
   out: &mut [f32],
 ) -> Result<(), String> {
@@ -347,7 +434,10 @@ fn gemm(
     #[cfg(not(feature = "encoder-gpu"))]
     GemmPath::_CpuOnly(_, never) => match never {},
     GemmPath::Int8 => match q8 {
-      Some(q) if q.rows() == rows_out && q.cols() == dim_in => super::gemm_i8::gemm_i8(x, q, out)?,
+      Some(q) if q.rows() == rows_out && q.cols() == dim_in => match prequant {
+        Some(act) => gemm_i8_prequant(act, q, out)?,
+        None => super::gemm_i8::gemm_i8(x, q, out)?,
+      },
       Some(_) => return Err("encoder: int8 weights disagree with the GEMM shape (invariant)".to_string()),
       None => return Err("encoder: int8 path without quantized weights (invariant)".to_string()),
     },
@@ -358,6 +448,11 @@ fn gemm(
         Some(q) if q.rows() == rows_out && q.cols() == dim_in => super::gemm_i8::gemm_i8(x, q, out)?,
         _ => return Err("encoder: int4/mixed48 path without quantized weights (invariant)".to_string()),
       },
+    },
+    GemmPath::Tmac => match qt {
+      Some(q) if q.rows() == rows_out && q.cols() == dim_in => super::gemm_tmac::gemm_tmac(x, q, out)?,
+      Some(_) => return Err("encoder: tmac weights disagree with the GEMM shape (invariant)".to_string()),
+      None => return Err("encoder: tmac path without quantized weights (invariant)".to_string()),
     },
   }
   Ok(())
@@ -387,6 +482,18 @@ pub fn bench_gemm_i4(
   out: &mut [f32],
 ) -> Result<(), String> {
   gemm(GemmPath::Int4, x, dim_in, w, None, Some(q4), rows_out, out)
+}
+
+/// Bench seam for QuIP# 2-bit `T-MAC` LUT GEMM (`examples/gemm_bench.rs`).
+pub fn bench_gemm_tmac(
+  x: &[f32],
+  dim_in: usize,
+  w: &[f32],
+  qt: &QuantizedMatrixTmac,
+  rows_out: usize,
+  out: &mut [f32],
+) -> Result<(), String> {
+  gemm_full(GemmPath::Tmac, x, None, dim_in, w, None, None, Some(qt), rows_out, out)
 }
 
 /// How many row-shards each throughput GEMM splits into, each shard an
@@ -613,11 +720,26 @@ pub fn forward_batch_with_tokens(
   Ok((cls_rows, token_rows))
 }
 
-fn forward_batch_core(
+/// Intermediate hidden-state snapshot produced by [`forward_batch_prefix`] after
+/// `stop_layer` transformer layers (Wave C3 Conformal Early Exit): allows callers to prune
+/// hopeless candidates using their Layer-`stop_layer` CLS embeddings and resume Layers
+/// `stop_layer..layers` ONLY on surviving contenders via [`forward_batch_suffix`], producing
+/// **100% bit-identical** Layer-12 embeddings to an uninterrupted full forward!
+pub struct PartialForward {
+  x: Vec<f32>,
+  offsets: Vec<usize>,
+  cos: Vec<f64>,
+  sin: Vec<f64>,
+  stop_layer: usize,
+  /// Intermediate CLS embeddings (pre-normalization) at `stop_layer`, one per input sequence.
+  pub intermediate_cls: Vec<Vec<f32>>,
+}
+
+#[allow(clippy::type_complexity)]
+fn prepare_embeddings(
   weights: &ModelWeights<'_>,
   sequences: &[&[u32]],
-  path: GemmPath<'_>,
-) -> Result<(Vec<f32>, Vec<usize>), String> {
+) -> Result<(Vec<f32>, Vec<usize>, Vec<f64>, Vec<f64>), String> {
   let (dim, heads) = (weights.dim, weights.heads);
   if dim == 0 || heads == 0 || dim % heads != 0 {
     return Err("encoder: degenerate architecture constants".to_string());
@@ -627,7 +749,7 @@ fn forward_batch_core(
     return Err("encoder: rotary needs an even head dim".to_string());
   }
   if sequences.is_empty() {
-    return Ok((Vec::new(), vec![0]));
+    return Ok((Vec::new(), vec![0], Vec::new(), Vec::new()));
   }
   let mut offsets = Vec::with_capacity(sequences.len() + 1);
   offsets.push(0usize);
@@ -645,14 +767,6 @@ fn forward_batch_core(
     offsets.push(offsets[offsets.len() - 1] + ids.len());
   }
   let total = offsets[offsets.len() - 1];
-  // Per global row: (sequence start, sequence end) — attention's block bounds.
-  let mut bounds = vec![(0u32, 0u32); total];
-  for window in offsets.windows(2) {
-    let (start, end) = (window[0], window[1]);
-    for bound in &mut bounds[start..end] {
-      *bound = (start as u32, end as u32);
-    }
-  }
 
   // Embeddings + emb_ln (per token; sequence-independent).
   let mut x = vec![0.0f32; total * dim];
@@ -679,6 +793,40 @@ fn forward_batch_core(
       let angle = position as f64 * inv_freq;
       cos[position * half + f] = angle.cos();
       sin[position * half + f] = angle.sin();
+    }
+  }
+  Ok((x, offsets, cos, sin))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_layers_range(
+  weights: &ModelWeights<'_>,
+  path: GemmPath<'_>,
+  x: &mut [f32],
+  offsets: &[usize],
+  cos: &[f64],
+  sin: &[f64],
+  start_layer: usize,
+  end_layer: usize,
+) -> Result<(), String> {
+  let n_seqs = offsets.len().saturating_sub(1);
+  if n_seqs == 0 || start_layer >= end_layer {
+    return Ok(());
+  }
+  let (dim, heads) = (weights.dim, weights.heads);
+  let head_dim = dim / heads;
+  let half = head_dim / 2;
+  let total = offsets[n_seqs];
+  let longest = offsets
+    .windows(2)
+    .map(|w| w[1] - w[0])
+    .max()
+    .unwrap_or(0);
+  let mut bounds = vec![(0u32, 0u32); total];
+  for window in offsets.windows(2) {
+    let (start, end) = (window[0], window[1]);
+    for bound in &mut bounds[start..end] {
+      *bound = (start as u32, end as u32);
     }
   }
   let rotate_row = |global: usize, row: &mut [f32], start: usize| {
@@ -718,37 +866,40 @@ fn forward_batch_core(
   let mut mlp_y = vec![0.0f32; total * weights.inner];
   let mut mlp_gate = vec![0.0f32; total * weights.inner];
   let mut mlp_out = vec![0.0f32; total * dim];
-  // Reusable attention scratch for small batches (zero per-layer heap allocs!).
   let mut k_panel_s = Vec::<f32>::with_capacity(longest * head_dim);
   let mut v_panel_s = Vec::<f32>::with_capacity(longest * head_dim);
   let mut w_buf_s = Vec::<f64>::with_capacity(longest);
   let mut h_acc_s = vec![0.0f64; head_dim];
   let scale = 1.0 / (head_dim as f64).sqrt();
   let mut clock = StageClock::new();
+  let fuse_q8 = path == GemmPath::Int8;
+  let mut next_qkv_act: Option<QuantizedActivations> = None;
 
-  for layer in &weights.layers {
-    // qkv: [total][3*dim] rows (t-major, then head, then component); unpack into
-    // contiguous q/k/v matrices [total][heads][head_dim] for the attention walk.
+  for layer_idx in start_layer..end_layer.min(weights.layers.len()) {
+    let layer = &weights.layers[layer_idx];
     let int8_of = |pick: fn(&Int8Layer) -> &QuantizedMatrix| layer.int8.map(pick);
     let int4_of = |pick: fn(&Int4Layer) -> &QuantizedMatrixI4| layer.int4.map(pick);
+    let tmac_of = |pick: fn(&TmacLayer) -> &QuantizedMatrixTmac| layer.tmac.map(pick);
     let fc2_path = if path == GemmPath::Mixed48 {
       GemmPath::Int8
     } else {
       path
     };
     clock.time(|c| &mut c.gemm, || {
-      gemm(
+      gemm_full(
         path,
-        &x,
+        x,
+        next_qkv_act.as_ref(),
         dim,
         layer.wqkv,
         int8_of(|l| &l.wqkv),
         int4_of(|l| &l.wqkv),
+        tmac_of(|l| &l.wqkv),
         3 * dim,
         &mut qkv,
       )
     })?;
-    // Fused QKV unpack + RoPE(q, k) in a SINGLE L1 pass (serial for ≤32 tokens, parallel above).
+    next_qkv_act = None;
     clock.time(
       |c| &mut c.other,
       || {
@@ -785,11 +936,7 @@ fn forward_batch_core(
         }
       },
     );
-    // Attention per `(sequence, head)` with L1-contiguous gathered K_h / V_h panels:
-    // zero-allocation serial path for tiny query batches (`total <= 32`), parallel per
-    // `(seq, head)` for larger batches — 100% bit-identical either way!
     clock.time(|c| &mut c.attention, || {
-      let n_seqs = sequences.len();
       if total <= 32 {
         for seq in 0..n_seqs {
           let start = offsets[seq];
@@ -920,27 +1067,39 @@ fn forward_batch_core(
       }
     });
     clock.time(|c| &mut c.gemm, || {
-      gemm(
+      gemm_full(
         path,
         &context,
+        None,
         dim,
         layer.out_proj,
         int8_of(|l| &l.out_proj),
         int4_of(|l| &l.out_proj),
+        tmac_of(|l| &l.out_proj),
         dim,
         &mut attn_out,
       )
     })?;
-    clock.time(|c| &mut c.other, || residual_add(&mut x, &attn_out));
-    clock.time(|c| &mut c.norm, || {
-      layer_norm(&mut x, dim, layer.norm1_weight, layer.norm1_bias, weights.layer_norm_eps)
+    clock.time(|c| &mut c.other, || residual_add(x, &attn_out));
+    // Fused norm1 + Q8 activation quantization: feeds BOTH `fc11` AND `fc12` in ONE L1 pass!
+    let mlp_act: Option<QuantizedActivations> = clock.time(|c| &mut c.norm, || {
+      if fuse_q8 {
+        Some(layer_norm_and_quantize_q8(
+          x,
+          dim,
+          layer.norm1_weight,
+          layer.norm1_bias,
+          weights.layer_norm_eps,
+        ))
+      } else {
+        layer_norm(x, dim, layer.norm1_weight, layer.norm1_bias, weights.layer_norm_eps);
+        None
+      }
     });
-    // Optional GPU fused MLP (behind `encoder-gpu` feature); CPU-only builds
-    // always take the per-GEMM form below.
     let fused = clock.time(|c| &mut c.gemm, || match path {
       #[cfg(feature = "encoder-gpu")]
       GemmPath::Gpu(gpu) => gpu
-        .mlp(&x, dim, layer.fc11, layer.fc12, layer.fc2, weights.inner, total, &mut mlp_out)
+        .mlp(x, dim, layer.fc11, layer.fc12, layer.fc2, weights.inner, total, &mut mlp_out)
         .map_err(|reason| gpu.retire(reason))
         .is_ok(),
       #[cfg(not(feature = "encoder-gpu"))]
@@ -949,34 +1108,38 @@ fn forward_batch_core(
       | GemmPath::Throughput
       | GemmPath::Int8
       | GemmPath::Int4
-      | GemmPath::Mixed48 => false,
+      | GemmPath::Mixed48
+      | GemmPath::Tmac => false,
     });
     if !fused {
       clock.time(|c| &mut c.gemm, || {
-        gemm(
+        gemm_full(
           path,
-          &x,
+          x,
+          mlp_act.as_ref(),
           dim,
           layer.fc11,
           int8_of(|l| &l.fc11),
           int4_of(|l| &l.fc11),
+          tmac_of(|l| &l.fc11),
           weights.inner,
           &mut mlp_y,
         )
       })?;
       clock.time(|c| &mut c.gemm, || {
-        gemm(
+        gemm_full(
           path,
-          &x,
+          x,
+          mlp_act.as_ref(),
           dim,
           layer.fc12,
           int8_of(|l| &l.fc12),
           int4_of(|l| &l.fc12),
+          tmac_of(|l| &l.fc12),
           weights.inner,
           &mut mlp_gate,
         )
       })?;
-      // SwiGLU gate: serial in L1 for small query batches (≤ 32 rows), row-parallel above.
       clock.time(|c| &mut c.gate, || {
         let apply_gate = |(y_row, gate_row): (&mut [f32], &[f32])| match path {
           GemmPath::FixedOrder => {
@@ -994,7 +1157,11 @@ fn forward_batch_core(
           }
           #[cfg(not(feature = "encoder-gpu"))]
           GemmPath::_CpuOnly(_, never) => match never {},
-          GemmPath::Throughput | GemmPath::Int8 | GemmPath::Int4 | GemmPath::Mixed48 => {
+          GemmPath::Throughput
+          | GemmPath::Int8
+          | GemmPath::Int4
+          | GemmPath::Mixed48
+          | GemmPath::Tmac => {
             for (y, gate) in y_row.iter_mut().zip(gate_row) {
               let g = *gate;
               *y *= g / (1.0 + exp_fast(-g));
@@ -1016,25 +1183,194 @@ fn forward_batch_core(
         }
       });
       clock.time(|c| &mut c.gemm, || {
-        gemm(
+        gemm_full(
           fc2_path,
           &mlp_y,
+          None,
           weights.inner,
           layer.fc2,
           int8_of(|l| &l.fc2),
           int4_of(|l| &l.fc2),
+          tmac_of(|l| &l.fc2),
           dim,
           &mut mlp_out,
         )
       })?;
     }
-    clock.time(|c| &mut c.other, || residual_add(&mut x, &mlp_out));
+    clock.time(|c| &mut c.other, || residual_add(x, &mlp_out));
+    let has_next = layer_idx + 1 < end_layer.min(weights.layers.len());
     clock.time(|c| &mut c.norm, || {
-      layer_norm(&mut x, dim, layer.norm2_weight, layer.norm2_bias, weights.layer_norm_eps)
+      if fuse_q8 && has_next {
+        next_qkv_act = Some(layer_norm_and_quantize_q8(
+          x,
+          dim,
+          layer.norm2_weight,
+          layer.norm2_bias,
+          weights.layer_norm_eps,
+        ));
+      } else {
+        layer_norm(x, dim, layer.norm2_weight, layer.norm2_bias, weights.layer_norm_eps);
+      }
     });
   }
   clock.report(path, total);
+  Ok(())
+}
+
+fn forward_batch_core(
+  weights: &ModelWeights<'_>,
+  sequences: &[&[u32]],
+  path: GemmPath<'_>,
+) -> Result<(Vec<f32>, Vec<usize>), String> {
+  let (mut x, offsets, cos, sin) = prepare_embeddings(weights, sequences)?;
+  run_layers_range(weights, path, &mut x, &offsets, &cos, &sin, 0, weights.layers.len())?;
   Ok((x, offsets))
+}
+
+/// Run Layers `0..stop_layer` on `sequences` and return a [`PartialForward`] snapshot
+/// carrying intermediate CLS embeddings for Conformal Early Exit pruning.
+pub fn forward_batch_prefix(
+  weights: &ModelWeights<'_>,
+  sequences: &[&[u32]],
+  stop_layer: usize,
+  path: GemmPath<'_>,
+) -> Result<PartialForward, String> {
+  let stop = stop_layer.min(weights.layers.len());
+  let (mut x, offsets, cos, sin) = prepare_embeddings(weights, sequences)?;
+  run_layers_range(weights, path, &mut x, &offsets, &cos, &sin, 0, stop)?;
+  let dim = weights.dim;
+  let intermediate_cls: Vec<Vec<f32>> = offsets[..sequences.len()]
+    .iter()
+    .map(|&start| x[start * dim..(start + 1) * dim].to_vec())
+    .collect();
+  Ok(PartialForward {
+    x,
+    offsets,
+    cos,
+    sin,
+    stop_layer: stop,
+    intermediate_cls,
+  })
+}
+
+/// Compact `partial` to ONLY `survivors` (sequence indices into the prefix batch) and run
+/// Layers `stop_layer..layers` exclusively on those contenders. Guaranteed **100% bit-identical**
+/// to running all layers from scratch on the surviving sequences!
+pub fn forward_batch_suffix(
+  weights: &ModelWeights<'_>,
+  partial: &PartialForward,
+  survivors: &[usize],
+  path: GemmPath<'_>,
+) -> Result<Vec<Vec<f32>>, String> {
+  if survivors.is_empty() {
+    return Ok(Vec::new());
+  }
+  let dim = weights.dim;
+  let n_orig = partial.offsets.len().saturating_sub(1);
+  let mut new_offsets = Vec::with_capacity(survivors.len() + 1);
+  new_offsets.push(0usize);
+  for &seq in survivors {
+    if seq >= n_orig {
+      return Err(format!("encoder: survivor index {seq} out of range ({n_orig})"));
+    }
+    let len = partial.offsets[seq + 1] - partial.offsets[seq];
+    new_offsets.push(new_offsets[new_offsets.len() - 1] + len);
+  }
+  let total_surv = new_offsets[new_offsets.len() - 1];
+  let mut x_surv = Vec::with_capacity(total_surv * dim);
+  for &seq in survivors {
+    let start = partial.offsets[seq];
+    let end = partial.offsets[seq + 1];
+    x_surv.extend_from_slice(&partial.x[start * dim..end * dim]);
+  }
+  run_layers_range(
+    weights,
+    path,
+    &mut x_surv,
+    &new_offsets,
+    &partial.cos,
+    &partial.sin,
+    partial.stop_layer,
+    weights.layers.len(),
+  )?;
+  Ok(
+    new_offsets[..survivors.len()]
+      .iter()
+      .map(|&start| x_surv[start * dim..(start + 1) * dim].to_vec())
+      .collect(),
+  )
+}
+
+/// Single-pass multi-checkpoint CLS extraction: snapshots CLS states after each sorted
+/// layer count in `checkpoints` AND after the final layer in ONE forward pass (zero extra
+/// FLOPs vs a single full forward), letting warm-time conformal exit calibration pick the
+/// analytically fastest exit layer `l* ∈ {L/3, L/2, 2L/3}`.
+#[allow(clippy::type_complexity)]
+pub fn forward_batch_checkpoints_and_full(
+  weights: &ModelWeights<'_>,
+  sequences: &[&[u32]],
+  checkpoints: &[usize],
+  path: GemmPath<'_>,
+) -> Result<(Vec<Vec<Vec<f32>>>, Vec<Vec<f32>>), String> {
+  let n_layers = weights.layers.len();
+  let dim = weights.dim;
+  let (mut x, offsets, cos, sin) = prepare_embeddings(weights, sequences)?;
+  let mut snaps: Vec<Vec<Vec<f32>>> = Vec::with_capacity(checkpoints.len());
+  let mut cursor = 0usize;
+  for &cp in checkpoints {
+    let stop = cp.min(n_layers);
+    if stop > cursor {
+      run_layers_range(weights, path, &mut x, &offsets, &cos, &sin, cursor, stop)?;
+      cursor = stop;
+    }
+    let snap: Vec<Vec<f32>> = offsets[..sequences.len()]
+      .iter()
+      .map(|&start| x[start * dim..(start + 1) * dim].to_vec())
+      .collect();
+    snaps.push(snap);
+  }
+  if cursor < n_layers {
+    run_layers_range(weights, path, &mut x, &offsets, &cos, &sin, cursor, n_layers)?;
+  }
+  let full_cls: Vec<Vec<f32>> = offsets[..sequences.len()]
+    .iter()
+    .map(|&start| x[start * dim..(start + 1) * dim].to_vec())
+    .collect();
+  Ok((snaps, full_cls))
+}
+
+/// Single-pass `(intermediate_cls, full_cls)` extraction at `stop_layer` and final layer
+/// (used at warm time to fit the closed-form Ridge exit probe + split-conformal quantile).
+#[allow(clippy::type_complexity)]
+pub fn forward_batch_prefix_and_full(
+  weights: &ModelWeights<'_>,
+  sequences: &[&[u32]],
+  stop_layer: usize,
+  path: GemmPath<'_>,
+) -> Result<(Vec<Vec<f32>>, Vec<Vec<f32>>), String> {
+  let stop = stop_layer.min(weights.layers.len());
+  let (mut x, offsets, cos, sin) = prepare_embeddings(weights, sequences)?;
+  run_layers_range(weights, path, &mut x, &offsets, &cos, &sin, 0, stop)?;
+  let dim = weights.dim;
+  let mid_cls: Vec<Vec<f32>> = offsets[..sequences.len()]
+    .iter()
+    .map(|&start| x[start * dim..(start + 1) * dim].to_vec())
+    .collect();
+  run_layers_range(
+    weights,
+    path,
+    &mut x,
+    &offsets,
+    &cos,
+    &sin,
+    stop,
+    weights.layers.len(),
+  )?;
+  let full_cls: Vec<Vec<f32>> = offsets[..sequences.len()]
+    .iter()
+    .map(|&start| x[start * dim..(start + 1) * dim].to_vec())
+    .collect();
+  Ok((mid_cls, full_cls))
 }
 
 /// L2-normalize in place; a zero vector stays zero (stated by the caller's report).
@@ -2164,6 +2500,7 @@ mod multi_arch_tests {
       layers: vec![LayerWeights {
         int8: Some(&int8_layer),
         int4: None,
+        tmac: None,
         wqkv: &wqkv,
         out_proj: &out_proj,
         norm1_weight: &ones,
@@ -2303,5 +2640,118 @@ mod multi_arch_tests {
       kv_multi.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
       "prefix-KV cross-encoder scoring must be bit-identical across thread counts"
     );
+  }
+
+  #[test]
+  fn split_prefix_and_suffix_forward_is_bit_identical_to_full() {
+    use super::super::gemm_tmac::{QuantizedMatrixTmac, TmacLayer};
+    let mut seed = 0x517C_C1B7_2722_0A95u64;
+    let mut det_vec = |n: usize, scale: f32| -> Vec<f32> {
+      (0..n)
+        .map(|_| {
+          seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+          let u = ((seed >> 40) as f32) / ((1u32 << 24) as f32);
+          (u * 2.0 - 1.0) * scale
+        })
+        .collect()
+    };
+    let (dim, heads, inner, vocab, n_layers) = (64usize, 4usize, 128usize, 32usize, 6usize);
+    let word_emb = det_vec(vocab * dim, 0.25);
+    let tok_type = det_vec(dim, 0.05);
+    let ones = vec![1.0f32; dim];
+    let zeros = vec![0.0f32; dim];
+    #[allow(clippy::type_complexity)]
+    let raw_layers: Vec<(Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>)> = (0..n_layers)
+      .map(|_| {
+        (
+          det_vec(3 * dim * dim, 0.2),
+          det_vec(dim * dim, 0.2),
+          det_vec(inner * dim, 0.2),
+          det_vec(inner * dim, 0.2),
+          det_vec(dim * inner, 0.2),
+        )
+      })
+      .collect();
+    let i8_layers: Vec<Int8Layer> = raw_layers
+      .iter()
+      .map(|(wqkv, out_proj, fc11, fc12, fc2)| Int8Layer {
+        wqkv: QuantizedMatrix::quantize_compact(wqkv, 3 * dim, dim).unwrap(),
+        out_proj: QuantizedMatrix::quantize_compact(out_proj, dim, dim).unwrap(),
+        fc11: QuantizedMatrix::quantize_compact(fc11, inner, dim).unwrap(),
+        fc12: QuantizedMatrix::quantize_compact(fc12, inner, dim).unwrap(),
+        fc2: QuantizedMatrix::quantize_compact(fc2, dim, inner).unwrap(),
+      })
+      .collect();
+    let tmac_layers: Vec<TmacLayer> = raw_layers
+      .iter()
+      .map(|(wqkv, out_proj, fc11, fc12, fc2)| TmacLayer {
+        wqkv: QuantizedMatrixTmac::quantize(wqkv, 3 * dim, dim).unwrap(),
+        out_proj: QuantizedMatrixTmac::quantize(out_proj, dim, dim).unwrap(),
+        fc11: QuantizedMatrixTmac::quantize(fc11, inner, dim).unwrap(),
+        fc12: QuantizedMatrixTmac::quantize(fc12, inner, dim).unwrap(),
+        fc2: QuantizedMatrixTmac::quantize(fc2, dim, inner).unwrap(),
+      })
+      .collect();
+    let layers: Vec<LayerWeights<'_>> = (0..n_layers)
+      .map(|idx| LayerWeights {
+        int8: Some(&i8_layers[idx]),
+        int4: None,
+        tmac: Some(&tmac_layers[idx]),
+        wqkv: &raw_layers[idx].0,
+        out_proj: &raw_layers[idx].1,
+        norm1_weight: &ones,
+        norm1_bias: &zeros,
+        norm2_weight: &ones,
+        norm2_bias: &zeros,
+        fc11: &raw_layers[idx].2,
+        fc12: &raw_layers[idx].3,
+        fc2: &raw_layers[idx].4,
+      })
+      .collect();
+    let weights = ModelWeights {
+      word_embeddings: &word_emb,
+      token_type_row0: &tok_type,
+      emb_ln_weight: &ones,
+      emb_ln_bias: &zeros,
+      layers,
+      dim,
+      heads,
+      inner,
+      layer_norm_eps: 1e-5,
+      rotary_base: 10_000.0,
+      vocab_rows: vocab,
+    };
+    let seqs: [&[u32]; 4] = [&[1, 2, 3], &[4, 5, 6, 7], &[8, 9], &[10, 11, 12, 13, 14]];
+    let keep = [1usize, 3usize];
+    for path in [GemmPath::FixedOrder, GemmPath::Int8, GemmPath::Tmac] {
+      let full = forward_batch_with(&weights, &seqs, path).unwrap();
+      let partial = forward_batch_prefix(&weights, &seqs, 2, path).unwrap();
+      let prefix_pooled = &partial.intermediate_cls;
+      assert_eq!(prefix_pooled.len(), seqs.len());
+      let suffix_kept = forward_batch_suffix(&weights, &partial, &keep, path).unwrap();
+      let (both_p, both_f) = forward_batch_prefix_and_full(&weights, &seqs, 2, path).unwrap();
+      assert_eq!(
+        prefix_pooled.iter().flatten().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        both_p.iter().flatten().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        "prefix_and_full prefix diverged for {}",
+        path.label()
+      );
+      assert_eq!(
+        full.iter().flatten().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        both_f.iter().flatten().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        "prefix_and_full full diverged for {}",
+        path.label()
+      );
+      for (slot, &idx) in keep.iter().enumerate() {
+        assert_eq!(
+          suffix_kept[slot].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+          full[idx].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+          "suffix forward diverged from full forward for seq {idx} on {}",
+          path.label()
+        );
+      }
+    }
   }
 }
