@@ -1,5 +1,5 @@
 {
-  "description": "cpython graded set: the 6 original queries graded 2026-08-30 + 48 evidence-backed queries added 2026-09-03, all against cpython b86a41cbf63 (labels are tree-dependent; the existence gate re-verifies every run; source citations in cpython.evidence.md).",
+  "description": "cpython graded set: the 6 original queries graded 2026-08-30 + 48 evidence-backed queries added 2026-09-03 + 2 restored 2026-11-25 whose definitions the indexer had missed, all against cpython b86a41cbf63 (labels are tree-dependent; the existence gate re-verifies every run; source citations in cpython.evidence.md).",
   "queries": [
     {
       "class": "short-keyword",
@@ -345,6 +345,16 @@
       "class": "conjunctive",
       "query": "asyncio wait with timeout",
       "relevant": [{ "name": "wait_for", "path": "Lib/asyncio/tasks.py", "grade": 3 }]
+    },
+    {
+      "class": "paraphrase",
+      "query": "default attribute lookup through descriptors and the instance dict",
+      "relevant": [{ "name": "PyObject_GenericGetAttr", "path": "Objects/object.c", "grade": 3 }]
+    },
+    {
+      "class": "descriptive",
+      "query": "determine if a value is callable",
+      "relevant": [{ "name": "PyCallable_Check", "path": "Objects/object.c", "grade": 3 }]
     }
   ]
 }

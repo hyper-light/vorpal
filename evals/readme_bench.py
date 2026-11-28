@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """The README Performance section, re-measured end to end on one release build.
 
-    python3 evals/readme_bench.py <vorpal-binary> <out-dir> [--phases index17,edit,tiers,giant,scan]
+    python3 evals/readme_bench.py <vorpal-binary> <out-dir> [--phases index17,edit,tiers,giant,scan,quality]
                                   [--control <label>=<binary> ...]
 
-Phases (all serial — no two timed lanes overlap):
+Phases (all serial — no two timed lanes overlap; `quality` is not in the default list):
   index17  cold best-of-3 + unchanged for the 17 pinned corpora ("Files parsed" and nodes from
            the indexer's own line); the kernel row also runs each --control arm interleaved,
            with max RSS (`/usr/bin/time -l`) and the committed generation's size on disk.
@@ -14,7 +14,15 @@ Phases (all serial — no two timed lanes overlap):
            per tool with RSS sampled after every call, first search, one-shot CLI search, disk.
   giant    the tree-cache / walk-splice save bench on the three giant C files.
   scan     the README's kmalloc rule over the kernel copy vs rg.
+  quality  the README's "Is search any good?" table alone: per (corpus, tier) the same fresh index,
+           warm and searcheval as `tiers`, writing quality-<corpus>-<tier>.json (`xtask searcheval
+           --json`, the per-query results evals/results/searcheval/ commits). No quiet-machine
+           wait and no latency lanes: rankings are deterministic, so load cannot move them.
+           VORPAL_BENCH_LABELS_ALSO=<dir> also scores <dir>/<set>.json against each index
+           (quality-<corpus>-<tier>.also.json), to separate a label change from a binary change.
 Every timed subprocess asserts rc == 0 and reads stdin from /dev/null; load is logged per lane.
+Corpus paths default to this machine's checkouts; VORPAL_BENCH_LINUX, VORPAL_BENCH_CPYTHON and
+VORPAL_BENCH_SELF (the tree indexed as "this repo" by `tiers` and `quality`) override them.
 Recorded runs: docs/wip/BENCHMARKS.md.
 """
 import json, os, re, shutil, statistics, subprocess, sys, time, pathlib
@@ -23,16 +31,21 @@ BIN = os.path.abspath(sys.argv[1]); OUT = pathlib.Path(sys.argv[2]); OUT.mkdir(p
 ONLY = {c for c in os.environ.get("VORPAL_BENCH_ONLY", "").split(",") if c}  # index17 corpus filter (labels), e.g. vorpal,vue-core
 PHASES = sys.argv[sys.argv.index("--phases") + 1].split(",") if "--phases" in sys.argv else ["index17", "edit", "tiers", "giant", "scan"]
 CONTROLS = [a.split("=", 1) for i, a in enumerate(sys.argv) if i > 0 and sys.argv[i - 1] == "--control"]
-REPO = "/Users/adalundhe/Projects/vorpal"
+# The checkout this driver runs from. sys.argv[0], not __file__: the sibling drivers in evals/
+# exec this prefix in a fresh globals dict, which has no __file__.
+REPO = str(pathlib.Path(sys.argv[0]).resolve().parent.parent)
+LINUX = os.environ.get("VORPAL_BENCH_LINUX", os.path.expanduser("~/Projects/linux"))
+CPYTHON = os.environ.get("VORPAL_BENCH_CPYTHON", os.path.expanduser("~/Projects/cpython"))
+SELF = os.environ.get("VORPAL_BENCH_SELF", REPO)
 PROFILE = os.environ.get("VORPAL_BENCH_PROFILE", "/private/tmp/vorpal-profile.whkiQX")  # <PROFILE>/corpora/<repo> = the 15 pinned clones (evals/clone_corpora.sh)
 CORPORA = [  # (readme label, path, tracked-count path)
-  ("linux", "/Users/adalundhe/Projects/linux"),
+  ("linux", LINUX),
   ("llvm-project", f"{PROFILE}/corpora/llvm-project"), ("zig", f"{PROFILE}/corpora/zig"),
   ("kotlin", f"{PROFILE}/corpora/kotlin"), ("kubernetes", f"{PROFILE}/corpora/kubernetes"),
   ("roslyn", f"{PROFILE}/corpora/roslyn"), ("rust", f"{PROFILE}/corpora/rust"),
   ("WordPress", f"{PROFILE}/corpora/WordPress"), ("spark", f"{PROFILE}/corpora/spark"),
   ("kafka", f"{PROFILE}/corpora/kafka"), ("next.js", f"{PROFILE}/corpora/next.js"),
-  ("ghc", f"{PROFILE}/corpora/ghc"), ("cpython", "/Users/adalundhe/Projects/cpython"),
+  ("ghc", f"{PROFILE}/corpora/ghc"), ("cpython", CPYTHON),
   ("rails", f"{PROFILE}/corpora/rails"), ("neovim", f"{PROFILE}/corpora/neovim"),
   ("vue-core", f"{PROFILE}/corpora/vue-core"), ("vorpal", REPO),
 ]
@@ -40,7 +53,7 @@ HOME = os.path.expanduser("~")
 # The encoder weights `vorpal enable semantic-f32|f16` installs (global enable turned back
 # off afterwards; the per-index `encoderDir` below is what selects them for a tier).
 MODELS = {"f16": f"{HOME}/.vorpal/models/coderankembed-f16", "f32": f"{HOME}/.vorpal/models/coderankembed-f32"}
-TIER_CORPORA = {"kernel": "/Users/adalundhe/Projects/linux", "cpython": "/Users/adalundhe/Projects/cpython", "vorpal": REPO}
+TIER_CORPORA = {"kernel": LINUX, "cpython": CPYTHON, "vorpal": SELF}
 QUERIES = {
   "kernel": ["socket buffer alloc", "read file into user buffer", "schedule timeout", "spin lock irqsave", "page cache writeback"],
   "cpython": ["parse argument tuple", "dict lookup", "garbage collection generation", "compile ast to bytecode", "unicode decode error"],
@@ -199,15 +212,18 @@ class Daemon:
         return int(out) * 1024 / 1e9 if out else None
     def close(self): self.p.stdin.close(); self.p.kill()
 
-def searcheval(index, corpus):
+def searcheval(index, corpus, labels=None, json_out=None, tag="", wait=True):
     env = {**os.environ, "VORPAL_DENSE_CHANNEL": "off"}
-    wait_quiet()
+    if wait:
+        wait_quiet()
     # The label sets anchor paths at the indexed tree: pass it as --root.
     # `cargo xtask` is a DEBUG alias; the encoder tiers rerank through the encoder itself, and
     # an unoptimized GEMM made one kernel run take over 45 minutes. Release build, quality
     # identical (the same code, the same labels).
-    wall, p = run(["cargo", "run", "--release", "-q", "-p", "xtask", "--", "searcheval", str(index), f"xtask/labels/{LABELS[corpus]}.json", "--root", TIER_CORPORA[corpus]], cwd=REPO, env=env, timeout=7200)
-    (OUT / f"searcheval-{corpus}-{index.name}.txt").write_text(p.stdout + "\n--- stderr ---\n" + p.stderr)
+    labels = labels or f"xtask/labels/{LABELS[corpus]}.json"
+    cmd = ["cargo", "run", "--release", "-q", "-p", "xtask", "--", "searcheval", str(index), str(labels), "--root", TIER_CORPORA[corpus]]
+    wall, p = run(cmd + (["--json", str(json_out)] if json_out else []), cwd=REPO, env=env, timeout=7200)
+    (OUT / f"searcheval-{corpus}-{index.name}{tag}.txt").write_text(p.stdout + "\n--- stderr ---\n" + p.stderr)
     rows = {}
     for line in p.stdout.splitlines():
         if not line.startswith("|"):
@@ -220,45 +236,61 @@ def searcheval(index, corpus):
                 pass
     return rows, p.returncode
 
-def phase_tiers():
+TIERS = ("default", "learned", "learned-f16", "learned-f32")
+
+def tier_configs():
     cfgs = OUT / "cfg"; cfgs.mkdir(exist_ok=True)
     (cfgs / "learned.yml").write_text("semanticTier: learned\n")
     for k, m in MODELS.items(): (cfgs / f"learned-{k}.yml").write_text(f"semanticTier: learned\nencoderDir: {m}\n")
+    return cfgs
+
+def tiers_wanted():
+    return [t for t in os.environ.get("VORPAL_BENCH_TIERS", ",".join(TIERS)).split(",") if t]
+
+def build_tier(corpus, src, tier, cfgs, phase):
+    """One (corpus, tier) index the way `tiers` and `quality` both measure it: a fresh build
+    with the tier's config, then `__warm-ann` with the 10-minute dense cap. Returns
+    (index, build_s, warm_s, build_rc, warm_rc)."""
+    index = OUT / f"tier-{corpus}-{tier}"
+    # A tier left on disk by an interrupted run, already built and warmed, is reused
+    # (its 10-minute dense fill is the expensive part); anything partial is rebuilt.
+    reuse = (index / "CURRENT").exists() and (gen_dir(index) / "ann.bin").exists()
+    if reuse:
+        log(f"{phase}: reusing the built+warmed index at", index)
+    else:
+        shutil.rmtree(index, ignore_errors=True)
+    # Disk guard: a kernel tier with its warm artifacts is ~8 GB; never start one into
+    # a nearly full volume (the first run of this phase filled the disk mid-build).
+    while shutil.disk_usage(OUT).free < 15 * 1024**3:
+        log("waiting for disk: free", round(shutil.disk_usage(OUT).free / 1e9, 1), "GB"); time.sleep(30)
+    if reuse:
+        return index, float("nan"), float("nan"), 0, 0
+    cmd = [BIN, "index", src, "--out", str(index)] + (["-c", str(cfgs / f"{tier}.yml")] if tier != "default" else [])
+    w_build, p = run(cmd)
+    if tier.startswith("learned-"):
+        # belt-and-braces: the root's own selection names the model dir
+        (index / "encoder.dir").write_text(MODELS[tier.split("-")[1]] + "\n")
+    # --text-index: the daemon's warm builds the trigram text tier too (server.rs warms with
+    # `text_index: true`), and search's body list reads it; a one-shot `__warm-ann` skips it
+    # unless asked, which measured every tier with the body list silently off.
+    w_warm, pw = run([BIN, "__warm-ann", str(index.resolve()), "--dense-budget-timeout", "10m", "--text-index"], timeout=1800)
+    return index, w_build, w_warm, p.returncode, pw.returncode
+
+def phase_tiers():
+    cfgs = tier_configs()
     done = {(r["corpus"], r["tier"]) for r in R["rows"] if r.get("phase") == "tiers" and "search_median_ms" in r}
-    tiers_wanted = [t for t in os.environ.get("VORPAL_BENCH_TIERS", "default,learned,learned-f16,learned-f32").split(",") if t]
+    wanted = tiers_wanted()
     for corpus, src in TIER_CORPORA.items():
         if ONLY and corpus not in ONLY:
             continue
-        for tier in ("default", "learned", "learned-f16", "learned-f32"):
-            if tier not in tiers_wanted:
+        for tier in TIERS:
+            if tier not in wanted:
                 continue
             if (corpus, tier) in done:
                 log("tiers: keeping the completed row for", corpus, tier); continue
-            index = OUT / f"tier-{corpus}-{tier}"
-            # A tier left on disk by an interrupted run, already built and warmed, is reused
-            # (its 10-minute dense fill is the expensive part); anything partial is rebuilt.
-            reuse = (index / "CURRENT").exists() and (gen_dir(index) / "ann.bin").exists()
-            if reuse:
-                log("tiers: reusing the built+warmed index at", index)
-            else:
-                shutil.rmtree(index, ignore_errors=True)
-            # Disk guard: a kernel tier with its warm artifacts is ~8 GB; never start one into
-            # a nearly full volume (the first run of this phase filled the disk mid-build).
-            while shutil.disk_usage(OUT).free < 15 * 1024**3:
-                log("waiting for disk: free", round(shutil.disk_usage(OUT).free / 1e9, 1), "GB"); time.sleep(30)
-            cmd = [BIN, "index", src, "--out", str(index)] + (["-c", str(cfgs / f"{tier}.yml")] if tier != "default" else [])
-            if reuse:
-                w_build, w_warm = float("nan"), float("nan")
-                class _Ok: returncode = 0
-                p = pw = _Ok()
-            else:
-                w_build, p = run(cmd)
-                if tier.startswith("learned-"):
-                    # belt-and-braces: the root's own selection names the model dir
-                    (index / "encoder.dir").write_text(MODELS[tier.split("-")[1]] + "\n")
-                w_warm, pw = run([BIN, "__warm-ann", str(index.resolve()), "--dense-budget-timeout", "10m"], timeout=1800)
+            index, w_build, w_warm, rc_build, rc_warm = build_tier(corpus, src, tier, cfgs, "tiers")
             gen = gen_dir(index)
-            row = {"phase": "tiers", "corpus": corpus, "tier": tier, "build_s": round(w_build, 2), "warm_s": round(w_warm, 1), "rc": (p.returncode, pw.returncode), "disk_gb": du_gb(gen), "artifacts": sorted(f.name for f in gen.iterdir() if f.name.startswith(("ann", "postings", "dense"))), "root_files": sorted(f.name for f in index.iterdir() if f.is_file()), "load": round(load1(), 1)}
+            row = {"phase": "tiers", "corpus": corpus, "tier": tier, "build_s": round(w_build, 2), "warm_s": round(w_warm, 1), "rc": (rc_build, rc_warm), "disk_gb": du_gb(gen), "artifacts": sorted(f.name for f in gen.iterdir() if f.name.startswith(("ann", "postings", "dense"))), "root_files": sorted(f.name for f in index.iterdir() if f.is_file()), "load": round(load1(), 1)}
             # quality (pre-fill floor semantics)
             q, rc = searcheval(index, corpus); row["searcheval"] = q; row["searcheval_rc"] = rc
             # latency + RSS
@@ -291,9 +323,30 @@ def phase_tiers():
             R["rows"].append(row); log({k: v for k, v in row.items() if k != "searcheval"}); log("  searcheval:", q.get("all") or q.get("overall") or list(q.items())[-1:]); save()
             shutil.rmtree(index, ignore_errors=True)
 
+# ---------------- quality ----------------
+def phase_quality():
+    cfgs = tier_configs()
+    also = os.environ.get("VORPAL_BENCH_LABELS_ALSO")
+    for corpus, src in TIER_CORPORA.items():
+        if ONLY and corpus not in ONLY:
+            continue
+        for tier in TIERS:
+            if tier not in tiers_wanted():
+                continue
+            index, w_build, w_warm, rc_build, rc_warm = build_tier(corpus, src, tier, cfgs, "quality")
+            row = {"phase": "quality", "corpus": corpus, "tier": tier, "src": src, "build_s": round(w_build, 2), "warm_s": round(w_warm, 1), "rc": (rc_build, rc_warm)}
+            out = OUT / f"quality-{corpus}-{tier}.json"
+            row["searcheval"], row["searcheval_rc"] = searcheval(index, corpus, json_out=out, wait=False)
+            row["results"] = out.name if out.exists() else None
+            if also:
+                out_also = OUT / f"quality-{corpus}-{tier}.also.json"
+                row["also"], row["also_rc"] = searcheval(index, corpus, labels=pathlib.Path(also) / f"{LABELS[corpus]}.json", json_out=out_also, tag=".also", wait=False)
+            R["rows"].append(row); log({k: v for k, v in row.items() if k not in ("searcheval", "also")}); log("  searcheval:", row["searcheval"].get("all")); save()
+            shutil.rmtree(index, ignore_errors=True)
+
 # ---------------- giant ----------------
 def phase_giant():
-    files = [("julia parser.c 54 MB", f"{REPO}/grammars/tree-sitter-julia/src/parser.c"), ("cpp parser.c 17 MB", f"{REPO}/grammars/tree-sitter-cpp/src/parser.c"), ("cpython Parser/parser.c 1.4 MB", "/Users/adalundhe/Projects/cpython/Parser/parser.c")]
+    files = [("julia parser.c 54 MB", f"{REPO}/grammars/tree-sitter-julia/src/parser.c"), ("cpp parser.c 17 MB", f"{REPO}/grammars/tree-sitter-cpp/src/parser.c"), ("cpython Parser/parser.c 1.4 MB", f"{CPYTHON}/Parser/parser.c")]
     for mode, env_extra in (("tree cache only", {"VORPAL_WALK_REUSE": "0"}), ("+ walk splice", {})):
         for label, path in files:
             env = {**os.environ, **env_extra}
@@ -320,5 +373,5 @@ def phase_scan():
 log("binary", BIN, subprocess.run([BIN, "--version"], capture_output=True, text=True, stdin=subprocess.DEVNULL).stdout.strip(), "load", round(load1(), 1))
 for ph in PHASES:
     log(f"===== phase {ph} =====")
-    {"index17": phase_index17, "edit": phase_edit, "tiers": phase_tiers, "giant": phase_giant, "scan": phase_scan}[ph]()
+    {"index17": phase_index17, "edit": phase_edit, "tiers": phase_tiers, "quality": phase_quality, "giant": phase_giant, "scan": phase_scan}[ph]()
 save(); log("ALL-PHASES-DONE")

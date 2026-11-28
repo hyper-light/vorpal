@@ -6168,3 +6168,297 @@ main CLI paths, and absent elsewhere. Closed in 0.10.2:
 
 Kernel checks on the release binary are recorded with the commands in the release notes
 below the examples.
+
+## Eval fixes: restored labels, a one-condition quality table, a CI gate, the agent re-run (2026-11-25 and 26)
+
+A review of the evals found six problems: labels dropped where the indexer missed the
+answer; a quality table that mixed two measurement conditions; a thin agent comparison
+(four graph-shaped questions, one model, three warm runs per cell, answers not graded); no
+CI over search quality and no committed raw results; README tables from four releases with
+the workspace at 0.10.2; and two doc errors (`clone_corpora.sh` said fifteen corpora and
+listed fourteen, and the README printed a home-directory path). Everything below ran on the
+release binary at `4ec6804` (0.10.2) on the M5 Max.
+
+### Labels: the dropped candidates are back
+
+The 2026-09-03 grading dropped candidates whose definitions the indexer then missed. They
+are restored, with source citations at the pins ("restored candidates" in
+`xtask/labels/kernel.evidence.md` and `cpython.evidence.md`):
+
+- kernel: short-keyword "high resolution timer interrupt" → `hrtimer_interrupt`; paraphrase
+  "arm a high resolution timer with expiry slack" → `hrtimer_start_range_ns`; descriptive
+  "main network receive path for a packet buffer" → `netif_receive_skb` (grade 3) and
+  `__netif_receive_skb` (grade 2); and `kzalloc_noprof` (grade 2) on the existing query
+  "allocate zeroed kernel memory".
+- CPython: paraphrase "default attribute lookup through descriptors and the instance dict"
+  → `PyObject_GenericGetAttr`; descriptive "determine if a value is callable" →
+  `PyCallable_Check`.
+
+0.10.2 indexes all of them except `kzalloc_noprof`, a variadic `#define` right after an
+attribute-macro declarator (`static inline __alloc_size(1) void *`). The parser swallow
+recovery (2026-09-03) brought the rest back into the index and set this one aside as a
+different shape, recorded and not changed. That label carries `"unindexed": "<why>"`.
+searcheval scores it as a miss and prints it under "known index misses", and the existence
+gate fails once the index has the name, so the marker goes when the indexer gap does. Query counts: kernel 54 → 57,
+CPython 54 → 56, this repo 55.
+
+### Harness: tier warms skipped the text tier
+
+`readme_bench.py`'s tier build warmed with `__warm-ann <index> --dense-budget-timeout 10m`.
+That skips the trigram text tier unless `--text-index` (or `VORPAL_TEXT_INDEX=1`) is
+passed; the MCP daemon's warm always builds it. The body list reads that tier, so since the
+body list landed (2026-09-07) a `tiers` run of the driver would score and time every tier
+with the body list off. No published number came from that path (the 2026-09-07 gate above
+measured body on and off explicitly), but the first quality run of this record did: kernel
+default 0.302 / 0.293 / 0.340 on the old labels, the gate's body-off arm, against 0.329 /
+0.327 / 0.358 with the text tier. `build_tier` and `evals/searcheval_ci.sh` pass
+`--text-index` now.
+
+The product has the same gap: the one-shot CLI's background warm (`autowarm.rs`) spawns
+`__warm-ann` without `--text-index`, so an index used only through the CLI searches without
+the body list until something builds the text tier (the daemon's warm, a `text_search` or
+`code_search` heal, or `VORPAL_TEXT_INDEX=1`, which the spawned child inherits). Not changed
+here; the README says so.
+
+### The quality table, one condition
+
+`readme_bench.py --phases quality` (new): per corpus and tier, a fresh index, the warm
+above, searcheval with `VORPAL_DENSE_CHANNEL=off` and `--json`, and, with
+`VORPAL_BENCH_LABELS_ALSO=<dir>`, a second scoring against another label directory (here the
+labels at `4ec6804`, before the restorations). Results:
+`evals/results/searcheval/readme/<corpus>-<tier>.json`.
+
+| corpus | tier | old labels (54 / 54 / 55) | current labels (57 / 56 / 55) |
+|---|---|---|---|
+| kernel | default | 0.329 / 0.327 / 0.358 | 0.312 / 0.310 / 0.339 |
+| kernel | learned | 0.282 / 0.264 / 0.349 | 0.268 / 0.250 / 0.330 |
+| kernel | learned + f16 | 0.276 / 0.264 / 0.330 | 0.262 / 0.250 / 0.313 |
+| kernel | learned + f32 | 0.276 / 0.264 / 0.330 | 0.262 / 0.250 / 0.313 |
+| CPython | default | 0.306 / 0.291 / 0.333 | 0.295 / 0.280 / 0.321 |
+| CPython | learned | 0.341 / 0.322 / 0.389 | 0.329 / 0.310 / 0.375 |
+| CPython | learned + f16 | 0.351 / 0.331 / 0.426 | 0.338 / 0.319 / 0.411 |
+| CPython | learned + f32 | 0.351 / 0.331 / 0.426 | 0.338 / 0.319 / 0.411 |
+| this repo | default | 0.425 / 0.414 / 0.464 | (labels unchanged) |
+| this repo | learned | 0.449 / 0.443 / 0.491 | |
+| this repo | learned + f16 | 0.473 / 0.459 / 0.536 | |
+| this repo | learned + f32 | 0.473 / 0.459 / 0.536 | |
+
+The kernel's learned and learned + f16 rows are rebuilds; the quality run's own builds of
+those two tiers did not reproduce (below).
+
+- Old labels, default column: the kernel and CPython reproduce the 2026-09-07 values
+  exactly. This repo's 0.402 → 0.425 is its own code moving (the self-index is the tree at
+  `4ec6804`).
+- The previous README's learned and encoder columns were from 2026-09-06, before the body
+  list. CPython's reproduce exactly. The kernel's come out lower; see the next item for the
+  learned cell, which did not reproduce within this run either.
+- **Two kernel builds did not reproduce.** Every later build of the kernel's learned model
+  agrees bit for bit: three rebuilds of the learned tier from two binaries (below) at loads
+  of 50 to 100, and one rebuild each of learned + f16 and learned + f32 share generation
+  `1f6662eb`, weights `421ffda5` and BM25 on at 17 / 3, and rank identically (learned 0.268 /
+  0.250 / 0.330, old labels 0.282 / 0.264 / 0.349; f16 and f32 both 0.262 / 0.250 / 0.313).
+  The quality run's own f32 build matches them exactly. Its learned build (23:42) and its
+  f16 build right after (23:49 to 00:07) do not: learned 0.282 / 0.273 / 0.330 (old 0.298 /
+  0.288 / 0.349), f16 0.275 / 0.270 / 0.304, differing on the same near-tie queries in the
+  same direction (`d_splice_alias` at rank 0 against 1, `alloc_workqueue` for "workqueue
+  alloc" at 0 against 2, and for f16 "delayed work queue" and "kmap local" by one place).
+  Ruled out: the binary (both rebuild identically), the tree (no file changed; the default
+  tier and the generation id reproduce), a racing background warm (indexing never spawns
+  one), load, and low free disk (all three of the run's kernel learned-model builds started
+  above the driver's 15 GB guard and filled about 8 GB of it, the f32 one included). Their tier
+  records were not kept, so the cause is open; searcheval's JSON now carries the weights
+  hash (`tier_record.weights_hash`), so a recurrence shows which model a build trained. The
+  README and the committed `kernel-learned*.json` use the reproduced builds.
+- Against 2026-09-06 (learned 0.315 / 0.304 / 0.361 with BM25 off at 17 / 10), the kernel's
+  learned tier now gates BM25 on, and the body list, which fires only when the name and
+  BM25 lists both come back empty, then has nothing to add: the learned rebuild scores the
+  same with the text tier absent, query for query.
+- Two binaries: `evals/searcheval_ci.sh` built vorpal and xtask in one cargo invocation,
+  which unifies xtask's `bench-internals` feature into the vorpal binary (`cargo tree -p vorpal
+  -p xtask -e features -i vorpal-index` lists it; `-p vorpal` alone does not). Its baseline
+  run at 23:42 left that binary at `target/release/vorpal`, so the quality run's tiers after
+  the kernel default were indexed and warmed with it. The feature only adds environment
+  knobs and none was set; both binaries rebuild the kernel learned tier identically, so it
+  does not explain the difference. The script builds the two packages separately now.
+- Kernel per class (current labels, NDCG@10), default / learned / encoder: conjunctive (4)
+  0.709 / 0.395 / 0.533; subset (7) 0.601 / 0.532 / 0.435; exact (8) 0.891 / 0.815 / 0.815;
+  short-keyword (14) 0.186 / 0.188 / 0.173; descriptive (14) 0.065 / 0.056 / 0.056;
+  paraphrase (10) 0.010 / 0 / 0. The default tier's conjunctive score is the body list's:
+  0.349 with it off.
+- f16 against f32: identical on all three corpora. The quality run's kernel f16 differed
+  from its f32 by 0.013 NDCG@10, which looked like rounding reordering near-ties; the
+  rebuilds show it was the irreproducible f16 build above (the previous README said 0.001).
+- BM25 gate verdicts (the warm-time self-probe, 512 paired probes), from rebuilds of the
+  default and learned tiers that reproduced the result files exactly: CPython default off
+  (35 wins / 28 losses), learned on (38 / 17); this repo default off (30 / 18), learned off
+  (30 / 23; it was on at 34 / 16 on 2026-09-06); kernel default off (12 / 8), learned on
+  (17 / 3; off at 17 / 10 on 2026-09-06). searcheval now copies the record into its JSON
+  (`tier_record`).
+- Measurement tree: `~/Projects/linux` at `1590cf032971` carries uncommitted kerneldoc
+  edits from 2026-09-13 in seven files (`lib/bcd.c`, `lib/hweight.c`, `lib/list_sort.c`,
+  `lib/sort.c`, `lib/bsearch.c`, `kernel/groups.c`, `include/linux/llist.h`) besides the
+  case-folding diffs of the netfilter headers. No label cites those files, one query shares
+  a word with the added comments ("search parent dentry children for name"), and the
+  old-label default column reproduces the 2026-09-07 values exactly, so they did not move
+  the table. A clean checkout would settle it.
+
+### CI gate
+
+`evals/searcheval_ci.sh <dir> [--write]` shallow-fetches CPython at `b86a41cbf63`, builds
+vorpal and xtask in two cargo invocations, indexes and warms as above, and runs searcheval
+with `--expect
+evals/results/searcheval/ci-cpython-default.json`. `--expect` fails when any overall metric
+falls below the file or the query set differs, prints every query that moved, and on a rise
+asks for the file to be refreshed with `--write`. Jobs: `search-quality` in
+`.github/workflows/ci.yml` and `.kiln/ci.yaml`. The committed file reads 0.295 / 0.280 /
+0.321 over 56 queries, identical query by query to the full-history run (the shallow clone
+moves only the BM25 gate's tally, 29 / 20 against 35 / 28, not its verdict). It was
+measured on macOS arm64; the first CI run on Linux x86 is the check that rankings agree
+across platforms.
+
+### Agent benchmark: eight graded questions, two models
+
+`evals/mcp_agent_e2e.py`, reworked. Claude Code 2.1.332 at `--effort high`, Opus 5.5
+(`claude-opus-5-5`) and Sonnet 5.5 (`claude-sonnet-5-5`), five runs per model, question and
+arm: 240 runs from 09:13 to 10:17 UTC on 2026-11-26, none errored. vorpal 0.10.2 (`4ec6804`)
+serves both vorpal arms. The repo index is this repo at `4ec6804` and the kernel index
+`~/Projects/linux` at `1590cf032971`, both warmed with the text tier. Committed rows and
+summary: `evals/results/agent-e2e/2026-11-26/`.
+
+What changed in the harness:
+
+- **Questions and grading.** Eight questions: four graph-shaped and four text-shaped
+  (grep's home ground), half on each corpus, each with an answer key written from the
+  source (`QUESTIONS` in the script; its comments cite the lines). A run is right when its
+  answer names every key item as a whole identifier or file name. The 2026-09-06 runs asked
+  the four graph questions and graded nothing.
+- **Isolation.** Every run passes `--setting-sources ""`, `--strict-mcp-config` and
+  `--no-session-persistence`. Without them a run loaded this machine's user settings and the
+  repo's `.claude/` directory: 194 skills, nine of them vorpal's own, in every arm including
+  grep, and 23,032 first-turn tokens against 15,364 isolated (20 skills).
+- **The MCP-or-CLI arm cannot fall back to grep.** Claude Code runs read-only shell commands
+  without asking even when `--allowedTools` does not list them, and an early smoke run of
+  this arm answered with `grep` and `head`. `--disallowedTools` now denies 21 readers
+  (`Bash(grep:*)`, `Bash(sed:*)`, …); deny rules win over the auto-approval. Each row counts
+  refused calls and lists any non-vorpal command that ran: 39 calls were refused over 80
+  runs (Opus 18, Sonnet 21), and no other command ran. The refusals cost something: on the
+  `vfs_read` callees question four Opus runs reached for `sed` to read the body, and three of
+  them then answered from the graph alone. The grep arm gets the same auto-approval and used
+  `rg`, `grep`, `sed`, `awk`, `head` or `ls` in 17 of 80 runs; it keeps them, since they are
+  what grep and read mean on a shell.
+- **Load.** Each row records the 1-minute load average at its start. The Opus half ran each
+  arm's runs back to back while the machine's load fell under it (grep 60 to 80, MCP about
+  40, MCP or CLI about 15), so its wall column favours the later arms. From the Sonnet half
+  on, the arms interleave run by run; all three ran at about 20.
+- **`--regrade`** re-derives the grades, refusals and non-vorpal shell segments from the
+  saved transcripts. Used once: the detector had flagged `V=...; $V/bin/vorpal ...` as a
+  non-vorpal command in two Opus runs. Executables named `vorpal` count as vorpal now, and
+  the regrade changed exactly those two fields.
+
+Pooled by question shape (the README's table; correct over all runs, the rest warm medians
+with ranges):
+
+| Model | Questions | Tools | Correct | Turns | Tokens | Cost | Wall | Load |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| Opus | graph | grep + read | 20/20 | 3 (3–6) | 64 K | $0.064 ($0.021–0.144) | 15.2 s | 82 |
+| Opus | graph | MCP | 13/20 | 3 (3–5) | 46 K | $0.022 ($0.014–0.110) | 13.4 s | 41 |
+| Opus | graph | MCP or CLI | 11/20 | 2 (2–4) | 33 K | $0.019 ($0.014–0.078) | 10.6 s | 16 |
+| Opus | text | grep + read | 20/20 | 3 (2–5) | 57 K | $0.035 ($0.011–0.109) | 13.2 s | 61 |
+| Opus | text | MCP | 20/20 | 3.5 (3–4) | 55 K | $0.021 ($0.013–0.115) | 15.9 s | 40 |
+| Opus | text | MCP or CLI | 20/20 | 4 (3–7) | 68 K | $0.069 ($0.021–0.113) | 19.6 s | 14 |
+| Sonnet | graph | grep + read | 20/20 | 3 (2–6) | 63 K | $0.030 ($0.008–0.066) | 6.3 s | 22 |
+| Sonnet | graph | MCP | 18/20 | 3 (3–11) | 47 K | $0.018 ($0.007–0.065) | 7.3 s | 22 |
+| Sonnet | graph | MCP or CLI | 15/20 | 2 (2–4) | 33 K | $0.011 ($0.007–0.049) | 6.2 s | 23 |
+| Sonnet | text | grep + read | 20/20 | 3 (2–4) | 55 K | $0.017 ($0.006–0.053) | 4.1 s | 20 |
+| Sonnet | text | MCP | 20/20 | 3 (3–4) | 51 K | $0.021 ($0.007–0.130) | 6.0 s | 19 |
+| Sonnet | text | MCP or CLI | 20/20 | 5 (4–7) | 79 K | $0.027 ($0.016–0.063) | 8.4 s | 20 |
+
+Per question (warm medians; refused counts denied shell calls over all five runs):
+
+| Model | Question | Tools | Correct | Turns | Tokens | Cost | Wall | Refused |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| Opus | repo: callers of `tool_result` | grep + read | 5/5 | 6 | 107,592 | $0.066 | 20.9 s |  |
+| Opus | repo: callers of `tool_result` | MCP | 5/5 | 3 | 44,369 | $0.016 | 12.2 s |  |
+| Opus | repo: callers of `tool_result` | MCP or CLI | 5/5 | 2 | 32,372 | $0.015 | 9.2 s |  |
+| Opus | repo: what `run_install` reaches | grep + read | 5/5 | 3 | 63,122 | $0.026 | 13.6 s |  |
+| Opus | repo: what `run_install` reaches | MCP | 0/5 | 3 | 45,732 | $0.034 | 14.1 s |  |
+| Opus | repo: what `run_install` reaches | MCP or CLI | 0/5 | 2 | 32,623 | $0.023 | 10.8 s |  |
+| Opus | kernel: callers of `vfs_read` | grep + read | 5/5 | 4 | 88,325 | $0.123 | 21.6 s | 1 |
+| Opus | kernel: callers of `vfs_read` | MCP | 5/5 | 3 | 45,928 | $0.022 | 11.8 s |  |
+| Opus | kernel: callers of `vfs_read` | MCP or CLI | 5/5 | 2 | 33,349 | $0.015 | 9.1 s |  |
+| Opus | kernel: callees of `vfs_read` | grep + read | 5/5 | 3 | 53,707 | $0.027 | 13.1 s |  |
+| Opus | kernel: callees of `vfs_read` | MCP | 3/5 | 5 | 79,486 | $0.049 | 24.9 s |  |
+| Opus | kernel: callees of `vfs_read` | MCP or CLI | 1/5 | 3 | 50,711 | $0.033 | 16.4 s | 4 |
+| Opus | repo: files reading `VORPAL_NO_AUTOWARM` | grep + read | 5/5 | 3 | 54,908 | $0.042 | 13.5 s |  |
+| Opus | repo: files reading `VORPAL_NO_AUTOWARM` | MCP | 5/5 | 4 | 64,659 | $0.066 | 15.6 s |  |
+| Opus | repo: files reading `VORPAL_NO_AUTOWARM` | MCP or CLI | 5/5 | 4 | 70,653 | $0.081 | 20.0 s | 2 |
+| Opus | repo: source of an error message | grep + read | 5/5 | 4 | 71,735 | $0.035 | 15.6 s |  |
+| Opus | repo: source of an error message | MCP | 5/5 | 3 | 44,729 | $0.021 | 10.2 s |  |
+| Opus | repo: source of an error message | MCP or CLI | 5/5 | 3 | 49,223 | $0.022 | 10.6 s | 1 |
+| Opus | kernel: who prints `Kernel panic` | grep + read | 5/5 | 3 | 57,404 | $0.040 | 15.0 s | 1 |
+| Opus | kernel: who prints `Kernel panic` | MCP | 5/5 | 3 | 46,383 | $0.019 | 16.2 s |  |
+| Opus | kernel: who prints `Kernel panic` | MCP or CLI | 5/5 | 3 | 54,149 | $0.067 | 14.9 s | 5 |
+| Opus | kernel: ext4 files using `__GFP_NOFAIL` | grep + read | 5/5 | 2 | 35,373 | $0.011 | 6.7 s |  |
+| Opus | kernel: ext4 files using `__GFP_NOFAIL` | MCP | 5/5 | 4 | 63,299 | $0.021 | 18.8 s |  |
+| Opus | kernel: ext4 files using `__GFP_NOFAIL` | MCP or CLI | 5/5 | 6 | 106,444 | $0.071 | 27.7 s | 6 |
+| Sonnet | repo: callers of `tool_result` | grep + read | 5/5 | 4 | 72,418 | $0.039 | 6.7 s |  |
+| Sonnet | repo: callers of `tool_result` | MCP | 5/5 | 3 | 45,246 | $0.007 | 3.5 s |  |
+| Sonnet | repo: callers of `tool_result` | MCP or CLI | 5/5 | 2 | 32,226 | $0.007 | 3.8 s |  |
+| Sonnet | repo: what `run_install` reaches | grep + read | 5/5 | 3 | 62,664 | $0.042 | 6.4 s |  |
+| Sonnet | repo: what `run_install` reaches | MCP | 3/5 | 9 | 89,576 | $0.049 | 12.5 s |  |
+| Sonnet | repo: what `run_install` reaches | MCP or CLI | 0/5 | 2 | 32,477 | $0.012 | 5.9 s |  |
+| Sonnet | kernel: callers of `vfs_read` | grep + read | 5/5 | 4 | 76,174 | $0.020 | 7.8 s |  |
+| Sonnet | kernel: callers of `vfs_read` | MCP | 5/5 | 3 | 46,757 | $0.012 | 5.0 s |  |
+| Sonnet | kernel: callers of `vfs_read` | MCP or CLI | 5/5 | 2 | 33,208 | $0.010 | 6.4 s |  |
+| Sonnet | kernel: callees of `vfs_read` | grep + read | 5/5 | 2 | 35,912 | $0.012 | 4.7 s |  |
+| Sonnet | kernel: callees of `vfs_read` | MCP | 5/5 | 4 | 64,111 | $0.024 | 9.5 s |  |
+| Sonnet | kernel: callees of `vfs_read` | MCP or CLI | 5/5 | 3 | 51,383 | $0.025 | 11.8 s | 2 |
+| Sonnet | repo: files reading `VORPAL_NO_AUTOWARM` | grep + read | 5/5 | 3 | 56,832 | $0.030 | 6.3 s |  |
+| Sonnet | repo: files reading `VORPAL_NO_AUTOWARM` | MCP | 5/5 | 3 | 51,631 | $0.037 | 4.9 s |  |
+| Sonnet | repo: files reading `VORPAL_NO_AUTOWARM` | MCP or CLI | 5/5 | 5 | 88,631 | $0.044 | 9.2 s | 5 |
+| Sonnet | repo: source of an error message | grep + read | 5/5 | 3 | 51,891 | $0.010 | 3.1 s |  |
+| Sonnet | repo: source of an error message | MCP | 5/5 | 3 | 45,677 | $0.012 | 3.2 s |  |
+| Sonnet | repo: source of an error message | MCP or CLI | 5/5 | 4 | 67,126 | $0.018 | 5.9 s | 5 |
+| Sonnet | kernel: who prints `Kernel panic` | grep + read | 5/5 | 3 | 55,520 | $0.019 | 4.5 s |  |
+| Sonnet | kernel: who prints `Kernel panic` | MCP | 5/5 | 3 | 47,504 | $0.015 | 6.6 s |  |
+| Sonnet | kernel: who prints `Kernel panic` | MCP or CLI | 5/5 | 4 | 68,995 | $0.021 | 5.9 s | 5 |
+| Sonnet | kernel: ext4 files using `__GFP_NOFAIL` | grep + read | 5/5 | 2 | 35,912 | $0.006 | 3.2 s |  |
+| Sonnet | kernel: ext4 files using `__GFP_NOFAIL` | MCP | 5/5 | 4 | 65,241 | $0.024 | 10.0 s |  |
+| Sonnet | kernel: ext4 files using `__GFP_NOFAIL` | MCP or CLI | 5/5 | 5 | 86,703 | $0.028 | 11.9 s | 4 |
+
+- **Correctness.** grep and read was right in all 80 runs. Every vorpal miss is on the two
+  graph questions whose full answer the graph does not hold: `claude_desktop_config`, which
+  `run_install` reaches through a call inside a struct literal, and `vfs_read`'s inline
+  helpers `fsnotify_access`, `add_rchar` and `inc_syscr`, which the resolver does not record
+  as call edges. The vorpal runs that named them read bodies with `snippet`: 3 of 10 MCP runs
+  on `run_install` (all Sonnet, 9 to 11 turns), and on the callees question all 10 Sonnet
+  runs and 4 of 10 Opus runs.
+- **Cost.** On the callers questions vorpal costs 2 to 8 times less than grep (Sonnet on the
+  kernel $0.010 against $0.020, Opus on the kernel $0.015 against $0.123). Where the model
+  has to read bodies, vorpal costs about as much as grep or more (the callees question:
+  Sonnet $0.024 against $0.012). On the text questions MCP is cheapest on Opus and grep on
+  Sonnet; MCP or CLI is the most expensive arm on both, from refused pipelines and retries.
+- **Cold runs.** The first run of each model, arm and corpus group writes the prompt prefix
+  to the cache: Opus grep $0.14 to $0.18, MCP $0.08, MCP or CLI $0.07 to $0.08; Sonnet
+  $0.05 to $0.11, $0.03 to $0.04, $0.03 to $0.04. None was fully cold (the first turn read
+  7 K to 13 K tokens cached by other Claude Code sessions on the machine).
+- **Not covered:** a CLI arm without the MCP server, clients other than Claude Code, and
+  questions that hinge on the resolver's `heuristic` and `constrained` grades.
+
+### Small fixes
+
+- `evals/clone_corpora.sh` clones CPython at the labels' pin; it said fifteen corpora and
+  listed fourteen.
+- README: `~/linux` in place of the home-directory path; the Performance intro dates each
+  table's release.
+- `xtask/src/searcheval.rs`: no slice indexing, unchecked division or overflowing shift
+  outside tests.
+- `evals/readme_bench.py`: corpus paths come from `VORPAL_BENCH_LINUX`, `VORPAL_BENCH_CPYTHON`
+  and `VORPAL_BENCH_SELF` (defaults unchanged), and the repo path from the script's own
+  location (`sys.argv[0]`: the sibling drivers exec its top half in a fresh globals dict,
+  which has no `__file__`).
+- Not fixed, found on the way: `daemon_save_latency.py` and `edit_classes.py` rewrite the
+  driver's `BIN = sys.argv[1]; OUT = ...` line before exec'ing it, and that line has read
+  `BIN = os.path.abspath(sys.argv[1]); ...` since before this record, so the rewrite is a
+  no-op and their copy of the shared gate takes `OUT` from the kernel-copy argument. Their
+  own outputs use the right directory.

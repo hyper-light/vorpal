@@ -23,12 +23,18 @@ definition scores.
 - **descriptive** "dictionary insert entry" → `insertdict` (grade 3): Objects/dictobject.c:2019 — comment at :2013 "Internal routine to insert a new item into the table. Used both by the internal resize routine and by the public insert routine."
 - **short-keyword** "import find spec" → `_find_spec` (grade 3): Lib/importlib/_bootstrap.py:1192 — docstring :1193 "Find a module's spec." [grade 2 `find_spec` — the finder-protocol method]
 
-## note on dropped candidates (2026-09-03)
+## restored candidates (2026-11-25)
 
-`PyObject_GenericGetAttr` (Objects/object.c:2010) and `PyCallable_Check`
-(Objects/object.c:2178) are defined in source but ABSENT from the index at this
-commit (object.c is only partially extracted — see the report); they were dropped
-rather than labelled, because the existence gate would fail the run.
+On 2026-09-03 `PyObject_GenericGetAttr` (Objects/object.c:2010) and `PyCallable_Check`
+(Objects/object.c:2178) were defined in source but ABSENT from the index (object.c was
+only partially extracted), and they were dropped because the existence gate would have
+failed the run. Dropping a label because the indexer misses it hides the miss from the
+score, so they are labelled now. The parser swallow recovery the same day
+(docs/wip/BENCHMARKS.md, "parser swallow recovery") lifted both back into the index. A
+definition the indexer still misses carries an `unindexed` reason in the JSON instead.
+
+- **paraphrase** "default attribute lookup through descriptors and the instance dict" → `PyObject_GenericGetAttr` (grade 3): Objects/object.c:2010 — Doc/c-api/object.rst:210 "Generic attribute getter function that is meant to be put into a type object's ``tp_getattro`` slot. It looks for a descriptor in the dictionary of classes in the object's MRO as well as an attribute in the object's :attr:`~object.__dict__` (if present)."
+- **descriptive** "determine if a value is callable" → `PyCallable_Check` (grade 3): Objects/object.c:2178 (comment at 2175) — "Test whether an object can be called"; Doc/c-api/call.rst:410 "Determine if the object *o* is callable."
 
 
 ## exact (added 2026-09-03)

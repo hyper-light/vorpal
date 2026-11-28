@@ -37,6 +37,21 @@ jobs:
       - name: Test
         run: cargo test --workspace
 
+  # Search quality on a pinned corpus (see the GHA job's note): the graded CPython labels against a fresh
+  # default-tier index, failing when an overall metric falls below evals/results/searcheval/ci-cpython-default.json.
+  search-quality:
+    name: search quality (CPython labels vs committed result)
+    runs-on: [k8s]
+    toolchain: rust
+    resources: { cpu: "6", memory: 12Gi }
+    timeout-minutes: 75
+    env: { CARGO_BUILD_JOBS: "6" }
+    steps:
+      - name: toolchain (rust-toolchain.toml)
+        run: (rustup toolchain install || rustup show) && rustc --version
+      - name: searcheval on CPython b86a41cbf63
+        run: evals/searcheval_ci.sh "$TMPDIR/searcheval"
+
   encoder-x86:
     name: encoder x86 kernels (parity)
     runs-on: [k8s]

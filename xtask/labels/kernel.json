@@ -1,5 +1,5 @@
 {
-  "description": "Linux kernel graded set: the 8 original tier-vs-exact queries from docs/wip/BENCHMARKS.md graded 2026-08-30 + 46 evidence-backed queries added 2026-09-03, all against Linux 7.2-rc4 1590cf032971 (labels are tree-dependent; the existence gate re-verifies every run; anchored '/…' paths need --root; source citations in kernel.evidence.md).",
+  "description": "Linux kernel graded set: the 8 original tier-vs-exact queries from docs/wip/BENCHMARKS.md graded 2026-08-30 + 46 evidence-backed queries added 2026-09-03 + 3 restored 2026-11-25 (plus one restored grade-2 label) whose definitions the indexer had missed, all against Linux 7.2-rc4 1590cf032971 (labels are tree-dependent; the existence gate re-verifies every run; anchored '/…' paths need --root; source citations in kernel.evidence.md).",
   "queries": [
     {
       "class": "short-keyword",
@@ -214,7 +214,14 @@
     {
       "class": "descriptive",
       "query": "allocate zeroed kernel memory",
-      "relevant": [{ "name": "kzalloc", "path": "/include/linux/slab.h", "grade": 3 }]
+      "relevant": [
+        { "name": "kzalloc", "path": "/include/linux/slab.h", "grade": 3 },
+        {
+          "name": "kzalloc_noprof",
+          "grade": 2,
+          "unindexed": "a variadic #define right after an attribute-macro declarator (`static inline __alloc_size(1) void *`) is not extracted; docs/wip/BENCHMARKS.md, parser swallow recovery"
+        }
+      ]
     },
     {
       "class": "descriptive",
@@ -383,6 +390,24 @@
         { "name": "page_cache_sync_ra", "grade": 3 },
         { "name": "page_cache_sync_readahead", "grade": 2 },
         { "name": "page_cache_async_ra", "grade": 1 }
+      ]
+    },
+    {
+      "class": "short-keyword",
+      "query": "high resolution timer interrupt",
+      "relevant": [{ "name": "hrtimer_interrupt", "grade": 3 }]
+    },
+    {
+      "class": "paraphrase",
+      "query": "arm a high resolution timer with expiry slack",
+      "relevant": [{ "name": "hrtimer_start_range_ns", "path": "kernel/time/hrtimer.c", "grade": 3 }]
+    },
+    {
+      "class": "descriptive",
+      "query": "main network receive path for a packet buffer",
+      "relevant": [
+        { "name": "netif_receive_skb", "path": "net/core/dev.c", "grade": 3 },
+        { "name": "__netif_receive_skb", "grade": 2 }
       ]
     }
   ]

@@ -1,0 +1,755 @@
+{
+  "labels": "cpython.json",
+  "labels_description": "cpython graded set: the 6 original queries graded 2026-08-30 + 48 evidence-backed queries added 2026-09-03 + 2 restored 2026-11-25 whose definitions the indexer had missed, all against cpython b86a41cbf63 (labels are tree-dependent; the existence gate re-verifies every run; source citations in cpython.evidence.md).",
+  "tiers": {
+    "ann_fresh": true,
+    "postings_fresh": true
+  },
+  "tier_record": {
+    "tier": "lexical",
+    "model_id": "lexical-hash",
+    "weights_hash": null,
+    "retrofit": "none",
+    "train_kinds": "balance",
+    "bm25": false,
+    "bm25_gate": "probes=512 wins=29 losses=20 mean_on=0.4466 mean_off=0.4474"
+  },
+  "dense_channel": "off",
+  "known_index_misses": [],
+  "overall": {
+    "queries": 56,
+    "ndcg10": 0.295204,
+    "mrr": 0.280168,
+    "recall5": 0.321429
+  },
+  "per_class": {
+    "conjunctive": {
+      "queries": 5,
+      "ndcg10": 0.118752,
+      "mrr": 0.1,
+      "recall5": 0.2
+    },
+    "descriptive": {
+      "queries": 14,
+      "ndcg10": 0.081806,
+      "mrr": 0.089286,
+      "recall5": 0.107143
+    },
+    "exact": {
+      "queries": 8,
+      "ndcg10": 0.9375,
+      "mrr": 0.916667,
+      "recall5": 1.0
+    },
+    "paraphrase": {
+      "queries": 10,
+      "ndcg10": 0.0,
+      "mrr": 0.0,
+      "recall5": 0.0
+    },
+    "short-keyword": {
+      "queries": 13,
+      "ndcg10": 0.360047,
+      "mrr": 0.325343,
+      "recall5": 0.423077
+    },
+    "subset": {
+      "queries": 6,
+      "ndcg10": 0.435294,
+      "mrr": 0.396104,
+      "recall5": 0.333333
+    }
+  },
+  "per_query": [
+    {
+      "class": "short-keyword",
+      "query": "garbage collect run",
+      "best_top_grade_rank": null,
+      "ndcg10": 0.0,
+      "mrr": 0.0,
+      "recall5": 0.0,
+      "matched": []
+    },
+    {
+      "class": "descriptive",
+      "query": "bytecode evaluation loop",
+      "best_top_grade_rank": null,
+      "ndcg10": 0.0,
+      "mrr": 0.0,
+      "recall5": 0.0,
+      "matched": []
+    },
+    {
+      "class": "descriptive",
+      "query": "parse function arguments tuple",
+      "best_top_grade_rank": null,
+      "ndcg10": 0.0,
+      "mrr": 0.0,
+      "recall5": 0.0,
+      "matched": []
+    },
+    {
+      "class": "descriptive",
+      "query": "append item to list",
+      "best_top_grade_rank": null,
+      "ndcg10": 0.14529,
+      "mrr": 0.25,
+      "recall5": 0.5,
+      "matched": [
+        {
+          "rank": 3,
+          "grade": 2,
+          "name": "list_append"
+        }
+      ]
+    },
+    {
+      "class": "descriptive",
+      "query": "dictionary insert entry",
+      "best_top_grade_rank": null,
+      "ndcg10": 0.0,
+      "mrr": 0.0,
+      "recall5": 0.0,
+      "matched": []
+    },
+    {
+      "class": "short-keyword",
+      "query": "import find spec",
+      "best_top_grade_rank": 3,
+      "ndcg10": 0.676361,
+      "mrr": 1.0,
+      "recall5": 1.0,
+      "matched": [
+        {
+          "rank": 0,
+          "grade": 2,
+          "name": "find_spec"
+        },
+        {
+          "rank": 3,
+          "grade": 3,
+          "name": "_find_spec"
+        }
+      ]
+    },
+    {
+      "class": "exact",
+      "query": "PyUnicode_FromFormat",
+      "best_top_grade_rank": 0,
+      "ndcg10": 1.0,
+      "mrr": 1.0,
+      "recall5": 1.0,
+      "matched": [
+        {
+          "rank": 0,
+          "grade": 3,
+          "name": "PyUnicode_FromFormat"
+        }
+      ]
+    },
+    {
+      "class": "exact",
+      "query": "PyLong_AsLongAndOverflow",
+      "best_top_grade_rank": 0,
+      "ndcg10": 1.0,
+      "mrr": 1.0,
+      "recall5": 1.0,
+      "matched": [
+        {
+          "rank": 0,
+          "grade": 3,
+          "name": "PyLong_AsLongAndOverflow"
+        }
+      ]
+    },
+    {
+      "class": "exact",
+      "query": "PyErr_WarnEx",
+      "best_top_grade_rank": 0,
+      "ndcg10": 1.0,
+      "mrr": 1.0,
+      "recall5": 1.0,
+      "matched": [
+        {
+          "rank": 0,
+          "grade": 3,
+          "name": "PyErr_WarnEx"
+        }
+      ]
+    },
+    {
+      "class": "exact",
+      "query": "PyModule_AddObjectRef",
+      "best_top_grade_rank": 0,
+      "ndcg10": 1.0,
+      "mrr": 1.0,
+      "recall5": 1.0,
+      "matched": [
+        {
+          "rank": 0,
+          "grade": 3,
+          "name": "PyModule_AddObjectRef"
+        }
+      ]
+    },
+    {
+      "class": "exact",
+      "query": "cached_property",
+      "best_top_grade_rank": 0,
+      "ndcg10": 1.0,
+      "mrr": 1.0,
+      "recall5": 1.0,
+      "matched": [
+        {
+          "rank": 0,
+          "grade": 3,
+          "name": "cached_property"
+        }
+      ]
+    },
+    {
+      "class": "exact",
+      "query": "_find_and_load",
+      "best_top_grade_rank": 0,
+      "ndcg10": 1.0,
+      "mrr": 1.0,
+      "recall5": 1.0,
+      "matched": [
+        {
+          "rank": 0,
+          "grade": 3,
+          "name": "_find_and_load"
+        }
+      ]
+    },
+    {
+      "class": "exact",
+      "query": "PathFinder",
+      "best_top_grade_rank": 0,
+      "ndcg10": 1.0,
+      "mrr": 1.0,
+      "recall5": 1.0,
+      "matched": [
+        {
+          "rank": 0,
+          "grade": 3,
+          "name": "PathFinder"
+        }
+      ]
+    },
+    {
+      "class": "exact",
+      "query": "getmembers",
+      "best_top_grade_rank": 2,
+      "ndcg10": 0.5,
+      "mrr": 0.333333,
+      "recall5": 1.0,
+      "matched": [
+        {
+          "rank": 2,
+          "grade": 3,
+          "name": "getmembers"
+        }
+      ]
+    },
+    {
+      "class": "short-keyword",
+      "query": "unicode concat",
+      "best_top_grade_rank": 1,
+      "ndcg10": 0.63093,
+      "mrr": 0.5,
+      "recall5": 1.0,
+      "matched": [
+        {
+          "rank": 1,
+          "grade": 3,
+          "name": "PyUnicode_Concat"
+        }
+      ]
+    },
+    {
+      "class": "short-keyword",
+      "query": "integer from string",
+      "best_top_grade_rank": 16,
+      "ndcg10": 0.0,
+      "mrr": 0.058824,
+      "recall5": 0.0,
+      "matched": [
+        {
+          "rank": 16,
+          "grade": 3,
+          "name": "PyLong_FromString"
+        }
+      ]
+    },
+    {
+      "class": "short-keyword",
+      "query": "allocate new tuple",
+      "best_top_grade_rank": 1,
+      "ndcg10": 0.496639,
+      "mrr": 0.5,
+      "recall5": 0.5,
+      "matched": [
+        {
+          "rank": 1,
+          "grade": 3,
+          "name": "PyTuple_New"
+        }
+      ]
+    },
+    {
+      "class": "short-keyword",
+      "query": "error set string",
+      "best_top_grade_rank": null,
+      "ndcg10": 0.0,
+      "mrr": 0.0,
+      "recall5": 0.0,
+      "matched": []
+    },
+    {
+      "class": "short-keyword",
+      "query": "merge mapping into dict",
+      "best_top_grade_rank": 5,
+      "ndcg10": 0.28039,
+      "mrr": 0.166667,
+      "recall5": 0.0,
+      "matched": [
+        {
+          "rank": 5,
+          "grade": 3,
+          "name": "PyDict_Merge"
+        }
+      ]
+    },
+    {
+      "class": "short-keyword",
+      "query": "list sort in place",
+      "best_top_grade_rank": 8,
+      "ndcg10": 0.236957,
+      "mrr": 0.111111,
+      "recall5": 0.0,
+      "matched": [
+        {
+          "rank": 8,
+          "grade": 3,
+          "name": "PyList_Sort"
+        },
+        {
+          "rank": 13,
+          "grade": 2,
+          "name": "list_sort_impl"
+        }
+      ]
+    },
+    {
+      "class": "short-keyword",
+      "query": "object repr",
+      "best_top_grade_rank": 3,
+      "ndcg10": 0.395068,
+      "mrr": 0.25,
+      "recall5": 1.0,
+      "matched": [
+        {
+          "rank": 3,
+          "grade": 3,
+          "name": "PyObject_Repr"
+        }
+      ]
+    },
+    {
+      "class": "short-keyword",
+      "query": "type ready",
+      "best_top_grade_rank": 1,
+      "ndcg10": 0.63093,
+      "mrr": 0.5,
+      "recall5": 1.0,
+      "matched": [
+        {
+          "rank": 1,
+          "grade": 3,
+          "name": "PyType_Ready"
+        }
+      ]
+    },
+    {
+      "class": "short-keyword",
+      "query": "least recently used cache",
+      "best_top_grade_rank": null,
+      "ndcg10": 0.0,
+      "mrr": 0.0,
+      "recall5": 0.0,
+      "matched": []
+    },
+    {
+      "class": "short-keyword",
+      "query": "weak key dict",
+      "best_top_grade_rank": 6,
+      "ndcg10": 0.333333,
+      "mrr": 0.142857,
+      "recall5": 0.0,
+      "matched": [
+        {
+          "rank": 6,
+          "grade": 3,
+          "name": "WeakKeyDictionary"
+        }
+      ]
+    },
+    {
+      "class": "short-keyword",
+      "query": "coroutine threadsafe submit",
+      "best_top_grade_rank": 0,
+      "ndcg10": 1.0,
+      "mrr": 1.0,
+      "recall5": 1.0,
+      "matched": [
+        {
+          "rank": 0,
+          "grade": 3,
+          "name": "run_coroutine_threadsafe"
+        }
+      ]
+    },
+    {
+      "class": "subset",
+      "query": "AsUTF8",
+      "best_top_grade_rank": 0,
+      "ndcg10": 0.91766,
+      "mrr": 1.0,
+      "recall5": 1.0,
+      "matched": [
+        {
+          "rank": 0,
+          "grade": 3,
+          "name": "PyUnicode_AsUTF8"
+        },
+        {
+          "rank": 4,
+          "grade": 2,
+          "name": "PyUnicode_AsUTF8AndSize"
+        }
+      ]
+    },
+    {
+      "class": "subset",
+      "query": "intern",
+      "best_top_grade_rank": 18,
+      "ndcg10": 0.0,
+      "mrr": 0.090909,
+      "recall5": 0.0,
+      "matched": [
+        {
+          "rank": 10,
+          "grade": 2,
+          "name": "PyUnicode_InternFromString"
+        },
+        {
+          "rank": 18,
+          "grade": 3,
+          "name": "PyUnicode_InternInPlace"
+        }
+      ]
+    },
+    {
+      "class": "subset",
+      "query": "richcompare",
+      "best_top_grade_rank": null,
+      "ndcg10": 0.0,
+      "mrr": 0.0,
+      "recall5": 0.0,
+      "matched": []
+    },
+    {
+      "class": "subset",
+      "query": "unraisable",
+      "best_top_grade_rank": 7,
+      "ndcg10": 0.36077,
+      "mrr": 0.142857,
+      "recall5": 0.0,
+      "matched": [
+        {
+          "rank": 6,
+          "grade": 2,
+          "name": "PyErr_FormatUnraisable"
+        },
+        {
+          "rank": 7,
+          "grade": 3,
+          "name": "PyErr_WriteUnraisable"
+        }
+      ]
+    },
+    {
+      "class": "subset",
+      "query": "generic alias",
+      "best_top_grade_rank": 6,
+      "ndcg10": 0.333333,
+      "mrr": 0.142857,
+      "recall5": 0.0,
+      "matched": [
+        {
+          "rank": 6,
+          "grade": 3,
+          "name": "Py_GenericAlias"
+        }
+      ]
+    },
+    {
+      "class": "subset",
+      "query": "from file location",
+      "best_top_grade_rank": 0,
+      "ndcg10": 1.0,
+      "mrr": 1.0,
+      "recall5": 1.0,
+      "matched": [
+        {
+          "rank": 0,
+          "grade": 3,
+          "name": "spec_from_file_location"
+        }
+      ]
+    },
+    {
+      "class": "descriptive",
+      "query": "call str on a value",
+      "best_top_grade_rank": null,
+      "ndcg10": 0.0,
+      "mrr": 0.0,
+      "recall5": 0.0,
+      "matched": []
+    },
+    {
+      "class": "descriptive",
+      "query": "resize list storage capacity",
+      "best_top_grade_rank": 0,
+      "ndcg10": 1.0,
+      "mrr": 1.0,
+      "recall5": 1.0,
+      "matched": [
+        {
+          "rank": 0,
+          "grade": 3,
+          "name": "list_resize"
+        }
+      ]
+    },
+    {
+      "class": "descriptive",
+      "query": "dict grow hash table",
+      "best_top_grade_rank": null,
+      "ndcg10": 0.0,
+      "mrr": 0.0,
+      "recall5": 0.0,
+      "matched": []
+    },
+    {
+      "class": "descriptive",
+      "query": "raise exception with format string",
+      "best_top_grade_rank": null,
+      "ndcg10": 0.0,
+      "mrr": 0.0,
+      "recall5": 0.0,
+      "matched": []
+    },
+    {
+      "class": "descriptive",
+      "query": "hash a str object",
+      "best_top_grade_rank": null,
+      "ndcg10": 0.0,
+      "mrr": 0.0,
+      "recall5": 0.0,
+      "matched": []
+    },
+    {
+      "class": "descriptive",
+      "query": "store value under string key",
+      "best_top_grade_rank": null,
+      "ndcg10": 0.0,
+      "mrr": 0.0,
+      "recall5": 0.0,
+      "matched": []
+    },
+    {
+      "class": "descriptive",
+      "query": "schedule callback soon on event loop",
+      "best_top_grade_rank": null,
+      "ndcg10": 0.0,
+      "mrr": 0.0,
+      "recall5": 0.0,
+      "matched": []
+    },
+    {
+      "class": "descriptive",
+      "query": "parse json text into python object",
+      "best_top_grade_rank": null,
+      "ndcg10": 0.0,
+      "mrr": 0.0,
+      "recall5": 0.0,
+      "matched": []
+    },
+    {
+      "class": "descriptive",
+      "query": "resolve symlinks in path",
+      "best_top_grade_rank": null,
+      "ndcg10": 0.0,
+      "mrr": 0.0,
+      "recall5": 0.0,
+      "matched": []
+    },
+    {
+      "class": "paraphrase",
+      "query": "release the interpreter lock",
+      "best_top_grade_rank": null,
+      "ndcg10": 0.0,
+      "mrr": 0.0,
+      "recall5": 0.0,
+      "matched": []
+    },
+    {
+      "class": "paraphrase",
+      "query": "C3 linearization of base classes",
+      "best_top_grade_rank": null,
+      "ndcg10": 0.0,
+      "mrr": 0.0,
+      "recall5": 0.0,
+      "matched": []
+    },
+    {
+      "class": "paraphrase",
+      "query": "run handlers for delivered interrupts",
+      "best_top_grade_rank": null,
+      "ndcg10": 0.0,
+      "mrr": 0.0,
+      "recall5": 0.0,
+      "matched": []
+    },
+    {
+      "class": "paraphrase",
+      "query": "binary search for where a key belongs in a sorted run",
+      "best_top_grade_rank": null,
+      "ndcg10": 0.0,
+      "mrr": 0.0,
+      "recall5": 0.0,
+      "matched": []
+    },
+    {
+      "class": "paraphrase",
+      "query": "memoize call results",
+      "best_top_grade_rank": null,
+      "ndcg10": 0.0,
+      "mrr": 0.0,
+      "recall5": 0.0,
+      "matched": []
+    },
+    {
+      "class": "paraphrase",
+      "query": "clone object recursively",
+      "best_top_grade_rank": null,
+      "ndcg10": 0.0,
+      "mrr": 0.0,
+      "recall5": 0.0,
+      "matched": []
+    },
+    {
+      "class": "paraphrase",
+      "query": "ignore given errors inside with statement",
+      "best_top_grade_rank": null,
+      "ndcg10": 0.0,
+      "mrr": 0.0,
+      "recall5": 0.0,
+      "matched": []
+    },
+    {
+      "class": "paraphrase",
+      "query": "turn an error into printable lines",
+      "best_top_grade_rank": null,
+      "ndcg10": 0.0,
+      "mrr": 0.0,
+      "recall5": 0.0,
+      "matched": []
+    },
+    {
+      "class": "paraphrase",
+      "query": "recursively list every subfolder",
+      "best_top_grade_rank": null,
+      "ndcg10": 0.0,
+      "mrr": 0.0,
+      "recall5": 0.0,
+      "matched": []
+    },
+    {
+      "class": "conjunctive",
+      "query": "list slice assignment",
+      "best_top_grade_rank": 1,
+      "ndcg10": 0.59376,
+      "mrr": 0.5,
+      "recall5": 1.0,
+      "matched": [
+        {
+          "rank": 1,
+          "grade": 3,
+          "name": "list_ass_slice"
+        },
+        {
+          "rank": 4,
+          "grade": 2,
+          "name": "list_ass_slice_lock_held"
+        }
+      ]
+    },
+    {
+      "class": "conjunctive",
+      "query": "utf-8 decode incremental consumed",
+      "best_top_grade_rank": null,
+      "ndcg10": 0.0,
+      "mrr": 0.0,
+      "recall5": 0.0,
+      "matched": []
+    },
+    {
+      "class": "conjunctive",
+      "query": "rotating log file by size",
+      "best_top_grade_rank": null,
+      "ndcg10": 0.0,
+      "mrr": 0.0,
+      "recall5": 0.0,
+      "matched": []
+    },
+    {
+      "class": "conjunctive",
+      "query": "regex compile with cache",
+      "best_top_grade_rank": null,
+      "ndcg10": 0.0,
+      "mrr": 0.0,
+      "recall5": 0.0,
+      "matched": []
+    },
+    {
+      "class": "conjunctive",
+      "query": "asyncio wait with timeout",
+      "best_top_grade_rank": null,
+      "ndcg10": 0.0,
+      "mrr": 0.0,
+      "recall5": 0.0,
+      "matched": []
+    },
+    {
+      "class": "paraphrase",
+      "query": "default attribute lookup through descriptors and the instance dict",
+      "best_top_grade_rank": null,
+      "ndcg10": 0.0,
+      "mrr": 0.0,
+      "recall5": 0.0,
+      "matched": []
+    },
+    {
+      "class": "descriptive",
+      "query": "determine if a value is callable",
+      "best_top_grade_rank": null,
+      "ndcg10": 0.0,
+      "mrr": 0.0,
+      "recall5": 0.0,
+      "matched": []
+    }
+  ]
+}

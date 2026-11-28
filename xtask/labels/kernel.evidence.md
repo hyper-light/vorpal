@@ -21,13 +21,23 @@ the tree root (tree-relative equality) — needed because `tools/` mirrors `lib/
 - **short-keyword** "dma coherent alloc" → `dma_alloc_coherent` (grade 3): include/linux/dma-mapping.h:614 — Documentation/core-api/dma-api.rst:33 "dma_alloc_coherent(struct device *dev, size_t size, ...)" (the consistent-memory allocator). [grade 2 `dma_alloc_attrs`, `dma_direct_alloc`]
 - **descriptive** "scheduler pick next task" → `pick_next_task` (grade 3): kernel/sched/core.c:6216 (and the !SCHED_CORE variant :6671) — "static struct task_struct * pick_next_task(struct rq *rq, struct rq_flags *rf)". [grade 2 `__pick_next_task` :6124; grade 1 `pick_next_entity`]
 
-## note on dropped candidates (2026-09-03)
+## restored candidates (2026-11-25)
 
-Defined in source but ABSENT from the index at this commit (the existence gate would
-fail the run), so not labelled: `hrtimer_interrupt` (kernel/time/hrtimer.c:2185),
-`hrtimer_start_range_ns` (kernel/time/hrtimer.c:1493), `netif_receive_skb` and
-`__netif_receive_skb` (net/core/dev.c:6464 / :6305), `kzalloc_noprof`
-(include/linux/slab.h:1292).
+On 2026-09-03 these were defined in source but ABSENT from the index, and they were
+dropped because the existence gate would have failed the run: `hrtimer_interrupt`
+(kernel/time/hrtimer.c:2185), `hrtimer_start_range_ns` (kernel/time/hrtimer.c:1493),
+`netif_receive_skb` and `__netif_receive_skb` (net/core/dev.c:6464 / :6305),
+`kzalloc_noprof` (include/linux/slab.h:1292). Dropping a label because the indexer misses
+it hides the miss from the score, so they are labelled now. The parser swallow recovery
+the same day (docs/wip/BENCHMARKS.md, "parser swallow recovery") brought the first four
+back into the index. A definition the indexer still misses carries an `unindexed` reason
+in the JSON: the gate lets it through, it scores as a miss, and the gate fails once the
+index has it, so the marker can't outlive the gap.
+
+- **short-keyword** "high resolution timer interrupt" → `hrtimer_interrupt` (grade 3): kernel/time/hrtimer.c:2185 — comment at 2182 "High resolution timer interrupt".
+- **paraphrase** "arm a high resolution timer with expiry slack" → `hrtimer_start_range_ns` (grade 3): kernel/time/hrtimer.c:1493 (kerneldoc at 1485) — "hrtimer_start_range_ns - (re)start an hrtimer"; 1488 "@delta_ns: "slack" range for the timer". [path: `kernel/time/hrtimer.c` — include/linux/hrtimer.h:206 holds its prototype]
+- **descriptive** "main network receive path for a packet buffer" → `netif_receive_skb` (grade 3): net/core/dev.c:6464 (kerneldoc at 6450) — "netif_receive_skb - process receive buffer from network"; 6453 "netif_receive_skb() is the main receive data processing function." Grade 2 `__netif_receive_skb` (net/core/dev.c:6305), the static worker it reaches.
+- `kzalloc_noprof` (grade 2) on "allocate zeroed kernel memory": include/linux/slab.h:1292 — "#define kzalloc_noprof(...)			_kzalloc_noprof(__VA_ARGS__, __kmalloc_token(__VA_ARGS__))"; `kzalloc` (1301) expands to it. The grade was already written in the descriptive entry below; the JSON now carries it.
 
 
 ## exact (added 2026-09-03)

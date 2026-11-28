@@ -25,6 +25,10 @@ enum Task {
     /// The indexed tree's directory — required only when a label's `path` is anchored
     /// (starts with `/`, i.e. tree-relative equality rather than `ends_with`).
     root: Option<String>,
+    /// `--json`: write per-query results (deterministic, committable).
+    json: Option<String>,
+    /// `--expect`: fail if overall quality falls below an earlier `--json` result.
+    expect: Option<String>,
   },
 }
 
@@ -37,18 +41,23 @@ fn get_task() -> Result<Task> {
     });
   }
   if arg == "searcheval" {
-    let usage = "usage: cargo xtask searcheval <index-dir> <labels.json> [--overlap] [--root <tree>]";
+    let usage = "usage: cargo xtask searcheval <index-dir> <labels.json> [--overlap] [--root <tree>] \
+                 [--json <results.json>] [--expect <results.json>]";
     let rest: Vec<String> = args().skip(4).collect();
-    let root = rest
-      .iter()
-      .position(|a| a == "--root")
-      .map(|i| rest.get(i + 1).cloned().context("--root wants the indexed tree's directory"))
-      .transpose()?;
+    let value = |flag: &str, what: &str| {
+      rest
+        .iter()
+        .position(|a| a == flag)
+        .map(|i| rest.get(i + 1).cloned().with_context(|| format!("{flag} wants {what}")))
+        .transpose()
+    };
     return Ok(Task::SearchEval {
       index: args().nth(2).context(usage)?,
       labels: args().nth(3).context(usage)?,
       overlap: rest.iter().any(|a| a == "--overlap"),
-      root,
+      root: value("--root", "the indexed tree's directory")?,
+      json: value("--json", "a path to write the results to")?,
+      expect: value("--expect", "an earlier --json results file")?,
     });
   }
   if arg == "schema" {
@@ -74,7 +83,15 @@ fn main() -> Result<()> {
       labels,
       overlap,
       root,
-    } => searcheval::run(Path::new(&index), Path::new(&labels), overlap, root.as_deref().map(Path::new)),
+      json,
+      expect,
+    } => searcheval::run(
+      Path::new(&index),
+      Path::new(&labels),
+      overlap,
+      root.as_deref().map(Path::new),
+      searcheval::Outputs { json: json.as_deref().map(Path::new), expect: expect.as_deref().map(Path::new) },
+    ),
   }
 }
 

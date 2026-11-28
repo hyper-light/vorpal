@@ -17,6 +17,7 @@ PINS=(
   "kafka apache/kafka 6e4c555"
   "next.js vercel/next.js 483f8420"
   "ghc ghc/ghc 44d7788f"
+  "cpython python/cpython b86a41cbf63"
   "rails rails/rails 4130768"
   "neovim neovim/neovim d423675"
   "vue-core vuejs/core d63616c"

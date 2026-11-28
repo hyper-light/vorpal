@@ -174,7 +174,7 @@ are 2,440 callers, far more than you want to read. Limit the answer to the ext4 
 ```console
 $ vorpal graph callers kmalloc --all --within fs/ext4
 records[14]:name	kind	path	grade	class	exported	id	site	site_line
-root: /Users/adalundhe/Projects/linux/fs/ext4/
+root: ~/linux/fs/ext4/
   ext4_fc_snapshot_inode	Function	fast_commit.c	heuristic	source	F	2355993	snap = kmalloc(struct_size(snap, inode_buf, inode_len), GFP_NOFS);	1138
   ext4_acl_to_disk	Function	acl.c	heuristic	source	F	2745841	ext_acl = kmalloc(sizeof(ext4_acl_header) + acl->a_count *	98
   ext4_get_acl	Function	acl.c	heuristic	source	T	2745842	value = kmalloc(retval, GFP_NOFS);	167
@@ -200,7 +200,7 @@ You can exclude paths as well as include them, and drop test files:
 ```console
 $ vorpal graph callers kmalloc --all --within fs --except fs/ext4 --no-tests
 records[100]:name	kind	path	grade	class	exported	id	site	site_line
-root: /Users/adalundhe/Projects/linux/fs/
+root: ~/linux/fs/
   load_elf_phdrs	Function	binfmt_elf.c	heuristic	source	F	342930	elf_phdata = kmalloc(size, GFP_KERNEL);	540
   load_elf_binary	Function	binfmt_elf.c	heuristic	source	F	342941	elf_interpreter = kmalloc(elf_ppnt->p_filesz, GFP_KERNEL);	894
   ...
@@ -267,7 +267,7 @@ see how it is used locally:
 ```console
 $ vorpal graph callers vfs_read --within @dir
 records[3]:name	kind	path	grade	class	exported	id	site	site_line
-root: /Users/adalundhe/Projects/linux/fs/
+root: ~/linux/fs/
   ksys_read	Function	read_write.c	exact	source	T	1854879	ret = vfs_read(fd_file(f), buf, count, ppos);	716
   ksys_pread64	Function	read_write.c	exact	source	T	1854881	return vfs_read(fd_file(f), buf, count, &pos);	764
   read_code	Function	exec.c	constrained	source	T	7606224	ssize_t res = vfs_read(file, (void __user *)addr, len, &pos);	828
@@ -281,9 +281,9 @@ results from ext4, not three results from the whole tree with the rest filtered 
 
 ```console
 $ vorpal search "read file into user buffer" -k 3 --within fs/ext4
-0.0167  /Users/adalundhe/Projects/linux/fs/ext4/xattr_user.c [File] /Users/adalundhe/Projects/linux/fs/ext4/xattr_user.c
-0.0164  ext4_xattr_user_list [Function] /Users/adalundhe/Projects/linux/fs/ext4/xattr_user.c
-0.0161  ext4_xattr_user_get [Function] /Users/adalundhe/Projects/linux/fs/ext4/xattr_user.c
+0.0167  ~/linux/fs/ext4/xattr_user.c [File] ~/linux/fs/ext4/xattr_user.c
+0.0164  ext4_xattr_user_list [Function] ~/linux/fs/ext4/xattr_user.c
+0.0161  ext4_xattr_user_get [Function] ~/linux/fs/ext4/xattr_user.c
 ```
 
 `text_search` and `code_search` accept the same filters. You can also filter by symbol
@@ -343,15 +343,17 @@ Every command with examples: **[docs/getting-started.md](docs/getting-started.md
 ## Performance
 
 Numbers below are release builds on an Apple M5 Max (18 cores, 128 GB, macOS 26.4.1,
-rustc 1.98.0). The daemon round trips, the save rows, the large-file table, the structural
-and text search table, the scope table, and the per-question rows of both tool comparisons
-were measured 2026-09-14 and 15 with **v0.10.0**. The index rows for the kernel, CPython,
-and this repo, the edit lanes, the scan row, and the cold-build rows of the tool
-comparisons are from v0.9.0 on 2026-09-07 (the indexing pipeline did not change in
-0.10.0; a re-run waits for a quieter machine than this one has been since, see the note
-below); the other fifteen index rows and the tier and agent tables from v0.8.4 on
-2026-09-05 and 06. Every dataset is pinned by commit. One cold-index number per corpus
-appears throughout: the one in the indexing table.
+rustc 1.98.0). The search-quality table and the agent table were re-measured 2026-11-25
+and 26 with **v0.10.2** (`4ec6804`); their raw results are in `evals/results/`. The daemon
+round trips, the save rows, the large-file table, the structural and text search table,
+the scope table, and the per-question rows of both tool comparisons were measured
+2026-09-14 and 15 with v0.10.0. The index rows for the kernel, CPython, and this repo,
+the edit lanes, the scan row, and the cold-build rows of the tool comparisons are from
+v0.9.0 on 2026-09-07 (the indexing pipeline did not change in 0.10.0; a re-run waits for
+a quieter machine than this one has been since, see the note below); the other fifteen
+index rows and the query-latency table from v0.8.4 on 2026-09-05 and 06. Every dataset is
+pinned by commit. One cold-index number per corpus appears throughout: the one in the
+indexing table.
 
 Times are wall-clock for the whole CLI invocation, process start included. Cold times are
 the best of three runs. Every run waited for a quiet machine: two consecutive one-second
@@ -512,16 +514,20 @@ vorpal tune --queries my-queries.txt             # measure every tier on your qu
 ```
 
 Out of the box, search fuses exact and token name matching, hashed name/signature/path
-embeddings, and graph in-degree. Nothing to download. Two optional tiers sit on top:
+embeddings, graph in-degree, and a body list: when no definition name holds every query
+word, it nominates definitions whose source does. Nothing to download. The body list
+reads the trigram text tier, which the MCP daemon's warm builds; the one-shot CLI's
+background warm skips it unless `VORPAL_TEXT_INDEX=1` is set. Two optional tiers sit on
+top:
 
 - **Learned tier.** A ranking model trained from your own corpus while the index warms.
-  No download. It improves results on every corpus we measure, mostly as recall. Select
-  it with `semanticTier: learned` in `vorpalconfig.yml` (or `vorpal-index index
-  --semantic-tier learned`).
+  No download. It raises CPython and this repo, mostly as recall, and lowers the kernel
+  (below). Select it with `semanticTier: learned` in `vorpalconfig.yml` (or `vorpal-index
+  index --semantic-tier learned`).
 - **Neural encoder.** CodeRankEmbed (MIT) reranks the top candidates at query time. The
   f16 and f32 downloads produce the same embeddings to within rounding (cosine 1.000000
-  after conversion); they rank the same on CPython and this repo and differ by 0.001
-  NDCG@10 on the kernel, and otherwise differ only in disk. It also embeds referenced
+  after conversion), rank identically on all three corpora below, and otherwise differ
+  only in disk. It also embeds referenced
   definitions in the background, which lets it surface answers the name-based channels
   never find. That fill runs on the GPU
   when one is present (Metal, Vulkan, or DX12 through `wgpu`; Apple, NVIDIA, AMD, Intel),
@@ -529,39 +535,56 @@ embeddings, and graph in-degree. Nothing to download. Two optional tiers sit on 
   built the embeddings. `VORPAL_ENCODER_GPU=off` forces CPU.
 
 Graded retrieval on three corpora with the bundled labelled query sets (`xtask/labels/`:
-54 / 54 / 55 queries across six classes from exact name to paraphrase; every grade cites a
-source line in the `.evidence.md` files; NDCG@10 / MRR / recall@5; `cargo xtask searcheval`):
+57 / 56 / 55 queries across six classes from exact name to paraphrase; every grade cites a
+source line in the `.evidence.md` files; NDCG@10 / MRR / recall@5; `cargo xtask
+searcheval`). Every cell is a fresh build of its tier on 2026-11-25 or 26 with v0.10.2,
+warmed with the text tier and scored before the encoder's background fill (`python3
+evals/readme_bench.py <vorpal> <out> --phases quality`). Per-query results are in
+`evals/results/searcheval/readme/`.
 
-| Corpus (queries) | Default | + learned tier | + encoder (f32; f16 in a footnote) |
+| Corpus (queries) | Default | + learned tier | + encoder (f16 or f32) |
 |---|---:|---:|---:|
-| Linux kernel, 8.9 M defs (54) | **0.329 / 0.327 / 0.358** | 0.315 / 0.304 / 0.361 | 0.295 / 0.290 / 0.302² |
-| CPython, 163 K defs (54) | 0.306 / 0.291 / 0.333 | 0.341 / 0.322 / 0.389¹ | **0.351 / 0.331 / 0.426** |
-| This repo, 79 K defs (55) | 0.402 / 0.395 / 0.445 | 0.430 / 0.427 / 0.455 | **0.455 / 0.448 / 0.500** |
+| Linux kernel, 8.9 M defs (57) | **0.312 / 0.310 / 0.339** | 0.268 / 0.250 / 0.330² | 0.262 / 0.250 / 0.313 |
+| CPython, 163 K defs (56) | 0.295 / 0.280 / 0.321 | 0.329 / 0.310 / 0.375¹ | **0.338 / 0.319 / 0.411** |
+| This repo at `4ec6804`, 81 K defs (55) | 0.425 / 0.414 / 0.464 | 0.449 / 0.443 / 0.491 | **0.473 / 0.459 / 0.536** |
 
-The default column was re-measured 2026-09-07: it now includes the body list, which
-nominates definitions whose source holds every query word when no definition name does.
-That moved the kernel and this-repo rows; CPython did not change. The learned and encoder
-columns are from 2026-09-06.
+The previous version of this table mixed two measurements: its default column
+(2026-09-07) had the body list and its learned and encoder columns (2026-09-06) did not.
+Its label sets had also dropped five queries and one grade-2 answer whose definitions the
+indexer missed when the labels were written. All six are restored. The indexer finds the
+five queries' answers now; it still misses the grade-2 one (`kzalloc_noprof`), which is
+labelled `unindexed` and scored as a miss. On the old query sets the default column
+reproduces exactly (0.329 / 0.327 / 0.358 on the kernel, 0.306 / 0.291 / 0.333 on
+CPython). The kernel's learned and encoder cells come out lower than the 2026-09-06 ones
+(learned 0.282 against 0.315 NDCG@10, f32 0.276 against 0.295). This repo's row moves with
+its own code.
 
-Which tier to run is a per-repository decision. The encoder helps on CPython and this
-repo but lowers the kernel's aggregate, mostly on the subset-of-a-name queries (0.540 →
-0.438), because those answers live in subword identifiers that the encoder re-orders.
-`vorpal tune` runs this measurement on your own queries and enables a tier only when it strictly improves the
-mean and wins at least as often as it loses.
+Which tier to run is a per-repository decision. Both optional tiers raise CPython and this
+repo and lower the kernel. There, the learned tier loses most on the four conjunctive
+queries (0.709 → 0.395 NDCG@10) and on the subset-of-a-name queries (0.601 → 0.532). The
+default tier answers the conjunctive ones from the body list; the learned tier turns BM25
+on for the kernel¹, and the body list only fires when the name and BM25 lists both come
+back empty. The encoder loses most on the subset queries
+(0.601 → 0.435), because those answers live in subword identifiers that it re-orders.
+`vorpal tune` runs this measurement on your own queries and enables a tier only when it
+strictly improves the mean and wins at least as often as it loses.
 
-Two classes stay weak on every tier. Descriptive queries on the kernel score 0.07
-because the right definitions rarely enter the candidate set. Paraphrase queries score
-0 everywhere until the encoder's background embedding has filled, since nothing else
-reads doc comments. The tables above are measured before that fill, so they are a floor.
+Two classes stay weak on every tier. Descriptive queries on the kernel score 0.06 to 0.07
+because the right definitions rarely enter the candidate set. Paraphrase queries score 0
+to 0.01 until the encoder's background embedding has filled: nothing else reads doc
+comments. The table is measured before that fill, so it is a floor.
 `--dense-budget-timeout 5m30s` caps one fill round; `<index>/dense.channel = off` opts
 out.
 
 ¹ The learned tier also runs a per-corpus BM25 check and enables BM25 when paired probes
-show a clear win. It enabled itself on CPython (38 wins to 17 losses over 512
-paired probes) and on this repo (34 to 16), not on the kernel (17 to 10, under the gate's
-margin).
+show a clear win. In this run it enabled itself on CPython (38 wins to 17 losses over 512
+paired probes) and the kernel (17 to 3), not on this repo (30 to 23). The default tier runs
+the same check and left BM25 off on all three.
 
-² f16 on the kernel: 0.296 / 0.290 / 0.302.
+² Three rebuilds of this tier agree bit for bit on this value, and the kernel's f16 and
+f32 rebuilds train the same model. The table run's own learned build, and its f16 build
+right after, ranked a few near-tie queries differently (learned 0.282 / 0.273 / 0.330); the
+cause is open (`docs/wip/BENCHMARKS.md`).
 
 ### How fast are queries, and what do they cost in memory?
 
@@ -656,79 +679,91 @@ when it was not (v0.8.3). A kernel tree that changed since its generation pays a
 first call instead (9.4 s measured with v0.8.2).
 
 Claude Code hands the model a tool's `structuredContent` as compact JSON and drops the
-text block (checked in the 2.1.261 transcripts), so `format` shapes what the model reads
+text block (checked in the 2.1.261 transcripts and again in 2.1.332's), so `format` shapes what the model reads
 through the structured half. For the three callers of `vfs_read` that is 803 B by default
 (lean: name, kind, path, grade, the call site with its line, and the scope and radius
 fields) and 405 B with `format: ids`; each page puts its common directory in one `base` field. `toon` only
 rewrites the text half, which this client never shows.
 
-**What that costs end to end.** We asked Claude Code 2.1.261 (Opus 5, `--effort high`)
-the same four questions three ways:
+**What that costs end to end.** We asked Claude Code 2.1.332 eight questions three ways,
+on Opus 5.5 and Sonnet 5.5 at `--effort high`, five times each: 240 runs on 2026-11-26 with
+v0.10.2. Four questions are graph-shaped: who calls `tool_result`, what `run_install`
+reaches, who calls `vfs_read`, and what `vfs_read` calls. Four are text-shaped, where grep
+is the natural tool: which non-test files read `VORPAL_NO_AUTOWARM`, which function
+produces an error message, which function prints `Kernel panic - not syncing`, and which
+ext4 files use `__GFP_NOFAIL`. Half are on this repo at `4ec6804`, half on the kernel. The
+arms:
 
-- grep only: the model could use Grep, Glob, and Read.
+- grep + read: Grep, Glob, and Read. Claude Code also runs read-only shell commands
+  without asking, and the model used `rg`, `grep`, `sed`, and `awk` that way in 17 of 80
+  runs.
 - vorpal MCP tools, as Claude Code ships them. Schemas are deferred, so the first use of
   each tool costs a `ToolSearch` turn.
-- vorpal CLI from the shell. The server's instructions carry the exact command for its
-  index, and the shell tool is never deferred. For this arm, allow the executable by the
-  path the server prints, for example `Bash(/path/to/vorpal:*)`.
+- vorpal MCP or CLI, whichever the model picks. The server's instructions carry the exact
+  command for its index, and the shell tool is never deferred; allow the executable by the
+  path the server prints, for example `Bash(/path/to/vorpal:*)`. The shell's other
+  read-only commands (grep, rg, sed, awk, cat, head, …) are denied in this arm, or it would
+  measure grep. That refused 39 of the model's shell calls over 80 runs; no other command
+  ran.
 
-Tokens count everything the model processed, cache reads included. Cost is what the API
-billed with the prompt cache warm: each cell ran four times back to back, and the table
-shows medians of the last three. The first-ask surcharge is measured separately below.
-Measured 2026-09-06 with v0.8.3.
+Each answer is graded against a key written from the source: the functions or files a
+correct answer must name. Each run is isolated from the machine's Claude Code
+configuration (`--setting-sources ""`, `--strict-mcp-config`). Without that, every run,
+grep's included, carried the runner's personal settings and this repo's nine vorpal
+skills: 7.7 K more tokens a turn. The table pools each shape's four questions: correct runs
+over all runs, then the median and range over the warm runs. Tokens count everything the
+model processed, cache reads included; cost is what the API billed. Raw rows and the
+per-question table: `evals/results/agent-e2e/2026-11-26/`.
 
-| Question | Tools | Turns | Tokens | Cost | Wall |
-|---|---|---:|---:|---:|---:|
-| This repo: who calls `tool_result` | grep + read | 5 | 73 K | $0.081 | 9.4 s |
-|  | vorpal MCP tool | 3 | 63 K | $0.054 | 5.9 s |
-|  | vorpal CLI via shell | 2 | 43 K | $0.028 | 5.3 s |
-| This repo: what `run_install` reaches | grep + read | 4 | 77 K | $0.136 | 11.8 s |
-|  | vorpal MCP tool | 3 | 64 K | $0.045 | 7.0 s |
-|  | vorpal CLI via shell | 2 | 44 K | $0.040 | 7.9 s |
-| Kernel: who calls `vfs_read` | grep + read | 5 | 104 K | $0.200 | 16.6 s |
-|  | vorpal MCP tool | 3 | 51 K | $0.042 | 6.9 s |
-|  | vorpal CLI via shell | 2 | 36 K | $0.029 | 6.1 s |
-| Kernel: what `vfs_read` calls | grep + read | 3 | 59 K | $0.053 | 8.2 s |
-|  | vorpal MCP tool | 3 | 51 K | $0.046 | 5.7 s |
-|  | vorpal CLI via shell | 2 | 36 K | $0.026 | 5.8 s |
+| Model | Questions | Tools | Correct | Turns | Tokens | Cost | Wall |
+|---|---|---|---:|---:|---:|---:|---:|
+| Opus 5.5 | graph | grep + read | 20/20 | 3 (3–6) | 64 K | $0.064 ($0.021–0.144) | 15.2 s |
+|  |  | vorpal MCP | 13/20 | 3 (3–5) | 46 K | $0.022 ($0.014–0.110) | 13.4 s |
+|  |  | vorpal MCP or CLI | 11/20 | 2 (2–4) | 33 K | $0.019 ($0.014–0.078) | 10.6 s |
+|  | text | grep + read | 20/20 | 3 (2–5) | 57 K | $0.035 ($0.011–0.109) | 13.2 s |
+|  |  | vorpal MCP | 20/20 | 3.5 (3–4) | 55 K | $0.021 ($0.013–0.115) | 15.9 s |
+|  |  | vorpal MCP or CLI | 20/20 | 4 (3–7) | 68 K | $0.069 ($0.021–0.113) | 19.6 s |
+| Sonnet 5.5 | graph | grep + read | 20/20 | 3 (2–6) | 63 K | $0.030 ($0.008–0.066) | 6.3 s |
+|  |  | vorpal MCP | 18/20 | 3 (3–11) | 47 K | $0.018 ($0.007–0.065) | 7.3 s |
+|  |  | vorpal MCP or CLI | 15/20 | 2 (2–4) | 33 K | $0.011 ($0.007–0.049) | 6.2 s |
+|  | text | grep + read | 20/20 | 3 (2–4) | 55 K | $0.017 ($0.006–0.053) | 4.1 s |
+|  |  | vorpal MCP | 20/20 | 3 (3–4) | 51 K | $0.021 ($0.007–0.130) | 6.0 s |
+|  |  | vorpal MCP or CLI | 20/20 | 5 (4–7) | 79 K | $0.027 ($0.016–0.063) | 8.4 s |
 
-Each turn on Opus re-reads the whole context, about 17 K tokens here, so the turn count
-sets the token column. The shell takes two turns (the command and the reply), the MCP
-tools three (the schema load, one `graph` or `reachable` call, the reply), and grep three
-to six, depending on how many searches the model decides to run.
+Wall time depends on machine load, and this machine was shared with unrelated builds. On
+Opus the arms ran one after another while the 1-minute load average fell from 60–80 under
+grep to about 40 under MCP and 15 under MCP or CLI, so Opus wall times favour the later
+arms. On Sonnet the arms ran interleaved, all at a load of about 20. Turns, tokens, and
+cost do not depend on load. Each turn re-reads the whole context, about 15 K tokens here,
+so the turn count sets the token column.
 
-The bill follows the turns:
+What the runs show:
 
-- grep: $0.05 to $0.14 a question. Its runs also write the file contents they read at the
-  cache-write price, which is why the kernel callers question costs the most.
-- MCP tools: $0.04 to $0.05.
-- shell: $0.03 to $0.04.
+- Every wrong answer is a graph question whose full answer the graph does not hold.
+  `run_install` reaches `claude_desktop_config` through a call inside a struct literal,
+  which the graph does not record. No MCP-or-CLI run named it; MCP runs did when the model
+  read the bodies with `snippet` (3 of 10, all Sonnet, at 9 to 11 turns). `vfs_read` calls
+  three inline helpers, `fsnotify_access`, `add_rchar`, and `inc_syscr`, that the graph does
+  not resolve as call edges. The vorpal runs that named them read the body with `snippet`
+  (all 10 Sonnet runs, 4 of 10 Opus runs); three Opus runs in the MCP-or-CLI arm tried `sed`
+  for the body, which that arm refuses, and answered from the graph. Grep reads the source
+  and got both every time.
+- On the callers questions vorpal is right every time at a fraction of grep's cost: Opus on
+  the kernel pays $0.015 a question through the CLI and $0.022 through MCP against $0.123
+  for grep; Sonnet on this repo pays $0.007 against $0.039.
+- On the text questions every arm is right. MCP costs least on Opus and grep on Sonnet.
+  The MCP-or-CLI arm costs most on both: after a vorpal command the model reaches for
+  `| grep` or `| head`, gets refused, and retries.
+- The first ask of an hour also writes the prompt prefix to the cache. Measured once per
+  arm and corpus, that run cost $0.14 to $0.18 on grep, $0.08 on MCP, and $0.07 to $0.08 on
+  MCP or CLI with Opus; $0.05 to $0.11, $0.03 to $0.04, and $0.03 to $0.04 with Sonnet.
+  Grep's first runs also write the file contents they read at the cache-write price.
 
-The first ask of an hour also writes the prefix (system prompt, tool schemas,
-instructions) at $10 per million tokens on Opus 5. Measured once per arm after an idle
-hour, that added $0.09 to $0.14 to a grep question, $0.10 to $0.13 to an MCP one, and
-$0.17 to $0.22 to a shell one. The shell arm's prefix is the largest, 18 K to 22 K tokens,
-and none of it was already cached; the grep and MCP arms found 7 K to 10 K of theirs
-cached by other Claude Code sessions on the machine.
-
-A two-turn shell run takes 5 to 8 s of wall time. vorpal's own work is under 0.3 s of
-that; the rest is the model.
-
-On correctness:
-
-- Every vorpal run named the right callers, callees, and reachable definitions.
-- Grep found the right file and line every time. On the repo callers question it named
-  the enclosing function correctly in one run of six: `tools_call_multi` came back as
-  `Router::call_tool` or was left out.
-- On the kernel callees question, grep's read also listed two inline helpers,
-  `fsnotify_access` and `add_rchar`, that the graph does not resolve as call edges.
-- On the `run_install` question, grep found one transitive call made inside a struct
-  literal, `claude_desktop_config`, that the graph does not record. The graph arms instead
-  carried three depth-2 records the resolver grades `constrained`, names from vendored
-  grammar JSON, which the model flagged as not real targets.
-
-Earlier versions of this table, back to the 27-tool surface that took 8 turns and 161 K
-tokens on the kernel callers question, are in `docs/wip/BENCHMARKS.md`.
+The previous version of this table (2026-09-06, v0.8.3, Opus only) asked the four graph
+questions without isolation and did not grade answers. It counted every vorpal run as
+right, though the graph holds neither `claude_desktop_config` nor the inline helpers. It
+and the earlier versions, back to the 27-tool surface that took 8 turns and 161 K tokens
+on the kernel callers question, are in `docs/wip/BENCHMARKS.md`.
 
 **Against tgrep.** [tgrep] (1.0.4) is a trigram-indexed grep with a server. You run
 `tgrep index .`, then `tgrep serve .`, and each `tgrep <pattern> .` connects to the
@@ -762,8 +797,9 @@ the same corpora, labelled queries, and metrics run against both. This table was
 2026-09-07 with cbm `997d087` built from source, on the same checkouts and machine. cbm
 ran in its `full` mode, the only mode with semantic edges, through its scriptable `cli`;
 its memory is peak RSS over the whole process tree, sampled every 50 ms. Search rows use
-the same label files and the same NDCG@10 / MRR / recall@5 math; cbm's `search_graph` in
-BM25 mode, vorpal's default tier.
+the label files as they stood then (54 / 54 / 55 queries, before the five restored ones
+the quality table above includes) and the same NDCG@10 / MRR / recall@5 math; cbm's
+`search_graph` in BM25 mode, vorpal's default tier.
 
 | | vorpal | codebase-memory-mcp |
 |---|---|---|
@@ -782,10 +818,10 @@ BM25 mode, vorpal's default tier.
 | Languages | 49 grammars | 162 grammars |
 | Determinism | byte-identical generations, incremental = scratch (release-gated) | not claimed |
 
-cbm ships 162 grammars to vorpal's 49, and its BM25 ranks this repo's labels higher than
-vorpal's default tier; vorpal's learned and encoder tiers score 0.455 / 0.448 / 0.500 on
-that set (table above). On the kernel and CPython labels vorpal's default tier ranks
-higher. cbm's memory use reflects its RAM-first indexing design.
+cbm ships 162 grammars to vorpal's 49, and its BM25 ranked this repo's labels higher than
+vorpal's default tier on that checkout. vorpal's encoder tier scores 0.473 / 0.459 / 0.536
+on the same labels at `4ec6804` (table above); cbm has not been re-run on that tree. On
+the kernel and CPython labels vorpal's default tier ranks higher. cbm's memory use reflects its RAM-first indexing design.
 
 [codebase-memory-mcp]: https://github.com/DeusData/codebase-memory-mcp
 

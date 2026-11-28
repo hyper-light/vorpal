@@ -35,6 +35,22 @@ jobs:
       - name: Test
         run: cargo test --workspace
 
+  # Search quality on a pinned corpus: the graded CPython labels against a fresh
+  # default-tier index, failing when an overall metric falls below the committed result
+  # (evals/results/searcheval/ci-cpython-default.json). A change that moves the numbers
+  # re-measures that file with `evals/searcheval_ci.sh <dir> --write` and commits it.
+  search-quality:
+    name: search quality (CPython labels vs committed result)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.98.0  # keep in sync with rust-toolchain.toml
+      - uses: Swatinem/rust-cache@v2
+      - name: searcheval on CPython b86a41cbf63
+        run: evals/searcheval_ci.sh "$RUNNER_TEMP/searcheval"
+
   # The encoder's x86 GEMM rungs (crates/ann/src/encoder/{gemm_x86,gemm_i8}.rs) can
   # only be MEASURED on x86 hardware: the development machine is Apple silicon, where
   # Rosetta/QEMU emulation proves AVX2 correctness but no rate, and AVX-512 / VNNI are

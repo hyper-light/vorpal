@@ -1,0 +1,783 @@
+{
+  "labels": "vorpal.json",
+  "labels_description": "Self-index graded set (index this repo into target/eval-index first): the 10 original queries graded 2026-08-30 + 45 evidence-backed queries added 2026-09-03 against v0.7.0 (source citations in vorpal.evidence.md).",
+  "tiers": {
+    "ann_fresh": true,
+    "postings_fresh": true
+  },
+  "dense_channel": "off",
+  "known_index_misses": [],
+  "overall": {
+    "queries": 55,
+    "ndcg10": 0.425104,
+    "mrr": 0.414364,
+    "recall5": 0.463636
+  },
+  "per_class": {
+    "conjunctive": {
+      "queries": 5,
+      "ndcg10": 0.257462,
+      "mrr": 0.24,
+      "recall5": 0.4
+    },
+    "descriptive": {
+      "queries": 13,
+      "ndcg10": 0.151283,
+      "mrr": 0.123077,
+      "recall5": 0.153846
+    },
+    "exact": {
+      "queries": 8,
+      "ndcg10": 0.989665,
+      "mrr": 1.0,
+      "recall5": 1.0
+    },
+    "paraphrase": {
+      "queries": 10,
+      "ndcg10": 0.0,
+      "mrr": 0.0,
+      "recall5": 0.0
+    },
+    "short-keyword": {
+      "queries": 12,
+      "ndcg10": 0.572842,
+      "mrr": 0.579722,
+      "recall5": 0.625
+    },
+    "subset": {
+      "queries": 7,
+      "ndcg10": 0.762188,
+      "mrr": 0.719048,
+      "recall5": 0.857143
+    }
+  },
+  "per_query": [
+    {
+      "class": "exact",
+      "query": "rrf_fuse_explained",
+      "best_top_grade_rank": 0,
+      "ndcg10": 1.0,
+      "mrr": 1.0,
+      "recall5": 1.0,
+      "matched": [
+        {
+          "rank": 0,
+          "grade": 3,
+          "name": "rrf_fuse_explained"
+        }
+      ]
+    },
+    {
+      "class": "exact",
+      "query": "commit_generation",
+      "best_top_grade_rank": 0,
+      "ndcg10": 1.0,
+      "mrr": 1.0,
+      "recall5": 1.0,
+      "matched": [
+        {
+          "rank": 0,
+          "grade": 3,
+          "name": "commit_generation"
+        }
+      ]
+    },
+    {
+      "class": "short-keyword",
+      "query": "warm ann",
+      "best_top_grade_rank": 0,
+      "ndcg10": 0.787155,
+      "mrr": 1.0,
+      "recall5": 0.5,
+      "matched": [
+        {
+          "rank": 0,
+          "grade": 3,
+          "name": "warm_ann"
+        }
+      ]
+    },
+    {
+      "class": "short-keyword",
+      "query": "resolve index dir",
+      "best_top_grade_rank": 0,
+      "ndcg10": 1.0,
+      "mrr": 1.0,
+      "recall5": 1.0,
+      "matched": [
+        {
+          "rank": 0,
+          "grade": 3,
+          "name": "resolve_index_dir"
+        }
+      ]
+    },
+    {
+      "class": "subset",
+      "query": "postings",
+      "best_top_grade_rank": 0,
+      "ndcg10": 1.0,
+      "mrr": 1.0,
+      "recall5": 1.0,
+      "matched": [
+        {
+          "rank": 0,
+          "grade": 3,
+          "name": "Postings"
+        }
+      ]
+    },
+    {
+      "class": "descriptive",
+      "query": "bounded bfs edge budget",
+      "best_top_grade_rank": 0,
+      "ndcg10": 1.0,
+      "mrr": 1.0,
+      "recall5": 1.0,
+      "matched": [
+        {
+          "rank": 0,
+          "grade": 3,
+          "name": "bounded_bfs"
+        }
+      ]
+    },
+    {
+      "class": "descriptive",
+      "query": "ingest folded stacks",
+      "best_top_grade_rank": 1,
+      "ndcg10": 0.63093,
+      "mrr": 0.5,
+      "recall5": 1.0,
+      "matched": [
+        {
+          "rank": 1,
+          "grade": 3,
+          "name": "ingest_traces"
+        }
+      ]
+    },
+    {
+      "class": "paraphrase",
+      "query": "near duplicate code detection",
+      "best_top_grade_rank": null,
+      "ndcg10": 0.0,
+      "mrr": 0.0,
+      "recall5": 0.0,
+      "matched": []
+    },
+    {
+      "class": "paraphrase",
+      "query": "who called what at runtime",
+      "best_top_grade_rank": null,
+      "ndcg10": 0.0,
+      "mrr": 0.0,
+      "recall5": 0.0,
+      "matched": []
+    },
+    {
+      "class": "conjunctive",
+      "query": "louvain community size cap",
+      "best_top_grade_rank": null,
+      "ndcg10": 0.0,
+      "mrr": 0.0,
+      "recall5": 0.0,
+      "matched": []
+    },
+    {
+      "class": "exact",
+      "query": "calibrate_semantic_cutover",
+      "best_top_grade_rank": 0,
+      "ndcg10": 1.0,
+      "mrr": 1.0,
+      "recall5": 1.0,
+      "matched": [
+        {
+          "rank": 0,
+          "grade": 3,
+          "name": "calibrate_semantic_cutover"
+        }
+      ]
+    },
+    {
+      "class": "exact",
+      "query": "coherent_persisted_embedder",
+      "best_top_grade_rank": 0,
+      "ndcg10": 1.0,
+      "mrr": 1.0,
+      "recall5": 1.0,
+      "matched": [
+        {
+          "rank": 0,
+          "grade": 3,
+          "name": "coherent_persisted_embedder"
+        }
+      ]
+    },
+    {
+      "class": "exact",
+      "query": "generation_content_id_full",
+      "best_top_grade_rank": 0,
+      "ndcg10": 1.0,
+      "mrr": 1.0,
+      "recall5": 1.0,
+      "matched": [
+        {
+          "rank": 0,
+          "grade": 3,
+          "name": "generation_content_id_full"
+        },
+        {
+          "rank": 1,
+          "grade": 1,
+          "name": "generation_content_id"
+        }
+      ]
+    },
+    {
+      "class": "exact",
+      "query": "compile_match_regex",
+      "best_top_grade_rank": 0,
+      "ndcg10": 1.0,
+      "mrr": 1.0,
+      "recall5": 1.0,
+      "matched": [
+        {
+          "rank": 0,
+          "grade": 3,
+          "name": "compile_match_regex"
+        }
+      ]
+    },
+    {
+      "class": "exact",
+      "query": "verify_and_extract",
+      "best_top_grade_rank": 0,
+      "ndcg10": 0.917319,
+      "mrr": 1.0,
+      "recall5": 1.0,
+      "matched": [
+        {
+          "rank": 0,
+          "grade": 3,
+          "name": "verify_and_extract"
+        }
+      ]
+    },
+    {
+      "class": "exact",
+      "query": "scc_sizes",
+      "best_top_grade_rank": 0,
+      "ndcg10": 1.0,
+      "mrr": 1.0,
+      "recall5": 1.0,
+      "matched": [
+        {
+          "rank": 0,
+          "grade": 3,
+          "name": "scc_sizes"
+        }
+      ]
+    },
+    {
+      "class": "short-keyword",
+      "query": "bm25 inverse document frequency",
+      "best_top_grade_rank": null,
+      "ndcg10": 0.0,
+      "mrr": 0.0,
+      "recall5": 0.0,
+      "matched": []
+    },
+    {
+      "class": "short-keyword",
+      "query": "bm25 term frequency saturation",
+      "best_top_grade_rank": 0,
+      "ndcg10": 1.0,
+      "mrr": 1.0,
+      "recall5": 1.0,
+      "matched": [
+        {
+          "rank": 0,
+          "grade": 3,
+          "name": "bm25_term"
+        }
+      ]
+    },
+    {
+      "class": "short-keyword",
+      "query": "louvain local move",
+      "best_top_grade_rank": 24,
+      "ndcg10": 0.0,
+      "mrr": 0.04,
+      "recall5": 0.0,
+      "matched": [
+        {
+          "rank": 24,
+          "grade": 3,
+          "name": "local_moving"
+        }
+      ]
+    },
+    {
+      "class": "short-keyword",
+      "query": "greedy beam search",
+      "best_top_grade_rank": 0,
+      "ndcg10": 1.0,
+      "mrr": 1.0,
+      "recall5": 1.0,
+      "matched": [
+        {
+          "rank": 0,
+          "grade": 3,
+          "name": "greedy_search"
+        }
+      ]
+    },
+    {
+      "class": "short-keyword",
+      "query": "ed25519 sign payload",
+      "best_top_grade_rank": 1,
+      "ndcg10": 0.578764,
+      "mrr": 0.5,
+      "recall5": 1.0,
+      "matched": [
+        {
+          "rank": 1,
+          "grade": 3,
+          "name": "sign_payload"
+        }
+      ]
+    },
+    {
+      "class": "short-keyword",
+      "query": "wordpiece tokenizer from json",
+      "best_top_grade_rank": 1,
+      "ndcg10": 0.496639,
+      "mrr": 0.5,
+      "recall5": 0.5,
+      "matched": [
+        {
+          "rank": 1,
+          "grade": 3,
+          "name": "from_tokenizer_json"
+        }
+      ]
+    },
+    {
+      "class": "short-keyword",
+      "query": "canary extraction verify",
+      "best_top_grade_rank": 1,
+      "ndcg10": 0.470202,
+      "mrr": 0.5,
+      "recall5": 0.5,
+      "matched": [
+        {
+          "rank": 1,
+          "grade": 3,
+          "name": "verify_extraction"
+        },
+        {
+          "rank": 15,
+          "grade": 2,
+          "name": "verify_default_extraction"
+        }
+      ]
+    },
+    {
+      "class": "short-keyword",
+      "query": "compute dirty region",
+      "best_top_grade_rank": 2,
+      "ndcg10": 0.54134,
+      "mrr": 0.333333,
+      "recall5": 1.0,
+      "matched": [
+        {
+          "rank": 1,
+          "grade": 1,
+          "name": "DirtyRegion"
+        },
+        {
+          "rank": 2,
+          "grade": 3,
+          "name": "compute_dirty"
+        }
+      ]
+    },
+    {
+      "class": "short-keyword",
+      "query": "nearest index root ancestor",
+      "best_top_grade_rank": 11,
+      "ndcg10": 0.0,
+      "mrr": 0.083333,
+      "recall5": 0.0,
+      "matched": [
+        {
+          "rank": 11,
+          "grade": 3,
+          "name": "find_index_root"
+        }
+      ]
+    },
+    {
+      "class": "short-keyword",
+      "query": "checksum pinned download",
+      "best_top_grade_rank": 0,
+      "ndcg10": 1.0,
+      "mrr": 1.0,
+      "recall5": 1.0,
+      "matched": [
+        {
+          "rank": 0,
+          "grade": 3,
+          "name": "fetch_pinned"
+        }
+      ]
+    },
+    {
+      "class": "subset",
+      "query": "parse health",
+      "best_top_grade_rank": 2,
+      "ndcg10": 0.5,
+      "mrr": 0.333333,
+      "recall5": 1.0,
+      "matched": [
+        {
+          "rank": 2,
+          "grade": 3,
+          "name": "parse_health_report"
+        }
+      ]
+    },
+    {
+      "class": "subset",
+      "query": "include reach",
+      "best_top_grade_rank": 0,
+      "ndcg10": 1.0,
+      "mrr": 1.0,
+      "recall5": 1.0,
+      "matched": [
+        {
+          "rank": 0,
+          "grade": 3,
+          "name": "IncludeReach"
+        }
+      ]
+    },
+    {
+      "class": "subset",
+      "query": "dataflow",
+      "best_top_grade_rank": 4,
+      "ndcg10": 0.53567,
+      "mrr": 0.5,
+      "recall5": 1.0,
+      "matched": [
+        {
+          "rank": 1,
+          "grade": 2,
+          "name": "load_dataflow"
+        },
+        {
+          "rank": 3,
+          "grade": 1,
+          "name": "DataflowRow"
+        },
+        {
+          "rank": 4,
+          "grade": 3,
+          "name": "DataflowStore"
+        }
+      ]
+    },
+    {
+      "class": "subset",
+      "query": "bm25 override",
+      "best_top_grade_rank": 0,
+      "ndcg10": 1.0,
+      "mrr": 1.0,
+      "recall5": 1.0,
+      "matched": [
+        {
+          "rank": 0,
+          "grade": 3,
+          "name": "set_bm25_override"
+        }
+      ]
+    },
+    {
+      "class": "subset",
+      "query": "content id",
+      "best_top_grade_rank": 4,
+      "ndcg10": 0.406066,
+      "mrr": 0.2,
+      "recall5": 0.5,
+      "matched": [
+        {
+          "rank": 4,
+          "grade": 3,
+          "name": "generation_content_id"
+        },
+        {
+          "rank": 8,
+          "grade": 2,
+          "name": "generation_content_id_full"
+        }
+      ]
+    },
+    {
+      "class": "subset",
+      "query": "gen diff",
+      "best_top_grade_rank": 0,
+      "ndcg10": 0.893577,
+      "mrr": 1.0,
+      "recall5": 0.5,
+      "matched": [
+        {
+          "rank": 0,
+          "grade": 3,
+          "name": "GenDiff"
+        },
+        {
+          "rank": 7,
+          "grade": 2,
+          "name": "diff"
+        }
+      ]
+    },
+    {
+      "class": "descriptive",
+      "query": "process unique staging suffix",
+      "best_top_grade_rank": null,
+      "ndcg10": 0.0,
+      "mrr": 0.0,
+      "recall5": 0.0,
+      "matched": []
+    },
+    {
+      "class": "descriptive",
+      "query": "per row int8 codes with scale",
+      "best_top_grade_rank": null,
+      "ndcg10": 0.0,
+      "mrr": 0.0,
+      "recall5": 0.0,
+      "matched": []
+    },
+    {
+      "class": "descriptive",
+      "query": "alpha dominated neighbor pruning",
+      "best_top_grade_rank": null,
+      "ndcg10": 0.0,
+      "mrr": 0.0,
+      "recall5": 0.0,
+      "matched": []
+    },
+    {
+      "class": "descriptive",
+      "query": "first paragraph of definition body",
+      "best_top_grade_rank": null,
+      "ndcg10": 0.0,
+      "mrr": 0.0,
+      "recall5": 0.0,
+      "matched": []
+    },
+    {
+      "class": "descriptive",
+      "query": "comment block above definition",
+      "best_top_grade_rank": null,
+      "ndcg10": 0.0,
+      "mrr": 0.0,
+      "recall5": 0.0,
+      "matched": []
+    },
+    {
+      "class": "descriptive",
+      "query": "can this file event change the index",
+      "best_top_grade_rank": null,
+      "ndcg10": 0.0,
+      "mrr": 0.0,
+      "recall5": 0.0,
+      "matched": []
+    },
+    {
+      "class": "descriptive",
+      "query": "build symbol table from graph",
+      "best_top_grade_rank": null,
+      "ndcg10": 0.046679,
+      "mrr": 0.0,
+      "recall5": 0.0,
+      "matched": [
+        {
+          "rank": 5,
+          "grade": 1,
+          "name": "SymbolTable"
+        }
+      ]
+    },
+    {
+      "class": "descriptive",
+      "query": "total order for evidence rows",
+      "best_top_grade_rank": null,
+      "ndcg10": 0.0,
+      "mrr": 0.0,
+      "recall5": 0.0,
+      "matched": []
+    },
+    {
+      "class": "descriptive",
+      "query": "files that mention a name hash",
+      "best_top_grade_rank": 9,
+      "ndcg10": 0.289065,
+      "mrr": 0.1,
+      "recall5": 0.0,
+      "matched": [
+        {
+          "rank": 9,
+          "grade": 3,
+          "name": "files_referencing"
+        }
+      ]
+    },
+    {
+      "class": "descriptive",
+      "query": "remove the global encoder enable",
+      "best_top_grade_rank": null,
+      "ndcg10": 0.0,
+      "mrr": 0.0,
+      "recall5": 0.0,
+      "matched": []
+    },
+    {
+      "class": "descriptive",
+      "query": "spawn detached background warm",
+      "best_top_grade_rank": null,
+      "ndcg10": 0.0,
+      "mrr": 0.0,
+      "recall5": 0.0,
+      "matched": []
+    },
+    {
+      "class": "paraphrase",
+      "query": "definition text presented to encoder",
+      "best_top_grade_rank": null,
+      "ndcg10": 0.0,
+      "mrr": 0.0,
+      "recall5": 0.0,
+      "matched": []
+    },
+    {
+      "class": "paraphrase",
+      "query": "which definitions the fill embeds",
+      "best_top_grade_rank": null,
+      "ndcg10": 0.0,
+      "mrr": 0.0,
+      "recall5": 0.0,
+      "matched": []
+    },
+    {
+      "class": "paraphrase",
+      "query": "run indexer as child process",
+      "best_top_grade_rank": null,
+      "ndcg10": 0.0,
+      "mrr": 0.0,
+      "recall5": 0.0,
+      "matched": []
+    },
+    {
+      "class": "paraphrase",
+      "query": "why no edge to a name",
+      "best_top_grade_rank": null,
+      "ndcg10": 0.0,
+      "mrr": 0.0,
+      "recall5": 0.0,
+      "matched": []
+    },
+    {
+      "class": "paraphrase",
+      "query": "skip entity whose content hash matches",
+      "best_top_grade_rank": null,
+      "ndcg10": 0.0,
+      "mrr": 0.0,
+      "recall5": 0.0,
+      "matched": []
+    },
+    {
+      "class": "paraphrase",
+      "query": "files edited together in git history",
+      "best_top_grade_rank": null,
+      "ndcg10": 0.0,
+      "mrr": 0.0,
+      "recall5": 0.0,
+      "matched": []
+    },
+    {
+      "class": "paraphrase",
+      "query": "serialize a reference to fixed width bytes",
+      "best_top_grade_rank": null,
+      "ndcg10": 0.0,
+      "mrr": 0.0,
+      "recall5": 0.0,
+      "matched": []
+    },
+    {
+      "class": "paraphrase",
+      "query": "greedy longest match segmentation",
+      "best_top_grade_rank": null,
+      "ndcg10": 0.0,
+      "mrr": 0.0,
+      "recall5": 0.0,
+      "matched": []
+    },
+    {
+      "class": "conjunctive",
+      "query": "gpu weights resident once",
+      "best_top_grade_rank": null,
+      "ndcg10": 0.0,
+      "mrr": 0.0,
+      "recall5": 0.0,
+      "matched": []
+    },
+    {
+      "class": "conjunctive",
+      "query": "bm25 ranking without posting index",
+      "best_top_grade_rank": null,
+      "ndcg10": 0.0,
+      "mrr": 0.0,
+      "recall5": 0.0,
+      "matched": []
+    },
+    {
+      "class": "conjunctive",
+      "query": "f16 model variant install",
+      "best_top_grade_rank": 0,
+      "ndcg10": 0.932444,
+      "mrr": 1.0,
+      "recall5": 1.0,
+      "matched": [
+        {
+          "rank": 0,
+          "grade": 3,
+          "name": "install"
+        },
+        {
+          "rank": 3,
+          "grade": 2,
+          "name": "ModelVariant"
+        }
+      ]
+    },
+    {
+      "class": "conjunctive",
+      "query": "retrofit edges from graph relations",
+      "best_top_grade_rank": 4,
+      "ndcg10": 0.354868,
+      "mrr": 0.2,
+      "recall5": 1.0,
+      "matched": [
+        {
+          "rank": 4,
+          "grade": 3,
+          "name": "build_retro_edges"
+        }
+      ]
+    }
+  ]
+}
