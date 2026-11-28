@@ -214,6 +214,90 @@ pub fn scan_i8(
   merged.into_iter().map(|(score, row)| (row, score)).collect()
 }
 
+/// Exact SIMD int8 scan returning `(top_k, mean, std)` across ALL `n` rows in one pass.
+/// Fixed 1024-row chunk reduction ensures `mean` and `std` are **100% bit-identical**
+/// across any thread count and ISA (used by corpus-adaptive neural vocabulary bridging).
+pub fn scan_i8_with_stats(
+  codes: &[i8],
+  scales: &[f32],
+  dim: usize,
+  query: &[i8],
+  query_scale: f32,
+  take: usize,
+) -> (Vec<(usize, f32)>, f64, f64) {
+  const CHUNK: usize = 1024;
+  if dim == 0 || query.len() != dim {
+    return (Vec::new(), 0.0, 0.0);
+  }
+  let n = scales.len().min(codes.len() / dim);
+  if n == 0 {
+    return (Vec::new(), 0.0, 0.0);
+  }
+  type ChunkPartial = (Vec<(f32, usize)>, f64, f64);
+  let partials: Vec<ChunkPartial> = (0..n)
+    .into_par_iter()
+    .step_by(CHUNK)
+    .map(|start| {
+      let end = (start + CHUNK).min(n);
+      let mut heap: BinaryHeap<WorstEntry> =
+        BinaryHeap::with_capacity(take.min(end - start));
+      let mut sum = 0.0f64;
+      let mut sum_sq = 0.0f64;
+      let mut row = start;
+      while row + 4 <= end {
+        let dots = dot_i8_x4_any(
+          [
+            &codes[row * dim..(row + 1) * dim],
+            &codes[(row + 1) * dim..(row + 2) * dim],
+            &codes[(row + 2) * dim..(row + 3) * dim],
+            &codes[(row + 3) * dim..(row + 4) * dim],
+          ],
+          query,
+        );
+        for (k, &dot) in dots.iter().enumerate() {
+          let r = row + k;
+          let score = dot as f32 * scales[r] * query_scale;
+          let sf = score as f64;
+          sum += sf;
+          sum_sq += sf * sf;
+          if take > 0 {
+            push_heap(&mut heap, WorstEntry { score, row: r }, take);
+          }
+        }
+        row += 4;
+      }
+      while row < end {
+        let dot = dot_i8_any(&codes[row * dim..(row + 1) * dim], query);
+        let score = dot as f32 * scales[row] * query_scale;
+        let sf = score as f64;
+        sum += sf;
+        sum_sq += sf * sf;
+        if take > 0 {
+          push_heap(&mut heap, WorstEntry { score, row }, take);
+        }
+        row += 1;
+      }
+      let top: Vec<(f32, usize)> = heap.into_iter().map(|e| (e.score, e.row)).collect();
+      (top, sum, sum_sq)
+    })
+    .collect();
+  let mut total_sum = 0.0f64;
+  let mut total_sq = 0.0f64;
+  let mut merged: Vec<(f32, usize)> = Vec::new();
+  for (part, s, sq) in partials {
+    total_sum += s;
+    total_sq += sq;
+    merged.extend(part);
+  }
+  let mean = total_sum / n as f64;
+  let var = (total_sq / n as f64 - mean * mean).max(0.0);
+  let std = var.sqrt();
+  merged.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+  merged.truncate(take);
+  let top = merged.into_iter().map(|(score, row)| (row, score)).collect();
+  (top, mean, std)
+}
+
 /// Rescore int8 candidates on their stored f16 rows: f64-accumulated dot with the
 /// f32 query, ascending dims. Returns `(row, cosine)` by `(cosine desc, row asc)`.
 pub fn rescore_f16(
@@ -360,5 +444,47 @@ mod tests {
         );
       }
     }
+  }
+
+  #[test]
+  fn scan_i8_with_stats_matches_scalar_and_is_thread_deterministic() {
+    let dim = 32;
+    let n = 2500;
+    let mut codes = vec![0i8; n * dim];
+    let mut scales = vec![0.0f32; n];
+    for i in 0..n {
+      let row = unit(&(0..dim).map(|d| pseudo(i, d)).collect::<Vec<_>>());
+      scales[i] = quantize_row(&row, &mut codes[i * dim..(i + 1) * dim]);
+    }
+    let query = unit(&(0..dim).map(|d| pseudo(7777, d)).collect::<Vec<_>>());
+    let mut q_codes = vec![0i8; dim];
+    let q_scale = quantize_row(&query, &mut q_codes);
+
+    let (top, mean, std) = scan_i8_with_stats(&codes, &scales, dim, &q_codes, q_scale, 16);
+    let (top_1t, mean_1t, std_1t) = rayon::ThreadPoolBuilder::new()
+      .num_threads(1)
+      .build()
+      .unwrap()
+      .install(|| scan_i8_with_stats(&codes, &scales, dim, &q_codes, q_scale, 16));
+    assert_eq!(top, top_1t);
+    assert_eq!(mean.to_bits(), mean_1t.to_bits());
+    assert_eq!(std.to_bits(), std_1t.to_bits());
+
+    let mut scores = Vec::with_capacity(n);
+    for r in 0..n {
+      let dot: i32 = codes[r * dim..(r + 1) * dim]
+        .iter()
+        .zip(&q_codes)
+        .map(|(&a, &b)| a as i32 * b as i32)
+        .sum();
+      scores.push(dot as f32 * scales[r] * q_scale);
+    }
+    let ref_mean = scores.iter().map(|&v| v as f64).sum::<f64>() / n as f64;
+    let ref_var = (scores.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / n as f64
+      - ref_mean * ref_mean)
+      .max(0.0);
+    assert!((mean - ref_mean).abs() < 1e-12);
+    assert!((std - ref_var.sqrt()).abs() < 1e-12);
+    assert_eq!(top.len(), 16);
   }
 }

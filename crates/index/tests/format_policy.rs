@@ -185,6 +185,13 @@ fn generated_table() -> String {
       "sidecar treated as absent → partial `ann.dense` serves alone → warm rebuilds",
     ),
     (
+      "neural vocabulary bridge (`ann.vocab.dense`), a warm sidecar outside generation identity",
+      "VOCAB_VERSION",
+      "crates/index/src/distill.rs",
+      version_of("crates/index/src/distill.rs", "VOCAB_VERSION"),
+      "sidecar treated as absent → BM25F runs without neural vocab bridging → warm rebuilds",
+    ),
+    (
       "persistent reranker cache (`ann.rerank.cache`), a query-time cache outside generation identity",
       "RERANK_CACHE_VERSION",
       "crates/index/src/lib.rs",

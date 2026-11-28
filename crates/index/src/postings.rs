@@ -494,6 +494,7 @@ struct BmwCursor<'a> {
   idf: f32,
   max_score: f32,
   counts_as_concept: bool,
+  is_literal: bool,
   blocks: &'a [BlockMeta],
   payload: &'a [u8],
   /// Index into `blocks` of the currently decoded block (or `blocks.len()` when exhausted).
@@ -514,6 +515,7 @@ impl<'a> BmwCursor<'a> {
     meta: TokenMeta,
     idf: f32,
     counts_as_concept: bool,
+    is_literal: bool,
     all_blocks: &'a [BlockMeta],
     payload: &'a [u8],
   ) -> Option<Self> {
@@ -529,6 +531,7 @@ impl<'a> BmwCursor<'a> {
       idf,
       max_score: idf * meta.max_tf_score,
       counts_as_concept,
+      is_literal,
       blocks,
       payload,
       block_idx: 0,
@@ -884,6 +887,27 @@ impl Postings {
     mask_doc: Option<(u32, &[String])>,
     sdm_ctx: Option<(&Kg, Option<&SketchSidecar>)>,
   ) -> Option<Vec<u64>> {
+    self.bm25_ranked_with_bridge(query_tokens, extra_terms, &[], pool, admit, mask_doc, sdm_ctx)
+  }
+
+  /// [`Postings::bm25_ranked_weighted`] with subordinate neural vocabulary-bridge terms
+  /// (`bridge_terms`): bridge terms carry soft weights (`< 0.5`, strictly subordinate to
+  /// literal query terms so 2-literal hits ALWAYS outrank 1-literal+1-bridge hits) AND
+  /// count toward `required` concepts ONLY alongside at least one literal query term
+  /// (`matched_literals >= 1` whenever any literal query term exists in the corpus),
+  /// structurally preventing zero-literal-match synonym distractors from crowding out
+  /// literal hits. Block-Max WAND pruning remains **100% bit-identical** to exhaustive scoring.
+  #[allow(clippy::too_many_arguments)]
+  pub fn bm25_ranked_with_bridge(
+    &self,
+    query_tokens: &[String],
+    extra_terms: &[(String, f32)],
+    bridge_terms: &[(String, f32)],
+    pool: usize,
+    admit: impl Fn(u32) -> bool,
+    mask_doc: Option<(u32, &[String])>,
+    sdm_ctx: Option<(&Kg, Option<&SketchSidecar>)>,
+  ) -> Option<Vec<u64>> {
     if query_tokens.is_empty() || self.doc_count == 0 || pool == 0 {
       return None;
     }
@@ -891,11 +915,29 @@ impl Postings {
     sorted.sort_unstable();
     sorted.dedup();
     let required = sorted.len().min(2);
-    // Combine original query terms (weight 1.0) + soft expansion terms (damped weight).
-    let mut terms: Vec<(&str, f32)> = sorted.iter().map(|t| (t.as_str(), 1.0f32)).collect();
+    // Combine original query terms `(token, weight, counts_as_concept, is_literal)`.
+    let mut terms: Vec<(&str, f32, bool, bool)> = sorted
+      .iter()
+      .map(|t| (t.as_str(), 1.0f32, true, true))
+      .collect();
     for (tok, weight) in extra_terms {
-      if *weight > 0.0 && !sorted.iter().any(|q| q.as_str() == tok.as_str()) {
-        terms.push((tok.as_str(), *weight));
+      if *weight > 0.0 && !terms.iter().any(|(q, _, _, _)| *q == tok.as_str()) {
+        let is_concept = *weight >= 0.5;
+        terms.push((tok.as_str(), *weight, is_concept, is_concept));
+      }
+    }
+    for (tok, weight) in bridge_terms {
+      if *weight > 0.0 {
+        if let Some(existing) = terms.iter_mut().find(|(q, _, _, _)| *q == tok.as_str()) {
+          if !existing.3 {
+            // Upgrade soft extra term (e.g. abbrev/RM3) to a non-literal bridge concept
+            // while keeping the larger subordinate weight.
+            existing.1 = existing.1.max(*weight);
+            existing.2 = true;
+          }
+        } else {
+          terms.push((tok.as_str(), *weight, true, false));
+        }
       }
     }
     terms.sort_by(|a, b| a.0.cmp(b.0));
@@ -903,7 +945,7 @@ impl Postings {
     // Precompute per-term holdout masking deltas if `mask_doc` is active.
     let mask_info: Vec<Option<(u32, u8, u8)>> = terms
       .iter()
-      .map(|&(token, _)| {
+      .map(|&(token, _, _, _)| {
         mask_doc.map(|(mid, toks)| {
           let count = toks
             .iter()
@@ -916,7 +958,7 @@ impl Postings {
       .collect();
 
     let mut cursors: Vec<BmwCursor<'_>> = Vec::with_capacity(terms.len());
-    for (orig_idx, &(token, weight)) in terms.iter().enumerate() {
+    for (orig_idx, &(token, weight, counts_as_concept, is_literal)) in terms.iter().enumerate() {
       let Some(&meta) = self.tokens.get(token) else {
         continue;
       };
@@ -928,13 +970,17 @@ impl Postings {
         orig_idx,
         meta,
         idf,
-        weight >= 0.5,
+        counts_as_concept,
+        is_literal,
         &self.blocks,
         &self.payload,
       ) {
         cursors.push(c);
       }
     }
+    // Require ≥1 literal query match whenever at least one literal query token exists in
+    // the corpus; pure OOV queries with 0 literal cursors fall back to bridge concepts alone.
+    let min_literals: usize = usize::from(cursors.iter().any(|c| c.is_literal));
 
     // SDM rescores top-`2 * pool` BM25F survivors, so size the BMW top-k heap accordingly.
     let heap_k = if sdm_ctx.is_some() && query_tokens.len() >= 2 {
@@ -954,7 +1000,8 @@ impl Postings {
         break;
       }
       let active_concepts = cursors.iter().filter(|c| c.counts_as_concept).count();
-      if active_concepts < required {
+      let active_literals = cursors.iter().filter(|c| c.is_literal).count();
+      if active_concepts < required || active_literals < min_literals {
         break;
       }
       cursors.sort_unstable_by(|a, b| a.cur_doc.cmp(&b.cur_doc).then(a.orig_idx.cmp(&b.orig_idx)));
@@ -966,16 +1013,23 @@ impl Postings {
       };
 
       // Locate pivot term `p`: first prefix whose cumulative global upper bound clears
-      // `theta` AND carries at least `required` concept terms.
+      // `theta`, carries `>= required` concept terms, AND carries `>= min_literals` literals.
       let mut ub_sum = 0.0f32;
       let mut concept_cnt = 0usize;
+      let mut literal_cnt = 0usize;
       let mut pivot: Option<usize> = None;
       for (i, c) in cursors.iter().enumerate() {
         ub_sum += c.max_score;
         if c.counts_as_concept {
           concept_cnt += 1;
         }
-        if concept_cnt >= required && (theta == 0.0 || ub_sum + BMW_EPS >= theta) {
+        if c.is_literal {
+          literal_cnt += 1;
+        }
+        if concept_cnt >= required
+          && literal_cnt >= min_literals
+          && (theta == 0.0 || ub_sum + BMW_EPS >= theta)
+        {
           pivot = Some(i);
           break;
         }
@@ -989,22 +1043,28 @@ impl Postings {
       }
 
       // Exact Block-Max upper-bound pruning over `[pivot_doc ..= min_block_end]` without
-      // decoding blocks that cannot beat `theta`.
+      // decoding blocks that cannot beat `theta` or satisfy `(required, min_literals)`.
       if theta > 0.0 {
         let mut bm_sum = 0.0f32;
         let mut bm_concepts = 0usize;
+        let mut bm_literals = 0usize;
         let mut min_block_end = u32::MAX;
         for c in &cursors[..=p] {
           let (bmax, bend) = c.shallow_block_bound(pivot_doc);
           bm_sum += bmax;
-          if bmax > 0.0 && c.counts_as_concept {
-            bm_concepts += 1;
+          if bmax > 0.0 {
+            if c.counts_as_concept {
+              bm_concepts += 1;
+            }
+            if c.is_literal {
+              bm_literals += 1;
+            }
           }
           if bend < min_block_end {
             min_block_end = bend;
           }
         }
-        if bm_concepts < required || bm_sum + BMW_EPS < theta {
+        if bm_concepts < required || bm_literals < min_literals || bm_sum + BMW_EPS < theta {
           let mut next_doc = min_block_end.saturating_add(1);
           if let Some(after) = cursors.get(p + 1) {
             next_doc = next_doc.min(after.cur_doc);
@@ -1036,6 +1096,7 @@ impl Postings {
 
           let mut score = 0.0f32;
           let mut matched = 0usize;
+          let mut matched_literals = 0usize;
           for &idx in &eval_order {
             let c = &cursors[idx];
             let mut tf = c.cur_tf;
@@ -1057,8 +1118,11 @@ impl Postings {
             if c.counts_as_concept {
               matched += 1;
             }
+            if c.is_literal {
+              matched_literals += 1;
+            }
           }
-          if matched >= required {
+          if matched >= required && matched_literals >= min_literals {
             let candidate = TopHeapDoc { score, id: pivot_doc };
             if top.len() < heap_k {
               top.push(candidate);
@@ -1423,13 +1487,13 @@ mod tests {
     let mut lengths = vec![[0u8; 3]; n];
     let mut field_sums = [0u64; 3];
     let mut field_docs = [0u64; 3];
-    for id in 0..n {
+    for (id, len_slot) in lengths.iter_mut().enumerate().take(n) {
       let dl = [
         (next_u32() % 6 + 1) as u8,
         (next_u32() % 20 + 1) as u8,
         (next_u32() % 40) as u8,
       ];
-      lengths[id] = dl;
+      *len_slot = dl;
       for f in 0..3 {
         if dl[f] > 0 {
           field_docs[f] += 1;
@@ -1510,7 +1574,8 @@ mod tests {
       ranked.into_iter().map(|(id, _)| id as u64).collect()
     };
 
-    let queries: Vec<(Vec<String>, Vec<(String, f32)>, usize)> = vec![
+    type QueryCase = (Vec<String>, Vec<(String, f32)>, usize);
+    let queries: Vec<QueryCase> = vec![
       (vec!["alpha".into()], vec![], 15),
       (vec!["alpha".into(), "beta".into()], vec![], 10),
       (vec!["alpha".into(), "beta".into(), "gamma".into()], vec![], 25),
@@ -1544,6 +1609,50 @@ mod tests {
       want_cands.sort_unstable();
       assert_eq!(got_cands, want_cands, "skip-block candidates parity on {q:?}");
     }
+
+    // Verify `bm25_ranked_with_bridge` matches brute-force `(matched >= required && matched_literals >= 1)`
+    // bit-identically and NEVER admits zero-literal documents when literal terms exist!
+    let bridge_q = vec!["alpha".to_string(), "delta".to_string()];
+    let bridge_terms = vec![("eps".to_string(), 0.22f32), ("zeta".to_string(), 0.20f32)];
+    let got_bridge = postings
+      .bm25_ranked_with_bridge(&bridge_q, &[], &bridge_terms, 20, |_| true, None, None)
+      .unwrap();
+    let mut b_terms: Vec<(&str, f32, bool, bool)> = vec![
+      ("alpha", 1.0, true, true),
+      ("delta", 1.0, true, true),
+      ("eps", 0.22, true, false),
+      ("zeta", 0.20, true, false),
+    ];
+    b_terms.sort_by(|a, b| a.0.cmp(b.0));
+    let mut b_scores: HashMap<u32, (f32, usize, usize)> = HashMap::new();
+    for (tok, w, is_concept, is_lit) in b_terms {
+      let Some(list) = lists.get(tok) else { continue };
+      let idf = bm25_idf(n as u64, list.len() as u64) * w;
+      for &(id, tf) in list {
+        let ptf = bm25f_pseudo_tf(tf, lengths[id as usize], avgdl_f32);
+        if ptf <= 0.0 {
+          continue;
+        }
+        let e = b_scores.entry(id).or_insert((0.0, 0, 0));
+        e.0 += idf * bm25_term(ptf);
+        if is_concept {
+          e.1 += 1;
+        }
+        if is_lit {
+          e.2 += 1;
+        }
+      }
+    }
+    let mut b_ranked: Vec<(u32, f32)> = b_scores
+      .into_iter()
+      .filter(|&(_, (_, m, l))| m >= 2 && l >= 1)
+      .map(|(id, (s, _, _))| (id, s))
+      .collect();
+    b_ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    b_ranked.truncate(20);
+    let want_bridge: Vec<u64> = b_ranked.into_iter().map(|(id, _)| id as u64).collect();
+    assert_eq!(got_bridge, want_bridge, "BMW with bridge terms must match exact reference bit-for-bit");
+
     let _ = fs::remove_dir_all(&dir);
   }
 

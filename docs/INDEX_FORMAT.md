@@ -85,6 +85,7 @@ migration, policy #1). The format is a property of a generation, never mixed wit
 | mined corpus abbreviations (`abbrev.bin`), a warm sidecar outside generation identity | `VERSION` (crates/index/src/abbrev.rs) | 1 | sidecar treated as absent → no abbreviation expansion → warm rebuilds |
 | doc-side dense encoder sidecar (`ann.dense`), a warm sidecar outside generation identity | `VERSION` (crates/index/src/dense.rs) | 2 | sidecar treated as absent → dense channel off → warm rebuilds |
 | distilled dense complement (`ann.distill`), a warm sidecar outside generation identity | `VERSION` (crates/index/src/distill.rs) | 4 | sidecar treated as absent → partial `ann.dense` serves alone → warm rebuilds |
+| neural vocabulary bridge (`ann.vocab.dense`), a warm sidecar outside generation identity | `VOCAB_VERSION` (crates/index/src/distill.rs) | 1 | sidecar treated as absent → BM25F runs without neural vocab bridging → warm rebuilds |
 | persistent reranker cache (`ann.rerank.cache`), a query-time cache outside generation identity | `RERANK_CACHE_VERSION` (crates/index/src/lib.rs) | 1 | cache ignored → starts empty, repopulated lazily on rerank misses |
 <!-- END GENERATED VERSION TABLE -->
 

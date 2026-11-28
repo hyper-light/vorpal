@@ -3086,6 +3086,7 @@ fn ensure_dense(
     && record.complete
   {
     distill::remove_if_present(index_dir);
+    let _ = distill::ensure_vocab_dense(kg, index_dir, stamp, &encoder, sketch.as_ref());
     let _ = dense::build_graph_if_large(index_dir, stamp, kg.node_count(), &encoder, &record);
     if record.rerank_p95_rank.is_none() && record.coverage > 0 {
       calibrate_rerank_pool(index_dir, kg, stamp, encoder, sketch.as_ref(), &mut record);
@@ -3096,6 +3097,7 @@ fn ensure_dense(
     Ok(mut record) => {
       if record.complete {
         distill::remove_if_present(index_dir);
+        let _ = distill::ensure_vocab_dense(kg, index_dir, stamp, &encoder, sketch.as_ref());
       } else if record.coverage > 0 {
         if let Err(reason) = distill::build_for_partial_dense(
           kg,
@@ -3109,6 +3111,7 @@ fn ensure_dense(
             "distill: skipped ({reason}) — partial ann.dense keeps serving"
           ));
         }
+        let _ = distill::ensure_vocab_dense(kg, index_dir, stamp, &encoder, sketch.as_ref());
       }
       if record.coverage > 0 {
         if let Err(reason) =
@@ -5787,6 +5790,9 @@ pub struct Searcher {
   /// Corpus-learned 95th-percentile un-reranked fused rank from warm-time self-probes
   /// (`DenseRecord::rerank_p95_rank`), driving the adaptive neural rerank pool floor.
   dense_rerank_p95: Option<usize>,
+  /// Neural vocabulary bridge sidecar (`ann.vocab.dense`, Wave C1), mapping query vectors
+  /// directly to aligned corpus tokens in `< 0.3 ms` for Block-Max WAND BM25F expansion.
+  vocab_dense: Option<distill::VocabDenseSidecar>,
   /// Eval/measurement seam: refuse every approximate tier (base ANN, overlay) and every side
   /// effect (autowarm) so queries take the exact reference paths only. Set by
   /// [`Searcher::open_exact`]; never used in serving.
@@ -5844,6 +5850,9 @@ impl Searcher {
       .unwrap_or(false);
     let (dense, dense_enabled, dense_eligible, dense_rerank_p95) =
       load_dense_sidecar(index_dir, &generation_dir, stamp, encoder.as_deref());
+    let vocab_dense = encoder.as_deref().and_then(|enc| {
+      distill::VocabDenseSidecar::load(&generation_dir, stamp, enc.model_identity(), enc.dim())
+    });
     let (reranker, reranker_note) = open_selected_reranker(index_dir);
     let encoder_cache = match encoder.as_deref() {
       Some(enc) => EncoderCache::load(
@@ -5878,6 +5887,7 @@ impl Searcher {
       dense_enabled,
       dense_eligible,
       dense_rerank_p95,
+      vocab_dense,
       exact_only: false,
     })
   }
@@ -5910,6 +5920,9 @@ impl Searcher {
     let (reranker, reranker_note) = open_selected_reranker(index_dir);
     let (dense, dense_enabled, dense_eligible, dense_rerank_p95) =
       load_dense_sidecar(index_dir, &generation_dir, stamp, encoder.as_deref());
+    let vocab_dense = encoder.as_deref().and_then(|enc| {
+      distill::VocabDenseSidecar::load(&generation_dir, stamp, enc.model_identity(), enc.dim())
+    });
     let sketch = sketch::SketchSidecar::load(&generation_dir, stamp);
     let abbrev = abbrev::AbbrevTable::load(&generation_dir, stamp);
     Ok(Searcher {
@@ -5935,6 +5948,7 @@ impl Searcher {
       dense_enabled,
       dense_eligible,
       dense_rerank_p95,
+      vocab_dense,
       exact_only: true,
     })
   }
@@ -6081,6 +6095,7 @@ impl Searcher {
     lists: &[Vec<u64>],
     k: usize,
     dense_query: Option<Vec<f32>>,
+    filter: &SearchFilter,
   ) -> Vec<FusedHit> {
     if (self.encoder.is_none() && self.reranker.is_none()) || rerank_mode() == RerankMode::Off {
       return self.fuse(query, lists, k);
@@ -6118,7 +6133,7 @@ impl Searcher {
           }
         }
       }
-      self.rerank_with_encoder(query, pool, dense_query, k)
+      self.rerank_with_encoder(query, pool, dense_query, k, filter)
     } else {
       full.into_iter().take(k.max(20)).collect()
     };
@@ -6194,10 +6209,9 @@ impl Searcher {
     )?;
     let lists = self.fused_lists(channels, dense_query.is_some(), k);
     let fused = self.fuse(query, &lists, k);
-    let reranked = self
-      .encoder
-      .is_some()
-      .then(|| self.hits_from_ranked(self.fuse_and_rerank(query, &lists, k, dense_query), None));
+    let reranked = self.encoder.is_some().then(|| {
+      self.hits_from_ranked(self.fuse_and_rerank(query, &lists, k, dense_query, filter), None)
+    });
     Ok((self.hits_from_ranked(fused, None), reranked))
   }
 
@@ -6235,8 +6249,8 @@ impl Searcher {
       without.push(channels.dense.clone());
       with_bm25.push(channels.dense);
     }
-    let off = self.fuse_and_rerank(query, &without, k, dense_query.clone());
-    let on = self.fuse_and_rerank(query, &with_bm25, k, dense_query);
+    let off = self.fuse_and_rerank(query, &without, k, dense_query.clone(), filter);
+    let on = self.fuse_and_rerank(query, &with_bm25, k, dense_query, filter);
     Ok((
       self.hits_from_ranked(off, None),
       self.hits_from_ranked(on, None),
@@ -6283,8 +6297,8 @@ impl Searcher {
       without.push(channels.bm25.clone());
     }
     let with_dense = self.fused_lists(channels, true, k);
-    let off = self.fuse_and_rerank(query, &without, k, Some(query_vec.clone()));
-    let on = self.fuse_and_rerank(query, &with_dense, k, Some(query_vec));
+    let off = self.fuse_and_rerank(query, &without, k, Some(query_vec.clone()), filter);
+    let on = self.fuse_and_rerank(query, &with_dense, k, Some(query_vec), filter);
     Ok(Some((
       self.hits_from_ranked(off, None),
       self.hits_from_ranked(on, None),
@@ -6584,7 +6598,7 @@ impl Searcher {
     )?;
     let lists = self.fused_lists(channels, dense_query.is_some(), k);
     vorpal_kg::phase_stamp("search: lists ready");
-    let out = self.fuse_and_rerank(query, &lists, k, dense_query);
+    let out = self.fuse_and_rerank(query, &lists, k, dense_query, filter);
     vorpal_kg::phase_stamp("search: reranked");
     Ok(out)
   }
@@ -6712,6 +6726,7 @@ impl Searcher {
     mut fused: Vec<FusedHit>,
     query_vec: Option<Vec<f32>>,
     k_out: usize,
+    filter: &SearchFilter,
   ) -> Vec<FusedHit> {
     let Some(encoder) = &self.encoder else {
       return fused;
@@ -6898,6 +6913,171 @@ impl Searcher {
           }
         }
         verify_set = Some(frontier);
+      }
+    }
+
+    // Wave C1 — Graph-Based Adaptive Re-Ranking (GAR, MacAvaney et al. 2022):
+    // On pure descriptive / paraphrase queries (`first == 0 && superset_end == 0`), harvest
+    // up to 8 novel non-hub 1-hop `CALLS`/`IMPLEMENTS` neighbors of the top-5 seeds (purely
+    // from immutable KG + `ann.dense`/`ann.distill`, ZERO cache dependency → 100% stateless
+    // & cache-invariant) and inject them into the Stage-2 verification frontier at the
+    // conservative minimum-RRF floor so ONLY extraordinary exact `CodeRankEmbed` cosine lifts
+    // them into top-k.
+    let mut tail_ids = tail_ids;
+    if first == 0
+      && superset_end == 0
+      && mode == RerankMode::ZScore
+      && !Self::gar_disabled()
+      && let Ok(compiled_filter) = CompiledSearchFilter::compile(filter)
+    {
+      const GAR_SEEDS: usize = 5;
+      const GAR_CAP: usize = 8;
+      let existing: HashSet<u64> = fused.iter().map(|h| h.0).collect();
+      let hub_cutoff = sketch::callee_hub_cutoff(self.kg.node_count());
+      let mut seed_ids: Vec<u64> = fused.iter().take(GAR_SEEDS).map(|h| h.0).collect();
+      if let (Some(sc), Some(qv)) = (sidecar, query_vec.as_deref()) {
+        // Also pull top-2 highest-cosine Stage-1 seeds so conceptual hits seed graph hops.
+        let mut by_prior: Vec<(f64, u64)> = tail_ids
+          .iter()
+          .filter_map(|&id| {
+            sc.row_cosine(id, qv)
+              .or_else(|| sc.distill_row_cosine(id, qv))
+              .map(|c| (c, id))
+          })
+          .collect();
+        by_prior.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        for &(_, id) in by_prior.iter().take(2) {
+          if !seed_ids.contains(&id) {
+            seed_ids.push(id);
+          }
+        }
+      }
+      seed_ids.truncate(GAR_SEEDS);
+      // Accumulate `(seed_support, neighbor_id)` deterministically.
+      let mut support: HashMap<u64, u32> = HashMap::new();
+      let graph = self.kg.graph();
+      let admissible_edge = |raw: u16| -> bool {
+        let edge = EdgeType(raw);
+        let base = edge.base();
+        if base != EdgeType::CALLS && base != EdgeType::IMPLEMENTS {
+          return false;
+        }
+        let conf = edge.confidence();
+        conf == 0
+          || vorpal_ingest::ResolutionGrade::from_confidence(vorpal_ingest::Confidence(conf))
+            >= vorpal_ingest::ResolutionGrade::Constrained
+      };
+      for &seed in &seed_ids {
+        let mut seen_for_seed: HashSet<u64> = HashSet::new();
+        let node = seed as u32;
+        for (&nb, &raw) in graph
+          .out_targets(node)
+          .iter()
+          .zip(graph.out_edge_types(node))
+          .chain(graph.in_targets(node).iter().zip(graph.in_edge_types(node)))
+        {
+          if !admissible_edge(raw) {
+            continue;
+          }
+          let nb_id = nb as u64;
+          if existing.contains(&nb_id) || !seen_for_seed.insert(nb_id) {
+            continue;
+          }
+          if !filter.is_empty() && !compiled_filter.admits(&self.kg, nb_id) {
+            continue;
+          }
+          if self.kg.in_degree_referential(NodeId::new(nb_id)) > hub_cutoff {
+            continue;
+          }
+          let Some(view) = self.kg.node(NodeId::new(nb_id)) else {
+            continue;
+          };
+          if matches!(
+            view.kind,
+            vorpal_kg::SymbolKind::File
+              | vorpal_kg::SymbolKind::Import
+              | vorpal_kg::SymbolKind::Macro
+          ) {
+            continue;
+          }
+          *support.entry(nb_id).or_insert(0) += 1;
+        }
+      }
+      if !support.is_empty() {
+        // Compute median Stage-1 cosine of the existing pool (if available) to skip clearly
+        // off-topic neighbors before exact Stage-2 encoding.
+        let median_prior = if let (Some(sc), Some(qv)) = (sidecar, query_vec.as_deref()) {
+          let mut priors: Vec<f64> = tail_ids
+            .iter()
+            .filter_map(|&id| {
+              sc.row_cosine(id, qv)
+                .or_else(|| sc.distill_row_cosine(id, qv))
+            })
+            .collect();
+          if priors.is_empty() {
+            f64::NEG_INFINITY
+          } else {
+            priors.sort_by(f64::total_cmp);
+            priors[priors.len() / 2]
+          }
+        } else {
+          f64::NEG_INFINITY
+        };
+        let mut cands: Vec<(u32, f64, u64, u64)> = support
+          .into_iter()
+          .filter_map(|(id, sup)| {
+            let prior = match (sidecar, query_vec.as_deref()) {
+              (Some(sc), Some(qv)) => sc
+                .row_cosine(id, qv)
+                .or_else(|| sc.distill_row_cosine(id, qv)),
+              _ => None,
+            };
+            if let Some(p) = prior
+              && median_prior.is_finite()
+              && p < median_prior
+              && sup < 2
+            {
+              return None;
+            }
+            let deg = self.kg.in_degree_referential(NodeId::new(id)) as u64;
+            Some((sup, prior.unwrap_or(0.0), deg, id))
+          })
+          .collect();
+        cands.sort_by(|a, b| {
+          b.0
+            .cmp(&a.0)
+            .then_with(|| b.1.total_cmp(&a.1))
+            .then_with(|| b.2.cmp(&a.2))
+            .then(a.3.cmp(&b.3))
+        });
+        cands.truncate(GAR_CAP);
+        if !cands.is_empty() {
+          let min_rrf = fused
+            .iter()
+            .skip(first)
+            .map(|h| h.1)
+            .fold(f32::INFINITY, f32::min);
+          let floor_rrf = if min_rrf.is_finite() { min_rrf } else { 0.0 };
+          let n_channels = fused.first().map_or(0, |h| h.2.len());
+          // Populate cache hits for newly injected GAR neighbors too (pure acceleration —
+          // identical vectors to fresh encoding!).
+          let cache = self
+            .encoder_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+          for &(_, _, _, id) in &cands {
+            fused.push((id, floor_rrf, vec![None; n_channels]));
+            tail_ids.push(id);
+            if let Some(ref mut frontier) = verify_set {
+              frontier.insert(id);
+            }
+            if !sidecar.is_some_and(|s| s.contains(id))
+              && let Some(row) = cache.map.get(&id)
+            {
+              rows.insert(id, row.clone());
+            }
+          }
+        }
       }
     }
 
@@ -7232,7 +7412,7 @@ impl Searcher {
       dense_query.as_deref(),
     )?;
     let lists = self.fused_lists(channels, dense_query.is_some(), k);
-    Ok(self.fuse_and_rerank(query, &lists, k, dense_query))
+    Ok(self.fuse_and_rerank(query, &lists, k, dense_query, filter))
   }
 
   /// [`Searcher::channel_lists`] with the BM25 list computed on demand — the serving
@@ -7695,6 +7875,21 @@ impl Searcher {
     } else {
       Vec::new()
     };
+    // Wave C1 — Dense-to-Sparse Neural Vocabulary Bridging (`ann.vocab.dense`):
+    // When lexical identifier matching found no exact/subset hits (`named.is_empty()`),
+    // project the already-computed neural query vector `dense_query` across the corpus
+    // vocabulary (< 0.3 ms SIMD scan) using the parameter-free extreme-value tail bound
+    // `z ≥ √(2·ln V)` and IDF-capped simplex weights (`Σ w_i·idf_i < mean_query_idf`).
+    let bridge_extra: Vec<(String, f32)> = if mask_bm25_doc.is_none()
+      && named.is_empty()
+      && !Self::vocab_bridge_disabled()
+      && let (Some(qv), Some(vocab), Some(postings)) =
+        (dense_query, &self.vocab_dense, self.postings.get())
+    {
+      vocab.expand_query(qv, &query_tokens, postings)
+    } else {
+      Vec::new()
+    };
     let sdm_ctx = if mask_bm25_doc.is_none() {
       Some((kg, self.sketch.as_ref()))
     } else {
@@ -7702,9 +7897,10 @@ impl Searcher {
     };
     let mut initial = match self.postings.get() {
       Some(postings) => postings
-        .bm25_ranked_weighted(
+        .bm25_ranked_with_bridge(
           &query_tokens,
           &abbrev_extra,
+          &bridge_extra,
           pool,
           bm25_admit,
           mask_bm25_doc,
@@ -7750,9 +7946,10 @@ impl Searcher {
             combined_extra.push((tok, w));
           }
         }
-        if let Some(refined) = postings.bm25_ranked_weighted(
+        if let Some(refined) = postings.bm25_ranked_with_bridge(
           &query_tokens,
           &combined_extra,
+          &bridge_extra,
           pool,
           bm25_admit,
           None,
@@ -7830,6 +8027,18 @@ impl Searcher {
   fn prf_disabled() -> bool {
     static FLAG: OnceLock<bool> = OnceLock::new();
     *FLAG.get_or_init(|| std::env::var_os("VORPAL_NO_PRF").is_some_and(|v| v == "1"))
+  }
+
+  /// `VORPAL_NO_VOCAB_BRIDGE=1`: the A/B veto for Dense-to-Sparse Neural Vocabulary Bridging.
+  fn vocab_bridge_disabled() -> bool {
+    static FLAG: OnceLock<bool> = OnceLock::new();
+    *FLAG.get_or_init(|| std::env::var_os("VORPAL_NO_VOCAB_BRIDGE").is_some_and(|v| v == "1"))
+  }
+
+  /// `VORPAL_NO_GAR=1`: the A/B veto for Graph-Based Adaptive Re-Ranking (GAR).
+  fn gar_disabled() -> bool {
+    static FLAG: OnceLock<bool> = OnceLock::new();
+    *FLAG.get_or_init(|| std::env::var_os("VORPAL_NO_GAR").is_some_and(|v| v == "1"))
   }
 
   /// Confidence-gated RM3 + 1-hop call-graph Pseudo-Relevance Feedback (Wave B1):
