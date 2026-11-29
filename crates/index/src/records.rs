@@ -2261,17 +2261,49 @@ pub fn lean_from_values(rows: &[serde_json::Value]) -> String {
   // `signature` (~60 B/row), `external_id` (36 B/row), `span` — lives in the default
   // text, `toon` (lossless), `ids` (durable handles), and `snippet`/`fetch_span`;
   // measured before the cut, "lean" cost 2.3x the DEFAULT rendering on kernel pages.
-  const OMIT: [&str; 3] = ["signature", "span", "external_id"];
+  // For `text_search` pages: strip `column` and redundant `kind` (and for `files_only`
+  // pages, keep only `path`, `line`, `matches` — zero full-line dump).
+  let is_files_only = rows
+    .iter()
+    .all(|row| row.get("matches").is_some() && row.get("path").is_some());
+  let is_text_hits = !is_files_only
+    && rows.iter().all(|row| {
+      row.get("line").is_some()
+        && row.get("column").is_some()
+        && row.get("text").is_some()
+        && row.get("symbol").is_some()
+    });
+  let omit: &[&str] = if is_files_only {
+    &["signature", "span", "external_id", "column", "kind", "text", "symbol"]
+  } else if is_text_hits {
+    &["signature", "span", "external_id", "column", "kind"]
+  } else {
+    &["signature", "span", "external_id"]
+  };
   let mut columns: Vec<String> = Vec::new();
-  for lead in PRIORITY {
-    if rows.iter().any(|row| row.get(lead).is_some()) {
-      columns.push(lead.to_string());
+  if is_files_only {
+    for lead in ["path", "line", "matches"] {
+      if rows.iter().any(|row| row.get(lead).is_some()) {
+        columns.push(lead.to_string());
+      }
+    }
+  } else if is_text_hits {
+    for lead in ["path", "line", "symbol", "text"] {
+      if rows.iter().any(|row| row.get(lead).is_some()) {
+        columns.push(lead.to_string());
+      }
+    }
+  } else {
+    for lead in PRIORITY {
+      if rows.iter().any(|row| row.get(lead).is_some()) {
+        columns.push(lead.to_string());
+      }
     }
   }
   for row in rows {
     if let Some(map) = row.as_object() {
       for key in map.keys() {
-        if !OMIT.contains(&key.as_str()) && !columns.iter().any(|c| c == key) {
+        if !omit.contains(&key.as_str()) && !columns.iter().any(|c| c == key) {
           columns.push(key.clone());
         }
       }
@@ -2347,6 +2379,11 @@ pub fn lean_from_values(rows: &[serde_json::Value]) -> String {
 /// lean text omits (`signature`, `span`, `external_id`); `ids` keeps only `id` and
 /// `external_id`; the default and `toon` keep every column.
 pub fn shape_structured(data: &mut serde_json::Value, format: Option<&str>) {
+  let is_text_search = data.get("matchedFiles").is_some();
+  let files_only = data
+    .get("filesOnly")
+    .and_then(serde_json::Value::as_bool)
+    .unwrap_or(false);
   let Some(rows) = data.get_mut("records").and_then(serde_json::Value::as_array_mut) else {
     return;
   };
@@ -2367,6 +2404,17 @@ pub fn shape_structured(data: &mut serde_json::Value, format: Option<&str>) {
         for fat in ["signature", "span", "external_id"] {
           map.remove(fat);
         }
+        if is_text_search {
+          if files_only {
+            map.retain(|key, _| matches!(key.as_str(), "path" | "line" | "matches"));
+          } else {
+            map.remove("column");
+            map.remove("kind");
+            if map.get("symbol").is_some_and(serde_json::Value::is_null) {
+              map.remove("symbol");
+            }
+          }
+        }
       }
       Some("ids") => map.retain(|key, _| key == "id" || key == "external_id"),
       _ => {}
@@ -2374,6 +2422,31 @@ pub fn shape_structured(data: &mut serde_json::Value, format: Option<&str>) {
   }
   if let Some(base) = base {
     data["base"] = serde_json::Value::String(base);
+  }
+  // Under `lean` on `text_search`, drop zero diagnostic counters and false `capped` /
+  // empty `textIndex` noise while keeping every nonzero honesty margin (e.g. `staleFiles > 0`).
+  if format == Some("lean")
+    && is_text_search
+    && let Some(obj) = data.as_object_mut()
+  {
+    for counter in [
+      "candidateFiles",
+      "prunedFiles",
+      "prefilteredFiles",
+      "scannedFiles",
+      "staleFiles",
+      "unreadableFiles",
+    ] {
+      if obj.get(counter).and_then(serde_json::Value::as_u64) == Some(0) {
+        obj.remove(counter);
+      }
+    }
+    if obj.get("capped").and_then(serde_json::Value::as_bool) == Some(false) {
+      obj.remove("capped");
+    }
+    if obj.get("textIndex").and_then(serde_json::Value::as_str) == Some("") {
+      obj.remove("textIndex");
+    }
   }
 }
 
@@ -3120,6 +3193,65 @@ mod paging_tests {
     shape_structured(&mut rel, Some("lean"));
     assert!(rel.get("base").is_none());
     assert_eq!(rel["records"][0]["path"], "src/x.rs");
+  }
+
+  #[test]
+  fn lean_and_shape_structured_slim_text_search_and_files_only() {
+    let mut data = serde_json::json!({
+      "outcome": "hits",
+      "records": [
+        {"path": "/repo/src/a.rs", "line": 4, "column": 5, "text": "    target()", "symbol": "caller", "kind": "Function"},
+        {"path": "/repo/src/b.rs", "line": 1, "column": 1, "text": "pub fn target() {}", "symbol": null, "kind": null}
+      ],
+      "total": 2,
+      "truncated": false,
+      "totalMatches": 2,
+      "matchedFiles": 2,
+      "candidateFiles": 2,
+      "prunedFiles": 0,
+      "prefilteredFiles": 0,
+      "scannedFiles": 2,
+      "staleFiles": 0,
+      "unreadableFiles": 0,
+      "index": "trigram",
+      "textIndex": "fresh",
+      "capped": false
+    });
+    let lean_text = lean_from_values(data["records"].as_array().unwrap());
+    let lines: Vec<&str> = lean_text.lines().collect();
+    assert_eq!(lines[0], "records[2]:path\tline\tsymbol\ttext");
+    assert_eq!(lines[1], "root: /repo/src/");
+    assert!(!lean_text.contains("column") && !lean_text.contains("Function"));
+
+    shape_structured(&mut data, Some("lean"));
+    assert_eq!(data["base"], "/repo/src/");
+    assert_eq!(data["records"][0], serde_json::json!({"path": "a.rs", "line": 4, "text": "    target()", "symbol": "caller"}));
+    assert_eq!(data["records"][1], serde_json::json!({"path": "b.rs", "line": 1, "text": "pub fn target() {}"}));
+    assert!(data.get("prunedFiles").is_none() && data.get("prefilteredFiles").is_none());
+    assert!(data.get("staleFiles").is_none() && data.get("unreadableFiles").is_none());
+    assert!(data.get("capped").is_none());
+    assert_eq!(data["scannedFiles"], 2);
+    assert_eq!(data["totalMatches"], 2);
+
+    // files_only mode: compact file list (path, line, matches only).
+    let mut files = serde_json::json!({
+      "outcome": "hits",
+      "filesOnly": true,
+      "matchedFiles": 2,
+      "totalMatches": 5,
+      "staleFiles": 1,
+      "unreadableFiles": 0,
+      "records": [
+        {"path": "/repo/src/a.rs", "line": 2, "column": 0, "text": "", "symbol": null, "kind": null, "matches": 3},
+        {"path": "/repo/src/b.rs", "line": 7, "column": 0, "text": "", "symbol": null, "kind": null, "matches": 2}
+      ]
+    });
+    let files_lean = lean_from_values(files["records"].as_array().unwrap());
+    assert_eq!(files_lean.lines().next().unwrap(), "records[2]:path\tline\tmatches");
+    shape_structured(&mut files, Some("lean"));
+    assert_eq!(files["records"][0], serde_json::json!({"path": "a.rs", "line": 2, "matches": 3}));
+    assert_eq!(files["staleFiles"], 1, "nonzero honesty margin survives");
+    assert!(files.get("unreadableFiles").is_none());
   }
 
   #[test]

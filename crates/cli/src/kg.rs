@@ -368,6 +368,57 @@ pub struct SearchArg {
   index: Option<PathBuf>,
 }
 
+/// Output format for `vorpal text`: compact `lean` (default), `json`, or grep-shaped `text`.
+#[derive(Copy, Clone, PartialEq, Eq, Default, ValueEnum)]
+enum TextFormat {
+  #[default]
+  Lean,
+  Json,
+  Text,
+}
+
+#[derive(Args)]
+pub struct TextArg {
+  /// Regex pattern to search over indexed files.
+  pattern: String,
+  /// Index directory (default: `./.vorpal/index`).
+  #[clap(long, value_name = "DIR")]
+  index: Option<PathBuf>,
+  /// Search inside this path only (relative to the source root; repeatable).
+  #[clap(long, value_name = "PREFIX")]
+  within: Vec<String>,
+  /// Leave this path out (repeatable).
+  #[clap(long, value_name = "PREFIX")]
+  except: Vec<String>,
+  /// Exclude test-classified paths (tests/, __tests__/, *_test.*, test_*.py, …).
+  #[clap(long)]
+  no_tests: bool,
+  /// Search only files of this class: `source`, `test`, `vendored`, `generated` (repeatable).
+  #[clap(long = "class", value_name = "CLASS")]
+  classes: Vec<String>,
+  /// Filter: language name or alias (rust, py, ts, c, …).
+  #[clap(long, value_name = "LANG")]
+  lang: Option<String>,
+  /// Filter: file path must start with this prefix.
+  #[clap(long, value_name = "PREFIX")]
+  prefix: Option<String>,
+  /// Scope the scan to one symbol's definition span(s).
+  #[clap(long, value_name = "NAME")]
+  symbol: Option<String>,
+  /// Case-insensitive regex matching.
+  #[clap(short = 'i', long = "ignore-case")]
+  ignore_case: bool,
+  /// Return one compact record per matching file (match count + first matching line).
+  #[clap(long)]
+  files_only: bool,
+  /// Maximum results to return (default: 100).
+  #[clap(long, value_name = "N", default_value_t = 100)]
+  limit: usize,
+  /// Output format: compact `lean` (default), `json`, or grep-shaped `text`.
+  #[clap(long, value_enum, default_value_t)]
+  format: TextFormat,
+}
+
 #[derive(Args)]
 pub struct McpArg {
   /// Index directory the daemon serves (default: `./.vorpal/index`).
@@ -1484,6 +1535,75 @@ pub fn run_search(arg: SearchArg) -> Result<ExitCode> {
   Ok(ExitCode::SUCCESS)
 }
 
+pub fn run_text(arg: TextArg) -> Result<ExitCode> {
+  if arg.no_tests && arg.classes.iter().any(|c| c == "test") {
+    anyhow::bail!("--no-tests and --class test contradict each other");
+  }
+  let dir = index_dir(arg.index);
+  let within = cli_scope(
+    &dir,
+    &arg.within,
+    &arg.except,
+    &arg.classes,
+    false,
+    None,
+    None,
+  )?;
+  let kg = vorpal_index::Kg::load(&dir)
+    .map_err(|err| anyhow::anyhow!(err.to_string()))
+    .with_context(|| missing_index_hint(&dir))?;
+  let gen_dir = vorpal_index::resolve_index_dir(&dir);
+  let query = vorpal_index::textsearch::TextQuery {
+    pattern: &arg.pattern,
+    case_insensitive: arg.ignore_case,
+    lang: arg.lang.as_deref(),
+    prefix: arg.prefix.as_deref(),
+    max_results: arg.limit.max(1),
+    symbol: arg.symbol.as_deref(),
+    within: within.as_ref(),
+    files_only: arg.files_only,
+    exclude_tests: arg.no_tests,
+  };
+  let report = vorpal_index::textsearch::text_search(&kg, Some(&gen_dir), &query)
+    .map_err(anyhow::Error::msg)?;
+  match arg.format {
+    TextFormat::Text => print!("{}", vorpal_index::textsearch::render_text_search(&report)),
+    TextFormat::Json => println!("{}", serde_json::to_string_pretty(&report)?),
+    TextFormat::Lean => {
+      let rows: Vec<serde_json::Value> = report
+        .records
+        .iter()
+        .map(serde_json::to_value)
+        .collect::<Result<_, _>>()?;
+      print!("{}", vorpal_index::records::lean_from_values(&rows));
+      if report.truncated {
+        if report.files_only {
+          println!(
+            "(truncated: showing {} of {} files, {} total matches; raise --limit or narrow with --within)",
+            report.records.len(),
+            report.matched_files,
+            report.total_matches
+          );
+        } else {
+          println!(
+            "(truncated: showing {} of {} matches in {} files; raise --limit or narrow with --within/--files-only)",
+            report.records.len(),
+            report.total_matches,
+            report.matched_files
+          );
+        }
+      }
+      if report.stale_files > 0 || report.unreadable_files > 0 {
+        println!(
+          "(note: {} stale, {} unreadable)",
+          report.stale_files, report.unreadable_files
+        );
+      }
+    }
+  }
+  Ok(ExitCode::SUCCESS)
+}
+
 /// The `--ranked` side-by-side view: the SAME search's fused ordering next to the
 /// encoder-reranked one, with per-hit movement markers (↑n moved up n places, ↓n
 /// down, · unchanged, + newly visible at this depth). Both views come from one
@@ -1735,5 +1855,43 @@ mod union_tests {
     assert!(messages[0].contains("'a'") && messages[0].contains("'b'"), "{}", messages[0]);
     assert!(messages[1].contains("one owner per extension"), "{}", messages[1]);
     assert!(messages[2].contains("routes to a builtin"), "{}", messages[2]);
+  }
+
+  #[test]
+  fn run_text_executes_indexed_search_with_flags() {
+    use clap::Parser;
+    #[derive(Parser)]
+    struct Wrap {
+      #[clap(flatten)]
+      arg: TextArg,
+    }
+    let base = std::env::temp_dir().join(format!("vorpal-cli-text-{}", std::process::id()));
+    let src = base.join("src");
+    let tests_dir = base.join("tests");
+    let idx = base.join(".vorpal/index");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::create_dir_all(&tests_dir).unwrap();
+    std::fs::write(src.join("mod.rs"), "pub fn alpha() { magic_token(); }\n").unwrap();
+    std::fs::write(tests_dir.join("t_test.rs"), "fn t() { magic_token(); }\n").unwrap();
+    vorpal_index::build_index(&base, &idx).expect("build index");
+
+    let idx_str = idx.to_string_lossy().into_owned();
+    for argv in [
+      vec!["text", "magic_token", "--index", &idx_str],
+      vec!["text", "MAGIC_TOKEN", "-i", "--index", &idx_str, "--no-tests", "--files-only", "--limit", "10", "--format", "lean"],
+      vec!["text", "magic_token", "--index", &idx_str, "--within", "src", "--format", "json"],
+      vec!["text", "magic_token", "--index", &idx_str, "--format", "text"],
+    ] {
+      let parsed = Wrap::try_parse_from(argv).expect("parse TextArg");
+      let code = run_text(parsed.arg).expect("run_text succeeds");
+      assert_eq!(code, ExitCode::SUCCESS);
+    }
+
+    // Contradiction check: --no-tests + --class test must error.
+    let bad = Wrap::try_parse_from(["text", "magic_token", "--index", &idx_str, "--no-tests", "--class", "test"]).unwrap();
+    assert!(run_text(bad.arg).is_err());
+
+    let _ = std::fs::remove_dir_all(&base);
   }
 }

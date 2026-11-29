@@ -27,7 +27,10 @@ use completions::{CompletionsArg, run_shell_completion};
 use config::ProjectConfig;
 use enable::{DisableArg, EnableArg, run_disable, run_enable};
 use grammars::{GrammarsArg, run_grammars};
-use kg::{GraphArg, IndexArg, McpArg, QueryArg, SearchArg, run_graph, run_index, run_mcp, run_query, run_search};
+use kg::{
+  GraphArg, IndexArg, McpArg, QueryArg, SearchArg, TextArg, run_graph, run_index, run_mcp,
+  run_query, run_search, run_text,
+};
 use lsp::{LspArg, run_language_server};
 use new::{NewArg, run_create_new};
 use outline::{OutlineArg, run_outline};
@@ -83,6 +86,8 @@ enum Commands {
   Query(QueryArg),
   /// Semantic search over indexed definitions.
   Search(SearchArg),
+  /// Trigram-indexed regex text search over indexed files.
+  Text(TextArg),
   /// Install and enable the advanced semantic embedder (checksum-pinned weights;
   /// semantic-f32 | semantic-f16).
   Enable(EnableArg),
@@ -193,6 +198,7 @@ pub fn main_with_args(args: impl Iterator<Item = String>) -> Result<ExitCode> {
     Commands::Graph(arg) => run_graph(arg),
     Commands::Query(arg) => run_query(arg),
     Commands::Search(arg) => run_search(arg),
+    Commands::Text(arg) => run_text(arg),
     Commands::Enable(arg) => run_enable(arg),
     Commands::Disable(arg) => run_disable(arg),
     Commands::Tune(arg) => run_tune(arg),
@@ -253,6 +259,10 @@ mod test_cli {
       // this table splits on spaces, so the row uses a space-free query).
       "query MATCH(f:Function)RETURN(f.name)",
       "query q --index /tmp/idx --format json",
+      "text foo",
+      "text foo --index /tmp/idx --within crates/ --except tests/ --no-tests --class source --lang rust --prefix crates/ --symbol bar -i --files-only --limit 50 --format lean",
+      "text foo --ignore-case --format json",
+      "text foo --format text",
     ] {
       sg(args).unwrap_or_else(|e| panic!("`vorpal {args}` should parse: {e}"));
     }

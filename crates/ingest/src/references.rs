@@ -1424,6 +1424,8 @@ enum Chain {
   Type,
   Implements(u16),
   Call(u16),
+  /// Rust `macro_invocation`: scan its `token_tree` arguments for call-shaped patterns.
+  RustMacroInvocation,
 }
 
 /// A [`RefSpec`] with its node-kind names resolved to the grammar's numeric kind ids (§12
@@ -1442,6 +1444,9 @@ pub(crate) struct ResolvedRefSpec {
   route_kind_ids: Vec<u16>,
   /// Resolved kind id per `spec.requests` entry — same beside-the-chain dispatch.
   request_kind_ids: Vec<u16>,
+  /// Rust `macro_invocation` kind id (`None` for all non-Rust grammars).
+  #[cfg_attr(not(test), allow(dead_code))]
+  macro_invocation_kind_id: Option<u16>,
 }
 
 impl ResolvedRefSpec {
@@ -1469,6 +1474,11 @@ impl ResolvedRefSpec {
       .iter()
       .map(|r| id_of(&r.kind).unwrap_or(0))
       .collect();
+    let macro_invocation_kind_id = if lang == SgLang::Builtin(SupportLang::Rust) {
+      id_of("macro_invocation")
+    } else {
+      None
+    };
 
     let max_id = spec
       .calls
@@ -1479,6 +1489,7 @@ impl ResolvedRefSpec {
       .chain(spec.types.iter().map(String::as_str))
       .chain(spec.type_params.iter().map(String::as_str))
       .filter_map(id_of)
+      .chain(macro_invocation_kind_id)
       .max()
       .unwrap_or(0) as usize;
 
@@ -1487,6 +1498,9 @@ impl ResolvedRefSpec {
     // Insert in reverse priority so higher-priority arms overwrite on (unlikely) kind overlap;
     // within calls/implements, reverse entry order so the FIRST spec entry sharing a kind wins
     // — the same tie-break the sequential `find()` dispatch had.
+    if let Some(id) = macro_invocation_kind_id {
+      chain[id as usize] = Chain::RustMacroInvocation;
+    }
     for (idx, call) in spec.calls.iter().enumerate().rev() {
       if let Some(id) = id_of(&call.kind) {
         chain[id as usize] = Chain::Call(idx as u16);
@@ -1519,6 +1533,7 @@ impl ResolvedRefSpec {
       import_kind_ids,
       route_kind_ids,
       request_kind_ids,
+      macro_invocation_kind_id,
     }
   }
 
@@ -1988,6 +2003,11 @@ pub(crate) fn walk_reference_tree<'t>(
           &mut span_cursor,
           pending,
         ),
+        Chain::RustMacroInvocation => {
+          if let Some(from) = span_cursor.enclosing(node.range().start) {
+            emit_rust_macro_calls(&node, from, entities, typefacts.is_some(), pending);
+          }
+        }
         Chain::Call(idx) => {
           let cspec = &spec.calls[idx as usize];
           if suppressed.remove(&node.node_id())
@@ -2077,6 +2097,144 @@ pub(crate) fn walk_reference_tree<'t>(
       }
     }
     ancestors.push(node);
+  }
+}
+
+/// Rust keywords that may appear immediately before a `(`-delimited `token_tree` inside a
+/// macro invocation without naming a callee (`if (x)`, `return (a, b)`, `pub(crate)`, …).
+const RUST_MACRO_KEYWORDS: &[&str] = &[
+  "if", "else", "match", "while", "for", "loop", "fn", "return", "let", "mut", "ref", "pub",
+  "crate", "super", "self", "Self", "where", "in", "as", "move", "async", "await", "unsafe",
+  "extern", "type", "struct", "enum", "trait", "impl", "mod", "use", "const", "static", "break",
+  "continue", "true", "false",
+];
+
+/// Extract call-shaped references from a Rust `macro_invocation`'s `token_tree` arguments.
+/// Tree-sitter-rust leaves macro bodies as flat token trees (`vec![f(x)]`, `format!("{}", g())`,
+/// `json!({"k": h()})`), so without this pass calls inside macros would vanish from the call graph.
+fn emit_rust_macro_calls<'t>(
+  macro_node: &SgNode<'t>,
+  from: NodeId,
+  entities: &[EntityIdentity<'_>],
+  capture_receiver: bool,
+  pending: &mut Vec<Pending<'t>>,
+) {
+  for child in macro_node.children() {
+    if child.kind().as_ref() == "token_tree" {
+      walk_rust_token_tree(&child, from, entities, capture_receiver, pending);
+    }
+  }
+}
+
+fn walk_rust_token_tree<'t>(
+  tree: &SgNode<'t>,
+  from: NodeId,
+  entities: &[EntityIdentity<'_>],
+  capture_receiver: bool,
+  pending: &mut Vec<Pending<'t>>,
+) {
+  let tokens: Vec<SgNode<'t>> = tree
+    .children()
+    .filter(|c| !c.kind().contains("comment"))
+    .collect();
+  for i in 0..tokens.len() {
+    let tok = &tokens[i];
+    let kind = tok.kind();
+    if kind.as_ref() == "token_tree" {
+      walk_rust_token_tree(tok, from, entities, capture_receiver, pending);
+      continue;
+    }
+    if kind.as_ref() != "identifier" {
+      continue;
+    }
+    let Some(next) = tokens.get(i + 1) else {
+      continue;
+    };
+    if next.kind().as_ref() != "token_tree"
+      || !next.children().next().is_some_and(|d| d.kind().as_ref() == "(")
+    {
+      continue;
+    }
+    let name = tok.text();
+    if name.is_empty() || RUST_MACRO_KEYWORDS.contains(&name.as_ref()) {
+      continue;
+    }
+    let prev_kind = i.checked_sub(1).map(|idx| tokens[idx].kind());
+    let (form, qualifier, receiver, start) = match prev_kind.as_deref() {
+      Some("::") => {
+        if let Some(qual_tok) = i.checked_sub(2).and_then(|idx| tokens.get(idx)) {
+          let qtext = qual_tok.text();
+          if qtext.as_ref() == "Self" {
+            (
+              RefForm::Static,
+              owner_of_entity(entities, from).map(Cow::Owned),
+              None,
+              qual_tok.range().start,
+            )
+          } else if matches!(qtext.as_ref(), "crate" | "super") {
+            (RefForm::Static, None, None, qual_tok.range().start)
+          } else if matches!(qual_tok.kind().as_ref(), "identifier" | "primitive_type")
+            && !RUST_MACRO_KEYWORDS.contains(&qtext.as_ref())
+          {
+            (RefForm::Static, Some(qtext), None, qual_tok.range().start)
+          } else {
+            (RefForm::Static, None, None, tok.range().start)
+          }
+        } else {
+          (RefForm::Static, None, None, tok.range().start)
+        }
+      }
+      Some(".") => {
+        if let Some(recv_tok) = i.checked_sub(2).and_then(|idx| tokens.get(idx)) {
+          let rtext = recv_tok.text();
+          if matches!(rtext.as_ref(), "self" | "Self") {
+            (
+              RefForm::Method,
+              owner_of_entity(entities, from).map(Cow::Owned),
+              None,
+              recv_tok.range().start,
+            )
+          } else if recv_tok.kind().as_ref() == "identifier"
+            && !RUST_MACRO_KEYWORDS.contains(&rtext.as_ref())
+          {
+            let chained = i
+              .checked_sub(3)
+              .is_some_and(|idx| matches!(tokens[idx].kind().as_ref(), "." | "::"));
+            if chained {
+              (RefForm::Method, None, None, tok.range().start)
+            } else {
+              let recv = (capture_receiver && rtext.len() <= 64).then(|| rtext.clone());
+              (
+                RefForm::MethodHinted,
+                Some(rtext),
+                recv,
+                recv_tok.range().start,
+              )
+            }
+          } else {
+            (RefForm::Method, None, None, tok.range().start)
+          }
+        } else {
+          (RefForm::Method, None, None, tok.range().start)
+        }
+      }
+      Some("fn" | "struct" | "enum" | "trait" | "union") => continue,
+      _ => (RefForm::Bare, None, None, tok.range().start),
+    };
+    let end = next.range().end;
+    pending.push(Pending::Ready(RawRef {
+      from,
+      name,
+      kind: RefKind::Call,
+      start: start as u32,
+      end: end as u32,
+      qualifier,
+      form,
+      alias: None,
+      receiver,
+      args: Vec::new(),
+      call_shape: 0,
+    }));
   }
 }
 
@@ -3313,6 +3471,135 @@ mod tests {
     );
   }
 
+  #[test]
+  fn rust_macro_invocation_extracts_calls_and_skips_keywords() {
+    let src = r#"
+struct Service;
+impl Service {
+  fn targets(&self, home: &str) {
+    let all = vec![
+      Target { path: claude_desktop_config(&home) },
+      Target { path: home.join(".mcp.json") },
+      Target { path: PathBuf::from(home) },
+    ];
+    let msg = format!("{} {} {}", outer(inner(home)), self.helper(), Self::assoc());
+    let err = anyhow!("failed: {}", format_err(home));
+    let val = json!({"cmd": build_cmd(home), "args": [home.to_string_lossy()]});
+    my_macro! {
+      if (cond) { return (1, 2); }
+      while (flag) { break; }
+      match (val) { _ => {} }
+      for (a, b) in iter_items() {}
+      let (x, y) = make_pair();
+      pub(crate) fn not_a_call(a: i32) { real_inner(a); }
+    };
+  }
+}
+"#;
+    let extractor = crate::OutlineExtractor::new().expect("rules compile");
+    let product = extractor.extract_product("test.rs", src).expect("product");
+    let (entities, spans) = crate::outline_extractor::local_layout(&product.items);
+    let lang = SgLang::from(SupportLang::Rust);
+    let resolved = resolved_ref_spec(lang).expect("rust spec");
+    let grep = lang.grep(src);
+    let mut raw = Vec::new();
+    extract_references(grep.root(), resolved, &spans, &entities, &mut raw);
+
+    let targets_id = product
+      .items
+      .iter()
+      .flat_map(|it| it.members.iter())
+      .position(|m| m.entry.name == "targets")
+      .map(|_| {
+        // Find the local NodeId whose span covers `claude_desktop_config`.
+        let offset = src.find("claude_desktop_config").unwrap();
+        enclosing(&spans, offset).unwrap()
+      })
+      .expect("targets method span");
+
+    let calls: Vec<(&str, RefForm, Option<&str>)> = raw
+      .iter()
+      .filter(|r| r.kind == RefKind::Call && r.from == targets_id)
+      .map(|r| (r.name.as_ref(), r.form, r.qualifier.as_deref()))
+      .collect();
+
+    assert!(
+      calls.contains(&("claude_desktop_config", RefForm::Bare, None)),
+      "vec! struct literal call must be extracted: {calls:?}"
+    );
+    assert!(
+      calls.contains(&("join", RefForm::MethodHinted, Some("home"))),
+      "method call in vec! must preserve receiver hint: {calls:?}"
+    );
+    assert!(
+      calls.contains(&("from", RefForm::Static, Some("PathBuf"))),
+      "static path call in vec! must preserve qualifier: {calls:?}"
+    );
+    assert!(
+      calls.contains(&("outer", RefForm::Bare, None))
+        && calls.contains(&("inner", RefForm::Bare, None)),
+      "nested calls inside format! must both be extracted: {calls:?}"
+    );
+    assert!(
+      calls.contains(&("helper", RefForm::Method, Some("Service"))),
+      "self.helper() inside format! must resolve enclosing owner: {calls:?}"
+    );
+    assert!(
+      calls.contains(&("assoc", RefForm::Static, Some("Service"))),
+      "Self::assoc() inside format! must resolve enclosing owner: {calls:?}"
+    );
+    assert!(
+      calls.contains(&("format_err", RefForm::Bare, None)),
+      "anyhow! call must be extracted: {calls:?}"
+    );
+    assert!(
+      calls.contains(&("build_cmd", RefForm::Bare, None))
+        && calls.contains(&("to_string_lossy", RefForm::MethodHinted, Some("home"))),
+      "json! calls must be extracted: {calls:?}"
+    );
+    assert!(
+      calls.contains(&("iter_items", RefForm::Bare, None))
+        && calls.contains(&("make_pair", RefForm::Bare, None))
+        && calls.contains(&("real_inner", RefForm::Bare, None)),
+      "calls inside arbitrary macro block must be extracted: {calls:?}"
+    );
+
+    // Rust keywords and declaration heads must NEVER be emitted as calls.
+    for kw in [
+      "if", "while", "match", "for", "let", "return", "pub", "fn", "not_a_call", "Target",
+    ] {
+      assert!(
+        calls.iter().all(|(name, _, _)| *name != kw),
+        "must not emit keyword/non-call `{kw}`: {calls:?}"
+      );
+    }
+  }
+
+  #[test]
+  fn mcp_install_targets_calls_claude_desktop_config() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+      .parent()
+      .expect("crates dir")
+      .join("cli/src/mcp_install.rs");
+    let source = std::fs::read_to_string(&path).expect("read mcp_install.rs");
+    let extractor = crate::OutlineExtractor::new().expect("rules compile");
+    let product = extractor
+      .extract_product(path.to_str().unwrap(), &source)
+      .expect("extract mcp_install.rs");
+    let (entities, spans) = crate::outline_extractor::local_layout(&product.items);
+    let targets_offset = source.find("fn targets(").expect("targets fn");
+    let targets_id = enclosing(&spans, targets_offset + 20).expect("targets span");
+    assert!(
+      product.refs.iter().any(|r| {
+        r.from_entity_index == targets_id.raw() as u32
+          && r.kind == crate::product::refkind_tag(RefKind::Call)
+          && r.name == "claude_desktop_config"
+      }),
+      "targets() must emit Calls ref to claude_desktop_config (from={targets_id:?})"
+    );
+    let _ = entities;
+  }
+
   /// Explicit-stack pre-order in *document order* (reversed child pushes) — the same visit
   /// order the fused walk's single-cursor `dfs()` produces, so outputs compare order-exactly.
   fn push_children<'t>(stack: &mut Vec<SgNode<'t>>, node: &SgNode<'t>) {
@@ -3473,6 +3760,19 @@ mod tests {
                 range.start as u32,
                 range.end as u32,
               ));
+            }
+          }
+        }
+        continue;
+      }
+
+      if resolved.macro_invocation_kind_id == Some(node.kind_id()) {
+        if let Some(from) = enclosing(def_spans, node.range().start) {
+          let mut tmp = Vec::new();
+          emit_rust_macro_calls(&node, from, entities, false, &mut tmp);
+          for entry in tmp {
+            if let Pending::Ready(r) = entry {
+              out.push(r);
             }
           }
         }

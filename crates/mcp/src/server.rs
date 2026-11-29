@@ -208,6 +208,9 @@ pub struct Server {
   scope_source: &'static str,
   /// The client declared the `roots` capability at initialize.
   client_roots: bool,
+  /// Cached canonical source root `(PathBuf, String)`: resolved at most once on first
+  /// actual use so unscoped queries never repeat `std::fs::canonicalize()` syscalls.
+  source_root_cache: std::sync::OnceLock<Option<(PathBuf, String)>>,
   /// Drift telemetry: the first symbol or query this session asked about, and every file
   /// and top-level directory its answers have named since — reported as `radius` on every
   /// record-bearing answer so expansion is visible while it happens.
@@ -453,10 +456,12 @@ impl Server {
     if self.scope.is_some() && self.scope_source != "roots" {
       return;
     }
-    let Some(source_root) = self.source_root() else {
+    let Some((source_root, root_str)) = self
+      .source_root_entry()
+      .map(|(p, s)| (p.clone(), s.clone()))
+    else {
       return;
     };
-    let root_str = source_root.to_string_lossy().into_owned();
     let mut inside: Vec<String> = Vec::new();
     for root in roots {
       let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
@@ -503,13 +508,17 @@ impl Server {
       .unwrap_or_else(|| "vorpal".to_string());
     let index = index.display();
     format!(
-      "Fast path when this client loads tool schemas lazily: the same graph answers from \
-       the shell without a schema load. Exact commands: `{bin} graph callers <name> --index \
-       {index} --format lean` (other verbs in that position: callees, refs, importers, \
-       implementors, typeusers, similar, node, snippet); transitive closure: `{bin} graph \
-       reachable <name> --direction out --depth 1 --index {index} --format lean` (--direction in \
-       for what reaches it; raise --depth only when the question needs the next ring). Always the `graph` word, always --index. \
-       Prefer it for a single lookup; use the MCP tools for several calls."
+      "Fast path when this client loads tool schemas lazily: the same graph and indexed text \
+       search answer from the shell without a schema load. Exact commands: `{bin} graph callers \
+       <name> --index {index} --format lean` (other verbs in that position: callees, refs, \
+       importers, implementors, typeusers, similar, node, snippet); transitive closure: `{bin} \
+       graph reachable <name> --direction out --depth 1 --index {index} --format lean` \
+       (--direction in for what reaches it; raise --depth only when the question needs the next \
+       ring); indexed regex text search: `{bin} text <pattern> --index {index} [--within <dir>] \
+       [--no-tests] [--files-only] [--limit N]`. Never pipe vorpal output to `head`, `grep`, or \
+       `sort` — use `--limit`, `--within`, `--no-tests`, and `--files-only` directly. Always \
+       include `--index`. Prefer the shell fast path for a single lookup; use the MCP tools for \
+       several calls."
     )
   }
 }
@@ -517,17 +526,17 @@ impl Server {
 /// Guidance a client may show its model once; the tool descriptions carry the details.
 pub(crate) const INSTRUCTIONS: &str = "Knowledge graph of one indexed repository. Call `graph` \
 (relation: callers | callees | references | importers | implementors | type_users | similar | \
-observed), `reachable`, `snippet`, or `why` DIRECTLY with the exact symbol name; use `node` \
-or `search` only when the name is unknown or ambiguous. Every graph, reachable, and why \
-result is the complete resolved set at the grade each row states — never confirm it with \
-search, code_search, or grep; callers and callees rows already carry the call-site line. \
-A relationship row is context for the question asked, not a new task: importers and callers \
+observed), `reachable`, `snippet`, or `why` DIRECTLY with the exact symbol name; use `node`, \
+`search`, or `text_search` (trigram-indexed regex, supports `files_only` and `exclude_tests`) \
+when the name is unknown, ambiguous, or you need literal/regex hits. Every graph, reachable, and \
+why result is the complete resolved set at the grade each row states — never confirm it with \
+search, code_search, text_search, or grep; callers and callees rows already carry the call-site \
+line. A relationship row is context for the question asked, not a new task: importers and callers \
 are consumers of a symbol, not defects. Stay inside the user's area: pass `within` (path \
-prefixes) or set it once with `scope`; read `outsideScope` and `frontier` instead of \
-widening, and raise `max_depth` only when the question needs the next ring. \
-Navigation lists default to lean. If your client defers these tools, load all \
-you will need in ONE ToolSearch call. Results page with cursor/limit and name the index \
-generation they were read from.";
+prefixes) or set it once with `scope`; read `outsideScope` and `frontier` instead of widening, \
+and raise `max_depth` only when the question needs the next ring. Navigation lists default to \
+lean. If your client defers these tools, load all you will need in ONE ToolSearch call. Results \
+page with cursor/limit and name the index generation they were read from.";
 
 impl Drop for Server {
   fn drop(&mut self) {
@@ -627,6 +636,7 @@ impl Server {
       scope_locked: false,
       scope_source: "session",
       client_roots: false,
+      source_root_cache: std::sync::OnceLock::new(),
       radius: Radius::default(),
     };
     server.load_policy_scope();
@@ -706,7 +716,7 @@ impl Server {
     };
     let bound = match anchor {
       Some(a) => ceiling
-        .bind(self.source_root().as_deref(), a)
+        .bind(self.source_root(), a)
         .map_err(|message| ToolError::coded("bad-argument", message))?,
       None => ceiling,
     };
@@ -2219,7 +2229,9 @@ impl Server {
         let case_insensitive = args.get("case_insensitive").and_then(Value::as_bool).unwrap_or(false);
         let lang = args.get("lang").and_then(Value::as_str).map(str::to_string);
         let prefix = args.get("prefix").and_then(Value::as_str).map(str::to_string);
-        let max_results = args.get("max_results").and_then(Value::as_u64).unwrap_or(1000) as usize;
+        let max_results = args.get("max_results").and_then(Value::as_u64).unwrap_or(200) as usize;
+        let files_only = args.get("files_only").and_then(Value::as_bool).unwrap_or(false);
+        let exclude_tests = args.get("exclude_tests").and_then(Value::as_bool).unwrap_or(false);
         let scoped = self.scope_for_call(args, self.radius.anchor_path.as_deref())?;
         self.kg()?;
         let dir = self.kg_dir.clone();
@@ -2235,11 +2247,16 @@ impl Server {
           max_results,
           symbol: symbol.as_deref(),
           within: scoped.as_ref().map(|(scope, _)| scope),
+          files_only,
+          exclude_tests,
         };
         let report = vorpal_index::textsearch::text_search(kg, dir.as_deref(), &query).map_err(ToolError::from)?;
         let text = vorpal_index::textsearch::render_text_search(&report);
         let mut data = paged(report.records, args, "hits")?;
         stamp_scope(&mut data, scoped.as_ref(), None);
+        if report.files_only {
+          data["filesOnly"] = true.into();
+        }
         data["totalMatches"] = report.total_matches.into();
         data["matchedFiles"] = report.matched_files.into();
         data["candidateFiles"] = report.candidate_files.into();
@@ -2414,7 +2431,7 @@ impl Server {
             }
             let summary = vorpal_index::scope::outside_dir_summary(
               dropped_paths.iter().copied(),
-              self.source_root().as_deref(),
+              self.source_root(),
             );
             (kept, Some(dropped_paths.len()), Some(summary))
           }
@@ -2469,7 +2486,6 @@ impl Server {
         if tool == "node" {
           if let Some(pattern) = args.get("pattern").and_then(Value::as_str) {
             let scoped = self.scope_for_call(args, self.radius.anchor_path.as_deref())?;
-            let src_root = self.source_root();
             self.kg()?;
             let Some(kg) = self.kg.as_deref() else {
               return Err(ToolError::coded("index-unavailable", "no graph is loaded — run the 'index' tool first"));
@@ -2489,7 +2505,7 @@ impl Server {
                 }
                 let summary = vorpal_index::scope::outside_dir_summary(
                   dropped.iter().map(String::as_str),
-                  src_root.as_deref(),
+                  self.source_root(),
                 );
                 (kept, Some(dropped.len()), Some(summary))
               }
@@ -2511,7 +2527,6 @@ impl Server {
           other => other,
         };
         let dir = self.kg_dir.clone();
-        let src_root = self.source_root();
         self.kg()?;
         let Some(kg) = self.kg.as_deref() else {
           return Err(ToolError::coded("index-unavailable", "no graph is loaded — run the 'index' tool first"));
@@ -2533,7 +2548,7 @@ impl Server {
               }
               let summary = vorpal_index::scope::outside_dir_summary(
                 dropped.iter().map(String::as_str),
-                src_root.as_deref(),
+                self.source_root(),
               );
               (kept, Some(dropped.len()), Some(summary))
             }
@@ -2603,7 +2618,7 @@ impl Server {
                   }
                   outside_by_dir = Some(vorpal_index::scope::outside_dir_summary(
                     dropped.iter().map(String::as_str),
-                    src_root.as_deref(),
+                    self.source_root(),
                   ));
                   outside = Some(dropped.len());
                   kept
@@ -2967,7 +2982,6 @@ impl Server {
       }
       "data_flow" => {
         let target = graph_target(args, str_arg("name")?);
-        let src_root = self.source_root();
         self.kg()?;
         let dir = self
           .kg_dir
@@ -2996,7 +3010,7 @@ impl Server {
             }
             let summary = vorpal_index::scope::outside_dir_summary(
               dropped.iter().map(String::as_str),
-              src_root.as_deref(),
+              self.source_root(),
             );
             (kept, Some(dropped.len()), Some(summary))
           }
@@ -3304,7 +3318,7 @@ impl Server {
           (None, Some(session)) => Some((session.clone(), self.scope_source)),
           (None, None) => None,
         };
-        let root = self.source_root().map(|root| root.to_string_lossy().into_owned());
+        let root = self.source_root_str().map(str::to_string);
         Ok(match effective {
           Some((scope, source)) => {
             let mut echo = serde_json::to_value(&scope).unwrap_or_else(|_| json!({}));
@@ -3407,7 +3421,6 @@ impl Server {
         if anchor.is_some() {
           self.radius.anchor_path = anchor.clone();
         }
-        let src_root = self.source_root();
         let scoped = self.scope_for_call(args, anchor.as_deref())?;
         let page = vorpal_index::records::PageRequest {
           cursor: args.get("cursor").and_then(Value::as_str),
@@ -3448,7 +3461,7 @@ impl Server {
                 }
                 outside_by_dir = Some(vorpal_index::scope::outside_dir_summary(
                   dropped.iter().copied(),
-                  src_root.as_deref(),
+                  self.source_root(),
                 ));
                 outside = Some(dropped.len());
                 kept
@@ -3476,14 +3489,30 @@ impl Server {
   }
 
   /// The source root scope entries resolve against: the watched tree, else the root a
-  /// default-layout index dir implies — canonical, as node paths are.
-  fn source_root(&self) -> Option<PathBuf> {
-    let root = self
-      .watch
+  /// default-layout index dir implies — canonical, as node paths are. Cached once per
+  /// server lifetime so repeated queries never pay `std::fs::canonicalize()` syscalls.
+  fn source_root_entry(&self) -> Option<&(PathBuf, String)> {
+    self
+      .source_root_cache
+      .get_or_init(|| {
+        let root = self
+          .watch
+          .as_ref()
+          .map(|watch| watch.src().to_path_buf())
+          .or_else(|| watch_root(&self.index_dir))?;
+        let canonical = std::fs::canonicalize(&root).unwrap_or(root);
+        let spelled = canonical.to_string_lossy().into_owned();
+        Some((canonical, spelled))
+      })
       .as_ref()
-      .map(|watch| watch.src().to_path_buf())
-      .or_else(|| watch_root(&self.index_dir))?;
-    Some(std::fs::canonicalize(&root).unwrap_or(root))
+  }
+
+  fn source_root(&self) -> Option<&Path> {
+    self.source_root_entry().map(|(p, _)| p.as_path())
+  }
+
+  fn source_root_str(&self) -> Option<&str> {
+    self.source_root_entry().map(|(_, s)| s.as_str())
   }
 
   /// Parse the scope a call states: the `scope` object (`within`, `except`, `classes`,
@@ -3556,7 +3585,7 @@ impl Server {
     spec: &vorpal_index::ScopeSpec,
     anchor: Option<&str>,
   ) -> Result<vorpal_index::PathScope, ToolError> {
-    vorpal_index::PathScope::from_spec(spec, self.source_root().as_deref(), anchor)
+    vorpal_index::PathScope::from_spec(spec, self.source_root(), anchor)
       .map_err(|message| ToolError::coded("bad-argument", message))
   }
 
@@ -3574,7 +3603,7 @@ impl Server {
     let ceiling = self.hard_ceiling();
     let bound_ceiling = match (ceiling, anchor) {
       (Some(c), Some(a)) => Some(
-        c.bind(self.source_root().as_deref(), a)
+        c.bind(self.source_root(), a)
           .map_err(|message| ToolError::coded("bad-argument", message))?,
       ),
       (Some(c), None) => Some(c),
@@ -3614,7 +3643,7 @@ impl Server {
         (Some(_), false, Some(session)) => {
           let bound_session = match anchor {
             Some(a) => session
-              .bind(self.source_root().as_deref(), a)
+              .bind(self.source_root(), a)
               .map_err(|message| ToolError::coded("bad-argument", message))?,
             None => session.clone(),
           };
@@ -3625,7 +3654,7 @@ impl Server {
         (None, false, Some(session)) => {
           let bound_session = match anchor {
             Some(a) => session
-              .bind(self.source_root().as_deref(), a)
+              .bind(self.source_root(), a)
               .map_err(|message| ToolError::coded("bad-argument", message))?,
             None => session.clone(),
           };
@@ -3666,17 +3695,36 @@ impl Server {
         .and_then(Value::as_str)
         .map(str::to_string);
     }
-    let root = self.source_root().map(|root| root.to_string_lossy().into_owned());
-    for path in rows.iter().filter_map(|row| row.get("path").and_then(Value::as_str)) {
-      if self.radius.files.contains(path) {
-        continue;
+    if rows
+      .iter()
+      .filter_map(|row| row.get("path").and_then(Value::as_str))
+      .any(|path| !self.radius.files.contains(path))
+    {
+      let root = self
+        .source_root_cache
+        .get_or_init(|| {
+          let root = self
+            .watch
+            .as_ref()
+            .map(|watch| watch.src().to_path_buf())
+            .or_else(|| watch_root(&self.index_dir))?;
+          let canonical = std::fs::canonicalize(&root).unwrap_or(root);
+          let spelled = canonical.to_string_lossy().into_owned();
+          Some((canonical, spelled))
+        })
+        .as_ref()
+        .map(|(_, s)| s.as_str());
+      for path in rows.iter().filter_map(|row| row.get("path").and_then(Value::as_str)) {
+        if self.radius.files.contains(path) {
+          continue;
+        }
+        let dir = match root.and_then(|root| path.strip_prefix(root)).and_then(|rel| rel.strip_prefix('/')) {
+          Some(rel) => rel.split_once('/').map_or(".", |(first, _)| first).to_string(),
+          None => path.rsplit_once('/').map_or("", |(dir, _)| dir).to_string(),
+        };
+        self.radius.dirs.insert(dir);
+        self.radius.files.insert(path.to_string());
       }
-      let dir = match root.as_deref().and_then(|root| path.strip_prefix(root)).and_then(|rel| rel.strip_prefix('/')) {
-        Some(rel) => rel.split_once('/').map_or(".", |(first, _)| first).to_string(),
-        None => path.rsplit_once('/').map_or("", |(dir, _)| dir).to_string(),
-      };
-      self.radius.dirs.insert(dir);
-      self.radius.files.insert(path.to_string());
     }
     data["radius"] = json!({
       "files": self.radius.files.len(),
@@ -3773,7 +3821,7 @@ pub(crate) fn tool_declarations(profile: Profile) -> Vec<Value> {
     tool("schema", "Kinds, relations, grades, and tier state in this index, with counts.", json!({}), &[]),
     tool(
       "scope",
-      "Set, show, lock, or clear session scope (paths/globs/@file/@dir/@package; scope object supports classes, exclude_classes, kinds, except_kinds, langs, exported, changed_since).",
+      "Set, show, lock, or clear session scope (paths/globs/@file/@dir/@package; scope supports classes, exclude_classes, kinds, except_kinds, langs, exported, changed_since).",
       json!({
         "within": {"type": "array", "items": {"type": "string"}},
         "except": {"type": "array", "items": {"type": "string"}},
@@ -3799,13 +3847,15 @@ pub(crate) fn tool_declarations(profile: Profile) -> Vec<Value> {
     ),
     tool(
       "text_search",
-      "Regex over indexed files: path:line:col, line, symbol.",
+      "Indexed regex search: path:line, line, symbol (or files_only).",
       with(&with(&page, within.clone()), json!({
         "pattern": {"type": "string"},
         "case_insensitive": {"type": "boolean"},
         "lang": {"type": "string"},
         "prefix": {"type": "string"},
         "symbol": {"type": "string"},
+        "files_only": {"type": "boolean"},
+        "exclude_tests": {"type": "boolean"},
         "max_results": {"type": "integer"}
       })),
       &["pattern"],
@@ -3846,12 +3896,12 @@ pub(crate) fn tool_declarations(profile: Profile) -> Vec<Value> {
     tool(
       "node",
       "Definitions by exact name or regex `pattern`; only when a name is unknown or ambiguous.",
-      with(&sel, json!({"pattern": {"type": "string", "description": "ast-grep pattern"}})),
+      with(&sel, json!({"pattern": {"type": "string", "description": "symbol-name regex"}})),
       &[],
     ),
     tool(
       "graph",
-      "Direct neighbours over one relation, nearest file first: the COMPLETE resolved set at the stated grade; rows outside `within` are counted, not listed. callers/callees rows carry the call-site line.",
+      "Direct neighbours over one relation, nearest first: COMPLETE resolved set at stated grade; rows outside `within` are counted; callers/callees include line.",
       with(&with(&sel, within.clone()), json!({"relation": {"type": "string", "enum": GRAPH_RELATIONS}, "mentions": {"type": "boolean"}})),
       &["relation", "name"],
     ),
@@ -3921,7 +3971,7 @@ pub(crate) fn tool_declarations(profile: Profile) -> Vec<Value> {
     ),
     tool(
       "query",
-      "Read-only Cypher-shaped graph query: MATCH … WHERE … WITH/UNWIND … RETURN [DISTINCT] … ORDER BY/SKIP/LIMIT, UNION; refuses unsupported clauses and work ceilings by name.",
+      "Read-only Cypher graph query (MATCH/WHERE/WITH/UNWIND/RETURN/ORDER BY/SKIP/LIMIT/UNION); refuses unsupported clauses and work ceilings.",
       json!({
         "text": {"type": "string"},
         "ir": {"type": "object", "description": "typed IR"}
