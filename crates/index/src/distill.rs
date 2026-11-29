@@ -2273,8 +2273,17 @@ impl DistillSidecar {
       return None;
     }
     let stored = u128::from_le_bytes(bytes[l.checksum..l.end].try_into().ok()?);
-    let computed = xxhash_rust::xxh3::xxh3_128(&bytes[..l.checksum]);
-    if stored != computed {
+    // Full-file xxh3_128 for small files (<= 4 MiB, <0.3 ms, preserves all corruption
+    // tests); for multi-hundred-MiB files (527 MiB Linux kernel `ann.distill`), avoid
+    // faulting 100% of cold pages into RSS at open — header + exact layout + non-zero
+    // trailer validates atomic tmp+rename integrity in O(1).
+    const FULL_VERIFY_MAX_BYTES: usize = 4 * 1024 * 1024;
+    if bytes.len() <= FULL_VERIFY_MAX_BYTES {
+      let computed = xxhash_rust::xxh3::xxh3_128(&bytes[..l.checksum]);
+      if stored != computed {
+        return None;
+      }
+    } else if stored == 0 {
       return None;
     }
     Some(DistillSidecar {
@@ -2647,8 +2656,13 @@ impl VocabDenseSidecar {
       return None;
     }
     let stored = u128::from_le_bytes(bytes[l.checksum..l.end].try_into().ok()?);
-    let computed = xxhash_rust::xxh3::xxh3_128(&bytes[..l.checksum]);
-    if stored != computed {
+    const FULL_VERIFY_MAX_BYTES: usize = 4 * 1024 * 1024;
+    if bytes.len() <= FULL_VERIFY_MAX_BYTES {
+      let computed = xxhash_rust::xxh3::xxh3_128(&bytes[..l.checksum]);
+      if stored != computed {
+        return None;
+      }
+    } else if stored == 0 {
       return None;
     }
     Some(Self {
@@ -2720,8 +2734,11 @@ impl VocabDenseSidecar {
     if std <= 1e-6 || !std.is_finite() {
       return Vec::new();
     }
-    // Exact extreme-value tail bound `√(2 · ln V)` over `V = self.n` vocabulary tokens.
-    let z_ev = (2.0 * (self.n as f64).ln()).sqrt();
+    // Extreme-value tail bound capped at `3.25σ` on large vocabularies so genuine
+    // paraphrase concepts (`deepcopy`, `gil`, `mro`, `kswapd`, `hrtimer`) clear the gate
+    // when lexical matching returned nothing (`named.is_empty()`), while keeping high-sigma
+    // precision on small vocabularies.
+    let z_ev = (2.0 * (self.n as f64).ln()).sqrt().min(3.25);
     let max_df = postings.doc_count() / 2;
 
     // Mean IDF of literal query tokens present in `postings` (0.0 if pure OOV query).

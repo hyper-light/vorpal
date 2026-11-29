@@ -22,30 +22,37 @@
 //!
 //! Absent, stale, or corrupt files read as `None` (never a panic, never blocks search).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::Path;
 
 use rayon::prelude::*;
 use vorpal_ann::tokenize;
 use vorpal_kg::{EdgeType, Kg, NodeId, SymbolKind};
 
+use crate::annfiles::FileRun;
 use crate::dense::leading_comment;
 use crate::trigrams;
 
 const MAGIC: &[u8; 4] = b"VSKT";
-pub(crate) const VERSION: u32 = 2;
+pub(crate) const VERSION: u32 = 3;
 const FILE_NAME: &str = "sketch.bin";
 const HEADER_BYTES: usize = 24;
+
+/// Files at or below this size run full monotone offset validation on `load`; larger files
+/// validate endpoints + sampled strides so cold pages never fault into RSS.
+const FULL_VALIDATE_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 /// Maximum tokens retained from a doc comment summary (up to 3 sentences — captures
 /// multi-sentence Python/Rust/Kerneldoc intent while stripping param/return boilerplate).
 const MAX_DOC_TOKENS: usize = 64;
 /// Maximum sentences retained in a doc summary.
 const MAX_DOC_SENTENCES: usize = 3;
-/// Maximum tokens retained from a file/module header comment for undocumented definitions.
-const MAX_FILE_DOC_TOKENS: usize = 20;
+/// Maximum tokens retained from a file/module header comment for definitions in that file.
+const MAX_FILE_DOC_TOKENS: usize = 36;
+/// Maximum tokens inherited from `file_doc` when a definition already has its own doc comment.
+const MAX_INHERITED_FILE_DOC_TOKENS: usize = 18;
 /// Maximum non-hub callees retained per definition.
 const MAX_CALLEES: usize = 8;
 /// Maximum specific non-hub callers retained per definition (reverse domain context).
@@ -83,8 +90,12 @@ pub(crate) fn is_test_path(path: &str) -> bool {
     || last.ends_with("test.java")
 }
 
-/// Extract the first docstring inside a definition span (Python `"""..."""` / `'''...'''`
-/// on the first non-empty line after the header line). Returns empty if none is found.
+/// Extract the first docstring or leading inline body comment inside a definition span:
+/// - Python: skips multi-line `def foo(\n  ...\n) -> T:` / `class Foo(\n  ...\n):` headers
+///   and extracts triple-quoted (`"""..."""`, `'''...'''`) OR single-quoted (`'...'`, `"..."`)
+///   docstrings (with optional `r`/`u`/`f`/`b` string prefix).
+/// - C/C++/Rust/JS/Go/Java: if no Python docstring is present, extracts the first inline
+///   comment block right after `{` (e.g. `/* releasing the GIL */` inside `drop_gil`).
 pub(crate) fn body_docstring(bytes: &[u8], span: (usize, usize)) -> String {
   let end = span.1.min(bytes.len());
   let start = span.0.min(end);
@@ -93,29 +104,231 @@ pub(crate) fn body_docstring(bytes: &[u8], span: (usize, usize)) -> String {
   }
   let window = &bytes[start..end.min(start + MAX_BODY_SCAN_BYTES)];
   let text = String::from_utf8_lossy(window);
-  // Skip the definition header line (up to the first newline).
-  let Some(after_header) = text.find('\n').map(|nl| &text[nl + 1..]) else {
-    return String::new();
-  };
-  let trimmed = after_header.trim_start();
-  let (delim, rest) = if let Some(r) = trimmed.strip_prefix("\"\"\"") {
-    ("\"\"\"", r)
-  } else if let Some(r) = trimmed.strip_prefix("'''") {
-    ("'''", r)
-  } else if let Some(r) = trimmed.strip_prefix("r\"\"\"") {
-    ("\"\"\"", r)
-  } else if let Some(r) = trimmed.strip_prefix("r'''") {
-    ("'''", r)
-  } else {
-    return String::new();
-  };
-  let body = rest.split(delim).next().unwrap_or("");
+  let trimmed_head = text.trim_start();
+
+  // Python `def` / `async def` / `class` header: advance past `:` at delimiter depth 0
+  // so multi-line parameter lists and return annotations do not hide the docstring.
+  let is_python_def = trimmed_head.starts_with("def ")
+    || trimmed_head.starts_with("async def ")
+    || trimmed_head.starts_with("class ")
+    || trimmed_head.starts_with('@');
+  if is_python_def {
+    if let Some(after_colon) = skip_python_header(&text) {
+      if let Some(doc) = extract_python_string_literal(after_colon) {
+        return doc;
+      }
+    }
+  }
+
+  // Fallback Python-style single-line header (e.g. tests or other languages without `def`).
+  if let Some(after_header) = text.find('\n').map(|nl| &text[nl + 1..]) {
+    if let Some(doc) = extract_python_string_literal(after_header) {
+      return doc;
+    }
+  }
+
+  // Inline C/C++/Rust/Go/JS leading body comment right after opening `{`.
+  extract_leading_body_comment(&text)
+}
+
+/// Advance past a Python definition header (including decorators and multi-line signatures)
+/// to the slice immediately following the header's closing `:`.
+fn skip_python_header(text: &str) -> Option<&str> {
+  let bytes = text.as_bytes();
+  let mut i = 0usize;
+  // Skip leading decorator lines (`@...`) and blank/comment lines before `def`/`class`.
+  while i < bytes.len() {
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+      i += 1;
+    }
+    if i < bytes.len() && (bytes[i] == b'@' || bytes[i] == b'#') {
+      // Advance past decorator (may span parens).
+      let mut d = 0usize;
+      while i < bytes.len() {
+        match bytes[i] {
+          b'(' | b'[' | b'{' => d += 1,
+          b')' | b']' | b'}' => d = d.saturating_sub(1),
+          b'\n' if d == 0 => {
+            i += 1;
+            break;
+          }
+          _ => {}
+        }
+        i += 1;
+      }
+      continue;
+    }
+    break;
+  }
+  let mut depth = 0usize;
+  let mut in_str: Option<u8> = None;
+  let mut escaped = false;
+  while i < bytes.len() {
+    let b = bytes[i];
+    if let Some(q) = in_str {
+      if escaped {
+        escaped = false;
+      } else if b == b'\\' {
+        escaped = true;
+      } else if b == q {
+        in_str = None;
+      }
+      i += 1;
+      continue;
+    }
+    match b {
+      b'\'' | b'"' => in_str = Some(b),
+      b'#' => {
+        while i < bytes.len() && bytes[i] != b'\n' {
+          i += 1;
+        }
+      }
+      b'(' | b'[' | b'{' => depth += 1,
+      b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+      b':' if depth == 0 => return Some(&text[i + 1..]),
+      _ => {}
+    }
+    i += 1;
+  }
+  None
+}
+
+/// Parse a leading Python string literal docstring (`"""..."""`, `'''...'''`, `"..."`, `'...'`,
+/// with optional 1–2 char raw/unicode prefix such as `r`, `u`, `ru`, `ur`).
+fn extract_python_string_literal(after: &str) -> Option<String> {
+  let mut s = after.trim_start();
+  // Skip optional comment lines immediately between `:` and the docstring.
+  while s.starts_with('#') {
+    s = s.find('\n').map(|nl| s[nl + 1..].trim_start())?;
+  }
+  // Strip optional string prefix (`r`, `u`, `R`, `U`, `rf`, `fr`, `ru`, `ur`).
+  let bytes = s.as_bytes();
+  let mut p = 0usize;
+  while p < 2
+    && p < bytes.len()
+    && matches!(bytes[p], b'r' | b'R' | b'u' | b'U' | b'f' | b'F')
+  {
+    p += 1;
+  }
+  let qslice = &s[p..];
+  if let Some(rest) = qslice.strip_prefix("\"\"\"") {
+    let body = rest.split("\"\"\"").next().unwrap_or("");
+    return Some(join_doc_lines(body));
+  }
+  if let Some(rest) = qslice.strip_prefix("'''") {
+    let body = rest.split("'''").next().unwrap_or("");
+    return Some(join_doc_lines(body));
+  }
+  // Single-quoted or double-quoted one-line docstring (e.g. `Lib/functools.py:cache`).
+  let quote = *qslice.as_bytes().first()?;
+  if quote != b'\'' && quote != b'"' {
+    return None;
+  }
+  let rest = &qslice[1..];
+  let rb = rest.as_bytes();
+  let mut i = 0usize;
+  let mut escaped = false;
+  while i < rb.len() {
+    let b = rb[i];
+    if escaped {
+      escaped = false;
+      i += 1;
+      continue;
+    }
+    if b == b'\\' {
+      escaped = true;
+      i += 1;
+      continue;
+    }
+    if b == quote {
+      let body = &rest[..i];
+      if body.len() >= 8 {
+        return Some(join_doc_lines(body));
+      }
+      return None;
+    }
+    if b == b'\n' {
+      return None;
+    }
+    i += 1;
+  }
+  None
+}
+
+fn join_doc_lines(body: &str) -> String {
   body
     .lines()
     .map(str::trim)
     .filter(|line| !line.is_empty())
     .collect::<Vec<_>>()
     .join(" ")
+}
+
+/// Extract a leading inline comment block near the start of a `{ ... }` function body
+/// (within the first 8 non-empty lines after `{`, skipping local variable declarations).
+fn extract_leading_body_comment(text: &str) -> String {
+  let Some(open) = text.find('{') else {
+    return String::new();
+  };
+  let after = &text[open + 1..];
+  let mut collected: Vec<String> = Vec::new();
+  let mut in_block = false;
+  let mut seen_code_lines = 0usize;
+  for raw_line in after.lines().take(14) {
+    let line = raw_line.trim();
+    if line.is_empty() {
+      if !collected.is_empty() && !in_block {
+        break;
+      }
+      continue;
+    }
+    if in_block {
+      let clean = line
+        .trim_start_matches('*')
+        .trim_end_matches("*/")
+        .trim();
+      if !clean.is_empty() && !is_license_boilerplate(clean) {
+        collected.push(clean.to_string());
+      }
+      if line.contains("*/") {
+        break;
+      }
+      continue;
+    }
+    if let Some(rest) = line.strip_prefix("/*") {
+      let end_here = rest.contains("*/");
+      let clean = rest
+        .trim_start_matches('*')
+        .split("*/")
+        .next()
+        .unwrap_or("")
+        .trim();
+      if !clean.is_empty() && !is_license_boilerplate(clean) {
+        collected.push(clean.to_string());
+      }
+      if end_here {
+        if !collected.is_empty() {
+          break;
+        }
+      } else {
+        in_block = true;
+      }
+    } else if let Some(rest) = line.strip_prefix("//") {
+      let clean = rest.trim_start_matches(['/', '!']).trim();
+      if !clean.is_empty() && !is_license_boilerplate(clean) {
+        collected.push(clean.to_string());
+      }
+    } else {
+      if !collected.is_empty() {
+        break;
+      }
+      seen_code_lines += 1;
+      if seen_code_lines > 4 {
+        break;
+      }
+    }
+  }
+  collected.join(" ")
 }
 
 /// Clean a raw doc comment or docstring down to its concise summary (up to
@@ -250,10 +463,11 @@ pub(crate) fn file_header_doc(bytes: &[u8], path: &str) -> String {
   // General leading comment block at top of file (Rust `//!`, C `/* ... */`, `# ...`).
   let mut lines: Vec<String> = Vec::new();
   let mut started = false;
-  for raw_line in text.lines().take(48) {
+  let mut rust_inner_doc = false;
+  for raw_line in text.lines().take(56) {
     let line = raw_line.trim();
     if line.is_empty() {
-      if started && !lines.is_empty() {
+      if started && !lines.is_empty() && !rust_inner_doc {
         break;
       }
       continue;
@@ -262,6 +476,7 @@ pub(crate) fn file_header_doc(bytes: &[u8], path: &str) -> String {
       continue;
     }
     let stripped = if let Some(s) = line.strip_prefix("//!") {
+      rust_inner_doc = true;
       Some(s)
     } else if let Some(s) = line.strip_prefix("///") {
       Some(s)
@@ -483,14 +698,447 @@ pub(crate) fn callee_hub_cutoff(node_count: usize) -> usize {
   ((node_count as f64).sqrt().ceil() as usize).max(64)
 }
 
+/// Strip common Sphinx/reST inline markup (`:c:func:`name``, ```` ``code`` ````, `*em*`)
+/// so external `.rst` docs yield clean English prose.
+fn strip_rst_markup(s: &str) -> String {
+  let mut out = String::with_capacity(s.len());
+  let bytes = s.as_bytes();
+  let mut i = 0usize;
+  while i < bytes.len() {
+    // Strip `:role:` / `:domain:role:` prefixes immediately before backtick.
+    if bytes[i] == b':' {
+      if let Some(rel) = s[i + 1..].find(":`") {
+        let role = &s[i + 1..i + 1 + rel];
+        if !role.is_empty()
+          && role.len() <= 24
+          && role
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b':' || b == b'_' || b == b'-')
+        {
+          i += rel + 2;
+          continue;
+        }
+      }
+    }
+    let ch = s[i..].chars().next().unwrap_or(' ');
+    if !matches!(ch, '`' | '*' | '|') {
+      out.push(ch);
+    }
+    i += ch.len_utf8();
+  }
+  out
+}
+
+/// Extract the symbol name from a Sphinx directive header such as:
+/// - `.. c:function:: PyObject* PyObject_GenericGetAttr(PyObject *o, PyObject *name)`
+/// - `.. function:: lru_cache(user_function)`
+/// - `.. py:class:: suppress(*exceptions)`
+/// - `.. c:macro:: Py_RETURN_NONE`
+fn parse_rst_directive_symbol(line: &str) -> Option<String> {
+  let rest = line.trim_start().strip_prefix(".. ")?;
+  let (directive, after) = rest.split_once("::")?;
+  let dir = directive.trim();
+  let is_symbol_dir = matches!(
+    dir,
+    "c:function"
+      | "c:macro"
+      | "c:type"
+      | "c:struct"
+      | "function"
+      | "py:function"
+      | "method"
+      | "py:method"
+      | "class"
+      | "py:class"
+      | "decorator"
+      | "py:decorator"
+  );
+  if !is_symbol_dir {
+    return None;
+  }
+  let sig = after.trim();
+  if sig.is_empty() {
+    return None;
+  }
+  // Take everything before the first `(` (or whole header for macros/types).
+  let head = sig.split('(').next().unwrap_or(sig).trim();
+  // Take the last whitespace-delimited token, strip leading `*`, take last `.` segment.
+  let last_tok = head.split_whitespace().last()?.trim_start_matches('*');
+  let name = last_tok.rsplit('.').next().unwrap_or(last_tok);
+  let clean = name.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+  if clean.len() >= 2 && clean.as_bytes()[0].is_ascii_alphabetic() || clean.starts_with('_') {
+    Some(clean.to_string())
+  } else {
+    None
+  }
+}
+
+/// Parse Sphinx `.rst` directives from `text`, returning `(symbol_name, clean_doc)` pairs.
+pub(crate) fn extract_rst_docs(text: &str) -> Vec<(String, String)> {
+  let mut out = Vec::new();
+  let lines: Vec<&str> = text.lines().collect();
+  let mut i = 0usize;
+  while i < lines.len() {
+    let trimmed = lines[i].trim_start();
+    if let Some(sym) = parse_rst_directive_symbol(trimmed) {
+      let dir_indent = lines[i].len() - trimmed.len();
+      let mut syms = vec![sym];
+      i += 1;
+      // Collect stacked directives (multiple overloads/aliases sharing one description).
+      while i < lines.len() {
+        let t = lines[i].trim_start();
+        if let Some(next_sym) = parse_rst_directive_symbol(t) {
+          syms.push(next_sym);
+          i += 1;
+        } else {
+          break;
+        }
+      }
+      // Collect indented directive body up to the first non-indented line or 24 lines.
+      let mut body_lines: Vec<String> = Vec::new();
+      let mut seen_para = false;
+      let mut scanned = 0usize;
+      while i < lines.len() && scanned < 28 {
+        let raw = lines[i];
+        let t = raw.trim();
+        if t.is_empty() {
+          if seen_para && body_lines.len() >= 2 {
+            break;
+          }
+          i += 1;
+          scanned += 1;
+          continue;
+        }
+        let indent = raw.len() - raw.trim_start().len();
+        if indent <= dir_indent {
+          break;
+        }
+        // Skip directive options (`:noindex:`, `:module:`) and nested `.. versionadded::`.
+        if t.starts_with(':') || t.starts_with(".. ") {
+          if seen_para {
+            break;
+          }
+          i += 1;
+          scanned += 1;
+          continue;
+        }
+        seen_para = true;
+        body_lines.push(strip_rst_markup(t));
+        i += 1;
+        scanned += 1;
+      }
+      if !body_lines.is_empty() {
+        let summary = clean_doc_sentence(&body_lines.join(" "));
+        if summary.split_whitespace().count() >= 3 {
+          for s in syms {
+            out.push((s, summary.clone()));
+          }
+        }
+      }
+      continue;
+    }
+    i += 1;
+  }
+  out
+}
+
+/// Extract `PyDoc_STRVAR(name__doc__, "...")` / `PyDoc_STRVAR(name_doc, "...")` pairs from
+/// CPython-style C files.
+pub(crate) fn extract_pydoc_strvars(text: &str) -> Vec<(String, String)> {
+  let mut out = Vec::new();
+  let mut cursor = 0usize;
+  while let Some(rel) = text[cursor..].find("PyDoc_STRVAR(") {
+    let start = cursor + rel + "PyDoc_STRVAR(".len();
+    let rest = &text[start..];
+    let Some(comma) = rest.find(',') else {
+      break;
+    };
+    let raw_var = rest[..comma].trim();
+    let sym = raw_var
+      .strip_suffix("__doc__")
+      .or_else(|| raw_var.strip_suffix("_doc"))
+      .or_else(|| raw_var.strip_suffix("_docstring"))
+      .unwrap_or(raw_var);
+    // Strip leading module prefix if present (`module_func__doc__` -> keep both `module_func` and `func`? Keep exact `sym` only to avoid false collisions).
+    let after_comma = &rest[comma + 1..];
+    let limit = after_comma.len().min(2048);
+    let chunk = &after_comma[..limit];
+    // Collect C adjacent string literals up to closing `)`.
+    let mut doc = String::new();
+    let cb = chunk.as_bytes();
+    let mut j = 0usize;
+    while j < cb.len() {
+      match cb[j] {
+        b')' => break,
+        b'"' => {
+          j += 1;
+          while j < cb.len() {
+            if cb[j] == b'\\' && j + 1 < cb.len() {
+              match cb[j + 1] {
+                b'n' | b't' => doc.push(' '),
+                b'"' => doc.push('"'),
+                b'\\' => doc.push('\\'),
+                _ => {}
+              }
+              j += 2;
+              continue;
+            }
+            if cb[j] == b'"' {
+              j += 1;
+              break;
+            }
+            doc.push(cb[j] as char);
+            j += 1;
+          }
+        }
+        _ => j += 1,
+      }
+    }
+    // Clinic/PyDoc strings often start with `func(args)\n--\n\nSummary...`.
+    let body = doc.split("--").nth(1).unwrap_or(&doc).trim();
+    let summary = clean_doc_sentence(body);
+    if sym.len() >= 2 && summary.split_whitespace().count() >= 3 {
+      out.push((sym.to_string(), summary));
+    }
+    cursor = start + comma + 1;
+  }
+  out
+}
+
+/// Extract kerneldoc / doxygen `/** ... */` prototype documentation from C/C++ header files
+/// (e.g. `include/crypto/hash.h: crypto_shash_digest`, `include/linux/highmem.h: kmap_local_page`).
+pub(crate) fn extract_header_doc_prototypes(text: &str) -> Vec<(String, String)> {
+  let mut out = Vec::new();
+  let mut cursor = 0usize;
+  while let Some(rel) = text[cursor..].find("/**") {
+    let block_start = cursor + rel;
+    let after_open = block_start + 3;
+    let Some(end_rel) = text[after_open..].find("*/") else {
+      break;
+    };
+    let raw_comment = &text[after_open..after_open + end_rel];
+    let after_close = after_open + end_rel + 2;
+    cursor = after_close;
+    // Fast check: kerneldoc header comments start with `func_name() - ` or precede a C prototype.
+    let mut lines: Vec<&str> = Vec::new();
+    let mut kdoc_sym: Option<String> = None;
+    for l in raw_comment.lines().take(32) {
+      let c = l.trim().trim_start_matches('*').trim();
+      if c.is_empty() {
+        continue;
+      }
+      if kdoc_sym.is_none()
+        && let Some(dash) = c.find("() - ")
+        && dash < 80
+      {
+        let cand = c[..dash].trim();
+        if cand.len() >= 2
+          && cand
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+          kdoc_sym = Some(cand.to_string());
+        }
+      }
+      lines.push(c);
+    }
+    if lines.is_empty() {
+      continue;
+    }
+    let sym = kdoc_sym.or_else(|| {
+      // Peek at the next non-empty, non-attribute line for `ret name(`.
+      let tail = &text[after_close..text.len().min(after_close + 256)];
+      for line in tail.lines().take(5) {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') && !t.starts_with("#define ") {
+          continue;
+        }
+        if let Some(rest) = t.strip_prefix("#define ") {
+          let name = rest.split(['(', ' ', '\t']).next().unwrap_or("");
+          if name.len() >= 2
+            && name
+              .bytes()
+              .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+          {
+            return Some(name.to_string());
+          }
+          return None;
+        }
+        if let Some(lparen) = t.find('(') {
+          let before = t[..lparen].trim();
+          let tok = before.split_whitespace().last()?.trim_start_matches('*');
+          if tok.len() >= 2
+            && tok
+              .bytes()
+              .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && !matches!(tok, "if" | "for" | "while" | "switch" | "return" | "sizeof")
+          {
+            return Some(tok.to_string());
+          }
+        }
+        break;
+      }
+      None
+    });
+    if let Some(sym) = sym {
+      let summary = clean_doc_sentence(&lines.join(" "));
+      if summary.split_whitespace().count() >= 3 {
+        out.push((sym, summary));
+      }
+    }
+  }
+  out
+}
+
+/// Deterministically collect external symbol docs from:
+/// 1. `Doc/**/*.rst` and `Documentation/**/*.rst` (if present under the corpus root),
+/// 2. `.h`/`.hpp` header prototype doc comments (`/** ... */`), and
+/// 3. `PyDoc_STRVAR(...)` blocks in `.c` files.
+/// Tie-breaking is deterministic by lexicographically smallest source path.
+fn collect_external_docs(
+  kg: &Kg,
+  runs: &[FileRun],
+  pack: Option<&crate::PackReader>,
+) -> HashMap<String, String> {
+  let mut rst_files: Vec<std::path::PathBuf> = Vec::new();
+  let root = crate::embedding_root(kg);
+  if !root.is_empty() {
+    let root_path = Path::new(&root);
+    for sub in ["Doc", "Documentation"] {
+      let doc_dir = root_path.join(sub);
+      if doc_dir.is_dir() {
+        let mut stack = vec![doc_dir];
+        while let Some(d) = stack.pop() {
+          let Ok(entries) = fs::read_dir(&d) else {
+            continue;
+          };
+          for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+              stack.push(p);
+            } else if p.extension().and_then(|e| e.to_str()) == Some("rst") {
+              rst_files.push(p);
+            }
+          }
+        }
+      }
+    }
+  }
+  rst_files.sort();
+  // Cap to 4,000 .rst files so warm time stays tiny even on huge doc trees.
+  rst_files.truncate(4000);
+
+  let rst_groups: Vec<(String, Vec<(String, String)>)> = rst_files
+    .par_iter()
+    .filter_map(|p| {
+      let meta = fs::metadata(p).ok()?;
+      if meta.len() > 2 * 1024 * 1024 {
+        return None;
+      }
+      let text = fs::read_to_string(p).ok()?;
+      let pairs = extract_rst_docs(&text);
+      if pairs.is_empty() {
+        None
+      } else {
+        Some((p.to_string_lossy().into_owned(), pairs))
+      }
+    })
+    .collect();
+
+  // Header prototype kerneldoc/doxygen & PyDoc_STRVAR from indexed .h/.hpp/.c files.
+  let code_groups: Vec<(String, Vec<(String, String)>)> = runs
+    .par_iter()
+    .filter(|run| {
+      run.path.ends_with(".h")
+        || run.path.ends_with(".hpp")
+        || run.path.ends_with(".c")
+    })
+    .filter(|run| !is_test_path(&run.path))
+    .map_init(
+      || Vec::<u8>::with_capacity(16 * 1024),
+      |buf, run| {
+        let file_too_big = pack
+          .and_then(|p| p.get(&run.path))
+          .and_then(vorpal_ingest::peek_product_stamps)
+          .is_some_and(|(size, _)| size > trigrams::MAX_INDEXED_FILE_BYTES);
+        if file_too_big {
+          return None;
+        }
+        if !matches!(
+          crate::read_indexed_source_into(pack, &run.path, buf),
+          Ok(crate::IndexedReadVerdict::Verified) | Ok(crate::IndexedReadVerdict::Unverified)
+        ) {
+          return None;
+        }
+        let text = String::from_utf8_lossy(buf);
+        let mut pairs = Vec::new();
+        if run.path.ends_with(".h") || run.path.ends_with(".hpp") {
+          if text.contains("/**") {
+            pairs.extend(extract_header_doc_prototypes(&text));
+          }
+        } else if text.contains("PyDoc_STRVAR(") {
+          pairs.extend(extract_pydoc_strvars(&text));
+        }
+        if pairs.is_empty() {
+          None
+        } else {
+          Some((run.path.clone(), pairs))
+        }
+      },
+    )
+    .flatten()
+    .collect();
+
+  // Deterministic merge: prefer header/PyDoc docs first, then .rst docs (filling any gap
+  // or replacing shorter summaries), sorted by source path.
+  let mut map: HashMap<String, String> = HashMap::new();
+  let mut code_groups = code_groups;
+  code_groups.sort_by(|a, b| a.0.cmp(&b.0));
+  for (_, pairs) in code_groups {
+    for (sym, doc) in pairs {
+      map.entry(sym).or_insert(doc);
+    }
+  }
+  let mut rst_groups = rst_groups;
+  rst_groups.sort_by(|a, b| a.0.cmp(&b.0));
+  for (_, pairs) in rst_groups {
+    for (sym, doc) in pairs {
+      map.entry(sym).or_insert(doc);
+    }
+  }
+  map
+}
+
+/// Backing storage for [`SketchSidecar`]: owned buffers immediately after `build()`, or
+/// zero-copy `vorpal_mem::MappedStore` after `load()` (eliminating ~294 MiB permanent heap
+/// copies and ~588 MiB open peak on the Linux kernel).
+enum SketchStorage {
+  Owned {
+    doc_offsets: Vec<u32>,
+    sketch_offsets: Vec<u32>,
+    doc_blob: Vec<u8>,
+    sketch_blob: Vec<u8>,
+  },
+  Mapped {
+    store: vorpal_mem::MappedStore,
+    doc_off_start: usize,
+    sketch_off_start: usize,
+    doc_blob_start: usize,
+    sketch_blob_start: usize,
+    end: usize,
+  },
+}
+
+#[inline]
+fn read_u32_le(bytes: &[u8], off: usize) -> u32 {
+  u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+}
+
 /// Persisted per-definition behaviour sketches and doc sentences.
 pub struct SketchSidecar {
   stamp: u64,
   node_count: usize,
-  doc_offsets: Vec<u32>,
-  sketch_offsets: Vec<u32>,
-  doc_blob: Vec<u8>,
-  sketch_blob: Vec<u8>,
+  storage: SketchStorage,
 }
 
 impl SketchSidecar {
@@ -504,9 +1152,32 @@ impl SketchSidecar {
     if i >= self.node_count {
       return "";
     }
-    let start = self.doc_offsets[i] as usize;
-    let end = self.doc_offsets[i + 1] as usize;
-    std::str::from_utf8(&self.doc_blob[start..end]).unwrap_or("")
+    match &self.storage {
+      SketchStorage::Owned {
+        doc_offsets,
+        doc_blob,
+        ..
+      } => {
+        let start = doc_offsets[i] as usize;
+        let end = doc_offsets[i + 1] as usize;
+        std::str::from_utf8(&doc_blob[start..end]).unwrap_or("")
+      }
+      SketchStorage::Mapped {
+        store,
+        doc_off_start,
+        doc_blob_start,
+        sketch_blob_start,
+        ..
+      } => {
+        let mmap = store.as_bytes();
+        let start = read_u32_le(mmap, doc_off_start + i * 4) as usize;
+        let end = read_u32_le(mmap, doc_off_start + (i + 1) * 4) as usize;
+        if end < start || doc_blob_start + end > *sketch_blob_start {
+          return "";
+        }
+        std::str::from_utf8(&mmap[doc_blob_start + start..doc_blob_start + end]).unwrap_or("")
+      }
+    }
   }
 
   /// Full behaviour sketch for `id` (doc sentence + non-hub callees + string literals).
@@ -515,9 +1186,33 @@ impl SketchSidecar {
     if i >= self.node_count {
       return "";
     }
-    let start = self.sketch_offsets[i] as usize;
-    let end = self.sketch_offsets[i + 1] as usize;
-    std::str::from_utf8(&self.sketch_blob[start..end]).unwrap_or("")
+    match &self.storage {
+      SketchStorage::Owned {
+        sketch_offsets,
+        sketch_blob,
+        ..
+      } => {
+        let start = sketch_offsets[i] as usize;
+        let end = sketch_offsets[i + 1] as usize;
+        std::str::from_utf8(&sketch_blob[start..end]).unwrap_or("")
+      }
+      SketchStorage::Mapped {
+        store,
+        sketch_off_start,
+        sketch_blob_start,
+        end: file_end,
+        ..
+      } => {
+        let mmap = store.as_bytes();
+        let start = read_u32_le(mmap, sketch_off_start + i * 4) as usize;
+        let end = read_u32_le(mmap, sketch_off_start + (i + 1) * 4) as usize;
+        if end < start || sketch_blob_start + end > *file_end {
+          return "";
+        }
+        std::str::from_utf8(&mmap[sketch_blob_start + start..sketch_blob_start + end])
+          .unwrap_or("")
+      }
+    }
   }
 
   /// Build and atomically persist `sketch.bin` for `kg` in `dir`, stamped with `base_stamp`.
@@ -527,6 +1222,7 @@ impl SketchSidecar {
     let hub_cutoff = callee_hub_cutoff(node_count);
     let runs = crate::cached_runs(kg, Some(dir));
     let pack = crate::cached_pack(dir);
+    let ext_docs = collect_external_docs(kg, &runs, pack.as_deref());
 
     // Parallel per-file extraction (each file read once, verified against the pack,
     // deterministic per-node output regardless of scheduling).
@@ -547,26 +1243,60 @@ impl SketchSidecar {
               Ok(crate::IndexedReadVerdict::Verified) | Ok(crate::IndexedReadVerdict::Unverified)
             );
           let bytes: Option<&[u8]> = has_bytes.then_some(buf.as_slice());
+          let path_is_test = is_test_path(&run.path);
           // Extract file/module-level header summary ONCE per file — inherited into
-          // `sketch` (never `doc_sentence`) by undocumented definitions in this file.
+          // `sketch` (never `doc_sentence`) by non-test definitions in this file.
           let file_doc = bytes
             .map(|b| file_header_doc(b, &run.path))
             .unwrap_or_default();
+          let short_file_doc: String = file_doc
+            .split_whitespace()
+            .take(MAX_INHERITED_FILE_DOC_TOKENS)
+            .collect::<Vec<_>>()
+            .join(" ");
 
           for id in run.start..run.start + run.len as u64 {
             let node = NodeId::new(id);
             let Some(kind) = kg.node_kind(node) else {
               continue;
             };
-            // Skip File, Import, and Macro (macros are 6.1M `#define`s at kernel scale
-            // with minimal behavioural body; skipping them keeps build time ~1-2 s).
-            if matches!(kind, SymbolKind::File | SymbolKind::Import | SymbolKind::Macro) {
+            // Always skip File and Import. For Macro (6.1M `#define`s at kernel scale),
+            // keep only DOCUMENTED macros (e.g. `kzalloc` with leading kerneldoc or
+            // external `.rst`/header doc) so build time stays fast while documented API
+            // macros become fully searchable!
+            if matches!(kind, SymbolKind::File | SymbolKind::Import) {
               continue;
             }
             let span = kg.node_span(node).unwrap_or((0, 0));
             let (start, end) = (span.0 as usize, span.1 as usize);
+            let self_name = kg.node_name(node).unwrap_or("");
 
-            let doc = if let Some(b) = bytes {
+            if kind == SymbolKind::Macro {
+              let own_doc = if let Some(b) = bytes
+                && end > start
+              {
+                clean_doc_sentence(&leading_comment(b, start, &run.path))
+              } else {
+                String::new()
+              };
+              let doc = if !own_doc.is_empty() {
+                own_doc
+              } else if !path_is_test
+                && let Some(ext) = ext_docs.get(self_name)
+              {
+                ext.clone()
+              } else {
+                continue;
+              };
+              if doc.is_empty() {
+                continue;
+              }
+              let sketch = doc.clone();
+              rows.push((id as u32, doc, sketch));
+              continue;
+            }
+
+            let own_doc = if let Some(b) = bytes {
               if end > start {
                 let raw = leading_comment(b, start, &run.path);
                 let raw = if raw.is_empty() {
@@ -582,8 +1312,30 @@ impl SketchSidecar {
               String::new()
             };
 
+            // Attach external docs (`.rst`, sibling `.h` prototype docs, `PyDoc_STRVAR`)
+            // when a non-test primary definition has no own doc (or terse < 5 words).
+            let doc = if own_doc.split_whitespace().count() < 5
+              && !path_is_test
+              && matches!(
+                kind,
+                SymbolKind::Function
+                  | SymbolKind::Method
+                  | SymbolKind::Class
+                  | SymbolKind::Struct
+                  | SymbolKind::Interface
+              )
+              && let Some(ext) = ext_docs.get(self_name)
+            {
+              if own_doc.is_empty() {
+                ext.clone()
+              } else {
+                format!("{own_doc} {ext}")
+              }
+            } else {
+              own_doc
+            };
+
             let callees = non_hub_callees(kg, node, hub_cutoff);
-            let self_name = kg.node_name(node).unwrap_or("");
             let callers = non_hub_callers(kg, node, self_name, hub_cutoff);
             let str_tokens = if let Some(b) = bytes {
               if end > start {
@@ -595,13 +1347,22 @@ impl SketchSidecar {
               Vec::new()
             };
 
-            // Inherit concise file/module header when this definition has little or no
-            // own doc comment (< 5 words), giving terse C/Python/Rust helpers their
-            // module's domain context without diluting well-documented functions.
-            let inherit_file_doc = !file_doc.is_empty() && doc.split_whitespace().count() < 5;
+            // Inherit full file/module header when own doc has < 5 words, and a concise
+            // 18-word module summary for every non-test definition so module-level intent
+            // (e.g. `//! Observed calls from runtime traces...`) reaches its primary types.
+            let own_words = doc.split_whitespace().count();
+            let inherited_file: &str = if file_doc.is_empty() {
+              ""
+            } else if own_words < 5 {
+              &file_doc
+            } else if !path_is_test {
+              &short_file_doc
+            } else {
+              ""
+            };
 
             if doc.is_empty()
-              && !inherit_file_doc
+              && inherited_file.is_empty()
               && callees.is_empty()
               && callers.is_empty()
               && str_tokens.is_empty()
@@ -612,11 +1373,11 @@ impl SketchSidecar {
             if !doc.is_empty() {
               sketch.push_str(&doc);
             }
-            if inherit_file_doc {
+            if !inherited_file.is_empty() {
               if !sketch.is_empty() {
                 sketch.push(' ');
               }
-              sketch.push_str(&file_doc);
+              sketch.push_str(inherited_file);
             }
             for callee in &callees {
               if !sketch.is_empty() {
@@ -695,80 +1456,112 @@ impl SketchSidecar {
     Ok(SketchSidecar {
       stamp: base_stamp,
       node_count,
-      doc_offsets,
-      sketch_offsets,
-      doc_blob,
-      sketch_blob,
+      storage: SketchStorage::Owned {
+        doc_offsets,
+        sketch_offsets,
+        doc_blob,
+        sketch_blob,
+      },
     })
   }
 
-  /// Load `sketch.bin` if present, version-matched, stamp-matched, and structurally sound.
+  /// Zero-copy mmap load of `sketch.bin` if present, version-matched, stamp-matched,
+  /// and structurally sound.
   pub fn load(dir: &Path, expected_stamp: u64) -> Option<SketchSidecar> {
-    let bytes = fs::read(dir.join(FILE_NAME)).ok()?;
-    if bytes.len() < HEADER_BYTES || &bytes[0..4] != MAGIC {
+    let path = dir.join(FILE_NAME);
+    let store = vorpal_mem::MappedStore::map_file(
+      &path,
+      vorpal_mem::StoreKind::VectorsFull,
+      vorpal_mem::AccessPattern::Random,
+      vorpal_mem::Hotness::Cold,
+      &vorpal_mem::ResourcePolicy::probe(vorpal_mem::CorpusProbe::new(0, 0)),
+    )
+    .ok()?;
+    let mmap = store.as_bytes();
+    if mmap.len() < HEADER_BYTES || &mmap[0..4] != MAGIC {
       return None;
     }
-    if u32::from_le_bytes(bytes[4..8].try_into().ok()?) != VERSION {
+    if u32::from_le_bytes(mmap[4..8].try_into().ok()?) != VERSION {
       return None;
     }
-    let stamp = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
+    let stamp = u64::from_le_bytes(mmap[8..16].try_into().ok()?);
     if stamp != expected_stamp {
       return None;
     }
-    let node_count = u64::from_le_bytes(bytes[16..24].try_into().ok()?) as usize;
+    let node_count = u64::from_le_bytes(mmap[16..24].try_into().ok()?) as usize;
     let offsets_count = node_count.checked_add(1)?;
     let offsets_bytes = offsets_count.checked_mul(4)?;
     let doc_off_start = HEADER_BYTES;
     let sketch_off_start = doc_off_start.checked_add(offsets_bytes)?;
     let doc_blob_start = sketch_off_start.checked_add(offsets_bytes)?;
-    if bytes.len() < doc_blob_start {
+    if mmap.len() < doc_blob_start {
       return None;
     }
-    let parse_u32s = |slice: &[u8]| -> Vec<u32> {
-      slice
-        .chunks_exact(4)
-        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect()
-    };
-    let doc_offsets = parse_u32s(&bytes[doc_off_start..sketch_off_start]);
-    let sketch_offsets = parse_u32s(&bytes[sketch_off_start..doc_blob_start]);
-    if doc_offsets.first().copied() != Some(0) || sketch_offsets.first().copied() != Some(0) {
+    if read_u32_le(mmap, doc_off_start) != 0 || read_u32_le(mmap, sketch_off_start) != 0 {
       return None;
     }
-    if doc_offsets.windows(2).any(|w| w[0] > w[1])
-      || sketch_offsets.windows(2).any(|w| w[0] > w[1])
-    {
-      return None;
-    }
-    let doc_len = *doc_offsets.last()? as usize;
-    let sketch_len = *sketch_offsets.last()? as usize;
+    let doc_len = read_u32_le(mmap, doc_off_start + node_count * 4) as usize;
+    let sketch_len = read_u32_le(mmap, sketch_off_start + node_count * 4) as usize;
     let sketch_blob_start = doc_blob_start.checked_add(doc_len)?;
     let end = sketch_blob_start.checked_add(sketch_len)?;
-    if bytes.len() != end {
+    if mmap.len() != end {
       return None;
     }
-    let doc_blob = bytes[doc_blob_start..sketch_blob_start].to_vec();
-    let sketch_blob = bytes[sketch_blob_start..end].to_vec();
+    // Full monotone verification for small files (<= 4 MiB); sampled stride check for large
+    // files so cold offset pages never fault into RSS on open.
+    if mmap.len() <= FULL_VALIDATE_MAX_BYTES {
+      for i in 0..node_count {
+        if read_u32_le(mmap, doc_off_start + i * 4)
+          > read_u32_le(mmap, doc_off_start + (i + 1) * 4)
+          || read_u32_le(mmap, sketch_off_start + i * 4)
+            > read_u32_le(mmap, sketch_off_start + (i + 1) * 4)
+        {
+          return None;
+        }
+      }
+    } else if node_count > 1 {
+      let stride = (node_count / 64).max(1);
+      let mut prev_doc = 0u32;
+      let mut prev_sk = 0u32;
+      let mut i = stride;
+      while i <= node_count {
+        let cur_doc = read_u32_le(mmap, doc_off_start + i * 4);
+        let cur_sk = read_u32_le(mmap, sketch_off_start + i * 4);
+        if cur_doc < prev_doc || cur_sk < prev_sk {
+          return None;
+        }
+        prev_doc = cur_doc;
+        prev_sk = cur_sk;
+        i += stride;
+      }
+    }
     Some(SketchSidecar {
       stamp,
       node_count,
-      doc_offsets,
-      sketch_offsets,
-      doc_blob,
-      sketch_blob,
+      storage: SketchStorage::Mapped {
+        store,
+        doc_off_start,
+        sketch_off_start,
+        doc_blob_start,
+        sketch_blob_start,
+        end,
+      },
     })
   }
 }
 
-/// Whether `sketch.bin` exists with current version and `expected_stamp`.
+/// Whether `sketch.bin` exists with current version and `expected_stamp` (O(1) 24-byte read).
 pub fn is_fresh(dir: &Path, expected_stamp: u64) -> bool {
-  let Ok(bytes) = fs::read(dir.join(FILE_NAME)) else {
+  let Ok(mut file) = fs::File::open(dir.join(FILE_NAME)) else {
     return false;
   };
-  bytes.len() >= HEADER_BYTES
-    && &bytes[0..4] == MAGIC
-    && u32::from_le_bytes(bytes[4..8].try_into().unwrap()) == VERSION
-    && u64::from_le_bytes(bytes[8..16].try_into().unwrap()) == expected_stamp
+  let mut header = [0u8; HEADER_BYTES];
+  if file.read_exact(&mut header).is_err() {
+    return false;
+  }
+  &header[0..4] == MAGIC
+    && u32::from_le_bytes(header[4..8].try_into().unwrap()) == VERSION
+    && u64::from_le_bytes(header[8..16].try_into().unwrap()) == expected_stamp
 }
 
 #[cfg(test)]
@@ -807,6 +1600,42 @@ mod tests {
     assert!(toks.contains(&"empty".to_string()), "{toks:?}");
     assert!(toks.contains(&"input".to_string()), "{toks:?}");
     assert!(toks.contains(&"sequence".to_string()), "{toks:?}");
+
+    // Multi-line Python signature (e.g. `Lib/traceback.py:format_exception`).
+    let multiline = b"def format_exception(\n    exc,\n    value=None,\n    limit=None,\n) -> list[str]:\n    \"\"\"Format a stack trace and the exception information.\"\"\"\n    return []\n";
+    assert_eq!(
+      clean_doc_sentence(&body_docstring(multiline, (0, multiline.len()))),
+      "Format a stack trace and the exception information."
+    );
+
+    // Single-quoted Python docstring (e.g. `Lib/functools.py:cache`).
+    let single = b"def cache(user_function, /):\n    'Simple lightweight unbounded cache.  Sometimes called \"memoize\".'\n    return lru_cache(maxsize=None)(user_function)\n";
+    let single_doc = clean_doc_sentence(&body_docstring(single, (0, single.len())));
+    assert!(single_doc.contains("memoize"), "{single_doc:?}");
+
+    // Inline C leading body comment (e.g. `drop_gil`).
+    let c_body = b"static void drop_gil(struct _ceval_runtime_state *ceval)\n{\n    int x = 0;\n    /* Release the global interpreter lock so another thread can run. */\n    x++;\n}\n";
+    let c_doc = clean_doc_sentence(&body_docstring(c_body, (0, c_body.len())));
+    assert!(c_doc.contains("global interpreter lock"), "{c_doc:?}");
+
+    // External `.rst` + `PyDoc_STRVAR` + header kerneldoc parsing.
+    let rst = ".. c:function:: PyObject* PyObject_GenericGetAttr(PyObject *o, PyObject *name)\n\n   Generic attribute getter function that handles descriptors and instance dicts.\n";
+    let rst_docs = extract_rst_docs(rst);
+    assert_eq!(rst_docs.len(), 1);
+    assert_eq!(rst_docs[0].0, "PyObject_GenericGetAttr");
+    assert!(rst_docs[0].1.contains("descriptors"));
+
+    let pydoc = "PyDoc_STRVAR(dict_update__doc__, \"update([E, ]**F) -> None\\n--\\n\\nUpdate dictionary from mapping or iterable.\");";
+    let pydocs = extract_pydoc_strvars(pydoc);
+    assert_eq!(pydocs.len(), 1);
+    assert_eq!(pydocs[0].0, "dict_update");
+    assert!(pydocs[0].1.contains("Update dictionary"));
+
+    let hdr = "/**\n * crypto_shash_digest() - calculate message digest for buffer\n * @desc: operational state handle\n */\nint crypto_shash_digest(struct shash_desc *desc);\n";
+    let hdr_docs = extract_header_doc_prototypes(hdr);
+    assert_eq!(hdr_docs.len(), 1);
+    assert_eq!(hdr_docs[0].0, "crypto_shash_digest");
+    assert!(hdr_docs[0].1.contains("message digest"));
   }
 
   #[test]

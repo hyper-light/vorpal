@@ -629,16 +629,20 @@ impl<'a> SurfaceBuilder<'a> {
         None => (String::new(), false),
       }
     };
-    // Augment rich surfaces with non-hub callees + string literals from `sketch.bin`
-    // (especially valuable for thin wrappers / declarations where body_head is sparse).
-    // When verified source bytes are unavailable (e.g. file edited since indexing or
-    // index moved), preserve the FULL persisted `sketch.sketch(id)` — including its
-    // `doc_sentence` — so doc semantics survive without on-disk source verification.
+    // Augment rich surfaces with doc summary + module context + non-hub callees + string
+    // literals from `sketch.bin`. Always include `sketch.doc_sentence(id)` when the local
+    // `leading_comment` was empty (e.g. Python multi-line docstrings, inline C body
+    // comments, sibling `.h` kerneldoc, `PyDoc_STRVAR`, or `.rst` API docs!).
     if recipe == SurfaceRecipe::HeadDocBody
       && let Some(sketch) = self.sketch
     {
       let full = sketch.sketch(id);
-      let append = if had_source {
+      let had_local_doc = had_source
+        && end > start
+        && self
+          .file_bytes(&path)
+          .is_some_and(|b| !leading_comment(b, start, &path).is_empty());
+      let append = if had_local_doc {
         let doc = sketch.doc_sentence(id);
         full.strip_prefix(doc).unwrap_or(full).trim()
       } else {
@@ -656,6 +660,67 @@ impl<'a> SurfaceBuilder<'a> {
     } else {
       self.fallbacks += 1;
       head
+    }
+  }
+
+  /// Fast zero-I/O query-time surface for uncached rerank candidates: combines `head`
+  /// (`[parent] name signature basename`) with `sketch.sketch(id)` (which already holds
+  /// doc comment / docstring / `.rst` / `.h` doc + module summary + callees + strings)
+  /// capped at `QUERY_RERANK_TOKEN_CAP` (96 tokens). Eliminates on-disk source reads,
+  /// `xxh3` file verification, and 398-token $O(T^2)$ attention bursts on uncached queries
+  /// while staying far richer than bare `Head` (~15 tok).
+  pub(crate) fn surface_fast_query(&mut self, kg: &Kg, id: u64, encoder: &CodeEncoder) -> String {
+    const QUERY_RERANK_TOKEN_CAP: usize = 96;
+    let Some(view) = kg.node(NodeId::new(id)) else {
+      return String::new();
+    };
+    let mut head = surface_of(&view);
+    if matches!(
+      view.kind,
+      vorpal_kg::SymbolKind::Method
+        | vorpal_kg::SymbolKind::Constructor
+        | vorpal_kg::SymbolKind::Field
+        | vorpal_kg::SymbolKind::Property
+    ) {
+      let containers = crate::postings::enclosing_container_names(kg, NodeId::new(id));
+      if let Some(parent) = containers.first()
+        && !view.name.contains(parent.as_str())
+      {
+        head = format!("{parent} {head}");
+      }
+    }
+    let extra = self
+      .sketch
+      .map(|s| s.sketch(id).trim())
+      .filter(|s| !s.is_empty())
+      .unwrap_or("");
+    if extra.is_empty() {
+      return head;
+    }
+    // Fast char-budget pre-trim before tokenizing (`96 tok ≈ 384 chars` max) so we rarely
+    // iterate in `fit_cap`.
+    let head_len = head.len();
+    let max_extra_bytes = 480usize.saturating_sub(head_len.min(200));
+    let trimmed_extra = if extra.len() > max_extra_bytes {
+      let mut cut = max_extra_bytes;
+      while cut > 0 && !extra.is_char_boundary(cut) {
+        cut -= 1;
+      }
+      extra[..cut]
+        .rsplit_once(char::is_whitespace)
+        .map_or(&extra[..cut], |(prefix, _)| prefix)
+    } else {
+      extra
+    };
+    if trimmed_extra.is_empty() {
+      head
+    } else {
+      self.fit_cap(
+        encoder,
+        head,
+        trimmed_extra.to_string(),
+        QUERY_RERANK_TOKEN_CAP,
+      )
     }
   }
 
@@ -916,37 +981,131 @@ pub(crate) struct Eligible {
   pub population: usize,
 }
 
-/// Coverage order under `rule` (structural, see [`CoverageRule`]): every non-Import
-/// definition that something references (referential in-degree ≥ 1), highest degree
-/// first, id ascending; under `ReferencedOrExported` the exported-but-unreferenced
-/// definitions (degree 0) follow every referenced one, in id order. Deterministic
-/// for a generation, so a resumed fill continues the same prefix.
+/// Coverage order under `rule` (structural, see [`CoverageRule`]):
+///
+/// Prioritizes non-test primary semantic definitions (`Function`, `Method`, `Class`,
+/// `Struct`, `Trait`, `Interface`, `Enum`, `Union`, `TypeAlias`, `Constructor`) ahead of
+/// `Macro`/`Constant`/`Variable`/`Field`/`File`/test symbols so time-capped fills on huge
+/// corpora (Linux kernel's 6.1M `#define`s + 75K header `File`s) spend their `CodeRankEmbed`
+/// anchor budget on real API code rather than header files and `#define EINVAL`.
+///
+/// When primary non-test definitions exceed `STRATIFY_FLOOR` (32,768), the prefix interleaves
+/// 50% top-degree core hubs with 50% deterministically strided subsystem-diverse definitions
+/// across all directories so `ann.distill` ridge regression trains without hub-only covariate
+/// shift. 100% deterministic for a generation.
 pub(crate) fn coverage_order(kg: &Kg, rule: CoverageRule) -> Eligible {
+  use vorpal_kg::SymbolKind;
+  const STRATIFY_FLOOR: usize = 32_768;
+
   let rows = crate::semantic_row_ids(kg);
   let population = rows.len();
   let mut referenced = 0usize;
   let mut exported_only = 0usize;
-  let mut eligible: Vec<(usize, u64)> = rows
-    .into_iter()
-    .filter_map(|id| {
-      let node = NodeId::new(id);
-      let degree = kg.in_degree_referential(node);
-      if degree >= 1 {
-        referenced += 1;
-        Some((degree, id))
-      } else if rule == CoverageRule::ReferencedOrExported
-        && kg.node(node).is_some_and(|view| view.exported)
-      {
-        exported_only += 1;
-        Some((0, id))
-      } else {
-        None
+  let mut primary: Vec<(usize, u64)> = Vec::new();
+  let mut secondary: Vec<(usize, u64)> = Vec::new();
+  let mut tertiary: Vec<(usize, u64)> = Vec::new();
+
+  for id in rows {
+    let node = NodeId::new(id);
+    let degree = kg.in_degree_referential(node);
+    let Some(view) = kg.node(node) else {
+      continue;
+    };
+    let admitted = if degree >= 1 {
+      referenced += 1;
+      true
+    } else if rule == CoverageRule::ReferencedOrExported && view.exported {
+      exported_only += 1;
+      true
+    } else {
+      false
+    };
+    if !admitted {
+      continue;
+    }
+    let is_test = crate::sketch::is_test_path(view.path);
+    let is_primary_kind = matches!(
+      view.kind,
+      SymbolKind::Function
+        | SymbolKind::Method
+        | SymbolKind::Class
+        | SymbolKind::Struct
+        | SymbolKind::Interface
+        | SymbolKind::Enum
+        | SymbolKind::Union
+        | SymbolKind::TypeAlias
+        | SymbolKind::Constructor
+    );
+    if !is_test && is_primary_kind {
+      primary.push((degree, id));
+    } else if !is_test && view.kind != SymbolKind::File {
+      secondary.push((degree, id));
+    } else {
+      tertiary.push((degree, id));
+    }
+  }
+
+  primary.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+  secondary.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+  tertiary.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+
+  let mut order = Vec::with_capacity(primary.len() + secondary.len() + tertiary.len());
+  if primary.len() > STRATIFY_FLOOR {
+    // Interleave 50% top-degree core hubs (even slots) with 50% subsystem/directory-diverse
+    // definitions strided across ascending `node_id` order (odd slots) so time-capped fills
+    // cover BOTH core hubs and every subsystem for unbiased student distillation!
+    let n = primary.len();
+    let mut by_id: Vec<u64> = primary.iter().map(|&(_, id)| id).collect();
+    by_id.sort_unstable();
+    // Deterministic low-discrepancy permutation over `0..n` using coprime golden-ratio stride.
+    let mut step = ((n as f64 * 0.618_033_988_749_894_9) as usize).max(1);
+    fn gcd(mut a: usize, mut b: usize) -> usize {
+      while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
       }
-    })
-    .collect();
-  eligible.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+      a
+    }
+    while gcd(step, n) != 1 {
+      step += 1;
+      if step >= n {
+        step = 1;
+      }
+    }
+    let mut emitted = std::collections::HashSet::with_capacity(n);
+    let mut hub_idx = 0usize;
+    let mut div_pos = 0usize;
+    let mut div_visited = 0usize;
+    while emitted.len() < n {
+      // Even slot: highest-degree remaining hub.
+      while hub_idx < n {
+        let id = primary[hub_idx].1;
+        hub_idx += 1;
+        if emitted.insert(id) {
+          order.push(id);
+          break;
+        }
+      }
+      // Odd slot: next subsystem-diverse primary definition.
+      while div_visited < n {
+        let id = by_id[div_pos];
+        div_pos = (div_pos + step) % n;
+        div_visited += 1;
+        if emitted.insert(id) {
+          order.push(id);
+          break;
+        }
+      }
+    }
+  } else {
+    order.extend(primary.into_iter().map(|(_, id)| id));
+  }
+  order.extend(secondary.into_iter().map(|(_, id)| id));
+  order.extend(tertiary.into_iter().map(|(_, id)| id));
+
   Eligible {
-    order: eligible.into_iter().map(|(_, id)| id).collect(),
+    order,
     referenced,
     exported_only,
     population,

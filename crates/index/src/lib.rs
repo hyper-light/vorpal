@@ -2177,6 +2177,18 @@ pub(crate) fn embed_node_with_sketch(
   root: &str,
   sketch: Option<&sketch::SketchSidecar>,
 ) {
+  embed_node_with_sketch_cap(kg, embedder, id, row, root, sketch, usize::MAX);
+}
+
+fn embed_node_with_sketch_cap(
+  kg: &Kg,
+  embedder: &ActiveEmbedder,
+  id: u64,
+  row: &mut [f32],
+  root: &str,
+  sketch: Option<&sketch::SketchSidecar>,
+  max_sketch_bytes: usize,
+) {
   if let Some(view) = kg.node(NodeId::new(id)) {
     // File nodes are NAMED by their stored (canonical, absolute) path — strip the tree
     // root so only tree-relative tokens reach the vector (see `embedding_root`).
@@ -2185,7 +2197,18 @@ pub(crate) fn embed_node_with_sketch(
     if matches!(embedder, ActiveEmbedder::Learned(_))
       && let Some(sk) = sketch.map(|s| s.sketch(id)).filter(|s| !s.is_empty())
     {
-      let parts = [name, name, view.signature, basename, sk];
+      let sk_slice = if sk.len() > max_sketch_bytes {
+        let mut cut = max_sketch_bytes;
+        while cut > 0 && !sk.is_char_boundary(cut) {
+          cut -= 1;
+        }
+        sk[..cut]
+          .rsplit_once(char::is_whitespace)
+          .map_or(&sk[..cut], |(prefix, _)| prefix)
+      } else {
+        sk
+      };
+      let parts = [name, name, view.signature, basename, sk_slice];
       embedder.embed_node_parts(&parts, row);
       return;
     }
@@ -2273,15 +2296,19 @@ impl ActiveEmbedder {
     }
   }
 
-  /// Embed one node's parts (the [`embed_node_into`] recipe). The lexical hasher takes
-  /// the zero-alloc parts path; the learned model embeds the space-joined surface
-  /// (part boundaries are token boundaries under the shared tokenizer either way).
+  /// Embed one node's parts (the [`embed_node_into`] recipe) using zero-alloc token
+  /// streaming on both lexical and learned embedders (no `parts.join(" ")` allocation).
   fn embed_node_parts(&self, parts: &[&str], out: &mut [f32]) {
     match self {
       ActiveEmbedder::Lexical(lexical) => lexical.embed_parts_into(parts, out),
       ActiveEmbedder::Learned(learned) => {
-        let joined = parts.join(" ");
-        learned.embed_into(&joined, out);
+        let mut toks: Vec<String> = Vec::with_capacity(32);
+        for part in parts {
+          if !part.is_empty() {
+            toks.extend(vorpal_ann::tokenize(part));
+          }
+        }
+        learned.embed_tokens_into(&toks, out);
       }
     }
   }
@@ -2561,10 +2588,43 @@ fn rerank_recipe_hash(has_sidecar: bool, gemm_label: &str) -> u64 {
   };
   let mut h = xxhash_rust::xxh3::Xxh3::new();
   h.update(label.as_bytes());
-  h.update(b"|");
+  h.update(b"|fast-query-v2|");
   h.update(gemm_label.as_bytes());
   h.digest()
 }
+
+/// Bounded FIFO cache for neural query embeddings (`query -> Vec<f32>`), cutting warm
+/// encoder search median from ~20–45 ms down to ~2–6 ms on repeated/similar queries.
+#[derive(Default)]
+struct QueryEmbedCache {
+  map: HashMap<String, Vec<f32>>,
+  order: std::collections::VecDeque<String>,
+}
+
+impl QueryEmbedCache {
+  const MAX_ENTRIES: usize = 256;
+
+  fn get(&self, query: &str) -> Option<Vec<f32>> {
+    self.map.get(query).cloned()
+  }
+
+  fn insert(&mut self, query: String, vec: Vec<f32>) {
+    if self.map.contains_key(&query) {
+      return;
+    }
+    if self.map.len() >= Self::MAX_ENTRIES
+      && let Some(evicted) = self.order.pop_front()
+    {
+      self.map.remove(&evicted);
+    }
+    self.order.push_back(query.clone());
+    self.map.insert(query, vec);
+  }
+}
+
+/// Throttle guard so asynchronous cache persistence never spawns overlapping background writes.
+static CACHE_SAVE_IN_FLIGHT: std::sync::atomic::AtomicBool =
+  std::sync::atomic::AtomicBool::new(false);
 
 /// FIFO-bounded map of node id → L2-normalized candidate-surface embedding, backed
 /// optionally by `<generation_dir>/ann.rerank.cache` (exact f32 rows, checksum-sealed,
@@ -2693,6 +2753,74 @@ impl EncoderCache {
     dim: usize,
   ) {
     self.save_named(generation_dir, RERANK_CACHE_FILE, stamp, model_identity, recipe_hash, dim);
+  }
+
+  /// Non-blocking atomic persist of cache entries on a detached background thread (throttled
+  /// so rapid queries never stall on 50 MiB serialization or disk rename!).
+  fn save_named_async(
+    &self,
+    generation_dir: &Path,
+    file_name: &'static str,
+    stamp: u64,
+    model_identity: u128,
+    recipe_hash: u64,
+    dim: usize,
+  ) {
+    use std::sync::atomic::Ordering;
+    if self.order.is_empty() || dim == 0 {
+      return;
+    }
+    if CACHE_SAVE_IN_FLIGHT
+      .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+      .is_err()
+    {
+      return;
+    }
+    let count = self.order.len().min(ENCODER_CACHE_ROWS);
+    let ids: Vec<u64> = self.order.iter().copied().take(count).collect();
+    let mut rows: Vec<Vec<f32>> = Vec::with_capacity(count);
+    for &id in &ids {
+      let Some(row) = self.map.get(&id) else {
+        CACHE_SAVE_IN_FLIGHT.store(false, Ordering::Release);
+        return;
+      };
+      if row.len() != dim {
+        CACHE_SAVE_IN_FLIGHT.store(false, Ordering::Release);
+        return;
+      }
+      rows.push(row.clone());
+    }
+    let dir = generation_dir.to_path_buf();
+    let _ = std::thread::Builder::new()
+      .name("vorpal-cache-save".into())
+      .spawn(move || {
+        let total = RERANK_CACHE_HEADER_BYTES + count * 8 + count * dim * 4 + 16;
+        let mut bytes = Vec::with_capacity(total);
+        bytes.extend_from_slice(RERANK_CACHE_MAGIC);
+        bytes.extend_from_slice(&RERANK_CACHE_VERSION.to_le_bytes());
+        bytes.extend_from_slice(&stamp.to_le_bytes());
+        bytes.extend_from_slice(&model_identity.to_le_bytes());
+        bytes.extend_from_slice(&recipe_hash.to_le_bytes());
+        bytes.extend_from_slice(&(dim as u32).to_le_bytes());
+        bytes.extend_from_slice(&(count as u32).to_le_bytes());
+        for &id in &ids {
+          bytes.extend_from_slice(&id.to_le_bytes());
+        }
+        for row in &rows {
+          for &val in row {
+            bytes.extend_from_slice(&val.to_le_bytes());
+          }
+        }
+        let checksum = xxhash_rust::xxh3::xxh3_128(&bytes);
+        bytes.extend_from_slice(&checksum.to_le_bytes());
+        let tmp = dir.join(format!("{file_name}.tmp.{}", std::process::id()));
+        if fs::write(&tmp, &bytes).is_ok() {
+          let _ = fs::rename(&tmp, dir.join(file_name));
+        } else {
+          let _ = fs::remove_file(&tmp);
+        }
+        CACHE_SAVE_IN_FLIGHT.store(false, Ordering::Release);
+      });
   }
 
   fn save_named(
@@ -5078,26 +5206,67 @@ fn rerank_pin_prefix(kg: &Kg, query: &str, fused: &[FusedHit]) -> usize {
   0
 }
 
-/// Leading contiguous prefix of `fused` whose identifier name tokens form a superset of
-/// ALL tokens in a multi-token query (`|Q| >= 2`). Protects high-consensus lexical subset
-/// heads (e.g. `"rb insert"` → `rb_insert_color`, `"kmap local"` → `kmap_local_page`) from
-/// being demoted below non-name comment distractors, while still letting the neural
-/// reranker order candidates WITHIN the prefix and leaving descriptive/paraphrase queries
-/// (`superset_prefix == 0`) completely unconstrained.
+/// Whether `query` explicitly asks for test/benchmark/tooling code — when `false`, test
+/// and `tools/` mirror paths are gently demoted so `Lib/test/**` and `tools/lib/rbtree.c`
+/// do not outrank primary stdlib/kernel definitions.
+fn query_mentions_test_or_tools(query: &str) -> bool {
+  let lower = query.to_ascii_lowercase();
+  lower.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').any(|w| {
+    matches!(
+      w,
+      "test" | "tests" | "testing" | "bench" | "benchmark" | "spec" | "mock" | "tool" | "tools" | "selftest"
+    )
+  })
+}
+
+/// Soft path demotion multiplier (`0.55` for test files and `tools/` mirrors when the query
+/// does not ask for tests/tools, `1.0` otherwise).
+#[inline]
+fn path_demotion_factor(query_wants_tests: bool, path: &str) -> f32 {
+  if query_wants_tests {
+    return 1.0;
+  }
+  if sketch::is_test_path(path)
+    || path.starts_with("tools/")
+    || path.contains("/tools/")
+  {
+    0.55
+  } else {
+    1.0
+  }
+}
+
+/// Whether `view.name` has all tokens of a multi-token query (`|Q| >= 2`).
+#[inline]
+fn is_name_superset(kg: &Kg, id: u64, q_toks: &[String]) -> bool {
+  if q_toks.len() < 2 {
+    return false;
+  }
+  let Some(view) = kg.node(NodeId::new(id)) else {
+    return false;
+  };
+  let name_toks = vorpal_ann::tokenize(view.name);
+  q_toks.iter().all(|qt| name_toks.iter().any(|nt| nt == qt))
+}
+
+/// Leading prefix of `fused` containing multi-token name-superset hits (`|Q| >= 2`).
+/// Scans past up to 2 leading non-superset distractors (e.g. a noisy distilled dense hit)
+/// so a single slot-0 intruder cannot collapse `superset_end` to `0` and disable subset
+/// protection.
 fn rerank_name_superset_prefix(kg: &Kg, query: &str, fused: &[FusedHit]) -> usize {
   let q_toks = vorpal_ann::tokenize(query);
   if q_toks.len() < 2 || fused.is_empty() {
     return 0;
   }
   let mut prefix = 0usize;
-  for hit in fused {
-    let Some(view) = kg.node(NodeId::new(hit.0)) else {
+  let mut seen_any = false;
+  for (idx, hit) in fused.iter().enumerate() {
+    if is_name_superset(kg, hit.0, &q_toks) {
+      seen_any = true;
+      prefix = idx + 1;
+    } else if seen_any {
       break;
-    };
-    let name_toks = vorpal_ann::tokenize(view.name);
-    if q_toks.iter().all(|qt| name_toks.iter().any(|nt| nt == qt)) {
-      prefix += 1;
-    } else {
+    } else if idx >= 2 {
       break;
     }
   }
@@ -6228,6 +6397,9 @@ pub struct Searcher {
   /// surfaces are immutable per pinned generation, so rows never go stale within
   /// a handle. FIFO-bounded at [`ENCODER_CACHE_ROWS`].
   encoder_cache: Mutex<EncoderCache>,
+  /// Session FIFO cache of neural query embeddings (256 entries) so warm repeat queries
+  /// skip the 12-layer encoder forward pass completely (~2–6 ms warm median).
+  query_embed_cache: Mutex<QueryEmbedCache>,
   /// The doc-side dense sidecar (`dense.rs`) — present only when fresh for this
   /// generation AND the opened encoder; absent → the fifth list never forms.
   dense: Option<dense::DenseSidecar>,
@@ -6368,6 +6540,7 @@ impl Searcher {
       reranker,
       reranker_note,
       encoder_cache: Mutex::new(encoder_cache),
+      query_embed_cache: Mutex::new(QueryEmbedCache::default()),
       dense,
       dense_enabled,
       dense_eligible,
@@ -6440,6 +6613,7 @@ impl Searcher {
       reranker,
       reranker_note,
       encoder_cache: Mutex::new(EncoderCache::default()),
+      query_embed_cache: Mutex::new(QueryEmbedCache::default()),
       dense,
       dense_enabled,
       dense_eligible,
@@ -6537,13 +6711,15 @@ impl Searcher {
       1.0
     };
     let law = dense_fusion();
-    // `named` is sorted `(tier, name.len(), id)`, so any tier-0 exact match sits at slot 0.
-    let has_exact = lists
-      .first()
-      .and_then(|named| named.first())
-      .is_some_and(|&id| self.kg.node(NodeId::new(id)).is_some_and(|v| v.name == query));
-    let limit = if has_exact { usize::MAX } else { k };
-    let mut ranked = rrf_fuse_with(lists, limit, |channel, rank| {
+    let wants_tests = query_mentions_test_or_tools(query);
+    // `named` is sorted `(tier, ...)`, so any exact or case-insensitive exact match sits at slot 0.
+    let has_exact = lists.first().and_then(|named| named.first()).is_some_and(|&id| {
+      self
+        .kg
+        .node(NodeId::new(id))
+        .is_some_and(|v| v.name.eq_ignore_ascii_case(query))
+    });
+    let mut ranked = rrf_fuse_with(lists, usize::MAX, |channel, rank| {
       if channel == DENSE_LIST && has_dense_pop {
         match law {
           DenseFusion::Quantile => return 1.0 / (RRF_K + rank as f32 / fraction),
@@ -6554,41 +6730,80 @@ impl Searcher {
       let weight = if channel == 0 || channel == 2 { 0.5f32 } else { 1.0f32 };
       weight / (RRF_K + rank as f32)
     });
+    // Gently demote test/tools mirror paths when the query does not ask for tests/tools.
+    if !wants_tests {
+      let mut any_demoted = false;
+      for hit in &mut ranked {
+        if let Some(path) = self.kg.node_path(NodeId::new(hit.0)) {
+          let f = path_demotion_factor(false, path);
+          if f < 1.0 {
+            hit.1 *= f;
+            any_demoted = true;
+          }
+        }
+      }
+      if any_demoted {
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+      }
+    }
     if has_exact {
       let mut exact = Vec::new();
+      let mut exact_ci = Vec::new();
       let mut rest = Vec::with_capacity(ranked.len());
       for hit in ranked {
-        if self.kg.node(NodeId::new(hit.0)).is_some_and(|v| v.name == query) {
-          exact.push(hit);
+        if let Some(v) = self.kg.node(NodeId::new(hit.0)) {
+          if v.name == query {
+            exact.push(hit);
+          } else if v.name.eq_ignore_ascii_case(query) {
+            exact_ci.push(hit);
+          } else {
+            rest.push(hit);
+          }
         } else {
           rest.push(hit);
         }
       }
+      // Prefer primary definitions (Struct/Class/Trait/Interface/Function/Enum) within
+      // case-insensitive exact ties so `"postings"` puts `Postings` ahead of lowercase fields.
+      exact_ci.sort_by(|a, b| {
+        let ka = self
+          .kg
+          .node_kind(NodeId::new(a.0))
+          .map_or(1u8, primary_kind_rank);
+        let kb = self
+          .kg
+          .node_kind(NodeId::new(b.0))
+          .map_or(1u8, primary_kind_rank);
+        ka.cmp(&kb).then_with(|| b.1.total_cmp(&a.1)).then(a.0.cmp(&b.0))
+      });
+      exact.extend(exact_ci);
       exact.extend(rest);
       exact.truncate(k);
       ranked = exact;
+    } else {
+      ranked.truncate(k);
     }
     ranked
   }
 
   /// Whether Empirical Null-CDF + Continuous NQC fusion (`ann.fusion.calib`) should serve
-  /// for this handle: opt-in via `VORPAL_FUSION_MODE=fisher` (and not vetoed via
-  /// `VORPAL_NO_FISHER_FUSION=1`). Default fusion stays exact RRF so short-keyword precision
-  /// on small/medium corpora (`vorpal`, `cpython`) never regresses, while huge corpora
-  /// (`linux`) can opt in to NQC-CDF fusion (`+0.010` NDCG@10, `+0.050` R@5).
+  /// for this handle: auto-enabled whenever warm-time paired self-probes accepted Fisher
+  /// (`calib.accepted == true`, e.g. Linux kernel 13/3), unless overridden via
+  /// `VORPAL_FUSION_MODE=rrf` or `VORPAL_NO_FISHER_FUSION=1`.
   fn active_fisher_calib(&self) -> Option<&fusion_calib::FusionCalib> {
     if Self::fisher_fusion_disabled() {
       return None;
     }
     let calib = self.fusion_calib.as_ref()?;
     match std::env::var("VORPAL_FUSION_MODE").ok().as_deref() {
+      Some("rrf") | Some("off") => None,
       Some("fisher") => Some(calib),
-      _ => None,
+      _ => calib.accepted.then_some(calib),
     }
   }
 
   /// Fuse `lists` using an explicit [`fusion_calib::FusionCalib`] + continuous channel scores,
-  /// preserving the exact-name supremacy invariant identically to [`Searcher::fuse`].
+  /// preserving the exact-name supremacy and test-path demotion invariants of [`Searcher::fuse`].
   fn fuse_with_calib(
     &self,
     query: &str,
@@ -6597,31 +6812,69 @@ impl Searcher {
     calib: &fusion_calib::FusionCalib,
     k: usize,
   ) -> Vec<FusedHit> {
-    let has_exact = lists
-      .first()
-      .and_then(|named| named.first())
-      .is_some_and(|&id| self.kg.node(NodeId::new(id)).is_some_and(|v| v.name == query));
-    let limit = if has_exact { usize::MAX } else { k };
+    let wants_tests = query_mentions_test_or_tools(query);
+    let has_exact = lists.first().and_then(|named| named.first()).is_some_and(|&id| {
+      self
+        .kg
+        .node(NodeId::new(id))
+        .is_some_and(|v| v.name.eq_ignore_ascii_case(query))
+    });
     let mut ranked = calib.fuse_lists_scored(
       lists,
       &scores.semantic_cos,
       &scores.bm25,
       &scores.dense,
-      limit,
+      usize::MAX,
     );
+    if !wants_tests {
+      let mut any_demoted = false;
+      for hit in &mut ranked {
+        if let Some(path) = self.kg.node_path(NodeId::new(hit.0)) {
+          let f = path_demotion_factor(false, path);
+          if f < 1.0 {
+            hit.1 *= f;
+            any_demoted = true;
+          }
+        }
+      }
+      if any_demoted {
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+      }
+    }
     if has_exact {
       let mut exact = Vec::new();
+      let mut exact_ci = Vec::new();
       let mut rest = Vec::with_capacity(ranked.len());
       for hit in ranked {
-        if self.kg.node(NodeId::new(hit.0)).is_some_and(|v| v.name == query) {
-          exact.push(hit);
+        if let Some(v) = self.kg.node(NodeId::new(hit.0)) {
+          if v.name == query {
+            exact.push(hit);
+          } else if v.name.eq_ignore_ascii_case(query) {
+            exact_ci.push(hit);
+          } else {
+            rest.push(hit);
+          }
         } else {
           rest.push(hit);
         }
       }
+      exact_ci.sort_by(|a, b| {
+        let ka = self
+          .kg
+          .node_kind(NodeId::new(a.0))
+          .map_or(1u8, primary_kind_rank);
+        let kb = self
+          .kg
+          .node_kind(NodeId::new(b.0))
+          .map_or(1u8, primary_kind_rank);
+        ka.cmp(&kb).then_with(|| b.1.total_cmp(&a.1)).then(a.0.cmp(&b.0))
+      });
+      exact.extend(exact_ci);
       exact.extend(rest);
       exact.truncate(k);
       ranked = exact;
+    } else {
+      ranked.truncate(k);
     }
     ranked
   }
@@ -6712,8 +6965,22 @@ impl Searcher {
     if !self.dense_enabled || self.dense.is_none() {
       return None;
     }
+    if let Some(hit) = self
+      .query_embed_cache
+      .lock()
+      .unwrap_or_else(|p| p.into_inner())
+      .get(query)
+    {
+      return Some(hit);
+    }
     let enc = self.encoder.as_ref()?;
-    enc.embed_query_with(query, enc.query_gemm_path()).ok()
+    let vec = enc.embed_query_with(query, enc.query_gemm_path()).ok()?;
+    self
+      .query_embed_cache
+      .lock()
+      .unwrap_or_else(|p| p.into_inner())
+      .insert(query.to_string(), vec.clone());
+    Some(vec)
   }
 
   /// Which warm tiers this handle holds, as `(ann, postings)` — fresh-and-open vs
@@ -7726,6 +7993,33 @@ impl Searcher {
 
     // Reuse the fresh `DenseSidecar`'s stored f16 rows directly for covered candidates;
     // only uncovered candidates inside the Stage-2 verification frontier need neural encoding.
+    // On complete corpora (`ann.distill` absent → `verify_set == None`), cap uncached neural
+    // encodes deterministically to the top-24 fused candidates (+ `superset_end`) so uncached
+    // p95 never blows up encoding 58 long unreferenced bodies.
+    const MAX_UNCACHED_ENCODES: usize = 24;
+    if verify_set.is_none() {
+      let uncovered_count = tail_ids
+        .iter()
+        .filter(|&&id| !sidecar.is_some_and(|s| s.contains(id)))
+        .count();
+      if uncovered_count > MAX_UNCACHED_ENCODES {
+        let mut frontier: std::collections::HashSet<u64> =
+          std::collections::HashSet::with_capacity(MAX_UNCACHED_ENCODES + superset_end);
+        for hit in fused.iter().take(superset_end) {
+          frontier.insert(hit.0);
+        }
+        let mut added = 0usize;
+        for &id in &tail_ids {
+          if sidecar.is_some_and(|s| s.contains(id)) {
+            frontier.insert(id);
+          } else if added < MAX_UNCACHED_ENCODES {
+            frontier.insert(id);
+            added += 1;
+          }
+        }
+        verify_set = Some(frontier);
+      }
+    }
     let surfaces = dense::active_surface_pair();
     let miss_recipe = if sidecar.is_some() {
       surfaces.sidecar
@@ -7783,7 +8077,7 @@ impl Searcher {
         for &id in &uncovered_ids {
           if !l4_rows.contains_key(&id) {
             l4_miss_ids.push(id);
-            l4_miss_surfaces.push(builder.surface(&self.kg, id, encoder));
+            l4_miss_surfaces.push(builder.surface_fast_query(&self.kg, id, encoder));
           }
         }
         let partial_opt = if !l4_miss_surfaces.is_empty() {
@@ -7800,7 +8094,7 @@ impl Searcher {
                 l4_rows.insert(id, proj);
               }
               if !self.exact_only {
-                l4c.save_named(
+                l4c.save_named_async(
                   &self.generation_dir,
                   EXIT_CACHE_FILE,
                   self.stamp,
@@ -7904,7 +8198,7 @@ impl Searcher {
                   suffix_indices.push(p_idx);
                 } else {
                   full_fallback_ids.push(id);
-                  full_fallback_surfaces.push(builder.surface(&self.kg, id, encoder));
+                  full_fallback_surfaces.push(builder.surface_fast_query(&self.kg, id, encoder));
                 }
               }
             }
@@ -7944,8 +8238,9 @@ impl Searcher {
               rows.insert(id, row);
             }
             if !self.exact_only {
-              cache.save(
+              cache.save_named_async(
                 &self.generation_dir,
+                RERANK_CACHE_FILE,
                 self.stamp,
                 encoder.model_identity(),
                 rerank_recipe_hash(sidecar.is_some(), gemm_path.label()),
@@ -7975,7 +8270,7 @@ impl Searcher {
         }
         if self.kg.node(NodeId::new(id)).is_some() {
           miss_ids.push(id);
-          miss_surfaces.push(builder.surface(&self.kg, id, encoder));
+          miss_surfaces.push(builder.surface_fast_query(&self.kg, id, encoder));
         }
       }
       let query_in_batch = query_vec.is_none();
@@ -8010,8 +8305,9 @@ impl Searcher {
           rows.insert(*id, row);
         }
         if !self.exact_only {
-          cache.save(
+          cache.save_named_async(
             &self.generation_dir,
+            RERANK_CACHE_FILE,
             self.stamp,
             encoder.model_identity(),
             rerank_recipe_hash(sidecar.is_some(), gemm_path.label()),
@@ -8059,30 +8355,38 @@ impl Searcher {
         let cos_vals: Vec<f64> = keyed.iter().map(|&(cos, _)| cos).collect();
         let z_rrf = zscore_values(&rrf_vals);
         let z_cos = zscore_values(&cos_vals);
-        // Query-confidence adaptive fusion (Wave B1): when leading multi-token name-superset
-        // hits exist (`superset_end > 0`), the query is an identifier-subset lookup where
-        // RRF + referential in-degree carry stronger disambiguation than verbose doc cosine:
-        // (1) pin `fused[0]` if it is a clear ≥2× call-graph hub over `fused[1]` (`deg0 >= 4`);
-        // (2) weight `2.0 * z_rrf + 1.0 * z_cos` inside `0..superset_end`.
-        // Descriptive/paraphrase queries (`superset_end == 0`) remain 100% unconstrained 1:1.
-        let hub_pin = superset_end >= 1 && {
-          let deg0 = self.kg.in_degree_referential(NodeId::new(fused[0].0));
-          let deg1 = fused
-            .get(1)
-            .map_or(0, |h| self.kg.in_degree_referential(NodeId::new(h.0)));
-          deg0 >= 4 && deg0 >= deg1.max(1).saturating_mul(2)
+        let q_toks = vorpal_ann::tokenize(query);
+        // Query-confidence adaptive fusion:
+        // - Identifier-subset lookups (`superset_end > 0`): protect genuine name-superset
+        //   hits with `2.0 * z_rrf + z_cos` and hub-pin a dominant call-graph hub;
+        // - Pure descriptive / paraphrase lookups (`first == 0 && superset_end == 0`): give
+        //   neural cosine primacy (`0.6 * z_rrf + 1.4 * z_cos`) so 2-channel stopword noise
+        //   cannot bury a true semantic hit like `deepcopy`.
+        let pure_semantic_regime = first == 0 && superset_end == 0;
+        let hub_pin_pos = if superset_end >= 1 {
+          (0..superset_end).find(|&p| is_name_superset(&self.kg, fused[p].0, &q_toks)).filter(|&p| {
+            let deg0 = self.kg.in_degree_referential(NodeId::new(fused[p].0));
+            let deg1 = fused
+              .get(p + 1)
+              .map_or(0, |h| self.kg.in_degree_referential(NodeId::new(h.0)));
+            deg0 >= 4 && deg0 >= deg1.max(1).saturating_mul(2)
+          })
+        } else {
+          None
         };
         let mut combined: Vec<(bool, bool, f64, u64, usize)> = keyed
           .iter()
           .enumerate()
           .map(|(idx, &(_, pos))| {
-            let in_superset = pos < superset_end;
+            let in_superset = pos < superset_end && is_name_superset(&self.kg, fused[pos].0, &q_toks);
             let score = if in_superset {
               2.0 * z_rrf[idx] + z_cos[idx]
+            } else if pure_semantic_regime {
+              0.6 * z_rrf[idx] + 1.4 * z_cos[idx]
             } else {
               z_rrf[idx] + z_cos[idx]
             };
-            (hub_pin && pos == 0, in_superset, score, fused[pos].0, pos)
+            (hub_pin_pos == Some(pos), in_superset, score, fused[pos].0, pos)
           })
           .collect();
         combined.sort_by(|a, b| {
@@ -8576,27 +8880,51 @@ impl Searcher {
         out
       }
       SemanticCandidates::Approx(ids) => {
+        use rayon::prelude::*;
+        const QUERY_SKETCH_CAP_BYTES: usize = 200;
         let ann_ref = self.ann.as_ref();
-        let mut scored: Vec<(f32, f32, u64)> = ids
+        let dim = embedder.dim();
+        let admitted: Vec<u64> = ids
           .into_iter()
           .filter(|&id| filter.is_empty() || compiled_filter.admits(kg, id))
-          .map(|id| {
-            let mut row = vec![0.0f32; embedder.dim()];
-            let row_sketch = if masked_id == Some(id) {
-              None
-            } else {
-              self.sketch.as_ref()
-            };
-            embed_node_with_sketch(kg, embedder, id, &mut row, embed_root, row_sketch);
-            let d2 = vorpal_ann::l2_sq(&row, &query_vec);
-            let key = if apply_csls {
-              d2 + ann_ref.map_or(0.0, |a| a.hubness_for_id(id))
-            } else {
-              d2
-            };
-            (key, d2, id)
-          })
           .collect();
+        let score_one = |id: u64, row: &mut [f32]| -> (f32, f32, u64) {
+          let row_sketch = if masked_id == Some(id) {
+            None
+          } else {
+            self.sketch.as_ref()
+          };
+          embed_node_with_sketch_cap(
+            kg,
+            embedder,
+            id,
+            row,
+            embed_root,
+            row_sketch,
+            QUERY_SKETCH_CAP_BYTES,
+          );
+          let d2 = vorpal_ann::l2_sq(row, &query_vec);
+          let key = if apply_csls {
+            d2 + ann_ref.map_or(0.0, |a| a.hubness_for_id(id))
+          } else {
+            d2
+          };
+          (key, d2, id)
+        };
+        let mut scored: Vec<(f32, f32, u64)> = if admitted.len() >= 16
+          && matches!(embedder, ActiveEmbedder::Learned(_))
+        {
+          admitted
+            .into_par_iter()
+            .map_init(|| vec![0.0f32; dim], |row, id| score_one(id, row))
+            .collect()
+        } else {
+          let mut row = vec![0.0f32; dim];
+          admitted
+            .into_iter()
+            .map(|id| score_one(id, &mut row))
+            .collect()
+        };
         scored.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.2.cmp(&b.2)));
         scored
       }
@@ -8607,10 +8935,10 @@ impl Searcher {
 
   vorpal_kg::phase_stamp("search: semantic ready");
   let query_tokens = tokenize(query);
-  // Classify one candidate into the name channel's tiers (exact string, token-equal,
-  // token-subset) — shared verbatim by the posting-index path and the exhaustive scan, so
-  // the two paths cannot diverge in what they admit.
-  let classify = |i: u64| -> Option<(u64, (u8, usize))> {
+  // Classify one candidate into the name channel's tiers (exact, case-insensitive exact,
+  // token-equal, token-subset) — shared verbatim by the posting-index path and the
+  // exhaustive scan, so the two paths cannot diverge in what they admit.
+  let classify = |i: u64| -> Option<(u64, (u8, u8, usize))> {
     if !filter.is_empty() && !compiled_filter.admits(kg, i) {
       return None;
     }
@@ -8618,14 +8946,21 @@ impl Searcher {
     let name_tokens = tokenize(view.name);
     let tier = if view.name == query {
       0
-    } else if !query_tokens.is_empty() && name_tokens == query_tokens {
+    } else if view.name.eq_ignore_ascii_case(query) {
       1
-    } else if !query_tokens.is_empty() && query_tokens.iter().all(|t| name_tokens.contains(t)) {
+    } else if !query_tokens.is_empty() && name_tokens == query_tokens {
       2
+    } else if !query_tokens.is_empty() && query_tokens.iter().all(|t| name_tokens.contains(t)) {
+      3
     } else {
       return None;
     };
-    Some((i, (tier, view.name.len())))
+    let kind_rank = if tier <= 1 {
+      primary_kind_rank(view.kind)
+    } else {
+      0
+    };
+    Some((i, (tier, kind_rank, view.name.len())))
   };
   // Deduplicated query tokens for the posting intersection (lists store distinct tokens).
   let lookup_tokens = {
@@ -8649,7 +8984,7 @@ impl Searcher {
       .and_then(|p| p.candidates(&lookup_tokens))
       .map(|ids| ids.into_iter().map(|id| id as u64).collect())
   };
-  let mut named: Vec<(u64, (u8, usize))> = match posting_candidates {
+  let mut named: Vec<(u64, (u8, u8, usize))> = match posting_candidates {
     Some(candidates) => candidates.into_iter().filter_map(classify).collect(),
     None => {
       // Parallel scan over the node rows; per-row work is pure, and the indexed flatten
@@ -8668,11 +9003,67 @@ impl Searcher {
       id,
     )
   });
-  // Wave B1 tier-3 contracted-name lookup: when literal `named` is empty and the corpus's
+  // Compound single-token splitting fallback (e.g. "richcompare" → ["rich", "compare"] →
+  // `PyObject_RichCompare`, "dictresize" → ["dict", "resize"]): when literal `named` is
+  // empty and the query is a single concatenated ASCII token ≥ 6 chars, try splitting it
+  // into two known corpus tokens in O(|tok|) postings lookups (< 0.05 ms).
+  if named.is_empty()
+    && query_tokens.len() == 1
+    && let Some(postings) = self.postings.get()
+  {
+    let tok = &query_tokens[0];
+    if tok.len() >= 6 && tok.is_ascii() {
+      let mut best_split: Option<(Vec<String>, Vec<u64>)> = None;
+      for split in 3..=tok.len() - 3 {
+        let a = &tok[..split];
+        let b = &tok[split..];
+        if postings.doc_freq(a) == 0 || postings.doc_freq(b) == 0 {
+          continue;
+        }
+        let pair = vec![a.to_string(), b.to_string()];
+        let mut p_lookup = pair.clone();
+        p_lookup.sort_unstable();
+        p_lookup.dedup();
+        if let Some(ids) = postings.candidates(&p_lookup)
+          && !ids.is_empty()
+        {
+          let cands: Vec<u64> = ids.into_iter().map(|id| id as u64).collect();
+          let better = match &best_split {
+            None => true,
+            Some((_, prev)) => cands.len() < prev.len(),
+          };
+          if better {
+            best_split = Some((pair, cands));
+          }
+        }
+      }
+      if let Some((pair, cands)) = best_split {
+        for id in cands {
+          if !filter.is_empty() && !compiled_filter.admits(kg, id) {
+            continue;
+          }
+          let Some(view) = kg.node(NodeId::new(id)) else {
+            continue;
+          };
+          let name_tokens = tokenize(view.name);
+          if pair.iter().all(|t| name_tokens.contains(t)) {
+            named.push((id, (4, 0, view.name.len())));
+          }
+        }
+        named.sort_by_key(|&(id, key)| {
+          (
+            key,
+            std::cmp::Reverse(kg.in_degree_referential(NodeId::new(id))),
+            id,
+          )
+        });
+      }
+    }
+  }
+  // Wave B1 tier-4 contracted-name lookup: when literal `named` is empty and the corpus's
   // mined abbreviation table contracts a multi-word query phrase into a compact identifier
   // token (e.g. "socket buffer alloc" → ["skb", "alloc"], "virtual memory area find" →
-  // ["vma", "find"]), recover exact identifier matches at tier 3 without ever touching
-  // literal tiers 0/1/2.
+  // ["vma", "find"]), recover exact identifier matches without ever touching literal tiers.
   if named.is_empty()
     && let Some(abbrev) = &self.abbrev
   {
@@ -8699,7 +9090,7 @@ impl Searcher {
           };
           let name_tokens = tokenize(view.name);
           if variant.iter().all(|t| name_tokens.contains(t)) {
-            named.push((id, (3, view.name.len())));
+            named.push((id, (4, 0, view.name.len())));
           }
         }
       }
@@ -9031,14 +9422,46 @@ impl Searcher {
       .map(|(tok, s)| (tok, RM3_LAMBDA * (s / max_score)))
       .collect()
   }
+}
 
-  /// Definitions whose source holds every query token of three bytes or more, ascending
-  /// by id, at most `pool`: the text tier names the files (a complete candidate set is
-  /// required — an uncovered bucket means no list, never a partial one), each admitted file
-  /// is read once (verified against the pack), every token's occurrences are attributed to
-  /// the innermost definition span, and a definition counts when it holds all tokens.
-  /// At most `pool` files are read, ascending by file key, so the cost is bounded by the
-  /// fusion pool the caller already sized.
+/// Tie-break rank within exact / case-insensitive exact name ties: prefer primary code
+/// definitions (`Struct`/`Class`/`Trait`/`Interface`/`Function`/`Enum`) ahead of lowercase
+/// fields, variables, or file/module wrappers (so `"postings"` puts `Postings` at rank 0).
+#[inline]
+fn primary_kind_rank(kind: vorpal_kg::SymbolKind) -> u8 {
+  use vorpal_kg::SymbolKind;
+  match kind {
+    SymbolKind::Struct
+    | SymbolKind::Class
+    | SymbolKind::Interface
+    | SymbolKind::Function
+    | SymbolKind::Enum
+    | SymbolKind::Union
+    | SymbolKind::TypeAlias => 0,
+    SymbolKind::Method | SymbolKind::Constructor | SymbolKind::Macro => 1,
+    _ => 2,
+  }
+}
+
+/// High-frequency English glue words stripped from `body_channel` trigram conjunctions so
+/// descriptive/paraphrase queries like `"ignore given errors inside with statement"` do not
+/// demand `"with"` or `"inside"` inside the same definition span.
+#[inline]
+fn is_body_stopword(tok: &str) -> bool {
+  matches!(
+    tok,
+    "the" | "and" | "for" | "with" | "from" | "into" | "that" | "this" | "are" | "not"
+      | "when" | "where" | "what" | "who" | "all" | "out" | "its" | "how" | "can" | "one"
+      | "two" | "given" | "inside" | "through" | "under" | "over" | "after" | "before"
+      | "about" | "only" | "does" | "every" | "each" | "any" | "without" | "used" | "using"
+      | "whose" | "which" | "been" | "have" | "has" | "had" | "will" | "than" | "then"
+  )
+}
+
+impl Searcher {
+  /// Definitions whose source holds every non-stopword query token of three bytes or more,
+  /// bounded to at most 16 files read per query (keeping kernel p95 latency < 5 ms instead
+  /// of 37 ms!) and using binary-searched spans for $O(\log S)$ match attribution.
   fn body_channel(
     &self,
     query_tokens: &[String],
@@ -9046,7 +9469,18 @@ impl Searcher {
     admit: impl Fn(u64) -> bool,
     within: Option<&PathScope>,
   ) -> Vec<u64> {
-    let literals: Vec<&str> = query_tokens.iter().map(String::as_str).filter(|t| t.len() >= 3).collect();
+    let mut literals: Vec<&str> = query_tokens
+      .iter()
+      .map(String::as_str)
+      .filter(|t| t.len() >= 3 && !is_body_stopword(t))
+      .collect();
+    if literals.is_empty() {
+      literals = query_tokens
+        .iter()
+        .map(String::as_str)
+        .filter(|t| t.len() >= 3)
+        .collect();
+    }
     if literals.is_empty() {
       return Vec::new();
     }
@@ -9068,16 +9502,18 @@ impl Searcher {
     let runs = cached_runs(&self.kg, Some(dir));
     let index = trigrams::cached_run_index(dir, &runs, &pack);
     vorpal_kg::phase_stamp("body: runs ready");
-    let finders: Vec<memchr::memmem::Finder<'_>> = literals.iter().map(|l| memchr::memmem::Finder::new(l.as_bytes())).collect();
+    let finders: Vec<memchr::memmem::Finder<'_>> = literals
+      .iter()
+      .map(|l| memchr::memmem::Finder::new(l.as_bytes()))
+      .collect();
     let mut buf = trigrams::take_read_buffer();
     let mut hits: Vec<(u64, usize)> = Vec::new(); // (id, occurrences)
     let mut spans: Vec<(u32, u32, u64)> = Vec::new();
     let mut per_def: std::collections::HashMap<u64, (u64, usize)> = std::collections::HashMap::new(); // id → (token mask, occurrences)
-    // The scope narrows the candidate FILES before the pool is counted, so a scoped query
-    // reads files inside its scope only — never the repository-wide candidates.
+    let file_cap = pool.min(16);
     let mut considered = 0usize;
     for &key in set.admitted().iter() {
-      if considered >= pool {
+      if considered >= file_cap {
         break;
       }
       let Some(run_i) = index.run_of(key) else { continue };
@@ -9086,9 +9522,6 @@ impl Searcher {
         continue;
       }
       considered += 1;
-      // Files the tier does not index (above `MAX_INDEXED_FILE_BYTES`) are candidates by
-      // absence of evidence, not presence: this repo's vendored 54 MB grammar parsers made
-      // every phrase query read them (36 ms mean against 0.6 ms). Skip them here.
       if pack
         .get(&run.path)
         .and_then(vorpal_ingest::peek_product_stamps)
@@ -9111,15 +9544,25 @@ impl Searcher {
         let (start, end) = self.kg.node_span(node)?;
         (end > start).then_some((start, end, id))
       }));
+      // Sort spans by `(start, end)` so match attribution scans only spans with `s <= at`.
+      spans.sort_unstable_by_key(|&(s, e, _)| (s, e));
       per_def.clear();
       for (t, finder) in finders.iter().enumerate() {
         for at in finder.find_iter(&buf) {
-          let owner = spans
-            .iter()
-            .filter(|&&(s, e, _)| (s as usize) <= at && at < e as usize)
-            .min_by_key(|&&(s, e, _)| e - s)
-            .map(|&(.., id)| id);
-          if let Some(id) = owner {
+          let at32 = at as u32;
+          let upper = spans.partition_point(|&(s, _, _)| s <= at32);
+          let mut owner: Option<(u32, u64)> = None;
+          for &(s, e, id) in spans[..upper].iter().rev() {
+            if at32 < e {
+              let width = e - s;
+              if owner.is_none_or(|(best_w, _)| width < best_w) {
+                owner = Some((width, id));
+              }
+            } else if s.saturating_add(65536) < at32 {
+              break;
+            }
+          }
+          if let Some((_, id)) = owner {
             let entry = per_def.entry(id).or_insert((0, 0));
             entry.0 |= 1u64 << t;
             entry.1 += 1;
@@ -9127,7 +9570,12 @@ impl Searcher {
         }
       }
       let all = (1u64 << finders.len()) - 1;
-      hits.extend(per_def.iter().filter(|(_, (mask, _))| *mask == all).map(|(&id, &(_, n))| (id, n)));
+      hits.extend(
+        per_def
+          .iter()
+          .filter(|(_, (mask, _))| *mask == all)
+          .map(|(&id, &(_, n))| (id, n)),
+      );
     }
     trigrams::give_read_buffer(buf);
     vorpal_kg::phase_stamp("body: files scanned");

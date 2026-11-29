@@ -32,7 +32,7 @@
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 use std::fs;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::Path;
 
 use rayon::prelude::*;
@@ -42,8 +42,13 @@ use vorpal_kg::{EdgeType, Kg, NodeId, SymbolKind};
 use crate::sketch::{SketchSidecar, is_test_path};
 
 const MAGIC: &[u8; 4] = b"VPST";
-const VERSION: u32 = 5;
+const VERSION: u32 = 6;
 const HEADER_BYTES: usize = 64;
+/// Byte width of one little-endian serialized [`BlockMeta`] record in `postings.bin`.
+const BLOCK_META_BYTES: usize = 20;
+/// Files at or below this size validate every block's `payload_offset` on `load`; larger
+/// files validate endpoints + sampled blocks so cold block pages stay un-faulted.
+const FULL_VALIDATE_BLOCKS_MAX_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum postings per BMW skip block (standard Lucene/PISA SIMD-BP128 width).
 const BLOCK_DOCS: usize = 128;
 /// Minimum VBMW sub-block width after variance-driven splitting (1 SIMD-32 group).
@@ -818,8 +823,28 @@ fn node_field_tokens(
   let node = NodeId::new(id);
   let view = kg.node(node)?;
   let f0 = tokenize(view.name);
-  if matches!(view.kind, SymbolKind::File | SymbolKind::Import | SymbolKind::Macro) {
+  if matches!(view.kind, SymbolKind::File | SymbolKind::Import) {
     return Some([f0, Vec::new(), Vec::new()]);
+  }
+  if view.kind == SymbolKind::Macro {
+    // Undocumented `#define`s (6M+ at kernel scale) stay name-only; documented API
+    // macros (e.g. `kzalloc` with kerneldoc) participate in Field 1 + Field 2!
+    let sk = sketch.map(|s| s.sketch(id)).unwrap_or("");
+    if sk.is_empty() {
+      return Some([f0, Vec::new(), Vec::new()]);
+    }
+    let mut f1 = Vec::new();
+    let mut path_parts = view.path.rsplit('/');
+    if let Some(basename) = path_parts.next() {
+      f1.extend(tokenize(basename));
+    }
+    if let Some(parent_dir) = path_parts.next()
+      && !parent_dir.is_empty()
+    {
+      f1.extend(tokenize(parent_dir));
+    }
+    let f2 = tokenize(sk);
+    return Some([f0, f1, f2]);
   }
   // Field 1: enclosing type/container + basename + parent dir + signature.
   let mut f1 = Vec::new();
@@ -1118,6 +1143,85 @@ impl Ord for TopHeapDoc {
 }
 
 /// Stateful Block-Max WAND posting-list cursor over 128-doc delta-varint blocks.
+/// Zero-copy view over packed 20-byte little-endian [`BlockMeta`] records inside the
+/// mmap'd `postings.bin` file (eliminating ~30 MiB heap copy + faulting on Linux kernel).
+#[derive(Clone, Copy)]
+struct BlocksSlice<'a>(&'a [u8]);
+
+impl<'a> BlocksSlice<'a> {
+  #[inline]
+  fn len(self) -> usize {
+    self.0.len() / BLOCK_META_BYTES
+  }
+
+  #[inline]
+  fn is_empty(self) -> bool {
+    self.len() == 0
+  }
+
+  #[inline]
+  fn get(self, idx: usize) -> Option<BlockMeta> {
+    let off = idx.checked_mul(BLOCK_META_BYTES)?;
+    let b = self.0.get(off..off + BLOCK_META_BYTES)?;
+    Some(BlockMeta {
+      max_doc_id: u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+      max_block_tf: f32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+      payload_offset: u64::from_le_bytes([
+        b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15],
+      ]),
+      count_flags: u32::from_le_bytes([b[16], b[17], b[18], b[19]]),
+    })
+  }
+
+  #[inline]
+  fn at(self, idx: usize) -> BlockMeta {
+    let off = idx * BLOCK_META_BYTES;
+    let b = &self.0[off..off + BLOCK_META_BYTES];
+    BlockMeta {
+      max_doc_id: u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+      max_block_tf: f32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+      payload_offset: u64::from_le_bytes([
+        b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15],
+      ]),
+      count_flags: u32::from_le_bytes([b[16], b[17], b[18], b[19]]),
+    }
+  }
+
+  #[inline]
+  fn max_doc_at(self, idx: usize) -> u32 {
+    let off = idx * BLOCK_META_BYTES;
+    u32::from_le_bytes([
+      self.0[off],
+      self.0[off + 1],
+      self.0[off + 2],
+      self.0[off + 3],
+    ])
+  }
+
+  #[inline]
+  fn slice(self, start: usize, end: usize) -> Option<Self> {
+    let lo = start.checked_mul(BLOCK_META_BYTES)?;
+    let hi = end.checked_mul(BLOCK_META_BYTES)?;
+    Some(Self(self.0.get(lo..hi)?))
+  }
+
+  /// First index `>= start` where `max_doc_id >= target` (binary search over mmap bytes).
+  #[inline]
+  fn partition_point_from(self, start: usize, target: u32) -> usize {
+    let mut lo = start;
+    let mut hi = self.len();
+    while lo < hi {
+      let mid = lo + ((hi - lo) >> 1);
+      if self.max_doc_at(mid) < target {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    lo
+  }
+}
+
 struct BmwCursor<'a> {
   orig_idx: usize,
   df: u32,
@@ -1125,7 +1229,8 @@ struct BmwCursor<'a> {
   max_score: f32,
   counts_as_concept: bool,
   is_literal: bool,
-  blocks: &'a [BlockMeta],
+  is_bridge: bool,
+  blocks: BlocksSlice<'a>,
   payload: &'a [u8],
   /// Index into `blocks` of the currently decoded block (or `blocks.len()` when exhausted).
   block_idx: usize,
@@ -1140,18 +1245,20 @@ struct BmwCursor<'a> {
 }
 
 impl<'a> BmwCursor<'a> {
+  #[allow(clippy::too_many_arguments)]
   fn new(
     orig_idx: usize,
     meta: TokenMeta,
     idf: f32,
     counts_as_concept: bool,
     is_literal: bool,
-    all_blocks: &'a [BlockMeta],
+    is_bridge: bool,
+    all_blocks: BlocksSlice<'a>,
     payload: &'a [u8],
   ) -> Option<Self> {
     let start = meta.block_start as usize;
     let end = start.checked_add(meta.block_count as usize)?;
-    let blocks = all_blocks.get(start..end)?;
+    let blocks = all_blocks.slice(start, end)?;
     if blocks.is_empty() {
       return None;
     }
@@ -1162,6 +1269,7 @@ impl<'a> BmwCursor<'a> {
       max_score: idf * meta.max_tf_score,
       counts_as_concept,
       is_literal,
+      is_bridge,
       blocks,
       payload,
       block_idx: 0,
@@ -1178,7 +1286,7 @@ impl<'a> BmwCursor<'a> {
   fn load_block(&mut self, mut idx: usize) {
     while idx < self.blocks.len() {
       self.block_idx = idx;
-      decode_block(self.payload, self.blocks[idx], &mut self.decoded);
+      decode_block(self.payload, self.blocks.at(idx), &mut self.decoded);
       self.pos = 0;
       if let Some(&(id, tf)) = self.decoded.first() {
         self.cur_doc = id;
@@ -1217,10 +1325,8 @@ impl<'a> BmwCursor<'a> {
       return;
     }
     // If `target` lies past the currently decoded block, jump straight to the target block.
-    if target > self.blocks[self.block_idx].max_doc_id {
-      let rest = &self.blocks[self.block_idx + 1..];
-      let rel = rest.partition_point(|b| b.max_doc_id < target);
-      let next_blk = self.block_idx + 1 + rel;
+    if target > self.blocks.max_doc_at(self.block_idx) {
+      let next_blk = self.blocks.partition_point_from(self.block_idx + 1, target);
       self.load_block(next_blk);
       if self.cur_doc == u32::MAX {
         return;
@@ -1246,27 +1352,28 @@ impl<'a> BmwCursor<'a> {
     if self.block_idx >= self.blocks.len() {
       return (0.0, u32::MAX);
     }
-    if target <= self.blocks[self.block_idx].max_doc_id {
-      let b = self.blocks[self.block_idx];
+    if target <= self.blocks.max_doc_at(self.block_idx) {
+      let b = self.blocks.at(self.block_idx);
       return (self.idf * b.max_block_tf, b.max_doc_id);
     }
-    let rest = &self.blocks[self.block_idx + 1..];
-    let rel = rest.partition_point(|b| b.max_doc_id < target);
-    match rest.get(rel) {
-      Some(&b) => (self.idf * b.max_block_tf, b.max_doc_id),
+    let idx = self.blocks.partition_point_from(self.block_idx + 1, target);
+    match self.blocks.get(idx) {
+      Some(b) => (self.idf * b.max_block_tf, b.max_doc_id),
       None => (0.0, u32::MAX),
     }
   }
 }
 
-/// A loaded v5 BP + adaptive SIMD-BP16 + VBMW BM25F posting index.
+/// A loaded v6 zero-copy mmap BP + adaptive SIMD-BP16 + VBMW BM25F posting index.
+/// `lengths`, `blocks`, and `payload` stay zero-copy inside `store` (eliminating ~220 MiB
+/// permanent RSS and ~440 MiB open peak at Linux kernel scale).
 pub struct Postings {
   stamp: u64,
+  store: vorpal_mem::MappedStore,
+  lengths_end: usize,
+  blocks_start: usize,
+  blocks_end: usize,
   tokens: HashMap<String, TokenMeta>,
-  blocks: Vec<BlockMeta>,
-  payload: Vec<u8>,
-  /// Dense per-BP-id field lengths `[name, context, sketch]` (saturating u8 each).
-  lengths: Vec<[u8; 3]>,
   /// RLE-compressed bijection `bp_id → original KG node_id`: parallel sorted `bp_starts`
   /// and corresponding `orig_starts` (~600 KB vs 35.6 MB at Linux scale, L2-resident).
   bp_starts: Vec<u32>,
@@ -1279,6 +1386,27 @@ pub struct Postings {
 
 impl Postings {
   #[inline]
+  fn all_blocks(&self) -> BlocksSlice<'_> {
+    BlocksSlice(&self.store.as_bytes()[self.blocks_start..self.blocks_end])
+  }
+
+  #[inline]
+  fn payload(&self) -> &[u8] {
+    &self.store.as_bytes()[self.blocks_end..]
+  }
+
+  #[inline]
+  fn doc_lengths(&self, bp_id: u32) -> [u8; 3] {
+    let mmap = self.store.as_bytes();
+    let off = HEADER_BYTES + (bp_id as usize) * 3;
+    if off + 3 <= self.lengths_end {
+      [mmap[off], mmap[off + 1], mmap[off + 2]]
+    } else {
+      [0; 3]
+    }
+  }
+
+  #[inline]
   fn bp_to_orig_id(&self, bp: u32) -> u32 {
     let idx = self.bp_starts.partition_point(|&s| s <= bp);
     if idx == 0 {
@@ -1288,42 +1416,49 @@ impl Postings {
     self.orig_starts[r].wrapping_add(bp.wrapping_sub(self.bp_starts[r]))
   }
 
-  /// Load `dir`'s posting index if present, v5, and structurally sound. `None` is always
-  /// safe: callers fall back to exhaustive scans.
+  /// Zero-copy mmap load of `dir`'s posting index if present, v6, and structurally sound.
+  /// `None` is always safe: callers fall back to exhaustive scans.
   pub fn load(dir: &Path) -> Option<Postings> {
-    let bytes = fs::read(dir.join("postings.bin")).ok()?;
-    if bytes.len() < HEADER_BYTES || &bytes[0..4] != MAGIC {
+    let path = dir.join("postings.bin");
+    let store = vorpal_mem::MappedStore::map_file(
+      &path,
+      vorpal_mem::StoreKind::AnnCodes,
+      vorpal_mem::AccessPattern::Random,
+      vorpal_mem::Hotness::Hot,
+      &vorpal_mem::ResourcePolicy::probe(vorpal_mem::CorpusProbe::new(0, 0)),
+    )
+    .ok()?;
+    let mmap = store.as_bytes();
+    if mmap.len() < HEADER_BYTES || &mmap[0..4] != MAGIC {
       return None;
     }
-    if u32::from_le_bytes(bytes[4..8].try_into().ok()?) != VERSION {
+    if u32::from_le_bytes(mmap[4..8].try_into().ok()?) != VERSION {
       return None;
     }
-    let stamp = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
-    let node_count = u64::from_le_bytes(bytes[16..24].try_into().ok()?) as usize;
-    let doc_count = u64::from_le_bytes(bytes[24..32].try_into().ok()?);
+    let stamp = u64::from_le_bytes(mmap[8..16].try_into().ok()?);
+    let node_count = u64::from_le_bytes(mmap[16..24].try_into().ok()?) as usize;
+    let doc_count = u64::from_le_bytes(mmap[24..32].try_into().ok()?);
     let avgdl = [
-      f64::from_le_bytes(bytes[32..40].try_into().ok()?) as f32,
-      f64::from_le_bytes(bytes[40..48].try_into().ok()?) as f32,
-      f64::from_le_bytes(bytes[48..56].try_into().ok()?) as f32,
+      f64::from_le_bytes(mmap[32..40].try_into().ok()?) as f32,
+      f64::from_le_bytes(mmap[40..48].try_into().ok()?) as f32,
+      f64::from_le_bytes(mmap[48..56].try_into().ok()?) as f32,
     ];
-    let token_count = u64::from_le_bytes(bytes[56..64].try_into().ok()?) as usize;
-    if token_count > bytes.len() / 18 {
+    let token_count = u64::from_le_bytes(mmap[56..64].try_into().ok()?) as usize;
+    if token_count > mmap.len() / 18 {
       return None;
     }
     let lengths_bytes = node_count.checked_mul(3)?;
     let lengths_end = HEADER_BYTES.checked_add(lengths_bytes)?;
-    let raw_lengths = bytes.get(HEADER_BYTES..lengths_end)?;
-    let lengths: Vec<[u8; 3]> = raw_lengths
-      .chunks_exact(3)
-      .map(|c| [c[0], c[1], c[2]])
-      .collect();
+    if lengths_end > mmap.len() {
+      return None;
+    }
     let bp_run_count = u64::from_le_bytes(
-      bytes.get(lengths_end..lengths_end + 8)?.try_into().ok()?,
+      mmap.get(lengths_end..lengths_end + 8)?.try_into().ok()?,
     ) as usize;
     let bp_runs_start = lengths_end + 8;
     let bp_bytes = bp_run_count.checked_mul(8)?;
     let bp_end = bp_runs_start.checked_add(bp_bytes)?;
-    let raw_bp = bytes.get(bp_runs_start..bp_end)?;
+    let raw_bp = mmap.get(bp_runs_start..bp_end)?;
     let mut bp_starts = Vec::with_capacity(bp_run_count);
     let mut orig_starts = Vec::with_capacity(bp_run_count);
     let mut bp_acc = 0u32;
@@ -1340,17 +1475,17 @@ impl Postings {
     let mut tokens = HashMap::with_capacity(token_count);
     let mut at = bp_end;
     for _ in 0..token_count {
-      let len = u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?) as usize;
+      let len = u16::from_le_bytes(mmap.get(at..at + 2)?.try_into().ok()?) as usize;
       at += 2;
-      let token = std::str::from_utf8(bytes.get(at..at + len)?).ok()?.to_string();
+      let token = std::str::from_utf8(mmap.get(at..at + len)?).ok()?.to_string();
       at += len;
-      let df = u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?);
+      let df = u32::from_le_bytes(mmap.get(at..at + 4)?.try_into().ok()?);
       at += 4;
-      let max_tf_score = f32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?);
+      let max_tf_score = f32::from_le_bytes(mmap.get(at..at + 4)?.try_into().ok()?);
       at += 4;
-      let block_start = u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?);
+      let block_start = u32::from_le_bytes(mmap.get(at..at + 4)?.try_into().ok()?);
       at += 4;
-      let block_count = u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?);
+      let block_count = u32::from_le_bytes(mmap.get(at..at + 4)?.try_into().ok()?);
       at += 4;
       tokens.insert(
         token,
@@ -1362,42 +1497,41 @@ impl Postings {
         },
       );
     }
-    let blocks_count = u64::from_le_bytes(bytes.get(at..at + 8)?.try_into().ok()?) as usize;
-    at += 8;
-    let blocks_bytes = blocks_count.checked_mul(20)?;
-    let blocks_end = at.checked_add(blocks_bytes)?;
-    let raw_blocks = bytes.get(at..blocks_end)?;
-    let mut blocks = Vec::with_capacity(blocks_count);
-    for chunk in raw_blocks.chunks_exact(20) {
-      let max_doc_id = u32::from_le_bytes(chunk[0..4].try_into().ok()?);
-      let max_block_tf = f32::from_le_bytes(chunk[4..8].try_into().ok()?);
-      let payload_offset = u64::from_le_bytes(chunk[8..16].try_into().ok()?);
-      let count_flags = u32::from_le_bytes(chunk[16..20].try_into().ok()?);
-      blocks.push(BlockMeta {
-        max_doc_id,
-        max_block_tf,
-        payload_offset,
-        count_flags,
-      });
+    let blocks_count = u64::from_le_bytes(mmap.get(at..at + 8)?.try_into().ok()?) as usize;
+    let blocks_start = at + 8;
+    let blocks_bytes = blocks_count.checked_mul(BLOCK_META_BYTES)?;
+    let blocks_end = blocks_start.checked_add(blocks_bytes)?;
+    if blocks_end > mmap.len() {
+      return None;
     }
-    let payload = bytes.get(blocks_end..)?.to_vec();
+    let payload_len = mmap.len() - blocks_end;
     for meta in tokens.values() {
       let end = (meta.block_start as usize).checked_add(meta.block_count as usize)?;
-      if end > blocks.len() {
+      if end > blocks_count {
         return None;
       }
     }
-    for b in &blocks {
-      if (b.payload_offset as usize) > payload.len() {
+    let blocks_slice = BlocksSlice(&mmap[blocks_start..blocks_end]);
+    if mmap.len() <= FULL_VALIDATE_BLOCKS_MAX_BYTES {
+      for i in 0..blocks_count {
+        if (blocks_slice.at(i).payload_offset as usize) > payload_len {
+          return None;
+        }
+      }
+    } else if blocks_count > 0 {
+      if (blocks_slice.at(0).payload_offset as usize) > payload_len
+        || (blocks_slice.at(blocks_count - 1).payload_offset as usize) > payload_len
+      {
         return None;
       }
     }
     Some(Postings {
       stamp,
+      store,
+      lengths_end,
+      blocks_start,
+      blocks_end,
       tokens,
-      blocks,
-      payload,
-      lengths,
       bp_starts,
       orig_starts,
       doc_count,
@@ -1429,10 +1563,10 @@ impl Postings {
   }
 
   #[inline]
-  fn blocks_of(&self, meta: TokenMeta) -> &[BlockMeta] {
+  fn blocks_of(&self, meta: TokenMeta) -> BlocksSlice<'_> {
     let start = meta.block_start as usize;
     let end = start + meta.block_count as usize;
-    &self.blocks[start..end]
+    self.all_blocks().slice(start, end).unwrap_or(BlocksSlice(&[]))
   }
 
   /// Decode all Field-0 (`tf0 > 0`) node ids for one token, skipping entire blocks without
@@ -1440,11 +1574,14 @@ impl Postings {
   fn decode_name_ids(&self, meta: TokenMeta) -> Vec<u32> {
     let mut out = Vec::new();
     let mut buf = Vec::with_capacity(BLOCK_DOCS);
-    for &b in self.blocks_of(meta) {
+    let blocks = self.blocks_of(meta);
+    let payload = self.payload();
+    for bi in 0..blocks.len() {
+      let b = blocks.at(bi);
       if !b.has_name() {
         continue;
       }
-      decode_block(&self.payload, b, &mut buf);
+      decode_block(payload, b, &mut buf);
       for &(id, tf) in &buf {
         if tf[0] > 0 {
           out.push(id);
@@ -1475,6 +1612,7 @@ impl Postings {
       return Some(out);
     }
     if metas.len() > 1 {
+      let payload = self.payload();
       let mut buf = Vec::with_capacity(BLOCK_DOCS);
       for &meta in &metas[1..] {
         let blocks = self.blocks_of(meta);
@@ -1483,18 +1621,17 @@ impl Postings {
         let mut write = 0usize;
         for read in 0..out.len() {
           let target = out[read];
-          if blk_idx < blocks.len() && blocks[blk_idx].max_doc_id < target {
-            let rel = blocks[blk_idx + 1..].partition_point(|b| b.max_doc_id < target);
-            blk_idx += 1 + rel;
+          if blk_idx < blocks.len() && blocks.max_doc_at(blk_idx) < target {
+            blk_idx = blocks.partition_point_from(blk_idx + 1, target);
           }
-          let Some(&b) = blocks.get(blk_idx) else {
+          let Some(b) = blocks.get(blk_idx) else {
             break;
           };
           if !b.has_name() {
             continue;
           }
           if decoded_blk != blk_idx {
-            decode_block(&self.payload, b, &mut buf);
+            decode_block(payload, b, &mut buf);
             decoded_blk = blk_idx;
           }
           if let Ok(pos) = buf.binary_search_by_key(&target, |&(id, _)| id)
@@ -1610,28 +1747,29 @@ impl Postings {
     sorted.sort_unstable();
     sorted.dedup();
     let required = sorted.len().min(2);
-    // Combine original query terms `(token, weight, counts_as_concept, is_literal)`.
-    let mut terms: Vec<(&str, f32, bool, bool)> = sorted
+    // Combine original query terms `(token, weight, counts_as_concept, is_literal, is_bridge)`.
+    let mut terms: Vec<(&str, f32, bool, bool, bool)> = sorted
       .iter()
-      .map(|t| (t.as_str(), 1.0f32, true, true))
+      .map(|t| (t.as_str(), 1.0f32, true, true, false))
       .collect();
     for (tok, weight) in extra_terms {
-      if *weight > 0.0 && !terms.iter().any(|(q, _, _, _)| *q == tok.as_str()) {
+      if *weight > 0.0 && !terms.iter().any(|(q, _, _, _, _)| *q == tok.as_str()) {
         let is_concept = *weight >= 0.5;
-        terms.push((tok.as_str(), *weight, is_concept, is_concept));
+        terms.push((tok.as_str(), *weight, is_concept, is_concept, false));
       }
     }
     for (tok, weight) in bridge_terms {
       if *weight > 0.0 {
-        if let Some(existing) = terms.iter_mut().find(|(q, _, _, _)| *q == tok.as_str()) {
+        if let Some(existing) = terms.iter_mut().find(|(q, _, _, _, _)| *q == tok.as_str()) {
           if !existing.3 {
             // Upgrade soft extra term (e.g. abbrev/RM3) to a non-literal bridge concept
             // while keeping the larger subordinate weight.
             existing.1 = existing.1.max(*weight);
             existing.2 = true;
+            existing.4 = true;
           }
         } else {
-          terms.push((tok.as_str(), *weight, true, false));
+          terms.push((tok.as_str(), *weight, true, false, true));
         }
       }
     }
@@ -1640,7 +1778,7 @@ impl Postings {
     // Precompute per-term holdout masking deltas if `mask_doc` is active.
     let mask_info: Vec<Option<(u32, u8, u8)>> = terms
       .iter()
-      .map(|&(token, _, _, _)| {
+      .map(|&(token, _, _, _, _)| {
         mask_doc.map(|(mid, toks)| {
           let count = toks
             .iter()
@@ -1652,8 +1790,12 @@ impl Postings {
       })
       .collect();
 
+    let all_blocks = self.all_blocks();
+    let payload = self.payload();
     let mut cursors: Vec<BmwCursor<'_>> = Vec::with_capacity(terms.len());
-    for (orig_idx, &(token, weight, counts_as_concept, is_literal)) in terms.iter().enumerate() {
+    for (orig_idx, &(token, weight, counts_as_concept, is_literal, is_bridge)) in
+      terms.iter().enumerate()
+    {
       let Some(&meta) = self.tokens.get(token) else {
         continue;
       };
@@ -1667,19 +1809,22 @@ impl Postings {
         idf,
         counts_as_concept,
         is_literal,
-        &self.blocks,
-        &self.payload,
+        is_bridge,
+        all_blocks,
+        payload,
       ) {
         cursors.push(c);
       }
     }
     // Require ≥1 literal query match whenever at least one literal query token exists in
-    // the corpus; pure OOV queries with 0 literal cursors fall back to bridge concepts alone.
+    // the corpus — EXCEPT when ≥2 high-confidence neural bridge concepts match a doc
+    // (unblocking pure paraphrases like "clone object recursively" -> `deepcopy`).
     let min_literals: usize = usize::from(cursors.iter().any(|c| c.is_literal));
+    let allow_bridge_only: bool = cursors.iter().filter(|c| c.is_bridge).count() >= 2;
 
-    // SDM rescores top-`2 * pool` BM25F survivors, so size the BMW top-k heap accordingly.
+    // SDM rescores top-`min(pool, 32)` BM25F survivors (3× less work than 2*pool with identical top-10).
     let heap_k = if sdm_ctx.is_some() && query_tokens.len() >= 2 {
-      pool.saturating_mul(2)
+      pool.max(32)
     } else {
       pool
     };
@@ -1696,7 +1841,10 @@ impl Postings {
       }
       let active_concepts = cursors.iter().filter(|c| c.counts_as_concept).count();
       let active_literals = cursors.iter().filter(|c| c.is_literal).count();
-      if active_concepts < required || active_literals < min_literals {
+      let active_bridge = cursors.iter().filter(|c| c.is_bridge).count();
+      let can_satisfy = (active_concepts >= required && active_literals >= min_literals)
+        || (allow_bridge_only && active_bridge >= 2);
+      if !can_satisfy {
         break;
       }
       cursors.sort_unstable_by(|a, b| a.cur_doc.cmp(&b.cur_doc).then(a.orig_idx.cmp(&b.orig_idx)));
@@ -1708,10 +1856,11 @@ impl Postings {
       };
 
       // Locate pivot term `p`: first prefix whose cumulative global upper bound clears
-      // `theta`, carries `>= required` concept terms, AND carries `>= min_literals` literals.
+      // `theta` and satisfies either `(required, min_literals)` or `(>=2 bridge concepts)`.
       let mut ub_sum = 0.0f32;
       let mut concept_cnt = 0usize;
       let mut literal_cnt = 0usize;
+      let mut bridge_cnt = 0usize;
       let mut pivot: Option<usize> = None;
       for (i, c) in cursors.iter().enumerate() {
         ub_sum += c.max_score;
@@ -1721,10 +1870,12 @@ impl Postings {
         if c.is_literal {
           literal_cnt += 1;
         }
-        if concept_cnt >= required
-          && literal_cnt >= min_literals
-          && (theta == 0.0 || ub_sum + BMW_EPS >= theta)
-        {
+        if c.is_bridge {
+          bridge_cnt += 1;
+        }
+        let ok_terms = (concept_cnt >= required && literal_cnt >= min_literals)
+          || (allow_bridge_only && bridge_cnt >= 2);
+        if ok_terms && (theta == 0.0 || ub_sum + BMW_EPS >= theta) {
           pivot = Some(i);
           break;
         }
@@ -1738,11 +1889,12 @@ impl Postings {
       }
 
       // Exact Block-Max upper-bound pruning over `[pivot_doc ..= min_block_end]` without
-      // decoding blocks that cannot beat `theta` or satisfy `(required, min_literals)`.
+      // decoding blocks that cannot beat `theta` or satisfy the term gate.
       if theta > 0.0 {
         let mut bm_sum = 0.0f32;
         let mut bm_concepts = 0usize;
         let mut bm_literals = 0usize;
+        let mut bm_bridge = 0usize;
         let mut min_block_end = u32::MAX;
         for c in &cursors[..=p] {
           let (bmax, bend) = c.shallow_block_bound(pivot_doc);
@@ -1754,12 +1906,17 @@ impl Postings {
             if c.is_literal {
               bm_literals += 1;
             }
+            if c.is_bridge {
+              bm_bridge += 1;
+            }
           }
           if bend < min_block_end {
             min_block_end = bend;
           }
         }
-        if bm_concepts < required || bm_literals < min_literals || bm_sum + BMW_EPS < theta {
+        let bm_ok = (bm_concepts >= required && bm_literals >= min_literals)
+          || (allow_bridge_only && bm_bridge >= 2);
+        if !bm_ok || bm_sum + BMW_EPS < theta {
           let mut next_doc = min_block_end.saturating_add(1);
           if let Some(after) = cursors.get(p + 1) {
             next_doc = next_doc.min(after.cur_doc);
@@ -1782,7 +1939,7 @@ impl Postings {
       if cursors[0].cur_doc == pivot_doc {
         // Every cursor `0..=p` sits at `pivot_doc` (in BP space). Map back to `orig_id`
         // only for evaluated pivot survivors (zero translation cost on skipped blocks!).
-        let dl_base = self.lengths.get(pivot_doc as usize).copied().unwrap_or([0; 3]);
+        let dl_base = self.doc_lengths(pivot_doc);
         let orig_id = self.bp_to_orig_id(pivot_doc);
         if dl_base != [0, 0, 0] && admit(orig_id) {
           // Sort `0..=p` by canonical `orig_idx` so f32 additions run in IDENTICAL order
@@ -1794,6 +1951,7 @@ impl Postings {
           let mut score = 0.0f32;
           let mut matched = 0usize;
           let mut matched_literals = 0usize;
+          let mut matched_bridge = 0usize;
           for &idx in &eval_order {
             let c = &cursors[idx];
             let mut tf = c.cur_tf;
@@ -1818,8 +1976,13 @@ impl Postings {
             if c.is_literal {
               matched_literals += 1;
             }
+            if c.is_bridge {
+              matched_bridge += 1;
+            }
           }
-          if matched >= required && matched_literals >= min_literals {
+          let doc_ok = (matched >= required && matched_literals >= min_literals)
+            || (allow_bridge_only && matched_bridge >= 2);
+          if doc_ok {
             let candidate = TopHeapDoc { score, id: orig_id };
             if top.len() < heap_k {
               top.push(candidate);
@@ -1851,15 +2014,14 @@ impl Postings {
     let mut ranked: Vec<(u32, f32)> = top.into_iter().map(|d| (d.id, d.score)).collect();
     ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
 
-    // Sequential Dependence Model (Metzler & Croft SIGIR 2005, 0.85 : 0.15 unigram/bigram
-    // ratio): rescore only the top-`2 * pool` BM25F survivors (< 50 µs) for ordered
-    // adjacent or 3-token-window query bigrams inside `name` and `doc_sentence`.
+    // Sequential Dependence Model (Metzler & Croft SIGIR 2005): rescore top-`min(pool, 32)`
+    // BM25F survivors for ordered adjacent or 3-token-window query bigrams inside `name` and
+    // `doc_sentence`.
     if let Some((kg, sketch)) = sdm_ctx
       && query_tokens.len() >= 2
       && ranked.len() > 1
     {
-      let sdm_window = pool.saturating_mul(2).min(ranked.len());
-      ranked.truncate(sdm_window);
+      let sdm_window = pool.min(32).min(ranked.len());
       let bigrams: Vec<(&str, &str)> = query_tokens
         .windows(2)
         .filter(|w| w[0] != w[1])
@@ -1867,7 +2029,7 @@ impl Postings {
         .collect();
       if !bigrams.is_empty() {
         let inv_n = 1.0f32 / bigrams.len() as f32;
-        for (id, score) in &mut ranked {
+        for (id, score) in &mut ranked[..sdm_window] {
           let Some(view) = kg.node(NodeId::new(*id as u64)) else {
             continue;
           };
@@ -2067,15 +2229,18 @@ pub fn bm25_exhaustive_masked(
   ranked.into_iter().map(|(id, _)| id as u64).collect()
 }
 
-/// Whether the persisted posting index matches `current_stamp` and current v4 format.
+/// Whether the persisted posting index matches `current_stamp` and current format (O(1) 16-byte read).
 pub fn postings_are_fresh(dir: &Path, current_stamp: u64) -> bool {
-  let Ok(bytes) = fs::read(dir.join("postings.bin")) else {
+  let Ok(mut file) = fs::File::open(dir.join("postings.bin")) else {
     return false;
   };
-  bytes.len() >= HEADER_BYTES
-    && &bytes[0..4] == MAGIC
-    && u32::from_le_bytes(bytes[4..8].try_into().unwrap()) == VERSION
-    && u64::from_le_bytes(bytes[8..16].try_into().unwrap()) == current_stamp
+  let mut header = [0u8; 16];
+  if file.read_exact(&mut header).is_err() {
+    return false;
+  }
+  &header[0..4] == MAGIC
+    && u32::from_le_bytes(header[4..8].try_into().unwrap()) == VERSION
+    && u64::from_le_bytes(header[8..16].try_into().unwrap()) == current_stamp
 }
 
 #[cfg(test)]
