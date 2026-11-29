@@ -109,6 +109,41 @@ impl SymbolKind {
     !matches!(self, SymbolKind::File | SymbolKind::Import)
   }
 
+  /// Whether a definition of this kind can be the target of a `calls` reference.
+  /// Rejects structural keys (`Property` — JSON/YAML/TOML keys), non-callable type
+  /// declarations (`Struct`, `Union`, `Enum`, `Interface`, `TypeAlias`, `EnumMember`,
+  /// `TypeParameter`), and containers (`File`, `Import`, `Module`, `Package`). Keeps
+  /// callables (`Function`, `Method`, `Macro`, `Constructor`), classes (constructor
+  /// calls), and callable bindings/function pointers (`Variable`, `Constant`, `Field`
+  /// for member-form calls, `Route`, `Channel`, `Other`). Bare calls additionally reject
+  /// `Field` and cross-file owned members in the resolver.
+  pub fn is_callable(self) -> bool {
+    !matches!(
+      self,
+      SymbolKind::File
+        | SymbolKind::Import
+        | SymbolKind::Property
+        | SymbolKind::Struct
+        | SymbolKind::Union
+        | SymbolKind::Enum
+        | SymbolKind::Interface
+        | SymbolKind::TypeAlias
+        | SymbolKind::Module
+        | SymbolKind::Package
+        | SymbolKind::EnumMember
+        | SymbolKind::TypeParameter
+    )
+  }
+
+  /// Whether a definition of this kind can satisfy a type or implements reference.
+  /// Excludes structural keys (`Property` — JSON/YAML/TOML keys) and non-candidate wiring.
+  pub fn is_type_target(self) -> bool {
+    !matches!(
+      self,
+      SymbolKind::File | SymbolKind::Import | SymbolKind::Property
+    )
+  }
+
   pub fn from_tag(tag: u8) -> Self {
     match tag {
       0 => SymbolKind::File,

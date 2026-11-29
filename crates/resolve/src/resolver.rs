@@ -372,35 +372,36 @@ impl Resolver {
       }
     }
     let unfiltered = table.candidates(reference.name);
-    // The candidate law's macro gate (see `SymbolKind::is_resolution_candidate`):
-    // macros bind by INCLUSION, not name-globality — a macro candidate survives
-    // only when its defining file is the reference's own file or include-reachable
-    // from it. Same-named per-arch/vendored duplicates thereby resolve to exactly
-    // the copy the includer reaches instead of minting global ambiguity.
-    let candidates: &[Symbol<'i>] =
-      if unfiltered.iter().any(|s| s.kind == SymbolKind::Macro) {
-        reachable.clear();
-        reachable.extend(unfiltered.iter().copied().filter(|s| {
-          s.kind != SymbolKind::Macro
-            || s.path == reference.from_path
-            || reach.is_some_and(|r| r.reaches(reference.from_path, s.path))
-        }));
-        if reachable.is_empty() {
-          // Macro definitions exist but none is include-visible here — the same
-          // masked outcome as private-to-other-files, never a fake binding.
-          return Resolution {
-            target: None,
-            edge,
-            confidence: Confidence::NONE,
-            candidates: unfiltered.len(),
-            reason: ResolveReason::None,
-            alternatives: ([0; MAX_RETAINED_ALTERNATIVES], 0),
-          };
+    // Candidate law: enforce RefKind↔SymbolKind + bare-call ownership compatibility,
+    // and gate macros by INCLUSION (see `SymbolKind::is_resolution_candidate` /
+    // `SymbolKind::is_callable`) rather than name-globality.
+    let mut masked_macro_candidates = 0usize;
+    let candidates: &[Symbol<'i>] = if unfiltered
+      .iter()
+      .any(|s| s.kind == SymbolKind::Macro || !candidate_admissible(s, reference))
+    {
+      reachable.clear();
+      let mut compatible = 0usize;
+      for &s in unfiltered {
+        if !candidate_admissible(&s, reference) {
+          continue;
         }
-        reachable
-      } else {
-        unfiltered
-      };
+        compatible += 1;
+        if s.kind == SymbolKind::Macro
+          && s.path != reference.from_path
+          && !reach.is_some_and(|r| r.reaches(reference.from_path, s.path))
+        {
+          continue;
+        }
+        reachable.push(s);
+      }
+      if reachable.is_empty() {
+        masked_macro_candidates = compatible;
+      }
+      reachable
+    } else {
+      unfiltered
+    };
     // A bare name in a file whose own import provably bound it (the qualified import
     // resolved to a single corroborated target — ties never seed bindings, so ambiguity
     // cannot launder through here) resolves to that import's target, unless a local
@@ -428,7 +429,7 @@ impl Resolver {
         target: None,
         edge,
         confidence: Confidence::NONE,
-        candidates: 0,
+        candidates: masked_macro_candidates,
         reason: ResolveReason::None,
         alternatives: ([0; MAX_RETAINED_ALTERNATIVES], 0),
       };
@@ -453,6 +454,7 @@ impl Resolver {
           candidates.len(),
           true,
           true,
+          reach,
           local,
           visible,
         );
@@ -565,10 +567,46 @@ impl Resolver {
       candidates.len(),
       guess_on_tie,
       false,
+      reach,
       local,
       visible,
     )
   }
+}
+
+/// RefKind↔SymbolKind and bare-call ownership gate:
+/// - `Call` only targets callable symbol kinds (never JSON/YAML/TOML `Property` keys or
+///   non-callable type/container declarations);
+/// - `Bare` calls additionally reject `Field` and cross-file owned members so a struct
+///   field or unrelated class method in another file can never hijack a bare function call;
+/// - `Type` / `Implements` reject structural `Property` keys.
+#[inline]
+fn candidate_admissible<'i>(s: &Symbol<'i>, reference: &Reference<'i>) -> bool {
+  match reference.kind {
+    RefKind::Call => {
+      if !s.kind.is_callable() {
+        return false;
+      }
+      if reference.form == RefForm::Bare
+        && (s.kind == SymbolKind::Field
+          || (s.owner.is_some() && s.path != reference.from_path))
+      {
+        return false;
+      }
+      true
+    }
+    RefKind::Type | RefKind::Implements => s.kind.is_type_target(),
+    RefKind::Import | RefKind::Use => true,
+  }
+}
+
+/// Whether `path` belongs to the C/C++/ObjC translation-unit family where `#include`
+/// brings header `static inline` (`exported: false`) definitions into scope.
+fn is_c_family_path(path: &str) -> bool {
+  matches!(
+    extension(path),
+    Some("c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" | "m" | "mm")
+  )
 }
 
 /// Reusable candidate buffers for [`Resolver::resolve_with`] — cleared per reference, sized
@@ -595,6 +633,7 @@ fn finish<'i>(
   candidates: usize,
   guess_on_tie: bool,
   via_qualifier: bool,
+  reach: Option<&IncludeReach<'i>>,
   local: &mut Vec<Symbol<'i>>,
   visible: &mut Vec<Symbol<'i>>,
 ) -> Resolution {
@@ -611,11 +650,13 @@ fn finish<'i>(
 
   // Resolve the reference's path text once per reference, not once per candidate.
   let from_path_text = interner.text_of(reference.from_path);
-  // Cross-file visibility of a NON-exported candidate exists only for `.rs` and `.java`
-  // referrers (`privately_visible` answers false for every other referring path, whatever
-  // the candidate). For those referrers every private candidate is masked without looking
-  // at its path — no interner round trip per candidate. Same admitted set, same order.
+  // Cross-file visibility of a NON-exported candidate exists for:
+  // - `.rs` / `.java` referrers via path-structural `privately_visible`, and
+  // - C/C++/ObjC referrers via transitive `#include` reachability (`static inline`
+  //   definitions in included headers enter the includer's translation unit while
+  //   sibling `.c` files' `static`s stay masked).
   let private_possible = from_path_text.ends_with(".rs") || from_path_text.ends_with(".java");
+  let c_family = is_c_family_path(from_path_text);
   visible.clear();
   visible.extend(
     set
@@ -623,6 +664,7 @@ fn finish<'i>(
       .filter(|s| {
         s.exported
           || (private_possible && privately_visible(interner.text_of(s.path), from_path_text))
+          || (c_family && reach.is_some_and(|r| r.reaches(reference.from_path, s.path)))
       })
       .copied(),
   );
@@ -636,6 +678,18 @@ fn finish<'i>(
       reason: ResolveReason::None,
       alternatives: ([0; MAX_RETAINED_ALTERNATIVES], 0),
     };
+  }
+  // For C/C++/ObjC bare calls with multiple surviving cross-file candidates, prefer
+  // include-reachable definitions (headers the translation unit actually includes) over
+  // unrelated cross-file exported ties.
+  if visible.len() > 1
+    && c_family
+    && reference.kind == RefKind::Call
+    && reference.form == RefForm::Bare
+    && let Some(r) = reach
+    && visible.iter().any(|s| r.reaches(reference.from_path, s.path))
+  {
+    visible.retain(|s| r.reaches(reference.from_path, s.path));
   }
   pick(
     visible,
@@ -1558,9 +1612,17 @@ mod tests {
       Resolver::new().resolve(itn(), &table, &call("map", "c.rs").with_form(RefForm::Method), None);
     assert_eq!(r.target, None);
 
-    // Bare `map()` keeps the labeled approximate pick.
+    // Bare `map()` must NOT bind to cross-file owned members (`Chart::map`, `Grid::map`).
     let r = Resolver::new().resolve(itn(), &table, &call("map", "c.rs"), None);
-    assert_eq!(r.target, Some(NodeId::new(1)));
+    assert_eq!(r.target, None);
+
+    // Bare `map()` against two top-level exported free functions keeps the labeled approximate pick.
+    let mut free = SymbolTable::new();
+    free.insert(itn(), "map", symbol(10, "a.rs", true, None));
+    free.insert(itn(), "map", symbol(11, "b.rs", true, None));
+    free.finalize();
+    let r = Resolver::new().resolve(itn(), &free, &call("map", "c.rs"), None);
+    assert_eq!(r.target, Some(NodeId::new(10)));
     assert_eq!(r.confidence, Confidence::AMBIGUOUS);
 
     // A unique candidate binds for methods too.
@@ -1574,6 +1636,214 @@ mod tests {
       None,
     );
     assert_eq!(r.target, Some(NodeId::new(7)));
+  }
+
+  fn symbol_kind(
+    id: u64,
+    kind: SymbolKind,
+    path: &str,
+    exported: bool,
+    owner: Option<&str>,
+  ) -> Symbol<'static> {
+    Symbol {
+      id: NodeId::new(id),
+      kind,
+      path: itn().intern(path),
+      exported,
+      owner: owner.map(|o| itn().intern(o)),
+    }
+  }
+
+  #[test]
+  fn c_header_static_inline_resolves_via_include_reach_while_sibling_c_static_stays_masked() {
+    let mut table = SymbolTable::new();
+    // `static inline` helper in an included header (exported = false)
+    table.insert(
+      itn(),
+      "fsnotify_access",
+      symbol_kind(1, SymbolKind::Function, "include/linux/fsnotify.h", false, None),
+    );
+    // `static` helper in an unrelated `.c` file (exported = false)
+    table.insert(
+      itn(),
+      "sibling_static",
+      symbol_kind(2, SymbolKind::Function, "fs/other.c", false, None),
+    );
+    // Name collision: an include-reachable header `static inline` + an unrelated exported def
+    table.insert(
+      itn(),
+      "inc_syscr",
+      symbol_kind(3, SymbolKind::Function, "tools/stub.c", true, None),
+    );
+    table.insert(
+      itn(),
+      "inc_syscr",
+      symbol_kind(4, SymbolKind::Function, "include/linux/sched/xacct.h", false, None),
+    );
+    table.finalize();
+
+    // fs/read_write.c -> include/linux/fs.h -> include/linux/fsnotify.h & xacct.h
+    let reach = IncludeReach::from_edges(&[
+      (itn().intern("fs/read_write.c"), itn().intern("include/linux/fs.h")),
+      (itn().intern("include/linux/fs.h"), itn().intern("include/linux/fsnotify.h")),
+      (itn().intern("include/linux/fs.h"), itn().intern("include/linux/sched/xacct.h")),
+    ]);
+
+    // Transitive `#include` makes header `static inline` visible to fs/read_write.c.
+    let r = Resolver::new().resolve(
+      itn(),
+      &table,
+      &call("fsnotify_access", "fs/read_write.c"),
+      Some(&reach),
+    );
+    assert_eq!(r.target, Some(NodeId::new(1)));
+    assert_eq!(r.confidence, Confidence::CROSS_FILE);
+
+    // Unrelated `.c` file that does NOT include fsnotify.h cannot see it.
+    let r = Resolver::new().resolve(
+      itn(),
+      &table,
+      &call("fsnotify_access", "drivers/unrelated.c"),
+      Some(&reach),
+    );
+    assert_eq!(r.target, None);
+
+    // Sibling `.c` file's `static` stays masked.
+    let r = Resolver::new().resolve(
+      itn(),
+      &table,
+      &call("sibling_static", "fs/read_write.c"),
+      Some(&reach),
+    );
+    assert_eq!(r.target, None);
+
+    // Among an include-reachable header def and an unrelated exported def, bare C call
+    // prefers the include-reachable candidate uniquely.
+    let r = Resolver::new().resolve(
+      itn(),
+      &table,
+      &call("inc_syscr", "fs/read_write.c"),
+      Some(&reach),
+    );
+    assert_eq!(r.target, Some(NodeId::new(4)));
+    assert_eq!(r.confidence, Confidence::CROSS_FILE);
+  }
+
+  #[test]
+  fn bare_c_call_rejects_struct_field_while_member_call_can_resolve_fn_pointer_field() {
+    let mut table = SymbolTable::new();
+    // Unrelated struct field `int access_ok;` in mmp_ctrl.h
+    table.insert(
+      itn(),
+      "access_ok",
+      symbol_kind(1, SymbolKind::Field, "drivers/mmp_ctrl.h", true, Some("mmp_ctrl")),
+    );
+    // Function-pointer field `ssize_t (*read)(...)` on struct file_operations
+    table.insert(
+      itn(),
+      "read_iter",
+      symbol_kind(2, SymbolKind::Field, "include/linux/fs.h", true, Some("file_operations")),
+    );
+    table.finalize();
+
+    // Bare `access_ok()` must NEVER bind to mmp_ctrl.h's struct Field.
+    let r = Resolver::new().resolve(itn(), &table, &call("access_ok", "fs/read_write.c"), None);
+    assert_eq!(r.target, None, "bare call must not hijack struct Field");
+
+    // Member-form `file_operations.read_iter()` CAN still resolve a function-pointer Field.
+    let r = Resolver::new().resolve(
+      itn(),
+      &table,
+      &call("read_iter", "fs/read_write.c")
+        .with_qualifier(itn(), Some("file_operations".into()))
+        .with_form(RefForm::MethodHinted),
+      None,
+    );
+    assert_eq!(r.target, Some(NodeId::new(2)));
+  }
+
+  #[test]
+  fn refkind_symbolkind_and_ownership_gate_blocks_bogus_bare_calls_and_properties() {
+    let mut table = SymbolTable::new();
+    // JSON/YAML/TOML Property key named `join`
+    table.insert(
+      itn(),
+      "join",
+      symbol_kind(1, SymbolKind::Property, "package.json", true, None),
+    );
+    // Cross-file struct Field named `wanted`
+    table.insert(
+      itn(),
+      "wanted",
+      symbol_kind(2, SymbolKind::Field, "crates/wire/src/msg.rs", true, Some("Msg")),
+    );
+    // Cross-file owned Method named `render`
+    table.insert(
+      itn(),
+      "render",
+      symbol_kind(3, SymbolKind::Method, "crates/ui/src/view.rs", true, Some("View")),
+    );
+    // Non-callable kinds (Struct, Enum, Interface, TypeAlias, Module, EnumMember)
+    table.insert(
+      itn(),
+      "Config",
+      symbol_kind(4, SymbolKind::Struct, "src/cfg.rs", true, None),
+    );
+    table.insert(
+      itn(),
+      "Mode",
+      symbol_kind(5, SymbolKind::Enum, "src/cfg.rs", true, None),
+    );
+    table.insert(
+      itn(),
+      "AliasT",
+      symbol_kind(6, SymbolKind::TypeAlias, "src/cfg.rs", true, None),
+    );
+    table.insert(
+      itn(),
+      "JsonKeyType",
+      symbol_kind(7, SymbolKind::Property, "schema.json", true, None),
+    );
+    table.finalize();
+
+    // Bare Rust calls must not bind to JSON Property, struct Field, cross-file Method, or Struct/Enum/TypeAlias.
+    for name in ["join", "wanted", "render", "Config", "Mode", "AliasT"] {
+      let r = Resolver::new().resolve(itn(), &table, &call(name, "crates/cli/src/mcp_install.rs"), None);
+      assert_eq!(r.target, None, "bare call `{name}()` must not resolve to non-callable/owned target");
+    }
+
+    // Static / MethodHinted calls still resolve owned methods cleanly.
+    let r = Resolver::new().resolve(
+      itn(),
+      &table,
+      &call("render", "crates/cli/src/app.rs")
+        .with_qualifier(itn(), Some("View".into()))
+        .with_form(RefForm::Static),
+      None,
+    );
+    assert_eq!(r.target, Some(NodeId::new(3)));
+
+    let r = Resolver::new().resolve(
+      itn(),
+      &table,
+      &call("render", "crates/cli/src/app.rs")
+        .with_qualifier(itn(), Some("v".into()))
+        .with_form(RefForm::MethodHinted),
+      None,
+    );
+    assert_eq!(r.target, Some(NodeId::new(3)));
+
+    // Type / Implements references reject JSON/YAML/TOML Property keys while keeping real types.
+    let ty_prop = Reference::new(itn(), NodeId::new(0), "src/a.rs", "JsonKeyType", RefKind::Type);
+    assert_eq!(Resolver::new().resolve(itn(), &table, &ty_prop, None).target, None);
+    let impl_prop =
+      Reference::new(itn(), NodeId::new(0), "src/a.rs", "JsonKeyType", RefKind::Implements);
+    assert_eq!(Resolver::new().resolve(itn(), &table, &impl_prop, None).target, None);
+    let ty_struct = Reference::new(itn(), NodeId::new(0), "src/a.rs", "Config", RefKind::Type);
+    assert_eq!(
+      Resolver::new().resolve(itn(), &table, &ty_struct, None).target,
+      Some(NodeId::new(4))
+    );
   }
 
   #[test]

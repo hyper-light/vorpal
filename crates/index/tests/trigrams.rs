@@ -135,6 +135,8 @@ fn text_tier_heals_prunes_and_stays_exact() {
     max_results: 100,
     symbol: None,
     within: None,
+    files_only: false,
+    exclude_tests: false,
   };
   let with_alt = vorpal_index::textsearch::text_search(&kg, Some(&generation), &alt).unwrap();
   assert_eq!(with_alt.index, "trigram", "{:?}", with_alt.index_reason);
@@ -160,6 +162,8 @@ fn text_tier_heals_prunes_and_stays_exact() {
       max_results: 100,
       symbol: Some("entry_3"),
       within: None,
+      files_only: false,
+      exclude_tests: false,
     },
   )
   .unwrap();

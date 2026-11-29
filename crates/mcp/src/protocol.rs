@@ -382,7 +382,7 @@ pub fn error_line(id: Value, err: RpcError) -> String {
 /// keep their native rendering: their spans and explanatory prose are part of the answer.
 pub(crate) fn default_record_format(name: &str) -> Option<&'static str> {
   match name {
-    "node" | "graph" | "reachable" | "search" | "code_search" | "dead_code"
+    "node" | "graph" | "reachable" | "search" | "code_search" | "text_search" | "dead_code"
     | "impact" | "compare_generations" => Some("lean"),
     _ => None,
   }

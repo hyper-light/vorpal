@@ -73,6 +73,9 @@ fn initialize_handshake_and_tool_listing() {
   // The fast-path note names THIS index, absolute, so a shell client can go straight there.
   assert!(instructions.contains("--index /"), "{instructions}");
   assert!(instructions.contains("graph callers <name>"), "{instructions}");
+  assert!(instructions.contains("text_search"), "{instructions}");
+  assert!(instructions.contains("text <pattern>"), "{instructions}");
+  assert!(instructions.contains("Never pipe vorpal output"), "{instructions}");
   // Legacy results carry no modern envelope fields.
   assert!(response["result"].get("resultType").is_none());
 
@@ -134,6 +137,17 @@ fn initialize_handshake_and_tool_listing() {
       );
     }
   }
+  // Verify `node.pattern` carries the corrected description.
+  let node_tool = tools.iter().find(|t| t["name"] == "node").unwrap();
+  assert_eq!(
+    node_tool["inputSchema"]["properties"]["pattern"]["description"],
+    "symbol-name regex"
+  );
+  // Verify `text_search` defaults to `lean` and exposes `files_only` + `exclude_tests`.
+  let text_tool = tools.iter().find(|t| t["name"] == "text_search").unwrap();
+  assert_eq!(text_tool["inputSchema"]["properties"]["format"]["default"], "lean");
+  assert!(text_tool["inputSchema"]["properties"]["files_only"].is_object());
+  assert!(text_tool["inputSchema"]["properties"]["exclude_tests"].is_object());
   // The listing is a per-call token cost for every client; it is size-gated here. The
   // 44 KB listing of 2026-09-04 cost ~12 K tokens per turn when resident; the diet
   // landed at 10.8 KB. Descriptions live in docs/mcp.md, not on the wire.
@@ -548,7 +562,7 @@ fn rule_search_and_ast_dump_serve_the_full_rule_model() {
   let text = response["result"]["content"][0]["text"].as_str().unwrap();
   assert!(text.contains("a.rs:4:5  target()"), "{text}");
 
-  // text_search: grep-shaped records over the indexed files, with the enclosing symbol.
+  // text_search: defaults to compact `lean` (omits column, kind, and zero diagnostic counters).
   let response = request(
     &mut server,
     14,
@@ -561,14 +575,53 @@ fn rule_search_and_ast_dump_serve_the_full_rule_model() {
   assert_eq!(records.len(), 2, "{sc}");
   assert!(records[0]["path"].as_str().unwrap().ends_with("a.rs"));
   assert_eq!(records[0]["line"], 4);
-  assert_eq!(records[0]["column"], 5);
+  assert!(records[0].get("column").is_none(), "lean omits column: {sc}");
+  assert!(records[0].get("kind").is_none(), "lean omits redundant kind: {sc}");
   assert_eq!(records[0]["text"], "    target()");
   assert_eq!(records[0]["symbol"], "caller");
   assert!(records[1]["path"].as_str().unwrap().ends_with("b.rs"));
   assert_eq!(records[1]["symbol"], "target");
   assert_eq!(sc["totalMatches"], 2);
   assert_eq!(sc["matchedFiles"], 2);
+  assert!(sc.get("staleFiles").is_none(), "lean strips zero diagnostic counters: {sc}");
+  assert!(sc.get("unreadableFiles").is_none(), "lean strips zero diagnostic counters: {sc}");
   assert!(sc["index"] == "trigram" || sc["index"] == "full-scan", "{sc}");
+
+  // Lossless `format: "toon"` preserves full columns (including column + kind).
+  let response = request(
+    &mut server,
+    140,
+    "tools/call",
+    json!({"name": "text_search", "arguments": {"pattern": r"target\(\)", "format": "toon"}}),
+  );
+  let sc_toon = &response["result"]["structuredContent"];
+  assert_eq!(sc_toon["records"][0]["column"], 5, "{sc_toon}");
+
+  // `files_only: true` returns compact per-file records (path, line, matches) with no line dump.
+  let response = request(
+    &mut server,
+    141,
+    "tools/call",
+    json!({"name": "text_search", "arguments": {"pattern": r"target\(\)", "files_only": true}}),
+  );
+  let sc_files = &response["result"]["structuredContent"];
+  let file_records = sc_files["records"].as_array().expect("file records");
+  assert_eq!(sc_files["filesOnly"], true, "{sc_files}");
+  assert_eq!(file_records.len(), 2, "{sc_files}");
+  assert_eq!(file_records[0]["matches"], 1, "{sc_files}");
+  assert!(file_records[0].get("text").is_none(), "files_only lean omits line text: {sc_files}");
+  assert!(file_records[0].get("column").is_none(), "{sc_files}");
+
+  // `exclude_tests: true` runs cleanly through MCP text_search.
+  let response = request(
+    &mut server,
+    142,
+    "tools/call",
+    json!({"name": "text_search", "arguments": {"pattern": r"target\(\)", "exclude_tests": true}}),
+  );
+  assert_eq!(response["result"]["isError"], false);
+  assert_eq!(response["result"]["structuredContent"]["totalMatches"], 2);
+
   // No three-byte literal: an honest full scan, same answer.
   let response = request(
     &mut server,

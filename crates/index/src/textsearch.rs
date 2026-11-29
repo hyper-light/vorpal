@@ -26,9 +26,15 @@ pub struct TextQuery<'a> {
   /// The caller's working radius (see [`crate::PathScope`]): files outside it are never
   /// scanned, in either mode.
   pub within: Option<&'a crate::PathScope>,
+  /// Deduplicate matching files: return one compact record per matching file (first matching
+  /// line + match count) without dumping every matching line.
+  pub files_only: bool,
+  /// Shortcut excluding test-classified paths (`PathClass::Test`).
+  pub exclude_tests: bool,
 }
 
-/// One matching line.
+/// One matching line (or, when `files_only` is set, one matching file with its match count
+/// and first matching line).
 #[derive(Serialize, Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct TextMatchRecord {
   pub path: String,
@@ -38,6 +44,9 @@ pub struct TextMatchRecord {
   /// The innermost definition containing the match, when the graph has one.
   pub symbol: Option<String>,
   pub kind: Option<String>,
+  /// In `files_only` mode: number of matching lines in this file.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub matches: Option<u64>,
 }
 
 /// The answer with its honesty margins.
@@ -62,6 +71,9 @@ pub struct TextSearchReport {
   pub index_reason: Option<String>,
   /// `fresh`, `partial(live/total)`, or `absent`.
   pub text_index: String,
+  /// True when `files_only` mode produced one compact record per matching file.
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub files_only: bool,
 }
 
 pub const MAX_RESULTS_CAP: usize = 10_000;
@@ -136,7 +148,7 @@ pub fn text_search(
     Prefiltered,
     Stale,
     Unreadable,
-    Scanned(Vec<TextMatchRecord>),
+    Scanned(Vec<TextMatchRecord>, u64),
   }
   vorpal_kg::phase_stamp("text_search: candidates ready");
   let text_ref = text.as_deref();
@@ -156,6 +168,9 @@ pub fn text_search(
   };
   let scan_run = |run: &crate::annfiles::FileRun, check_verdict: bool, buf: &mut Vec<u8>| -> Option<Outcome> {
       if !lang_ok(&run.path) {
+        return None;
+      }
+      if q.exclude_tests && crate::path_class(&run.path) == crate::PathClass::Test {
         return None;
       }
       if let Some(prefix) = q.prefix
@@ -184,6 +199,46 @@ pub fn text_search(
       let bytes: &[u8] = buf;
       if !prefilter.may_match_bytes(bytes) {
         return Some(Outcome::Prefiltered);
+      }
+      if q.files_only {
+        let mut match_count: u64 = 0;
+        let mut first_line: u32 = 0;
+        let mut line_no: u32 = 1;
+        let mut line_start: usize = 0;
+        let mut cursor: usize = 0;
+        let mut last_line_reported: Option<usize> = None;
+        for found in regex.find_iter(bytes) {
+          let start = found.start();
+          while cursor < start {
+            if bytes[cursor] == b'\n' {
+              line_no += 1;
+              line_start = cursor + 1;
+            }
+            cursor += 1;
+          }
+          if last_line_reported == Some(line_start) {
+            continue;
+          }
+          last_line_reported = Some(line_start);
+          if match_count == 0 {
+            first_line = line_no;
+          }
+          match_count += 1;
+        }
+        let records = if match_count > 0 {
+          vec![TextMatchRecord {
+            path: run.path.clone(),
+            line: first_line,
+            column: 0,
+            text: String::new(),
+            symbol: None,
+            kind: None,
+            matches: Some(match_count),
+          }]
+        } else {
+          Vec::new()
+        };
+        return Some(Outcome::Scanned(records, match_count));
       }
       let mut records: Vec<TextMatchRecord> = Vec::new();
       let mut spans: Option<Vec<(u32, u32, u64)>> = None;
@@ -238,9 +293,11 @@ pub fn text_search(
           text: line_text,
           symbol: owner.as_ref().map(|(name, _)| name.clone()),
           kind: owner.map(|(_, kind)| kind),
+          matches: None,
         });
       }
-      Some(Outcome::Scanned(records))
+      let match_count = records.len() as u64;
+      Some(Outcome::Scanned(records, match_count))
   };
   // Read buffers come from a pool, one per concurrently scanning worker, reused across files
   // and (through the process-wide pool) across queries — rayon's per-split init would hand
@@ -255,7 +312,7 @@ pub fn text_search(
     Some(idx) => {
       // The in-scope population, for the pruned count: per-language totals from the run
       // index when there is no prefix or scope (no per-query walk of every run), a walk otherwise.
-      let unscoped = q.within.is_none_or(crate::PathScope::is_empty);
+      let unscoped = q.within.is_none_or(crate::PathScope::is_empty) && !q.exclude_tests;
       let population = match (&run_index, q.prefix, unscoped) {
         (Some(index), None, true) => index.count_where(|lang| match (q.lang, lang) {
           (None, _) => true,
@@ -266,6 +323,7 @@ pub fn text_search(
           .iter()
           .filter(|run| {
             lang_ok(&run.path)
+              && (!q.exclude_tests || crate::path_class(&run.path) != crate::PathClass::Test)
               && q.prefix.is_none_or(|p| crate::path_matches_prefix_segment(&run.path, p))
               && q.within.is_none_or(|scope| scope.admits(&run.path))
           })
@@ -305,6 +363,7 @@ pub fn text_search(
     index,
     index_reason,
     text_index: text_status,
+    files_only: q.files_only,
   };
   let mut all: Vec<TextMatchRecord> = Vec::new();
   let mut seen = 0u64;
@@ -316,12 +375,12 @@ pub fn text_search(
       Outcome::Prefiltered => report.prefiltered_files += 1,
       Outcome::Stale => report.stale_files += 1,
       Outcome::Unreadable => report.unreadable_files += 1,
-      Outcome::Scanned(records) => {
+      Outcome::Scanned(records, match_count) => {
         report.scanned_files += 1;
-        if !records.is_empty() {
+        if match_count > 0 {
           report.matched_files += 1;
         }
-        report.total_matches += records.len() as u64;
+        report.total_matches += match_count;
         all.extend(records);
       }
     }
@@ -370,6 +429,9 @@ fn symbol_scoped(
     if view.kind == vorpal_kg::SymbolKind::File || view.span.1 <= view.span.0 {
       continue;
     }
+    if q.exclude_tests && crate::path_class(view.path) == crate::PathClass::Test {
+      continue;
+    }
     if q
       .within
       .is_some_and(|scope| !scope.admits_node(view.path, view.kind, view.exported))
@@ -399,6 +461,7 @@ fn symbol_scoped(
     index: "symbol-scoped".to_string(),
     index_reason: None,
     text_index: String::new(),
+    files_only: q.files_only,
   };
   let mut all: Vec<TextMatchRecord> = Vec::new();
   let mut buf = crate::trigrams::take_read_buffer();
@@ -425,6 +488,45 @@ fn symbol_scoped(
     }
     report.scanned_files += 1;
     let bytes: &[u8] = &buf;
+    if q.files_only {
+      let mut matched_lines: Vec<u32> = Vec::new();
+      for (_, start, end, _, _) in &spans[i..j] {
+        let (start, end) = (*start as usize, (*end as usize).min(bytes.len()));
+        if start >= end {
+          continue;
+        }
+        let base_line = memchr::memchr_iter(b'\n', &bytes[..start]).count() as u32 + 1;
+        let mut last_line_start: Option<usize> = None;
+        for found in regex.find_iter(&bytes[start..end]) {
+          let at = start + found.start();
+          let line_start = bytes[..at].iter().rposition(|&b| b == b'\n').map_or(0, |p| p + 1);
+          if last_line_start == Some(line_start) {
+            continue;
+          }
+          last_line_start = Some(line_start);
+          let line_no = base_line + memchr::memchr_iter(b'\n', &bytes[start..at]).count() as u32;
+          matched_lines.push(line_no);
+        }
+      }
+      matched_lines.sort_unstable();
+      matched_lines.dedup();
+      if !matched_lines.is_empty() {
+        let count = matched_lines.len() as u64;
+        report.matched_files += 1;
+        report.total_matches += count;
+        all.push(TextMatchRecord {
+          path,
+          line: matched_lines[0],
+          column: 0,
+          text: String::new(),
+          symbol: None,
+          kind: None,
+          matches: Some(count),
+        });
+      }
+      i = j;
+      continue;
+    }
     let mut file_matched = false;
     for (_, start, end, name, kind) in &spans[i..j] {
       let (start, end) = (*start as usize, (*end as usize).min(bytes.len()));
@@ -449,6 +551,7 @@ fn symbol_scoped(
           text: String::from_utf8_lossy(&bytes[line_start..line_end]).chars().take(200).collect(),
           symbol: Some(name.clone()),
           kind: Some(kind.clone()),
+          matches: None,
         });
         file_matched = true;
       }
@@ -461,7 +564,9 @@ fn symbol_scoped(
   crate::trigrams::give_read_buffer(buf);
   all.sort();
   all.dedup();
-  report.total_matches = all.len() as u64;
+  if !q.files_only {
+    report.total_matches = all.len() as u64;
+  }
   let cap = q.max_results.clamp(1, MAX_RESULTS_CAP);
   if all.len() > cap {
     all.truncate(cap);
@@ -521,6 +626,8 @@ pub fn unattributed_mentions_scoped(
     max_results: MAX_RESULTS_CAP,
     symbol: None,
     within,
+    files_only: false,
+    exclude_tests: false,
   };
   let report = text_search(kg, artifacts_dir, &q)?;
   let mut records: Vec<TextMatchRecord> = report
@@ -571,6 +678,23 @@ pub fn render_text_search(report: &TextSearchReport) -> String {
       .map(|r| format!(": {r}"))
       .unwrap_or_default()
   );
+  if report.files_only {
+    for record in &report.records {
+      let count = record.matches.unwrap_or(1);
+      let _ = writeln!(
+        out,
+        "{}:{}  ({} match{})",
+        record.path,
+        record.line,
+        count,
+        if count == 1 { "" } else { "es" }
+      );
+    }
+    if report.truncated {
+      let _ = writeln!(out, "(truncated at {} files)", report.records.len());
+    }
+    return out;
+  }
   for record in &report.records {
     match &record.symbol {
       Some(symbol) => {
@@ -585,4 +709,117 @@ pub fn render_text_search(report: &TextSearchReport) -> String {
     let _ = writeln!(out, "(truncated at {} lines)", report.records.len());
   }
   out
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use std::fs;
+
+  #[test]
+  fn files_only_and_exclude_tests_work_end_to_end() {
+    let base = std::env::temp_dir().join(format!("vorpal-textsearch-unit-{}", std::process::id()));
+    let src = base.join("src");
+    let tests_dir = base.join("tests");
+    let idx = base.join("index");
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&src).unwrap();
+    fs::create_dir_all(&tests_dir).unwrap();
+    fs::write(
+      src.join("a.rs"),
+      "pub fn alpha() {\n  needle_token();\n  needle_token();\n}\n",
+    )
+    .unwrap();
+    fs::write(
+      src.join("b.rs"),
+      "pub fn beta() {\n  needle_token();\n}\n",
+    )
+    .unwrap();
+    fs::write(
+      tests_dir.join("a_test.rs"),
+      "#[test]\nfn t() {\n  needle_token();\n}\n",
+    )
+    .unwrap();
+
+    crate::build_index(&base, &idx).expect("build index");
+    let gen_dir = vorpal_kg::resolve_index_dir(&idx);
+    let kg = Kg::load(&gen_dir).expect("load kg");
+
+    // Normal mode: 4 matching lines across 3 files (including tests/a_test.rs).
+    let full = text_search(
+      &kg,
+      Some(&gen_dir),
+      &TextQuery {
+        pattern: "needle_token",
+        case_insensitive: false,
+        lang: None,
+        prefix: None,
+        max_results: 100,
+        symbol: None,
+        within: None,
+        files_only: false,
+        exclude_tests: false,
+      },
+    )
+    .unwrap();
+    assert_eq!(full.total_matches, 4);
+    assert_eq!(full.matched_files, 3);
+    assert_eq!(full.records.len(), 4);
+    assert!(!full.files_only);
+
+    // exclude_tests: drops tests/a_test.rs (3 matching lines across 2 files).
+    let no_tests = text_search(
+      &kg,
+      Some(&gen_dir),
+      &TextQuery {
+        pattern: "needle_token",
+        case_insensitive: false,
+        lang: None,
+        prefix: None,
+        max_results: 100,
+        symbol: None,
+        within: None,
+        files_only: false,
+        exclude_tests: true,
+      },
+    )
+    .unwrap();
+    assert_eq!(no_tests.total_matches, 3);
+    assert_eq!(no_tests.matched_files, 2);
+    assert!(no_tests.records.iter().all(|r| !r.path.contains("a_test.rs")));
+
+    // files_only + exclude_tests: 2 compact file records with match counts (2 and 1) and first line.
+    let files = text_search(
+      &kg,
+      Some(&gen_dir),
+      &TextQuery {
+        pattern: "needle_token",
+        case_insensitive: false,
+        lang: None,
+        prefix: None,
+        max_results: 100,
+        symbol: None,
+        within: None,
+        files_only: true,
+        exclude_tests: true,
+      },
+    )
+    .unwrap();
+    assert!(files.files_only);
+    assert_eq!(files.total_matches, 3);
+    assert_eq!(files.matched_files, 2);
+    assert_eq!(files.records.len(), 2);
+    assert!(files.records[0].path.ends_with("src/a.rs"));
+    assert_eq!(files.records[0].line, 2);
+    assert_eq!(files.records[0].matches, Some(2));
+    assert!(files.records[0].text.is_empty());
+    assert!(files.records[1].path.ends_with("src/b.rs"));
+    assert_eq!(files.records[1].line, 2);
+    assert_eq!(files.records[1].matches, Some(1));
+
+    let rendered = render_text_search(&files);
+    assert!(rendered.contains("(2 matches)") && rendered.contains("(1 match)"), "{rendered}");
+
+    let _ = fs::remove_dir_all(&base);
+  }
 }
