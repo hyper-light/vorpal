@@ -994,6 +994,7 @@ pub(crate) fn extract_header_doc_prototypes(text: &str) -> Vec<(String, String)>
 /// 1. `Doc/**/*.rst` and `Documentation/**/*.rst` (if present under the corpus root),
 /// 2. `.h`/`.hpp` header prototype doc comments (`/** ... */`), and
 /// 3. `PyDoc_STRVAR(...)` blocks in `.c` files.
+///
 /// Tie-breaking is deterministic by lexicographically smallest source path.
 fn collect_external_docs(
   kg: &Kg,

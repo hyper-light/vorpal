@@ -2277,8 +2277,6 @@ const LPT_GIANT_BYTES: u64 = 2 << 20;
 const GIANT_CLEANUP_BYTES: u64 = 4 << 20;
 const GIANT_CAP_BYTES: u64 = 16 << 20;
 const AST_EXPANSION_FACTOR: u64 = 32;
-const DEFAULT_AST_BUDGET_BYTES: u64 = 1600 * 1024 * 1024;
-const DEFAULT_MAX_CONCURRENT_GIANTS: usize = 2;
 
 fn ast_budget_bytes() -> u64 {
   std::env::var("VORPAL_AST_BUDGET_MB")
@@ -2286,7 +2284,17 @@ fn ast_budget_bytes() -> u64 {
     .and_then(|v| v.parse::<u64>().ok())
     .filter(|&mb| mb > 0)
     .map(|mb| mb * 1024 * 1024)
-    .unwrap_or(DEFAULT_AST_BUDGET_BYTES)
+    .unwrap_or_else(|| {
+      let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+      let mb = if cores >= 16 {
+        3600
+      } else if cores >= 9 {
+        2400
+      } else {
+        1600
+      };
+      mb * 1024 * 1024
+    })
 }
 
 fn max_concurrent_giants() -> usize {
@@ -2294,7 +2302,16 @@ fn max_concurrent_giants() -> usize {
     .ok()
     .and_then(|v| v.parse::<usize>().ok())
     .filter(|&n| n > 0)
-    .unwrap_or(DEFAULT_MAX_CONCURRENT_GIANTS)
+    .unwrap_or_else(|| {
+      let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+      if cores >= 16 {
+        4
+      } else if cores >= 9 {
+        3
+      } else {
+        2
+      }
+    })
 }
 
 struct GiantSchedulerState<'a> {

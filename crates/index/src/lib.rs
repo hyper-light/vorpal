@@ -2768,6 +2768,7 @@ impl EncoderCache {
 
   /// Atomically persist the current cache entries (`tmp.<pid>` + rename). Write errors
   /// (e.g. read-only index directories) are ignored cleanly — caching is purely best-effort.
+  #[cfg(test)]
   fn save(
     &self,
     generation_dir: &Path,
@@ -2847,6 +2848,7 @@ impl EncoderCache {
       });
   }
 
+  #[cfg(test)]
   fn save_named(
     &self,
     generation_dir: &Path,
@@ -5288,9 +5290,7 @@ fn rerank_name_superset_prefix(kg: &Kg, query: &str, fused: &[FusedHit]) -> usiz
     if is_name_superset(kg, hit.0, &q_toks) {
       seen_any = true;
       prefix = idx + 1;
-    } else if seen_any {
-      break;
-    } else if idx >= 2 {
+    } else if seen_any || idx >= 2 {
       break;
     }
   }
