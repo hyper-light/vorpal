@@ -392,7 +392,8 @@ pub struct PendingPersist {
   out: PathBuf,
   prior: PathBuf,
   staging: PathBuf,
-  evidence: Vec<vorpal_kg::EvidenceRow>,
+  evidence: Vec<[u32; 9]>,
+  evidence_alts: Vec<u32>,
   flows: Vec<vorpal_kg::DataflowRow>,
   /// Sigs-family rows (P4.5c) in sealed-id space — persisted beside evidence, bucketed
   /// generations only.
@@ -422,6 +423,7 @@ impl PendingPersist {
       prior,
       staging,
       evidence,
+      evidence_alts,
       flows,
       sigs,
       manifest,
@@ -433,34 +435,32 @@ impl PendingPersist {
     let evidence_bases = kg
       .node_id_map(&layout)
       .map_err(|err| format!("evidence bases: {err}"))?;
-    let (evidence_result, dataflow_result, sigs_result, reach_result, kg_result) = std::thread::scope(|scope| {
-      let evidence_task = scope.spawn(|| {
-        let evidence_layout = match &evidence_bases {
-          None => vorpal_kg::EvidenceLayout::Flat,
-          Some(map) => vorpal_kg::EvidenceLayout::Bucketed {
-            nodes: map,
-            prior: Some(&prior),
-          },
-        };
-        vorpal_kg::save_evidence_with(&staging, evidence, &evidence_layout)
-      });
-      let dataflow_task = scope.spawn(|| vorpal_kg::save_dataflow(&staging, flows));
-      let sigs_task = scope.spawn(|| save_sig_family(&staging, &sigs, &evidence_bases, &prior));
-      let reach_result = fs::write(staging.join("reach.bin"), &reach_graph);
-      let kg_result = kg.save_with(&staging, &layout);
-      (
-        evidence_task.join().expect("evidence saver panicked"),
-        dataflow_task.join().expect("dataflow saver panicked"),
-        sigs_task.join().expect("sigs saver panicked"),
-        reach_result,
-        kg_result,
-      )
-    });
-    evidence_result.map_err(|err| format!("evidence save failed: {err}"))?;
-    dataflow_result.map_err(|err| format!("dataflow save failed: {err}"))?;
-    sigs_result.map_err(|err| format!("sigs save failed: {err}"))?;
-    reach_result.map_err(|err| format!("reach save failed: {err}"))?;
-    kg_result.map_err(|err| format!("graph save failed: {err}"))?;
+    // Stage 1: persist and immediately drop evidence (+ overflow pool), dataflow, sigs,
+    // and reach BEFORE `kg.save_with_id_map` so Peak RSS never stacks evidence + node
+    // slabs + edge slabs + names.idx simultaneously.
+    let evidence_layout = match &evidence_bases {
+      None => vorpal_kg::EvidenceLayout::Flat,
+      Some(map) => vorpal_kg::EvidenceLayout::Bucketed {
+        nodes: map,
+        prior: Some(&prior),
+      },
+    };
+    evidence_layout
+      .save_packed(&staging, evidence, evidence_alts)
+      .map_err(|err| format!("evidence save failed: {err}"))?;
+    vorpal_kg::save_dataflow(&staging, flows)
+      .map_err(|err| format!("dataflow save failed: {err}"))?;
+    save_sig_family(&staging, &sigs, &evidence_bases, &prior)
+      .map_err(|err| format!("sigs save failed: {err}"))?;
+    drop(sigs);
+    fs::write(staging.join("reach.bin"), &reach_graph)
+      .map_err(|err| format!("reach save failed: {err}"))?;
+    drop(reach_graph);
+    vorpal_ingest::release_freed_pages();
+    // Stage 2: persist KG families reusing the already-built `NodeIdMap` (single dense_table).
+    kg.save_with_id_map(&staging, &layout, evidence_bases.as_ref())
+      .map_err(|err| format!("graph save failed: {err}"))?;
+    drop(evidence_bases);
     if let Some(pack) = pack {
       pack
         .join()
@@ -552,11 +552,6 @@ fn build_index_inner(
     });
   let hints = rebased_hints.as_ref().or(hints);
   let src = canonical_src.as_path();
-  // The build session's string interner (scoped-interner contract, docs/EMBEDDING.md):
-  // created here, dropped when this function returns — reclaim is `Drop`, and the `NameId`
-  // lifetime brand makes anything holding a session id un-returnable at compile time.
-  // Embedded hosts get bounded memory with no reclaim call at all.
-  let interner = vorpal_ingest::Interner::default();
   vorpal_kg::phase_stamp("build: enter");
   let extractor = env.extractor()?;
   // Computed once, up front: reported on every exit path (fast-path reuse included) so an
@@ -924,284 +919,327 @@ fn build_index_inner(
   let stream_entries: &[vorpal_ingest::FileStat] =
     bucket_major.as_deref().unwrap_or(manifest.entries());
   vorpal_kg::phase_stamp("stream: start");
-  // Fresh-product sink: the worker hands over the encoded bytes it just applied from;
-  // they travel to the pack writer by move (the canonical consolidating sort makes
-  // arrival order irrelevant), and the spool thread hands the emptied buffers back
-  // through `pack_pool` — fresh parses start from warm, right-sized buffers.
-  let fresh_sink = |path: String, body: Vec<u8>| -> io::Result<()> {
-    pack_sink
-      .send(PackMsg { path, body })
-      .map_err(|_| io::Error::other("pack sink closed"))
-  };
-  let stream_result = stream_apply_spilled(
-    &interner,
-    stream_entries,
-    stream_budget_bytes(),
-    &spill_path,
-    Some(&heap_stream),
-    pack_reader.as_deref(),
-    Some(&fresh_sink),
-    |entry, scratch: &mut ExtractScratch| {
-      let cache_name = cache_file_name(&entry.path);
-      if loose.contains(&OsString::from(&cache_name)) {
-        if let Ok(bytes) = fs::read(products_dir.join(&cache_name)) {
-          if let Ok(product) = decode_product(&bytes) {
-            if product.source_size == entry.size
-              && product.source_mtime_ns == entry.mtime_ns
-              && Some(product.grammar_digest)
+  // Scope the session string interner tightly around stream + link_resolve so it drops
+  // IMMEDIATELY after resolution — BEFORE `writer.seal()` and `save_with_id_map()` allocate
+  // the node segment, CSR/CSC, and slab buffers (~100–250 MB freed early at kernel scale).
+  let (
+    writer,
+    reparsed,
+    replayed,
+    cochange_edges,
+    cochange_note,
+    resolve,
+    evidence,
+    evidence_alts,
+    flows,
+    similar,
+    request_report,
+    sig_rows,
+    reach_graph,
+  ) = {
+    let interner = vorpal_ingest::Interner::default();
+    // Fresh-product sink: the worker hands over the encoded bytes it just applied from;
+    // they travel to the pack writer by move (the canonical consolidating sort makes
+    // arrival order irrelevant), and the spool thread hands the emptied buffers back
+    // through `pack_pool` — fresh parses start from warm, right-sized buffers.
+    let fresh_sink = |path: String, body: Vec<u8>| -> io::Result<()> {
+      pack_sink
+        .send(PackMsg { path, body })
+        .map_err(|_| io::Error::other("pack sink closed"))
+    };
+    let stream_result = stream_apply_spilled(
+      &interner,
+      stream_entries,
+      stream_budget_bytes(),
+      &spill_path,
+      Some(&heap_stream),
+      pack_reader.as_deref(),
+      Some(&fresh_sink),
+      |entry, scratch: &mut ExtractScratch| {
+        let cache_name = cache_file_name(&entry.path);
+        if loose.contains(&OsString::from(&cache_name)) {
+          if let Ok(bytes) = fs::read(products_dir.join(&cache_name)) {
+            if let Ok(product) = decode_product(&bytes) {
+              if product.source_size == entry.size
+                && product.source_mtime_ns == entry.mtime_ns
+                && Some(product.grammar_digest)
+                  == vorpal_ingest::extraction_identity_for_path(&entry.path, rules_digest)
+                && digest_must_match(
+                  entry.mtime_ns,
+                  Some(product.source_xxh3),
+                  Path::new(&entry.path),
+                )
+              {
+                if product.error_nodes > 0 {
+                  error_files.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                  error_nodes.fetch_add(product.error_nodes as u64, std::sync::atomic::Ordering::Relaxed);
+                  error_bytes.fetch_add(product.error_bytes, std::sync::atomic::Ordering::Relaxed);
+                }
+                let unhealthy = policy.is_unhealthy(product.error_bytes, entry.size);
+                if unhealthy && policy.mode == ParseHealthMode::Fail {
+                  note_unhealthy(&entry.path, product.error_bytes, entry.size);
+                }
+                // Bank the product either way; exclusion is a graph decision, not a cache one.
+                pack_sink
+                  .send(PackMsg {
+                    path: entry.path.clone(),
+                    body: bytes,
+                  })
+                  .map_err(send_fatal)?;
+                if unhealthy && policy.mode == ParseHealthMode::Exclude {
+                  excluded_files.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                  return Ok(StreamWork::Skipped);
+                }
+                return Ok(StreamWork::Replayed(entry.path.clone(), product));
+              }
+            }
+          }
+        }
+        if let Some(reader) = &pack_reader {
+          if let Some(bytes) = reader.get(&entry.path) {
+            // Stamp peek + full view-decode validation here (cheap: no owned strings), so a
+            // corrupt entry still falls through to a re-parse; the committer then decodes the
+            // validated views again straight from the map and applies them — the product
+            // itself never crosses the channel and never materializes.
+            if peek_product_stamps(bytes) == Some((entry.size, entry.mtime_ns))
+              && vorpal_ingest::peek_product_grammar_digest(bytes)
                 == vorpal_ingest::extraction_identity_for_path(&entry.path, rules_digest)
               && digest_must_match(
                 entry.mtime_ns,
-                Some(product.source_xxh3),
+                vorpal_ingest::peek_product_digest(bytes),
                 Path::new(&entry.path),
               )
+              && validate_product(bytes)
             {
-              if product.error_nodes > 0 {
+              let ec = vorpal_ingest::peek_product_error_nodes(bytes).unwrap_or(0);
+              let eb = vorpal_ingest::peek_product_error_bytes(bytes).unwrap_or(0);
+              if ec > 0 {
                 error_files.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                error_nodes.fetch_add(product.error_nodes as u64, std::sync::atomic::Ordering::Relaxed);
-                error_bytes.fetch_add(product.error_bytes, std::sync::atomic::Ordering::Relaxed);
+                error_nodes.fetch_add(ec as u64, std::sync::atomic::Ordering::Relaxed);
+                error_bytes.fetch_add(eb, std::sync::atomic::Ordering::Relaxed);
               }
-              let unhealthy = policy.is_unhealthy(product.error_bytes, entry.size);
+              let unhealthy = policy.is_unhealthy(eb, entry.size);
               if unhealthy && policy.mode == ParseHealthMode::Fail {
-                note_unhealthy(&entry.path, product.error_bytes, entry.size);
+                note_unhealthy(&entry.path, eb, entry.size);
               }
-              // Bank the product either way; exclusion is a graph decision, not a cache one.
-              pack_sink
-                .send(PackMsg {
-                  path: entry.path.clone(),
-                  body: bytes,
-                })
-                .map_err(send_fatal)?;
               if unhealthy && policy.mode == ParseHealthMode::Exclude {
+                // The reused pack body stays banked (live_paths keeps it); only the graph
+                // contribution is dropped.
                 excluded_files.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 return Ok(StreamWork::Skipped);
               }
-              return Ok(StreamWork::Replayed(entry.path.clone(), product));
+              return Ok(StreamWork::ReplayedPacked(entry.path.clone()));
             }
           }
         }
-      }
-      if let Some(reader) = &pack_reader {
-        if let Some(bytes) = reader.get(&entry.path) {
-          // Stamp peek + full view-decode validation here (cheap: no owned strings), so a
-          // corrupt entry still falls through to a re-parse; the committer then decodes the
-          // validated views again straight from the map and applies them — the product
-          // itself never crosses the channel and never materializes.
-          if peek_product_stamps(bytes) == Some((entry.size, entry.mtime_ns))
-            && vorpal_ingest::peek_product_grammar_digest(bytes)
-              == vorpal_ingest::extraction_identity_for_path(&entry.path, rules_digest)
-            && digest_must_match(
-              entry.mtime_ns,
-              vorpal_ingest::peek_product_digest(bytes),
-              Path::new(&entry.path),
-            )
-            && validate_product(bytes)
-          {
-            let ec = vorpal_ingest::peek_product_error_nodes(bytes).unwrap_or(0);
-            let eb = vorpal_ingest::peek_product_error_bytes(bytes).unwrap_or(0);
-            if ec > 0 {
-              error_files.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-              error_nodes.fetch_add(ec as u64, std::sync::atomic::Ordering::Relaxed);
-              error_bytes.fetch_add(eb, std::sync::atomic::Ordering::Relaxed);
-            }
-            let unhealthy = policy.is_unhealthy(eb, entry.size);
-            if unhealthy && policy.mode == ParseHealthMode::Fail {
-              note_unhealthy(&entry.path, eb, entry.size);
-            }
-            if unhealthy && policy.mode == ParseHealthMode::Exclude {
-              // The reused pack body stays banked (live_paths keeps it); only the graph
-              // contribution is dropped.
-              excluded_files.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-              return Ok(StreamWork::Skipped);
-            }
-            return Ok(StreamWork::ReplayedPacked(entry.path.clone()));
-          }
+        // Changed, new, or cache-missing: re-parse (unreadable files are skipped, not fatal).
+        // Encode-only extraction (hyperopt pass 10, re-landed post-merge): borrowed parts
+        // stream straight to `.vpb` bytes — no owned product is ever materialized for a
+        // fresh parse. The worker applies from a view over these bytes, then the SAME
+        // buffer reaches the pack through the fresh sink above. The buffer is taken out
+        // of the scratch first (read_source's borrow spans the whole extraction) and
+        // restored on the skip paths so its capacity keeps recycling.
+        let mut encode = pack_pool.grab();
+        let Ok(source) = scratch.read_source(Path::new(&entry.path)) else {
+          pack_pool.give(encode);
+          return Ok(StreamWork::Skipped);
+        };
+        let Some(stats) = extractor.extract_product_encoded(
+          &entry.path,
+          source,
+          entry.size,
+          entry.mtime_ns,
+          &mut encode,
+        ) else {
+          pack_pool.give(encode);
+          return Ok(StreamWork::Skipped);
+        };
+        if stats.error_nodes > 0 {
+          error_files.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+          error_nodes.fetch_add(stats.error_nodes as u64, std::sync::atomic::Ordering::Relaxed);
+          error_bytes.fetch_add(stats.error_bytes, std::sync::atomic::Ordering::Relaxed);
         }
-      }
-      // Changed, new, or cache-missing: re-parse (unreadable files are skipped, not fatal).
-      // Encode-only extraction (hyperopt pass 10, re-landed post-merge): borrowed parts
-      // stream straight to `.vpb` bytes — no owned product is ever materialized for a
-      // fresh parse. The worker applies from a view over these bytes, then the SAME
-      // buffer reaches the pack through the fresh sink above. The buffer is taken out
-      // of the scratch first (read_source's borrow spans the whole extraction) and
-      // restored on the skip paths so its capacity keeps recycling.
-      let mut encode = pack_pool.grab();
-      let Ok(source) = scratch.read_source(Path::new(&entry.path)) else {
-        pack_pool.give(encode);
-        return Ok(StreamWork::Skipped);
-      };
-      let Some(stats) = extractor.extract_product_encoded(
-        &entry.path,
-        source,
-        entry.size,
-        entry.mtime_ns,
-        &mut encode,
-      ) else {
-        pack_pool.give(encode);
-        return Ok(StreamWork::Skipped);
-      };
-      if stats.error_nodes > 0 {
-        error_files.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        error_nodes.fetch_add(stats.error_nodes as u64, std::sync::atomic::Ordering::Relaxed);
-        error_bytes.fetch_add(stats.error_bytes, std::sync::atomic::Ordering::Relaxed);
-      }
-      let unhealthy = policy.is_unhealthy(stats.error_bytes, entry.size);
-      if unhealthy && policy.mode == ParseHealthMode::Fail {
-        note_unhealthy(&entry.path, stats.error_bytes, entry.size);
-      }
-      if unhealthy && policy.mode == ParseHealthMode::Exclude {
-        // Banked in the pack (live_paths keeps it) but absent from this build's graph —
-        // ship the bytes here and skip the apply.
-        excluded_files.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        pack_sink
-          .send(PackMsg {
-            path: entry.path.clone(),
-            body: encode,
-          })
-          .map_err(send_fatal)?;
-        return Ok(StreamWork::Skipped);
-      }
-      Ok(StreamWork::ParsedEncoded(entry.path.clone(), encode))
-    },
-  );
-  drop(pack_sink);
-  // The pack writer's tail (consolidation + flush of a ~0.5 GB pack at kernel scale) is
-  // pure I/O nothing before the commit reads — it keeps running while cochange, the table,
-  // resolution, and the seal proceed; every exit below joins it (the staged directory must
-  // never outlive an abandoned build with a writer still in it).
-  let (mut writer, spilled_refs, stream, mut arg_spill) = match stream_result {
-    Ok(parts) => parts,
-    Err(err) => {
-      let _ = pack_thread.join();
-      return Err(err.into());
-    }
-  };
-  // Near-clone pairing starts HERE — its input (the sig spill) closed with the stream, and
-  // it needs nothing else, so it overlaps the pack tail, cochange, the table build, AND
-  // resolution instead of only the link (it was the link's critical path by ~110ms at
-  // kernel scale).
-  let pairing = match vorpal_ingest::spawn_sig_pairing(&mut arg_spill) {
-    Ok(handle) => handle,
-    Err(err) => {
-      let _ = pack_thread.join();
-      return Err(err.into());
-    }
-  };
-  // Fail policy judges here — before sealing, before the generation commits: nothing is
-  // published, and the message lists the worst offenders with their damage ratios.
-  let offenders = unhealthy_files.into_inner().unwrap();
-  if !offenders.is_empty() {
-    let _ = pack_thread.join();
-    let mut sorted = offenders;
-    sorted.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    let shown: Vec<String> = sorted
-      .iter()
-      .take(5)
-      .map(|(path, ratio)| format!("{path} ({:.1}% error bytes)", ratio * 100.0))
-      .collect();
-    return Err(
-      format!(
-        "parse-health policy 'fail' (max error ratio {:.3}): {} file(s) unhealthy — {}{}",
-        policy.max_error_ratio,
-        sorted.len(),
-        shown.join(", "),
-        if sorted.len() > shown.len() { ", …" } else { "" }
-      )
-      .into(),
+        let unhealthy = policy.is_unhealthy(stats.error_bytes, entry.size);
+        if unhealthy && policy.mode == ParseHealthMode::Fail {
+          note_unhealthy(&entry.path, stats.error_bytes, entry.size);
+        }
+        if unhealthy && policy.mode == ParseHealthMode::Exclude {
+          // Banked in the pack (live_paths keeps it) but absent from this build's graph —
+          // ship the bytes here and skip the apply.
+          excluded_files.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+          pack_sink
+            .send(PackMsg {
+              path: entry.path.clone(),
+              body: encode,
+            })
+            .map_err(send_fatal)?;
+          return Ok(StreamWork::Skipped);
+        }
+        Ok(StreamWork::ParsedEncoded(entry.path.clone(), encode))
+      },
     );
-  }
-  // Hard-limit gate before sealing (IMPROVEMENTS §12): node ids, graph endpoints, and string-heap
-  // offsets are all 32-bit on disk. Rather than let a corpus past those ceilings silently wrap a
-  // cast and persist a corrupt index, fail loudly and actionably. The heap grows monotonically,
-  // so a single check on its final size proves no intermediate offset wrapped.
-  const U32_CEIL: usize = u32::MAX as usize;
-  if writer.node_count() > U32_CEIL {
-    let _ = pack_thread.join();
-    return Err(format!(
-      "index exceeds the supported node limit: {} definitions (max {U32_CEIL}); node ids are \
-       32-bit — split the corpus into multiple indexes",
-      writer.node_count()
-    )
-    .into());
-  }
-  if writer.heap_len() > U32_CEIL as u64 {
-    let _ = pack_thread.join();
-    return Err(format!(
-      "index string heap exceeds the 4 GiB addressable limit: {} bytes (max {U32_CEIL}); \
-       names/paths/signatures use 32-bit offsets — split the corpus into multiple indexes",
-      writer.heap_len()
-    )
-    .into());
-  }
-  // Extraction/commit scratch (products in transit, per-worker buffers, shard canonicals)
-  // is dead now — hand its pages back before the link pass allocates the table and edges.
-  vorpal_ingest::release_freed_pages();
-  let (reparsed, replayed) = (stream.parsed, stream.replayed);
-
-  // Temporal coupling (ADOPTION #27): files that changed together in recent git history
-  // gain symmetric `changes_with` edges between their File nodes — derived from `git log`,
-  // bounded, and stated on the report when nothing could be computed.
-  vorpal_kg::phase_stamp("cochange: start");
-  let cochange = cochange::finish(
-    cochange_pending,
-    src,
-    manifest.entries().iter().map(|e| e.path.as_str()),
-  );
-  let mut cochange_edges = 0u64;
-  if !cochange.edges.is_empty() {
-    // File-node lookup by an on-demand scan of the writer's rows — per-file identity keys
-    // are shed as files land (`forget_identity_scope`), and a resident path map would sit
-    // in memory through the whole stream phase to answer this once. Only the paths the
-    // pass actually relates are collected.
-    let wanted: HashSet<&str> = cochange
-      .edges
-      .iter()
-      .flat_map(|e| [e.a.as_str(), e.b.as_str()])
-      .collect();
-    let mut file_ids: HashMap<&str, NodeId> = HashMap::with_capacity(wanted.len());
-    writer.for_each_file(|id, path| {
-      if let Some(&key) = wanted.get(path) {
-        file_ids.insert(key, id);
+    drop(pack_sink);
+    // The pack writer's tail (consolidation + flush) is pure I/O nothing before the commit
+    // reads — it keeps running while cochange, the table, resolution, and the seal proceed;
+    // every exit below joins it (the staged directory must never outlive an abandoned build
+    // with a writer still in it).
+    let (mut writer, spilled_refs, stream, mut arg_spill) = match stream_result {
+      Ok(parts) => parts,
+      Err(err) => {
+        let _ = pack_thread.join();
+        return Err(err.into());
       }
-    });
-    for edge in &cochange.edges {
-      if let (Some(&a), Some(&b)) = (file_ids.get(edge.a.as_str()), file_ids.get(edge.b.as_str())) {
-        let label = vorpal_kg::EdgeType::CHANGES_WITH.with_confidence(edge.confidence);
-        writer.add_edge(a, b, label);
-        writer.add_edge(b, a, label);
-        cochange_edges += 1;
+    };
+    // Near-clone pairing starts HERE — its input (the sig spill) closed with the stream, and
+    // it needs nothing else, so it overlaps the pack tail, cochange, the table build, AND
+    // resolution instead of only the link (it was the link's critical path by ~110ms at
+    // kernel scale).
+    let pairing = match vorpal_ingest::spawn_sig_pairing(&mut arg_spill) {
+      Ok(handle) => handle,
+      Err(err) => {
+        let _ = pack_thread.join();
+        return Err(err.into());
       }
-    }
-  }
-  let cochange_note = cochange.note;
-  vorpal_kg::phase_stamp("cochange: done");
-
-  // Loose-file hygiene: everything snapshotted above is now consolidated in the pack (or
-  // superseded by a re-parse, or stale) — delete it. Files banked by searches *during* this
-  // run are not in the snapshot and survive untouched.
-  for name in &loose {
-    let _ = fs::remove_file(products_dir.join(name));
-  }
-
-  // Full re-link from the complete product set: identity, resolution, and edges are recomputed
-  // from scratch, so stale state is structurally impossible; resolution links the merged
-  // graph over the sharded table/resolve passes.
-  let linked = vorpal_ingest::link_writer_spilled_with_flows(
-    &interner,
-    writer,
-    spilled_refs,
-    &Resolver::new(),
-    Some(arg_spill),
-    pairing,
-  );
-  let (kg, resolve, evidence, flows, similar, request_report, sig_rows, reach_graph) =
-    match linked {
-    Ok(parts) => parts,
-    Err(err) => {
+    };
+    // Fail policy judges here — before sealing, before the generation commits: nothing is
+    // published, and the message lists the worst offenders with their damage ratios.
+    let offenders = unhealthy_files.into_inner().unwrap();
+    if !offenders.is_empty() {
       let _ = pack_thread.join();
-      return Err(err.into());
+      let mut sorted = offenders;
+      sorted.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+      let shown: Vec<String> = sorted
+        .iter()
+        .take(5)
+        .map(|(path, ratio)| format!("{path} ({:.1}% error bytes)", ratio * 100.0))
+        .collect();
+      return Err(
+        format!(
+          "parse-health policy 'fail' (max error ratio {:.3}): {} file(s) unhealthy — {}{}",
+          policy.max_error_ratio,
+          sorted.len(),
+          shown.join(", "),
+          if sorted.len() > shown.len() { ", …" } else { "" }
+        )
+        .into(),
+      );
     }
+    // Hard-limit gate before sealing (IMPROVEMENTS §12): node ids, graph endpoints, and string-heap
+    // offsets are all 32-bit on disk. Rather than let a corpus past those ceilings silently wrap a
+    // cast and persist a corrupt index, fail loudly and actionably. The heap grows monotonically,
+    // so a single check on its final size proves no intermediate offset wrapped.
+    const U32_CEIL: usize = u32::MAX as usize;
+    if writer.node_count() > U32_CEIL {
+      let _ = pack_thread.join();
+      return Err(format!(
+        "index exceeds the supported node limit: {} definitions (max {U32_CEIL}); node ids are \
+         32-bit — split the corpus into multiple indexes",
+        writer.node_count()
+      )
+      .into());
+    }
+    if writer.heap_len() > U32_CEIL as u64 {
+      let _ = pack_thread.join();
+      return Err(format!(
+        "index string heap exceeds the 4 GiB addressable limit: {} bytes (max {U32_CEIL}); \
+         names/paths/signatures use 32-bit offsets — split the corpus into multiple indexes",
+        writer.heap_len()
+      )
+      .into());
+    }
+    // Extraction/commit scratch (products in transit, per-worker buffers, shard canonicals)
+    // is dead now — hand its pages back before the link pass allocates the table and edges.
+    vorpal_ingest::release_freed_pages();
+    let (reparsed, replayed) = (stream.parsed, stream.replayed);
+
+    // Temporal coupling (ADOPTION #27): files that changed together in recent git history
+    // gain symmetric `changes_with` edges between their File nodes — derived from `git log`,
+    // bounded, and stated on the report when nothing could be computed.
+    vorpal_kg::phase_stamp("cochange: start");
+    let cochange = cochange::finish(
+      cochange_pending,
+      src,
+      manifest.entries().iter().map(|e| e.path.as_str()),
+    );
+    let mut cochange_edges = 0u64;
+    if !cochange.edges.is_empty() {
+      // File-node lookup by an on-demand scan of the writer's rows — per-file identity keys
+      // are shed as files land (`forget_identity_scope`), and a resident path map would sit
+      // in memory through the whole stream phase to answer this once. Only the paths the
+      // pass actually relates are collected.
+      let wanted: HashSet<&str> = cochange
+        .edges
+        .iter()
+        .flat_map(|e| [e.a.as_str(), e.b.as_str()])
+        .collect();
+      let mut file_ids: HashMap<&str, NodeId> = HashMap::with_capacity(wanted.len());
+      writer.for_each_file(|id, path| {
+        if let Some(&key) = wanted.get(path) {
+          file_ids.insert(key, id);
+        }
+      });
+      for edge in &cochange.edges {
+        if let (Some(&a), Some(&b)) = (file_ids.get(edge.a.as_str()), file_ids.get(edge.b.as_str())) {
+          let label = vorpal_kg::EdgeType::CHANGES_WITH.with_confidence(edge.confidence);
+          writer.add_edge(a, b, label);
+          writer.add_edge(b, a, label);
+          cochange_edges += 1;
+        }
+      }
+    }
+    let cochange_note = cochange.note;
+    vorpal_kg::phase_stamp("cochange: done");
+
+    // Loose-file hygiene: everything snapshotted above is now consolidated in the pack (or
+    // superseded by a re-parse, or stale) — delete it. Files banked by searches *during* this
+    // run are not in the snapshot and survive untouched.
+    for name in &loose {
+      let _ = fs::remove_file(products_dir.join(name));
+    }
+
+    // Full re-link from the complete product set: identity, resolution, and edges are recomputed
+    // from scratch, so stale state is structurally impossible; resolution links the merged
+    // graph over the sharded table/resolve passes, returning BEFORE seal so `interner` drops
+    // right at the end of this block.
+    let linked = vorpal_ingest::StreamStats::link_spilled_unsealed(
+      &interner,
+      writer,
+      spilled_refs,
+      &Resolver::new(),
+      Some(arg_spill),
+      pairing,
+    );
+    let (writer, resolve, evidence, evidence_alts, flows, similar, request_report, sig_rows, reach_graph) =
+      match linked {
+        Ok(parts) => parts,
+        Err(err) => {
+          let _ = pack_thread.join();
+          return Err(err.into());
+        }
+      };
+    (
+      writer,
+      reparsed,
+      replayed,
+      cochange_edges,
+      cochange_note,
+      resolve,
+      evidence,
+      evidence_alts,
+      flows,
+      similar,
+      request_report,
+      sig_rows,
+      reach_graph,
+    )
   };
+  // `interner`, `table`, and all link transients are now DEAD — purge their pages back to
+  // the OS BEFORE `writer.seal()` allocates the node segment and CSR/CSC buffers.
+  vorpal_ingest::release_freed_pages();
+  vorpal_kg::phase_stamp("link: seal start");
+  let kg = writer.seal();
+  vorpal_ingest::release_freed_pages();
+  vorpal_kg::phase_stamp("link: seal done");
   let report = IndexReport {
     reused: false,
     graph_reused: false,
@@ -1252,6 +1290,7 @@ fn build_index_inner(
       prior,
       staging,
       evidence,
+      evidence_alts,
       flows,
       sigs: sig_rows,
       manifest,
@@ -1267,43 +1306,28 @@ fn build_index_inner(
   pack_thread
     .join()
     .expect("pack writer panicked")?;
-  // Persist the evidence sidecar (§5) and the graph segments CONCURRENTLY: they are
-  // independent artifacts in the same staged generation, and running them serially left
-  // 17 cores idle for the longer of the two. Evidence is canonically sorted (total order)
-  // inside its saver, so it still joins the content identity deterministically. The
-  // manifest stays strictly last — it is the commit point.
+  // Build the dense-id ⇄ (file_key, ordinal) map ONCE and share it across evidence, sigs,
+  // and `kg.save_with_id_map` (eliminates a duplicate 142 MB dense_table at kernel scale).
+  // Stage evidence (+ drop!) BEFORE `kg.save_with_id_map` so Peak RSS never stacks the
+  // evidence array on top of node/edge slabs and `names.idx` sort arrays, while each phase
+  // gets the full rayon thread pool with zero oversubscription.
   let evidence_bases = kg.node_id_map(&layout)?;
-  let (evidence_result, dataflow_result, sigs_result, reach_result, kg_result) = std::thread::scope(|scope| {
-    let evidence_task = scope.spawn(|| {
-      let evidence_layout = match &evidence_bases {
-        None => vorpal_kg::EvidenceLayout::Flat,
-        Some(map) => vorpal_kg::EvidenceLayout::Bucketed {
-          nodes: map,
-          prior: Some(&prior),
-        },
-      };
-      vorpal_kg::save_evidence_with(&staging, evidence, &evidence_layout)
-    });
-    let dataflow_task = scope.spawn(|| vorpal_kg::save_dataflow(&staging, flows));
-    let sigs_task = scope.spawn(|| save_sig_family(&staging, &sig_rows, &evidence_bases, &prior));
-    // The include-edge graph scoped composes replay the reach oracle from — a
-    // single canonical artifact beside dataflow.bin (see resolve::reach).
-    let reach_result = fs::write(staging.join("reach.bin"), &reach_graph);
-    drop(reach_graph);
-    let kg_result = kg.save_with(&staging, &layout);
-    (
-      evidence_task.join().map_err(|_| io::Error::other("evidence saver panicked")),
-      dataflow_task.join().map_err(|_| io::Error::other("dataflow saver panicked")),
-      sigs_task.join().map_err(|_| io::Error::other("sigs saver panicked")),
-      reach_result,
-      kg_result,
-    )
-  });
-  evidence_result??;
-  dataflow_result??;
-  sigs_result??;
-  reach_result?;
-  kg_result?;
+  let evidence_layout = match &evidence_bases {
+    None => vorpal_kg::EvidenceLayout::Flat,
+    Some(map) => vorpal_kg::EvidenceLayout::Bucketed {
+      nodes: map,
+      prior: Some(&prior),
+    },
+  };
+  evidence_layout.save_packed(&staging, evidence, evidence_alts)?;
+  vorpal_kg::save_dataflow(&staging, flows)?;
+  save_sig_family(&staging, &sig_rows, &evidence_bases, &prior)?;
+  drop(sig_rows);
+  fs::write(staging.join("reach.bin"), &reach_graph)?;
+  drop(reach_graph);
+  vorpal_ingest::release_freed_pages();
+  kg.save_with_id_map(&staging, &layout, evidence_bases.as_ref())?;
+  drop(evidence_bases);
   manifest.save(&staging.join("manifest.bin"))?;
   // Commit: name the staged generation by its content, atomically repoint CURRENT, GC.
   commit_generation(out, &prior, staging)?;

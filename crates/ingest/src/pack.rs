@@ -870,12 +870,74 @@ impl PackWriter {
     let PackWriter { dir, rx, tx, pool, reader, root, format } = self;
     let this = FinishState { dir, rx, pool, reader };
     drop(tx);
+    match format {
+      PackFormat::Flat => this.finish_flat(live),
+      PackFormat::Bucketed => {
+        let Some(root) = root else {
+          return Err(io::Error::other(
+            "bucketed pack publish requires the canonical tree root",
+          ));
+        };
+        let live_paths: Vec<String> = live.into_iter().collect();
+        if live_paths.is_empty() {
+          this.finish_bucketed_unseeded(&root)
+        } else {
+          this.finish_bucketed_direct(live_paths, &root)
+        }
+      }
+    }
+  }
+}
+
+/// Write one length-prefixed pack record (`[path_len][path][body_len][body]`) and return
+/// `(body_at, new_at)`.
+fn write_pack_record<W: Write>(
+  out: &mut W,
+  at: u64,
+  key: &str,
+  body: &[u8],
+) -> io::Result<(u64, u64)> {
+  out.write_all(&(key.len() as u32).to_le_bytes())?;
+  out.write_all(key.as_bytes())?;
+  out.write_all(&(body.len() as u32).to_le_bytes())?;
+  out.write_all(body)?;
+  let body_at = at + 4 + key.len() as u64 + 4;
+  Ok((body_at, body_at + body.len() as u64))
+}
+
+fn open_bucket_out(
+  path: &Path,
+  bucket_idx: u32,
+) -> io::Result<HashingWriter<BufWriter<fs::File>>> {
+  let file = fs::File::create(path)?;
+  let mut out = HashingWriter::new(BufWriter::with_capacity(256 << 10, file));
+  out.write_all(BUCKET_MAGIC)?;
+  out.write_all(&BUCKET_VERSION.to_le_bytes())?;
+  out.write_all(&bucket_idx.to_le_bytes())?;
+  Ok(out)
+}
+
+fn is_fd_exhausted(err: &io::Error) -> bool {
+  #[cfg(unix)]
+  {
+    matches!(err.raw_os_error(), Some(24 | 23)) // EMFILE (24), ENFILE (23)
+  }
+  #[cfg(not(unix))]
+  {
+    let _ = err;
+    false
+  }
+}
+
+impl FinishState {
+  /// Legacy flat (v1) drain + canonical publish (kept for `VORPAL_FORMAT=flat`).
+  fn finish_flat(self, live: impl IntoIterator<Item = String>) -> io::Result<()> {
     // Fresh spool for this run's appended records (magic + version header first). A side
     // file, not `products.pack` itself: the reader may be mapping a same-named prior pack in
     // this very directory (legacy flat layout, tests), and truncating it in place would
     // clobber the bodies reuse is about to copy. The canonical pack lands via tmp + rename at
     // the end, so `products.pack` is only ever a complete prior pack or a complete new one.
-    let spool_path = this.dir.join("products.pack.spool");
+    let spool_path = self.dir.join("products.pack.spool");
     let mut file = fs::File::create(&spool_path)?;
     file.write_all(PACK_MAGIC)?;
     file.write_all(&PACK_VERSION.to_le_bytes())?;
@@ -884,47 +946,696 @@ impl PackWriter {
 
     let mut entries: Vec<(String, BodySource)> = Vec::new();
     let mut appended: std::collections::HashSet<Box<str>> = std::collections::HashSet::new();
-    while let Ok(PackMsg { path, body }) = this.rx.recv() {
-      out.write_all(&(path.len() as u32).to_le_bytes())?;
-      out.write_all(path.as_bytes())?;
-      out.write_all(&(body.len() as u32).to_le_bytes())?;
-      out.write_all(&body)?;
-      let body_at = at + 4 + path.len() as u64 + 4;
+    while let Ok(PackMsg { path, body }) = self.rx.recv() {
+      let (body_at, next_at) = write_pack_record(&mut out, at, &path, &body)?;
       appended.insert(path.as_str().into());
       let body_len = body.len();
       // Spent body back to the workers' warm-buffer pool.
-      this.pool.give(body);
+      self.pool.give(body);
       entries.push((path, BodySource::Appended((body_at, body_len as u32))));
-      at = body_at + body_len as u64;
+      at = next_at;
     }
     out.flush()?;
     drop(out);
-    // Bulk reuse: every live path not re-appended carries over from the prior pack (the
-    // reader answers under either layout — this is also the one-time v1→v2 migration path:
-    // the first bucketed publish reuses every flat-pack body without a re-extract).
-    if let Some(reader) = &this.reader {
+    if let Some(reader) = &self.reader {
       for path in live {
         if !appended.contains(path.as_str()) && reader.entry(&path).is_some() {
           entries.push((path, BodySource::Reused));
         }
       }
     }
+    self.publish_flat(entries, &spool_path)
+  }
 
-    match format {
-      PackFormat::Flat => this.publish_flat(entries, &spool_path),
-      PackFormat::Bucketed => {
-        let Some(root) = root else {
-          return Err(io::Error::other(
-            "bucketed pack publish requires the canonical tree root",
-          ));
-        };
-        this.publish_bucketed(entries, &spool_path, &root)
+  /// Bucketed (v2) publish when the caller supplied no `live` path list (e.g., unit tests
+  /// feeding small sets directly through the sink). Buffers in RAM up to 64 MiB and writes
+  /// buckets in parallel waves without touching a giant monolithic spool file for small sets;
+  /// falls back to a temp spool only if unseeded appends exceed 64 MiB.
+  fn finish_bucketed_unseeded(self, root: &str) -> io::Result<()> {
+    const RAM_CAP: usize = 64 << 20;
+    let mut ram_entries: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut ram_bytes = 0usize;
+    let mut spool: Option<(PathBuf, BufWriter<fs::File>, u64)> = None;
+    let mut spool_entries: Vec<(String, BodySource)> = Vec::new();
+
+    while let Ok(PackMsg { path, body }) = self.rx.recv() {
+      if spool.is_none() && ram_bytes + body.len() <= RAM_CAP {
+        ram_bytes += body.len();
+        ram_entries.push((path, body));
+        continue;
+      }
+      if spool.is_none() {
+        let spool_path = self.dir.join("products.pack.spool");
+        let mut file = fs::File::create(&spool_path)?;
+        file.write_all(PACK_MAGIC)?;
+        file.write_all(&PACK_VERSION.to_le_bytes())?;
+        let mut out = BufWriter::with_capacity(1 << 20, file);
+        let mut at = 8u64;
+        for (p, b) in ram_entries.drain(..) {
+          let (body_at, next_at) = write_pack_record(&mut out, at, &p, &b)?;
+          let len = b.len() as u32;
+          self.pool.give(b);
+          spool_entries.push((p, BodySource::Appended((body_at, len))));
+          at = next_at;
+        }
+        spool = Some((spool_path, out, at));
+      }
+      let (_, out, at) = spool.as_mut().expect("initialized above");
+      let (body_at, next_at) = write_pack_record(out, *at, &path, &body)?;
+      let len = body.len() as u32;
+      self.pool.give(body);
+      spool_entries.push((path, BodySource::Appended((body_at, len))));
+      *at = next_at;
+    }
+
+    if let Some((spool_path, mut out, _)) = spool {
+      out.flush()?;
+      drop(out);
+      return self.publish_bucketed(spool_entries, &spool_path, root);
+    }
+
+    // Pure in-RAM parallel bucketed publish (zero spool I/O!).
+    use rayon::prelude::*;
+    let buckets = bucket_count_effective(ram_entries.len());
+    let products = self.dir.join(PACK_DIR);
+    fs::create_dir_all(&products)?;
+    let mut by_bucket: Vec<Vec<(String, Vec<u8>)>> = (0..buckets).map(|_| Vec::new()).collect();
+    for (path, body) in ram_entries {
+      let rel = tree_relative(&path, root).to_string();
+      let k = bucket_of(&rel, buckets) as usize;
+      by_bucket[k].push((rel, body));
+    }
+    type BucketSlots = Vec<(String, u64, u32)>;
+    type BucketItems = Vec<(String, Vec<u8>)>;
+    const WAVE: usize = 16;
+    let mut toc_rows: Vec<BucketMeta> = Vec::with_capacity(buckets as usize);
+    let mut slots: BucketSlots = Vec::new();
+    let mut iter = by_bucket.into_iter().enumerate();
+    loop {
+      let chunk: Vec<(usize, BucketItems)> = iter.by_ref().take(WAVE).collect();
+      if chunk.is_empty() {
+        break;
+      }
+      let built: io::Result<Vec<(BucketMeta, BucketSlots)>> = chunk
+        .into_par_iter()
+        .map(|(k, mut items)| {
+          items.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+          let tmp = products.join(format!("{k:04}.pack.tmp"));
+          let mut out = open_bucket_out(&tmp, k as u32)?;
+          let mut at = BUCKET_HEADER as u64;
+          let mut bucket_slots = Vec::with_capacity(items.len());
+          for (rel, body) in items {
+            let (body_at, next_at) = write_pack_record(&mut out, at, &rel, &body)?;
+            bucket_slots.push((rel, body_at, body.len() as u32));
+            at = next_at;
+            self.pool.give(body);
+          }
+          out.flush()?;
+          let digest = out.hash.digest();
+          let written = out.written;
+          drop(out);
+          fs::rename(&tmp, products.join(format!("{k:04}.pack")))?;
+          Ok((
+            BucketMeta {
+              entries: bucket_slots.len() as u32,
+              len: written,
+              digest,
+            },
+            bucket_slots,
+          ))
+        })
+        .collect();
+      for (meta, bucket_slots) in built? {
+        toc_rows.push(meta);
+        slots.extend(bucket_slots);
       }
     }
+    self.write_bucketed_toc(&products, buckets, &toc_rows, &slots)
   }
-}
 
-impl FinishState {
+  /// Zero-spool direct-to-bucket streaming publish (production cold AND incremental path):
+  /// because `live_paths` is known up front and the streaming pipeline feeds files in
+  /// bucket-major, path-sorted order, records matching a bucket's next canonical slot stream
+  /// DIRECTLY into `products/{k:04}.pack.tmp` (hashing on the fly) and rename to
+  /// `products/{k:04}.pack` as soon as the bucket completes — writing every `.vpb` byte ONCE
+  /// instead of spooling 3+ GB and rewriting serially at `finish()`.
+  ///
+  /// Out-of-order arrivals (worker jitter, LPT giant files, or incremental re-parses mixed
+  /// with reused entries) buffer in bounded RAM (`64 MiB` total / `16 MiB` per bucket) and
+  /// spill only the overflow to tiny per-bucket `.stage` files, which are folded onto the
+  /// bucket's already-written canonical prefix in parallel waves of 16 at close. Unchanged
+  /// buckets with zero appends hard-link straight from `prior` with zero I/O.
+  fn finish_bucketed_direct(self, live_paths: Vec<String>, root: &str) -> io::Result<()> {
+    use rayon::prelude::*;
+
+    const TOTAL_PENDING_RAM_CAP: usize = 64 << 20;
+    const BUCKET_PENDING_RAM_CAP: usize = 16 << 20;
+    const MAX_OPEN_OUT_FDS: usize = 64;
+
+    struct DirectBucket {
+      bucket_idx: u32,
+      /// Canonical sorted `(rel, abs)` paths expected in this bucket.
+      expected: Vec<(String, String)>,
+      /// Whether `expected[idx]` was freshly appended on `rx`.
+      appended: Vec<bool>,
+      appended_count: usize,
+      /// Next index in `expected` to stream directly into `out`.
+      next_idx: usize,
+      /// Lowest index spilled to `stage_path` (`usize::MAX` if none). Direct prefix
+      /// streaming never advances past `min_staged_idx`.
+      min_staged_idx: usize,
+      pending_ram: std::collections::BTreeMap<usize, Vec<u8>>,
+      pending_ram_bytes: usize,
+      stage_path: Option<PathBuf>,
+      stage_at: u64,
+      stage_entries: Vec<(usize, u64, u32)>,
+      out_path: PathBuf,
+      out: Option<HashingWriter<BufWriter<fs::File>>>,
+      out_at: u64,
+      slots: Vec<(String, u64, u32)>,
+      finalized: Option<BucketMeta>,
+    }
+
+    impl DirectBucket {
+      fn spill_pending_to_stage(
+        &mut self,
+        products: &Path,
+        pool: &PackBufPool,
+        total_pending_ram: &mut usize,
+      ) -> io::Result<()> {
+        if self.pending_ram.is_empty() {
+          return Ok(());
+        }
+        let stage_path = self
+          .stage_path
+          .get_or_insert_with(|| products.join(format!("{:04}.stage", self.bucket_idx)))
+          .clone();
+        let file = fs::OpenOptions::new()
+          .create(true)
+          .append(true)
+          .open(&stage_path)?;
+        let mut out = BufWriter::with_capacity(128 << 10, file);
+        let pending = std::mem::take(&mut self.pending_ram);
+        for (idx, body) in pending {
+          let off = self.stage_at;
+          out.write_all(&body)?;
+          let len = body.len() as u32;
+          self.stage_at += body.len() as u64;
+          self.stage_entries.push((idx, off, len));
+          if idx < self.min_staged_idx {
+            self.min_staged_idx = idx;
+          }
+          pool.give(body);
+        }
+        out.flush()?;
+        drop(out);
+        *total_pending_ram = total_pending_ram.saturating_sub(self.pending_ram_bytes);
+        self.pending_ram_bytes = 0;
+        Ok(())
+      }
+
+      fn write_next_direct(
+        &mut self,
+        body: Vec<u8>,
+        pool: &PackBufPool,
+        open_out_fds: &mut usize,
+      ) -> io::Result<Option<Vec<u8>>> {
+        if self.out.is_none() {
+          if *open_out_fds >= MAX_OPEN_OUT_FDS {
+            return Ok(Some(body));
+          }
+          match open_bucket_out(&self.out_path, self.bucket_idx) {
+            Ok(writer) => {
+              self.out = Some(writer);
+              self.out_at = BUCKET_HEADER as u64;
+              *open_out_fds += 1;
+            }
+            Err(err) if is_fd_exhausted(&err) => {
+              return Ok(Some(body));
+            }
+            Err(err) => return Err(err),
+          }
+        }
+        let rel = &self.expected[self.next_idx].0;
+        let out = self.out.as_mut().expect("opened above");
+        let (body_at, next_at) = write_pack_record(out, self.out_at, rel, &body)?;
+        self.out_at = next_at;
+        self.slots.push((rel.clone(), body_at, body.len() as u32));
+        pool.give(body);
+        self.next_idx += 1;
+        Ok(None)
+      }
+
+      fn try_finalize_complete(
+        &mut self,
+        products: &Path,
+        open_out_fds: &mut usize,
+      ) -> io::Result<()> {
+        if self.next_idx == self.expected.len()
+          && self.stage_entries.is_empty()
+          && self.pending_ram.is_empty()
+        {
+          if let Some(mut out) = self.out.take() {
+            out.flush()?;
+            let digest = out.hash.digest();
+            let written = out.written;
+            drop(out);
+            *open_out_fds = open_out_fds.saturating_sub(1);
+            fs::rename(&self.out_path, products.join(format!("{:04}.pack", self.bucket_idx)))?;
+            self.finalized = Some(BucketMeta {
+              entries: self.slots.len() as u32,
+              len: written,
+              digest,
+            });
+          }
+        }
+        Ok(())
+      }
+    }
+
+    let provisional_buckets = bucket_count_effective(live_paths.len());
+    let products = self.dir.join(PACK_DIR);
+    fs::create_dir_all(&products)?;
+
+    let mut per_bucket_paths: Vec<Vec<(String, String)>> =
+      (0..provisional_buckets).map(|_| Vec::new()).collect();
+    for abs in live_paths {
+      let rel = tree_relative(&abs, root).to_string();
+      let k = bucket_of(&rel, provisional_buckets) as usize;
+      per_bucket_paths[k].push((rel, abs));
+    }
+    let mut buckets: Vec<DirectBucket> = per_bucket_paths
+      .into_iter()
+      .enumerate()
+      .map(|(k, mut expected)| {
+        expected.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        expected.dedup_by(|a, b| a.0 == b.0);
+        let len = expected.len();
+        DirectBucket {
+          bucket_idx: k as u32,
+          expected,
+          appended: vec![false; len],
+          appended_count: 0,
+          next_idx: 0,
+          min_staged_idx: usize::MAX,
+          pending_ram: std::collections::BTreeMap::new(),
+          pending_ram_bytes: 0,
+          stage_path: None,
+          stage_at: 0,
+          stage_entries: Vec::new(),
+          out_path: products.join(format!("{k:04}.pack.tmp")),
+          out: None,
+          out_at: BUCKET_HEADER as u64,
+          slots: Vec::with_capacity(len),
+          finalized: None,
+        }
+      })
+      .collect();
+
+    let mut total_pending_ram = 0usize;
+    let mut open_out_fds = 0usize;
+    let mut unexpected: Vec<(String, Vec<u8>)> = Vec::new();
+
+    while let Ok(PackMsg { path, body }) = self.rx.recv() {
+      let rel = tree_relative(&path, root);
+      let k = bucket_of(rel, provisional_buckets) as usize;
+      let bucket = &mut buckets[k];
+      let Ok(idx) = bucket
+        .expected
+        .binary_search_by(|(r, _)| r.as_str().cmp(rel))
+      else {
+        unexpected.push((path, body));
+        continue;
+      };
+      if !bucket.appended[idx] {
+        bucket.appended[idx] = true;
+        bucket.appended_count += 1;
+      } else if idx < bucket.next_idx {
+        // Already streamed in canonical position; ignore duplicate send.
+        self.pool.give(body);
+        continue;
+      }
+      if idx == bucket.next_idx && bucket.next_idx < bucket.min_staged_idx {
+        match bucket.write_next_direct(body, &self.pool, &mut open_out_fds)? {
+          None => {
+            while bucket.next_idx < bucket.min_staged_idx {
+              let Some(next_body) = bucket.pending_ram.remove(&bucket.next_idx) else {
+                break;
+              };
+              let len = next_body.len();
+              bucket.pending_ram_bytes -= len;
+              total_pending_ram -= len;
+              if let Some(returned) =
+                bucket.write_next_direct(next_body, &self.pool, &mut open_out_fds)?
+              {
+                let rlen = returned.len();
+                bucket.pending_ram.insert(bucket.next_idx, returned);
+                bucket.pending_ram_bytes += rlen;
+                total_pending_ram += rlen;
+                break;
+              }
+            }
+            bucket.try_finalize_complete(&products, &mut open_out_fds)?;
+            continue;
+          }
+          Some(returned) => {
+            // FD cap reached: buffer and spill below.
+            let len = returned.len();
+            if let Some(old) = bucket.pending_ram.insert(idx, returned) {
+              bucket.pending_ram_bytes -= old.len();
+              total_pending_ram -= old.len();
+              self.pool.give(old);
+            }
+            bucket.pending_ram_bytes += len;
+            total_pending_ram += len;
+          }
+        }
+      } else {
+        let len = body.len();
+        if let Some(old) = bucket.pending_ram.insert(idx, body) {
+          bucket.pending_ram_bytes -= old.len();
+          total_pending_ram -= old.len();
+          self.pool.give(old);
+        }
+        bucket.pending_ram_bytes += len;
+        total_pending_ram += len;
+      }
+
+      if buckets[k].pending_ram_bytes > BUCKET_PENDING_RAM_CAP {
+        buckets[k].spill_pending_to_stage(&products, &self.pool, &mut total_pending_ram)?;
+      }
+      while total_pending_ram > TOTAL_PENDING_RAM_CAP {
+        let Some((victim, _)) = buckets
+          .iter()
+          .enumerate()
+          .max_by_key(|(_, b)| b.pending_ram_bytes)
+          .filter(|(_, b)| b.pending_ram_bytes > 0)
+        else {
+          break;
+        };
+        buckets[victim].spill_pending_to_stage(&products, &self.pool, &mut total_pending_ram)?;
+      }
+    }
+
+    // Channel closed: compute the exact final live entry count to verify whether the
+    // bucket-count law still selects `provisional_buckets` (true unless skipped files
+    // crossed an exact 4096 * 2^p boundary or unexpected paths arrived).
+    let reader_ref = self.reader.as_deref();
+    let mut final_total = unexpected.len();
+    for bucket in &buckets {
+      if let Some(meta) = bucket.finalized {
+        final_total += meta.entries as usize;
+      } else {
+        final_total += bucket.slots.len();
+        for idx in bucket.next_idx..bucket.expected.len() {
+          if bucket.appended[idx]
+            || reader_ref.is_some_and(|r| r.entry(&bucket.expected[idx].1).is_some())
+          {
+            final_total += 1;
+          }
+        }
+      }
+    }
+    let final_buckets = bucket_count_effective(final_total);
+
+    if !unexpected.is_empty() || final_buckets != provisional_buckets {
+      // Rare boundary-crossing fallback: materialize into a temporary spool from our
+      // already-written prefixes + pending/stage + prior, then run canonical publish.
+      let spool_path = self.dir.join("products.pack.spool");
+      let mut spool_file = fs::File::create(&spool_path)?;
+      spool_file.write_all(PACK_MAGIC)?;
+      spool_file.write_all(&PACK_VERSION.to_le_bytes())?;
+      let mut spool_out = BufWriter::with_capacity(1 << 20, spool_file);
+      let mut spool_at = 8u64;
+      let mut entries: Vec<(String, BodySource)> = Vec::with_capacity(final_total);
+      let mut seen_rel: std::collections::HashSet<String> =
+        std::collections::HashSet::with_capacity(final_total);
+
+      for (path, body) in unexpected {
+        let (body_at, next_at) = write_pack_record(&mut spool_out, spool_at, &path, &body)?;
+        let len = body.len() as u32;
+        seen_rel.insert(tree_relative(&path, root).to_string());
+        self.pool.give(body);
+        entries.push((path, BodySource::Appended((body_at, len))));
+        spool_at = next_at;
+      }
+
+      for mut bucket in buckets {
+        // Flush any open partial prefix writer.
+        let prefix_path = if bucket.finalized.is_some() {
+          Some(products.join(format!("{:04}.pack", bucket.bucket_idx)))
+        } else if let Some(mut out) = bucket.out.take() {
+          out.flush()?;
+          drop(out);
+          Some(bucket.out_path.clone())
+        } else {
+          None
+        };
+        if let Some(ppath) = prefix_path {
+          if let Some(map) = PackReader::map_store(&ppath) {
+            let bytes = map.as_bytes();
+            for (i, (_, off, len)) in bucket.slots.iter().enumerate() {
+              let body = bytes
+                .get(*off as usize..(*off + u64::from(*len)) as usize)
+                .ok_or_else(|| io::Error::other("repack prefix slice out of bounds"))?;
+              let abs = &bucket.expected[i].1;
+              let (body_at, next_at) = write_pack_record(&mut spool_out, spool_at, abs, body)?;
+              seen_rel.insert(bucket.expected[i].0.clone());
+              entries.push((abs.clone(), BodySource::Appended((body_at, *len))));
+              spool_at = next_at;
+            }
+          }
+          let _ = fs::remove_file(&ppath);
+        }
+        let stage_map_store = bucket
+          .stage_path
+          .as_ref()
+          .and_then(|p| PackReader::map_store(p));
+        let mut stage_lookup: HashMap<usize, (u64, u32)> =
+          HashMap::with_capacity(bucket.stage_entries.len());
+        for &(idx, off, len) in &bucket.stage_entries {
+          stage_lookup.insert(idx, (off, len));
+        }
+        for idx in bucket.next_idx..bucket.expected.len() {
+          let (rel, abs) = &bucket.expected[idx];
+          if let Some(body) = bucket.pending_ram.remove(&idx) {
+            let (body_at, next_at) = write_pack_record(&mut spool_out, spool_at, abs, &body)?;
+            let len = body.len() as u32;
+            seen_rel.insert(rel.clone());
+            self.pool.give(body);
+            entries.push((abs.clone(), BodySource::Appended((body_at, len))));
+            spool_at = next_at;
+          } else if let Some(&(off, len)) = stage_lookup.get(&idx) {
+            let bytes = stage_map_store
+              .as_ref()
+              .map(|m| m.as_bytes())
+              .ok_or_else(|| io::Error::other("pack stage vanished before repack"))?;
+            let body = bytes
+              .get(off as usize..(off + u64::from(len)) as usize)
+              .ok_or_else(|| io::Error::other("pack stage entry out of bounds"))?;
+            let (body_at, next_at) = write_pack_record(&mut spool_out, spool_at, abs, body)?;
+            seen_rel.insert(rel.clone());
+            entries.push((abs.clone(), BodySource::Appended((body_at, len))));
+            spool_at = next_at;
+          } else if !seen_rel.contains(rel)
+            && reader_ref.is_some_and(|r| r.entry(abs).is_some())
+          {
+            seen_rel.insert(rel.clone());
+            entries.push((abs.clone(), BodySource::Reused));
+          }
+        }
+        drop(stage_map_store);
+        if let Some(sp) = bucket.stage_path {
+          let _ = fs::remove_file(sp);
+        }
+      }
+      spool_out.flush()?;
+      drop(spool_out);
+      return self.publish_bucketed(entries, &spool_path, root);
+    }
+
+    // Fast path (99.9999% of builds): provisional_buckets == final_buckets!
+    // Unchanged buckets hard-link straight from prior; any remaining partially-written or
+    // staged buckets finish in parallel waves of 16 (bounded FDs and bounded RAM).
+    let prior = self.reader.as_deref().filter(|r| r.is_bucketed());
+    let prior_meta: Option<&[BucketMeta]> = prior.and_then(|r| r.bucket_meta());
+    let same_dir = prior.is_some_and(|r| {
+      match (r.dir.canonicalize(), self.dir.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => r.dir == self.dir,
+      }
+    });
+    let linkable = prior_meta.is_some_and(|m| m.len() as u32 == final_buckets);
+
+    type BucketSlots = Vec<(String, u64, u32)>;
+    const WAVE: usize = 16;
+    let mut toc_rows: Vec<BucketMeta> = Vec::with_capacity(final_buckets as usize);
+    let mut slots: BucketSlots = Vec::with_capacity(final_total);
+    let mut iter = buckets.into_iter();
+    loop {
+      let chunk: Vec<DirectBucket> = iter.by_ref().take(WAVE).collect();
+      if chunk.is_empty() {
+        break;
+      }
+      let finished: io::Result<Vec<(BucketMeta, BucketSlots)>> = chunk
+        .into_par_iter()
+        .map(|mut bucket| -> io::Result<(BucketMeta, BucketSlots)> {
+          if let Some(meta) = bucket.finalized {
+            return Ok((meta, bucket.slots));
+          }
+          let k = bucket.bucket_idx;
+          // Hard-link carry: zero appends in this bucket, every live entry present in prior,
+          // and count matches prior's TOC row (mine ⊆ prior ∧ |mine| = |prior| ⇒ equal).
+          if bucket.appended_count == 0 && linkable {
+            let present_reused = bucket
+              .expected
+              .iter()
+              .filter(|(_, abs)| prior.is_some_and(|r| r.entry(abs).is_some()))
+              .count();
+            if prior_meta.is_some_and(|m| m[k as usize].entries as usize == present_reused) {
+              let (reader, meta) = match (prior, prior_meta) {
+                (Some(r), Some(m)) => (r, m[k as usize]),
+                _ => unreachable!("carry implies a TOC-consistent bucketed prior"),
+              };
+              let dst = products.join(format!("{k:04}.pack"));
+              let src = reader.dir.join(PACK_DIR).join(format!("{k:04}.pack"));
+              let linked = if same_dir {
+                fs::metadata(&dst).map(|s| s.len() == meta.len).unwrap_or(false)
+              } else {
+                let _ = fs::remove_file(&dst);
+                fs::hard_link(&src, &dst).is_ok()
+                  && fs::metadata(&dst).map(|s| s.len() == meta.len).unwrap_or(false)
+              };
+              if linked {
+                let carried_slots = reader
+                  .bucket_slots(k as u16)
+                  .into_iter()
+                  .map(|(p, off, len)| (p.to_string(), off, len))
+                  .collect();
+                return Ok((meta, carried_slots));
+              }
+            }
+          }
+
+          // Finish writing remaining indices onto `bucket.out` (continuing any already-written
+          // canonical prefix with its live HashingWriter state intact!).
+          let stage_map_store = bucket
+            .stage_path
+            .as_ref()
+            .and_then(|p| PackReader::map_store(p));
+          let mut stage_lookup: HashMap<usize, (u64, u32)> =
+            HashMap::with_capacity(bucket.stage_entries.len());
+          for &(idx, off, len) in &bucket.stage_entries {
+            stage_lookup.insert(idx, (off, len));
+          }
+          if bucket.out.is_none() {
+            bucket.out = Some(open_bucket_out(&bucket.out_path, k)?);
+            bucket.out_at = BUCKET_HEADER as u64;
+          }
+          let out = bucket.out.as_mut().expect("opened above");
+          for idx in bucket.next_idx..bucket.expected.len() {
+            let (rel, abs) = &bucket.expected[idx];
+            if let Some(body) = bucket.pending_ram.remove(&idx) {
+              let (body_at, next_at) = write_pack_record(out, bucket.out_at, rel, &body)?;
+              bucket.out_at = next_at;
+              bucket.slots.push((rel.clone(), body_at, body.len() as u32));
+              self.pool.give(body);
+            } else if let Some(&(off, len)) = stage_lookup.get(&idx) {
+              let bytes = stage_map_store
+                .as_ref()
+                .map(|m| m.as_bytes())
+                .ok_or_else(|| io::Error::other("pack stage vanished before finalize"))?;
+              let body = bytes
+                .get(off as usize..(off + u64::from(len)) as usize)
+                .ok_or_else(|| io::Error::other("pack stage entry out of bounds"))?;
+              let (body_at, next_at) = write_pack_record(out, bucket.out_at, rel, body)?;
+              bucket.out_at = next_at;
+              bucket.slots.push((rel.clone(), body_at, len));
+            } else if let Some(body) = reader_ref.and_then(|r| r.get(abs)) {
+              let (body_at, next_at) = write_pack_record(out, bucket.out_at, rel, body)?;
+              bucket.out_at = next_at;
+              bucket.slots.push((rel.clone(), body_at, body.len() as u32));
+            }
+          }
+          out.flush()?;
+          let digest = out.hash.digest();
+          let written = out.written;
+          drop(bucket.out.take());
+          drop(stage_map_store);
+          if let Some(sp) = bucket.stage_path.take() {
+            let _ = fs::remove_file(sp);
+          }
+          fs::rename(&bucket.out_path, products.join(format!("{k:04}.pack")))?;
+          Ok((
+            BucketMeta {
+              entries: bucket.slots.len() as u32,
+              len: written,
+              digest,
+            },
+            bucket.slots,
+          ))
+        })
+        .collect();
+      for (meta, bucket_slots) in finished? {
+        toc_rows.push(meta);
+        slots.extend(bucket_slots);
+      }
+    }
+
+    self.write_bucketed_toc(&products, final_buckets, &toc_rows, &slots)
+  }
+
+  fn write_bucketed_toc(
+    &self,
+    products: &Path,
+    buckets: u32,
+    toc_rows: &[BucketMeta],
+    slots: &[(String, u64, u32)],
+  ) -> io::Result<()> {
+    // TOC last — the publish's commit record. Buckets already landed via rename, so a kill
+    // here leaves prior TOC + new buckets: open() sees the length mismatch and recovers by
+    // record scan, never serving a half-trusted mapping.
+    let toc_tmp = self.dir.join("products").join("toc.bin.tmp");
+    let mut toc = BufWriter::with_capacity(1 << 20, fs::File::create(&toc_tmp)?);
+    toc.write_all(TOC_MAGIC)?;
+    toc.write_all(&BUCKET_VERSION.to_le_bytes())?;
+    toc.write_all(&buckets.to_le_bytes())?;
+    toc.write_all(&(slots.len() as u64).to_le_bytes())?;
+    for row in toc_rows {
+      toc.write_all(&row.entries.to_le_bytes())?;
+      toc.write_all(&row.len.to_le_bytes())?;
+      toc.write_all(&row.digest.to_le_bytes())?;
+    }
+    for (path, off, len) in slots {
+      toc.write_all(&(path.len() as u32).to_le_bytes())?;
+      toc.write_all(path.as_bytes())?;
+      toc.write_all(&off.to_le_bytes())?;
+      toc.write_all(&len.to_le_bytes())?;
+    }
+    toc.flush()?;
+    drop(toc);
+    fs::rename(&toc_tmp, self.dir.join(PACK_TOC))?;
+
+    // One truth per directory: retire a stale flat pack (upgrade in a legacy same-dir
+    // publish) and any bucket files beyond this publish's count (a legacy-mode bucket-count
+    // crossing). Best-effort — sniff order already prefers the TOC.
+    let _ = fs::remove_file(self.dir.join(PACK_FILE));
+    let _ = fs::remove_file(self.dir.join(PACK_INDEX));
+    if let Ok(dirents) = fs::read_dir(products) {
+      for entry in dirents.flatten() {
+        if let Ok(name) = entry.file_name().into_string() {
+          let stale_bucket = name
+            .strip_suffix(".pack")
+            .and_then(|k| k.parse::<u32>().ok())
+            .is_some_and(|k| k >= buckets);
+          if stale_bucket || name.ends_with(".pack.tmp") || name.ends_with(".stage") {
+            let _ = fs::remove_file(entry.path());
+          }
+        }
+      }
+    }
+    Ok(())
+  }
   /// Fetch one canonical entry's body: appended records slice the spool mapping, reused
   /// records come back through the prior generation's reader.
   fn body_of<'a>(
@@ -1663,5 +2374,54 @@ mod tests {
       }
     }
     let _ = fs::remove_dir_all(&dir);
+  }
+
+  #[test]
+  fn bucketed_direct_matches_unseeded_byte_for_byte_with_out_of_order_and_skips() {
+    let root = ROOT;
+    let files: Vec<String> = (0..96).map(|i| format!("pkg/f_{i:03}.rs")).collect();
+    let live: Vec<String> = files.iter().map(|rel| format!("{root}/{rel}")).collect();
+    // Skip every 7th file (unreadable/excluded during extraction) and scramble arrival order.
+    let mut order: Vec<usize> = (0..files.len()).filter(|i| i % 7 != 0).collect();
+    order.sort_by_key(|&i| (i * 37 + 13) % 97);
+
+    let dir_direct = scratch_dir("v2-direct-ord");
+    let writer = bucketed_writer(&dir_direct, None, root);
+    let sink = writer.sink();
+    for &i in &order {
+      send_abs(&sink, &files[i], format!("payload-{i}-{}", "x".repeat(i * 11)).as_bytes());
+    }
+    drop(sink);
+    writer.finish(live).unwrap();
+    assert!(
+      !dir_direct.join("products.pack.spool").exists(),
+      "direct bucketed publish must not leave a spool file"
+    );
+
+    let dir_unseeded = scratch_dir("v2-unseeded-ord");
+    let writer = bucketed_writer(&dir_unseeded, None, root);
+    let sink = writer.sink();
+    for &i in &order {
+      send_abs(&sink, &files[i], format!("payload-{i}-{}", "x".repeat(i * 11)).as_bytes());
+    }
+    drop(sink);
+    writer.finish(Vec::new()).unwrap();
+
+    assert_eq!(
+      fs::read(dir_direct.join(PACK_TOC)).unwrap(),
+      fs::read(dir_unseeded.join(PACK_TOC)).unwrap(),
+      "direct TOC diverges from unseeded TOC"
+    );
+    let reader = PackReader::open_rooted(&dir_direct, Some(root)).unwrap();
+    for k in 0..reader.loaded_buckets() {
+      let name = format!("{k:04}.pack");
+      assert_eq!(
+        fs::read(dir_direct.join(PACK_DIR).join(&name)).unwrap(),
+        fs::read(dir_unseeded.join(PACK_DIR).join(&name)).unwrap(),
+        "direct bucket {k} diverges from unseeded"
+      );
+    }
+    let _ = fs::remove_dir_all(&dir_direct);
+    let _ = fs::remove_dir_all(&dir_unseeded);
   }
 }

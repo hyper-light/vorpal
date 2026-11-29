@@ -1343,16 +1343,25 @@ impl Kg {
   /// `Bucketed` writes `nodes/<k>.vseg` + `nodes/<k>.heap` + `nodes/toc.bin`, hard-linking
   /// every bucket whose bytes match the prior generation's TOC digests.
   pub fn save_with(&self, dir: &Path, layout: &SegmentLayout) -> io::Result<()> {
+    self.save_with_id_map(dir, layout, None)
+  }
+
+  /// [`Kg::save_with`] reusing an already-built [`NodeIdMap`] (and its lazily filled
+  /// `dense_table`), avoiding a second O(nodes) bounds scan and a duplicate dense lookup
+  /// table (~142 MB at kernel scale) when the caller also saves evidence/sigs against the
+  /// same map.
+  pub fn save_with_id_map(
+    &self,
+    dir: &Path,
+    layout: &SegmentLayout,
+    provided_id_map: Option<&NodeIdMap>,
+  ) -> io::Result<()> {
     crate::phase_stamp("kg save: start");
     fs::create_dir_all(dir)?;
     // Every artifact lands via tmp + rename: a rebuild must never truncate a file a live
     // reader — this process's daemon, or another process — still has mapped (truncating a
     // mapped file makes later reads fault). Rename swaps the directory entry; the old inode
     // survives until its last map goes away.
-    //
-    // The artifacts are independent; writing them serially left the save's wall time as
-    // their SUM (the largest single chunk of the post-stream tail). A scope writes them
-    // concurrently — wall becomes the max — and each write is still tmp+rename atomic.
     match layout {
       SegmentLayout::Flat => {
         let (nodes_result, names_result, graph_result) = std::thread::scope(|scope| {
@@ -1377,30 +1386,43 @@ impl Kg {
         prior,
         live_files,
       } => {
-        // Bucket boundaries once, shared by the node slabs and the edge slabs.
-        let bounds = self.bucket_bounds(tree_root, *live_files)?;
-        let id_map = NodeIdMap::from_parts(bounds.row_starts.clone(), bounds.files.clone());
-        let (nodes_result, names_result, edges_result) = std::thread::scope(|scope| {
-          let nodes_task =
-            scope.spawn(|| self.save_nodes_bucketed(dir, &bounds, prior.as_deref()));
-          // names.idx under the bucketed format is a WARM DERIVED artifact: written
-          // eagerly for query UX, excluded from the generation's identity (its ids move
-          // with every id shift, and queries fall back to the scan when it is absent).
-          let names_task = scope.spawn(|| self.write_names_index(dir));
-          // The graph's TRUTH is the per-source-bucket edge slabs (P4.3); the dense
-          // CSR/CSC cache is written after the scope, once the TOC it is stamped
-          // against exists.
-          let edges_result =
-            crate::edgestore::save(dir, &self.graph, &id_map, prior.as_deref());
-          (
-            nodes_task.join().expect("nodes/heap saver panicked"),
-            names_task.join().expect("names saver panicked"),
-            edges_result,
-          )
-        });
-        let node_fold = nodes_result?;
-        names_result?;
-        edges_result?;
+        // Bucket boundaries + id_map once: reuse the caller's map when supplied so we
+        // never build two copies of the dense table (~142 MB at kernel scale).
+        let owned_map: Option<NodeIdMap>;
+        let (bounds, id_map): (BucketBounds, &NodeIdMap) = if let Some(map) = provided_id_map {
+          if self.segments.len() != 1 {
+            return Err(io::Error::other(
+              "bucketed save of an already-bucketed graph without a re-seal is unsupported",
+            ));
+          }
+          if map.bases().len() < 2 {
+            return Err(io::Error::other("bucketed save requires node bases"));
+          }
+          owned_map = None;
+          let bounds = BucketBounds {
+            buckets: (map.bases().len() - 1) as u32,
+            row_starts: map.bases().to_vec(),
+            files: map.files().to_vec(),
+          };
+          (bounds, map)
+        } else {
+          let bounds = self.bucket_bounds(tree_root, *live_files)?;
+          owned_map = Some(NodeIdMap::from_parts(
+            bounds.row_starts.clone(),
+            bounds.files.clone(),
+          ));
+          (bounds, owned_map.as_ref().expect("just set"))
+        };
+        // Stage the three rayon-parallel families sequentially so each gets the full pool
+        // without oversubscription AND their peak transient buffers (node waves, edge
+        // waves, names.idx sort arrays) never stack in RAM simultaneously.
+        let node_fold = self.save_nodes_bucketed(dir, &bounds, prior.as_deref())?;
+        crate::edgestore::save(dir, &self.graph, id_map, prior.as_deref())?;
+        drop(owned_map);
+        // names.idx under the bucketed format is a WARM DERIVED artifact: written
+        // eagerly for query UX, excluded from the generation's identity (its ids move
+        // with every id shift, and queries fall back to the scan when it is absent).
+        self.write_names_index(dir)?;
         // Derived CSR/CSC cache (`graph.bin` + `graph.stamp`): best-effort — never
         // load-bearing (the loader rebuilds from slabs on any mismatch), never identity.
         if let Some(stamp) = crate::edgestore::expected_stamp(dir, node_fold) {
@@ -1467,53 +1489,78 @@ impl Kg {
       .as_ref()
       .is_some_and(|toc| toc.rows.len() as u32 == buckets);
 
-    // Build every bucket's slab bytes in parallel (independent pure slices of the sealed
-    // columns), then land them: identical-to-prior buckets hard-link, changed ones write.
-    let built: io::Result<Vec<BuiltBucket>> = (0..buckets as usize)
-      .into_par_iter()
-      .map(|k| self.build_bucket_slab(bounds, k))
-      .collect();
-    let built = built?;
-    for (k, bucket) in built.iter().enumerate() {
-      let vseg_name = format!("{k:04}.vseg");
-      let heap_name = format!("{k:04}.heap");
-      let carried = prior_ok
-        && prior_toc.as_ref().is_some_and(|toc| {
-          let row = &toc.rows[k];
-          row.rows == bucket.rows
-            && row.vseg_len == bucket.vseg.len() as u64
-            && row.vseg_digest == bucket.vseg_digest
-            && row.heap_len == bucket.heap_len as u64
-            && row.heap_digest == bucket.heap_digest
-        });
-      if carried {
-        let prior_dir = prior.map(|p| p.join(NODES_DIR));
-        let linked = prior_dir.as_ref().is_some_and(|pd| {
-          let mut ok = true;
-          for name in [&vseg_name, &heap_name] {
-            let (from, to) = (pd.join(name), nodes_dir.join(name));
-            if from == to {
-              continue; // legacy same-directory publish: already in place
+    // Build and land bucket slabs in bounded parallel waves (16 at a time) so we never
+    // materialize all 256 encoded `.vseg` buffers in RAM simultaneously, while retaining
+    // only the tiny per-bucket TOC metadata across waves.
+    struct BuiltBucketMeta {
+      rows: u32,
+      vseg_len: u64,
+      vseg_digest: u64,
+      heap_len: usize,
+      heap_digest: u64,
+    }
+    const SLAB_WAVE: usize = 16;
+    let total_buckets = buckets as usize;
+    let mut metas: Vec<BuiltBucketMeta> = Vec::with_capacity(total_buckets);
+    for wave_start in (0..total_buckets).step_by(SLAB_WAVE) {
+      let wave_end = (wave_start + SLAB_WAVE).min(total_buckets);
+      let wave: io::Result<Vec<BuiltBucketMeta>> = (wave_start..wave_end)
+        .into_par_iter()
+        .map(|k| -> io::Result<BuiltBucketMeta> {
+          let bucket = self.build_bucket_slab(bounds, k)?;
+          let vseg_len = bucket.vseg.len() as u64;
+          let vseg_name = format!("{k:04}.vseg");
+          let heap_name = format!("{k:04}.heap");
+          let carried = prior_ok
+            && prior_toc.as_ref().is_some_and(|toc| {
+              let row = &toc.rows[k];
+              row.rows == bucket.rows
+                && row.vseg_len == vseg_len
+                && row.vseg_digest == bucket.vseg_digest
+                && row.heap_len == bucket.heap_len as u64
+                && row.heap_digest == bucket.heap_digest
+            });
+          let mut landed = false;
+          if carried {
+            let prior_dir = prior.map(|p| p.join(NODES_DIR));
+            let linked = prior_dir.as_ref().is_some_and(|pd| {
+              let mut ok = true;
+              for name in [&vseg_name, &heap_name] {
+                let (from, to) = (pd.join(name), nodes_dir.join(name));
+                if from == to {
+                  continue; // legacy same-directory publish: already in place
+                }
+                let _ = fs::remove_file(&to);
+                if fs::hard_link(&from, &to).is_err() {
+                  ok = false;
+                  break;
+                }
+              }
+              ok
+            });
+            if linked {
+              landed = true;
             }
-            let _ = fs::remove_file(&to);
-            if fs::hard_link(&from, &to).is_err() {
-              ok = false;
-              break;
-            }
+            // Link refused (cross-device, permissions): fall through to the write — same
+            // bytes, full cost.
           }
-          ok
-        });
-        if linked {
-          continue;
-        }
-        // Link refused (cross-device, permissions): fall through to the write — same
-        // bytes, full cost.
-      }
-      write_via_tmp(&nodes_dir, &vseg_name, |out| out.write_all(&bucket.vseg))?;
-      write_via_tmp(&nodes_dir, &heap_name, |out| {
-        let (start, end) = bucket.heap_range;
-        out.write_all(&self.heaps[0][start..end])
-      })?;
+          if !landed {
+            write_via_tmp(&nodes_dir, &vseg_name, |out| out.write_all(&bucket.vseg))?;
+            write_via_tmp(&nodes_dir, &heap_name, |out| {
+              let (start, end) = bucket.heap_range;
+              out.write_all(&self.heaps[0][start..end])
+            })?;
+          }
+          Ok(BuiltBucketMeta {
+            rows: bucket.rows,
+            vseg_len,
+            vseg_digest: bucket.vseg_digest,
+            heap_len: bucket.heap_len,
+            heap_digest: bucket.heap_digest,
+          })
+        })
+        .collect();
+      metas.extend(wave?);
     }
     // TOC last — the publish's commit record for this artifact family.
     write_via_tmp(&nodes_dir, NODES_TOC_FILE, |out| {
@@ -1521,9 +1568,9 @@ impl Kg {
       out.write_all(&NODES_VERSION.to_le_bytes())?;
       out.write_all(&buckets.to_le_bytes())?;
       out.write_all(&(self.total_rows).to_le_bytes())?;
-      for bucket in &built {
+      for bucket in &metas {
         out.write_all(&bucket.rows.to_le_bytes())?;
-        out.write_all(&(bucket.vseg.len() as u64).to_le_bytes())?;
+        out.write_all(&bucket.vseg_len.to_le_bytes())?;
         out.write_all(&bucket.vseg_digest.to_le_bytes())?;
         out.write_all(&(bucket.heap_len as u64).to_le_bytes())?;
         out.write_all(&bucket.heap_digest.to_le_bytes())?;
@@ -1556,7 +1603,7 @@ impl Kg {
         }
       }
     }
-    Ok(fold_vseg_digests(built.iter().map(|bucket| bucket.vseg_digest)))
+    Ok(fold_vseg_digests(metas.iter().map(|bucket| bucket.vseg_digest)))
   }
 
   /// The dense-id ⇄ `(file_key, ordinal)` map this graph persists under `layout` — what

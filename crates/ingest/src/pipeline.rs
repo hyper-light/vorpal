@@ -856,39 +856,41 @@ pub fn retain_dirty_pages_for_batch_run() {
 /// figures we publish are honest live-set peaks, not allocator accidents.
 pub fn release_freed_pages() {
   // Every call site marks the death of a large allocation profile (stream scratch, the
-  // symbol table, link transients, seal buffers) — once per run each, never per shard.
+  // symbol table, interner, link transients, seal buffers, evidence array) — a handful of
+  // times per run, never per shard.
   //
-  // Under the shipped allocator this purges jemalloc's dirty pages via
-  // `arena.<MALLCTL_ARENAS_ALL>.purge`: an explicit bulk madvise that works regardless of
-  // decay settings — which matters because batch index runs disable decay for fault
-  // economics (2.25 M soft faults → ~0.48 M), and decay-based releasing is a no-op there.
-  // (Restored after the two-mains merge silently reverted this body to the zone call —
-  // resident peak had crept 4.2 → 6.7 GB with nobody noticing, because the fault counters
-  // decay-off protects stayed low. The purge now runs on a DETACHED thread: madvise is
-  // thread-safe against concurrent allocation, so the seal never waits on page release.)
-  // The macOS `malloc_zone_pressure_relief` addresses the SYSTEM allocator, which a
-  // jemalloc-global binary no longer routes through — it silently released nothing for
-  // years of jemalloc builds; only non-jemalloc (embedder) builds keep it.
+  // Under the shipped allocator this flushes the current thread's tcache and purges
+  // jemalloc's dirty pages via `arena.<MALLCTL_ARENAS_ALL>.purge` SYNCHRONOUSLY: running
+  // on a detached thread raced with the next phase's allocation so Peak RSS stacked both
+  // phases' pages simultaneously. Each synchronous phase-seam purge takes a few ms and
+  // ensures dirty pages return to the OS before the next phase allocates.
+  purge_dirty_pages_sync();
+}
+
+/// Synchronously flush this thread's allocator cache and purge dirty pages across ALL
+/// jemalloc arenas back to the OS. Called at phase seams (a handful of times per build)
+/// when a whole-phase allocation profile has just died across all worker threads.
+fn purge_dirty_pages_sync() {
   #[cfg(all(
     feature = "jemalloc",
     not(any(target_env = "msvc", all(target_env = "musl", target_arch = "aarch64")))
   ))]
   {
-    std::thread::spawn(|| {
-      // Action node: no old/new value. The ALL sentinel is genuinely supported for purge
-      // (`arena_i_purge` handles it explicitly — see vendor/tikv-jemalloc-sys). A refused
-      // call only means pages return later; never a correctness input.
-      let name = b"arena.4096.purge\0";
+    for name in [c"thread.tcache.flush", c"arena.4096.purge"] {
+      // SAFETY: NUL-terminated mallctl action keys taking no input/output pointers.
+      // `MALLCTL_ARENAS_ALL` (4096) is explicitly handled by `arena_i_purge` in the
+      // vendored jemalloc. A refused call only means pages return later; never a
+      // correctness input.
       unsafe {
         let _ = tikv_jemalloc_sys::mallctl(
-          name.as_ptr() as *const std::ffi::c_char,
+          name.as_ptr(),
           std::ptr::null_mut(),
           std::ptr::null_mut(),
           std::ptr::null_mut(),
           0,
         );
       }
-    });
+    }
   }
   #[cfg(all(
     target_os = "macos",
@@ -904,6 +906,56 @@ pub fn release_freed_pages() {
     unsafe {
       malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
     }
+  }
+}
+
+/// Synchronously flush this thread's tcache and purge ONLY this thread's jemalloc arena.
+/// Called after a worker finishes parsing a giant file (> 4 MiB) before releasing its
+/// giant/AST permit: reclaims the giant AST's dirty pages without locking or stealing
+/// dirty pages from the other 17 active worker threads' arenas.
+fn purge_current_thread_arena_sync() {
+  #[cfg(all(
+    feature = "jemalloc",
+    not(any(target_env = "msvc", all(target_env = "musl", target_arch = "aarch64")))
+  ))]
+  {
+    unsafe {
+      let _ = tikv_jemalloc_sys::mallctl(
+        c"thread.tcache.flush".as_ptr(),
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        0,
+      );
+      let mut arena: std::ffi::c_uint = 0;
+      let mut sz = std::mem::size_of::<std::ffi::c_uint>();
+      let ok = tikv_jemalloc_sys::mallctl(
+        c"thread.arena".as_ptr(),
+        (&mut arena as *mut std::ffi::c_uint).cast::<std::ffi::c_void>(),
+        &mut sz,
+        std::ptr::null_mut(),
+        0,
+      );
+      if ok == 0 {
+        let key = format!("arena.{arena}.purge\0");
+        let _ = tikv_jemalloc_sys::mallctl(
+          key.as_ptr() as *const std::ffi::c_char,
+          std::ptr::null_mut(),
+          std::ptr::null_mut(),
+          std::ptr::null_mut(),
+          0,
+        );
+        return;
+      }
+    }
+    purge_dirty_pages_sync();
+  }
+  #[cfg(not(all(
+    feature = "jemalloc",
+    not(any(target_env = "msvc", all(target_env = "musl", target_arch = "aarch64")))
+  )))]
+  {
+    purge_dirty_pages_sync();
   }
 }
 
@@ -1111,84 +1163,140 @@ pub fn spawn_sig_pairing(flow_spill: &mut FlowSpill) -> io::Result<Option<Pairin
   Ok(Some(std::thread::spawn(move || crate::similar::similar_pairs(rows))))
 }
 
+/// Unsealed link yield: the ready-to-seal [`KgWriter`], resolution stats, compact 36-byte
+/// packed evidence rows + overflow alternatives pool, data-flow rows, near-clone report +
+/// sig rows, request report, and encoded `reach.bin` bytes. Returning before [`KgWriter::seal`]
+/// lets the caller drop the session [`vorpal_resolve::Interner`] and purge freed pages before
+/// seal allocates the node segment and CSR/CSC buffers.
+pub type UnsealedLinkedGraph = (
+  KgWriter,
+  ResolveStats,
+  Vec<[u32; 9]>,
+  Vec<u32>,
+  Vec<vorpal_kg::DataflowRow>,
+  crate::similar::SimilarReport,
+  crate::requests::RequestReport,
+  Vec<crate::similar::SigRow>,
+  Vec<u8>,
+);
+
+impl StreamStats {
+  /// Run the full spilled link pass (resolution, near-clone edges, request matching) and
+  /// remove the reference spill without sealing `writer`, returning compact 36-byte packed
+  /// evidence rows `(rows, alt_pool)`. Because `spill` (which borrows `'i`) is consumed
+  /// here, the caller can immediately drop `interner` and call [`release_freed_pages`]
+  /// before calling `writer.seal()`.
+  pub fn link_spilled_unsealed<'i>(
+    interner: &'i vorpal_resolve::Interner,
+    mut writer: KgWriter,
+    spill: vorpal_resolve::RefSpill<'i>,
+    resolver: &Resolver,
+    flow_spill: Option<FlowSpill>,
+    pairing: Option<PairingHandle>,
+  ) -> io::Result<UnsealedLinkedGraph> {
+    // Near-clone sketches (v16): paired on their own thread while the table builds and
+    // resolution runs. A pre-spawned handle (see `spawn_sig_pairing`) started even earlier —
+    // at the stream tail — and the spill's sig count is zero then; otherwise spawn here.
+    let pairing = match pairing {
+      Some(handle) => Some(handle),
+      None => {
+        let sig_rows: Vec<crate::similar::SigRow> = match &flow_spill {
+          Some(spill) if spill.sigs.1 > 0 => load_sig_spill(&spill.sigs.0, spill.sigs.1)?,
+          Some(spill) => {
+            let _ = std::fs::remove_file(&spill.sigs.0);
+            Vec::new()
+          }
+          None => Vec::new(),
+        };
+        Some(std::thread::spawn(move || crate::similar::similar_pairs(sig_rows)))
+      }
+    };
+    let req_rows: Vec<crate::requests::ReqRow> = match &flow_spill {
+      Some(spill) if spill.requests.1 > 0 => load_req_spill(&spill.requests.0, spill.requests.1)?,
+      Some(spill) => {
+        let _ = std::fs::remove_file(&spill.requests.0);
+        Vec::new()
+      }
+      None => Vec::new(),
+    };
+    let link = link_resolve(interner, &mut writer, &spill, resolver, flow_spill);
+    let pairing = pairing
+      .expect("set above")
+      .join()
+      .map_err(|_| io::Error::other("similarity pairing panicked"));
+    let (stats, evidence, evidence_alts, flows, reach_graph) = link?;
+    let (similar_pairs, similar_report, sig_family_rows) = pairing?;
+    phase_trace("link: resolve done");
+    // Symmetric near-clone edges, sorted pairs — deterministic edge-log order.
+    for &(a, b, confidence) in &similar_pairs {
+      let label = vorpal_kg::EdgeType::SIMILAR_TO.with_confidence(confidence);
+      writer.add_edge(NodeId::new(a), NodeId::new(b), label);
+      writer.add_edge(NodeId::new(b), NodeId::new(a), label);
+    }
+    drop(similar_pairs);
+    // Request → route edges (ADOPTION #25 slice 2): literal client URLs against Route
+    // templates; unique matches only, everything else counted on the report.
+    let request_report = if req_rows.is_empty() {
+      crate::requests::RequestReport::default()
+    } else {
+      let mut routes: Vec<(u64, String)> = Vec::new();
+      writer.for_each_definition(|id, name, _path, kind, _exported| {
+        if matches!(kind, vorpal_kg::SymbolKind::Route | vorpal_kg::SymbolKind::Channel) {
+          routes.push((id.raw(), name.to_string()));
+        }
+      });
+      let (matched, report) = crate::requests::match_requests(&routes, &req_rows);
+      for &(from, to, confidence) in &matched.requests {
+        writer.add_edge(
+          NodeId::new(from),
+          NodeId::new(to),
+          vorpal_kg::EdgeType::REQUESTS.with_confidence(confidence),
+        );
+      }
+      for &(from, to, confidence) in &matched.notifies {
+        writer.add_edge(
+          NodeId::new(from),
+          NodeId::new(to),
+          vorpal_kg::EdgeType::NOTIFIES.with_confidence(confidence),
+        );
+      }
+      report
+    };
+    drop(req_rows);
+    let _ = spill.remove();
+    Ok((
+      writer,
+      stats,
+      evidence,
+      evidence_alts,
+      flows,
+      similar_report,
+      request_report,
+      sig_family_rows,
+      reach_graph,
+    ))
+  }
+}
+
 pub fn link_writer_spilled_with_flows<'i>(
   interner: &'i vorpal_resolve::Interner,
-  mut writer: KgWriter,
+  writer: KgWriter,
   spill: vorpal_resolve::RefSpill<'i>,
   resolver: &Resolver,
   flow_spill: Option<FlowSpill>,
   pairing: Option<PairingHandle>,
 ) -> io::Result<LinkedGraph> {
-  // Near-clone sketches (v16): paired on their own thread while the table builds and
-  // resolution runs. A pre-spawned handle (see `spawn_sig_pairing`) started even earlier —
-  // at the stream tail — and the spill's sig count is zero then; otherwise spawn here.
-  let pairing = match pairing {
-    Some(handle) => Some(handle),
-    None => {
-      let sig_rows: Vec<crate::similar::SigRow> = match &flow_spill {
-        Some(spill) if spill.sigs.1 > 0 => load_sig_spill(&spill.sigs.0, spill.sigs.1)?,
-        Some(spill) => {
-          let _ = std::fs::remove_file(&spill.sigs.0);
-          Vec::new()
-        }
-        None => Vec::new(),
-      };
-      Some(std::thread::spawn(move || crate::similar::similar_pairs(sig_rows)))
-    }
-  };
-  let req_rows: Vec<crate::requests::ReqRow> = match &flow_spill {
-    Some(spill) if spill.requests.1 > 0 => load_req_spill(&spill.requests.0, spill.requests.1)?,
-    Some(spill) => {
-      let _ = std::fs::remove_file(&spill.requests.0);
-      Vec::new()
-    }
-    None => Vec::new(),
-  };
-  let link = link_resolve(interner, &mut writer, &spill, resolver, flow_spill);
-  let pairing = pairing
-    .expect("set above")
-    .join()
-    .map_err(|_| io::Error::other("similarity pairing panicked"));
-  let (stats, evidence, flows, reach_graph) = link?;
-  let (similar_pairs, similar_report, sig_family_rows) = pairing?;
-  phase_trace("link: resolve done");
-  // Symmetric near-clone edges, sorted pairs — deterministic edge-log order.
-  for &(a, b, confidence) in &similar_pairs {
-    let label = vorpal_kg::EdgeType::SIMILAR_TO.with_confidence(confidence);
-    writer.add_edge(NodeId::new(a), NodeId::new(b), label);
-    writer.add_edge(NodeId::new(b), NodeId::new(a), label);
-  }
-  drop(similar_pairs);
-  // Request → route edges (ADOPTION #25 slice 2): literal client URLs against Route
-  // templates; unique matches only, everything else counted on the report.
-  let request_report = if req_rows.is_empty() {
-    crate::requests::RequestReport::default()
-  } else {
-    let mut routes: Vec<(u64, String)> = Vec::new();
-    writer.for_each_definition(|id, name, _path, kind, _exported| {
-      if matches!(kind, vorpal_kg::SymbolKind::Route | vorpal_kg::SymbolKind::Channel) {
-        routes.push((id.raw(), name.to_string()));
-      }
-    });
-    let (matched, report) = crate::requests::match_requests(&routes, &req_rows);
-    for &(from, to, confidence) in &matched.requests {
-      writer.add_edge(
-        NodeId::new(from),
-        NodeId::new(to),
-        vorpal_kg::EdgeType::REQUESTS.with_confidence(confidence),
-      );
-    }
-    for &(from, to, confidence) in &matched.notifies {
-      writer.add_edge(
-        NodeId::new(from),
-        NodeId::new(to),
-        vorpal_kg::EdgeType::NOTIFIES.with_confidence(confidence),
-      );
-    }
-    report
-  };
-  drop(req_rows);
-  let _ = spill.remove();
+  let (
+    writer,
+    stats,
+    packed_evidence,
+    evidence_alts,
+    flows,
+    similar_report,
+    request_report,
+    sig_family_rows,
+    reach_graph,
+  ) = StreamStats::link_spilled_unsealed(interner, writer, spill, resolver, flow_spill, pairing)?;
   // The link transients (spill chunks + table + arg join) just died — return their pages
   // before compaction and seal allocate theirs.
   release_freed_pages();
@@ -1196,6 +1304,10 @@ pub fn link_writer_spilled_with_flows<'i>(
   let kg = writer.seal();
   release_freed_pages();
   phase_trace("link: seal done");
+  let evidence: Vec<vorpal_kg::EvidenceRow> = packed_evidence
+    .into_iter()
+    .map(|row| vorpal_kg::EvidenceRow::unpack_packed(row, &evidence_alts))
+    .collect();
   Ok((
     kg,
     stats,
@@ -1208,17 +1320,18 @@ pub fn link_writer_spilled_with_flows<'i>(
   ))
 }
 
-/// What [`link_resolve`] hands back beside the writer's edge log: stats, the evidence
-/// and data-flow rows, and the encoded `reach.bin` include-edge graph.
+/// What [`link_resolve`] hands back beside the writer's edge log: stats, compact 36-byte
+/// packed evidence rows + overflow alternatives pool, data-flow rows, and `reach.bin` bytes.
 type LinkResolution = (
   ResolveStats,
-  Vec<vorpal_kg::EvidenceRow>,
+  Vec<[u32; 9]>,
+  Vec<u32>,
   Vec<vorpal_kg::DataflowRow>,
   Vec<u8>,
 );
 
 /// The resolution half of a spilled link: load the flow spills, build the table, resolve
-/// every reference into the writer's edge log, collect evidence and data-flow rows.
+/// every reference into the writer's edge log, collect compact packed evidence and data-flow rows.
 fn link_resolve<'i>(
   interner: &'i vorpal_resolve::Interner,
   writer: &mut KgWriter,
@@ -1274,23 +1387,19 @@ fn link_resolve<'i>(
   let include_edges = vorpal_resolve::include_edges(interner, &table, spill.imports());
   let reach = vorpal_resolve::IncludeReach::from_edges(&include_edges);
   phase_trace("link: include-reach done");
-  // Edges stream straight into the writer's edge log, in resolution order — the collected
-  // edge vector was ~90 MB alive under the seal at kernel scale. Evidence rows are collected
-  // alongside (24 bytes per emitted edge; they must all exist before the canonical sort that
-  // makes the sidecar deterministic, so streaming them out is not an option).
-  // Reserved to the spill's exact record count (an upper bound on emitted rows): at kernel
-  // scale this vector reaches ~6.8M rows, and growing it from empty cost ~23 doubling
-  // reallocations — the last a full-vector memcpy — on the ordered-sink thread.
-  let mut evidence: Vec<vorpal_kg::EvidenceRow> = Vec::with_capacity(spill.count() as usize);
+  // Edges stream straight into the writer's edge log, in resolution order. Evidence rows
+  // pack into 36 bytes (`[u32; 9]`) with non-empty tie-set alternatives stored in a compact
+  // side overflow pool (`evidence_alts: Vec<u32>`), cutting bulk evidence memory nearly 2×
+  // (~1.1–1.3 GB saved at Linux-kernel scale).
+  let mut evidence: Vec<[u32; 9]> = Vec::with_capacity(spill.count() as usize);
+  let mut evidence_alts: Vec<u32> = Vec::new();
   // Bulk drain: workers hand back whole prepared chunks — edge triples in emission order,
-  // evidence rows already constructed, traceable-arg candidates with their data-flow rows
-  // pre-built — and the ordered consumer only appends, segmented around the DATA_FLOWS
-  // interleave (whose first-pair dedup is inherently sequential). The previous per-edge
-  // sink built every row on the single drain thread: ~9M indirect calls at kernel scale,
-  // the link's serial floor.
+  // packed 36-byte evidence rows + chunk-local alt pool, traceable-arg candidates with their
+  // data-flow rows pre-built — and the ordered consumer only appends.
   struct LinkedChunk {
     edges: Vec<(u32, u32, vorpal_kg::EdgeType)>,
-    evidence: Vec<vorpal_kg::EvidenceRow>,
+    evidence: Vec<[u32; 9]>,
+    evidence_alts: Vec<u32>,
     /// `(index into edges of the CALLS edge, from, to, confidence, arg rows)`.
     df: Vec<(usize, u64, u64, u8, Vec<vorpal_kg::DataflowRow>)>,
   }
@@ -1308,6 +1417,7 @@ fn link_resolve<'i>(
         let mut chunk = LinkedChunk {
           edges: Vec::with_capacity(resolved.len()),
           evidence: Vec::with_capacity(resolved.len() + unresolved.len()),
+          evidence_alts: Vec::new(),
           df: Vec::new(),
         };
         for edge in &resolved {
@@ -1327,40 +1437,43 @@ fn link_resolve<'i>(
             }
           }
           let (alt_ids, alt_count) = edge.alternatives;
-          chunk.evidence.push(vorpal_kg::EvidenceRow {
-            from: edge.from.raw() as u32,
-            to: edge.to.raw() as u32,
-            name_hash: edge.name_hash,
-            etype: edge.edge.base().0,
-            reason: edge.reason as u8,
-            confidence: edge.confidence,
-            outcome: vorpal_kg::EvidenceOutcome::Edge,
-            candidates: edge.candidates,
-            span_start: edge.span.0,
-            span_end: edge.span.1,
-            alternatives: vorpal_kg::AltSet::new(alt_ids, alt_count),
-          });
+          let alts = &alt_ids[..(alt_count as usize).min(alt_ids.len())];
+          chunk.evidence.push(vorpal_kg::EvidenceRow::pack_parts(
+            edge.from.raw() as u32,
+            edge.to.raw() as u32,
+            edge.name_hash,
+            edge.edge.base().0,
+            edge.reason as u8,
+            edge.confidence,
+            vorpal_kg::EvidenceOutcome::Edge,
+            edge.candidates,
+            edge.span.0,
+            edge.span.1,
+            alts,
+            &mut chunk.evidence_alts,
+          ));
         }
         for unresolved in &unresolved {
           // No-edge outcomes are evidence too (07-29 §4): "why is there no edge here?"
           // is answerable from the sidecar instead of only aggregate counts.
-          chunk.evidence.push(vorpal_kg::EvidenceRow {
-            from: unresolved.from.raw() as u32,
-            to: vorpal_kg::NO_EDGE,
-            name_hash: unresolved.name_hash,
-            etype: unresolved.etype.base().0,
-            reason: 0,
-            confidence: 0,
-            outcome: if unresolved.external {
+          chunk.evidence.push(vorpal_kg::EvidenceRow::pack_parts(
+            unresolved.from.raw() as u32,
+            vorpal_kg::NO_EDGE,
+            unresolved.name_hash,
+            unresolved.etype.base().0,
+            0,
+            0,
+            if unresolved.external {
               vorpal_kg::EvidenceOutcome::External
             } else {
               vorpal_kg::EvidenceOutcome::Masked
             },
-            candidates: unresolved.candidates,
-            span_start: unresolved.span.0,
-            span_end: unresolved.span.1,
-            alternatives: vorpal_kg::AltSet::EMPTY,
-          });
+            unresolved.candidates,
+            unresolved.span.0,
+            unresolved.span.1,
+            &[],
+            &mut chunk.evidence_alts,
+          ));
         }
         chunk
       },
@@ -1380,10 +1493,21 @@ fn link_resolve<'i>(
           flows.extend(rows);
         }
         writer.extend_edges(&chunk.edges[cursor..]);
+        if !chunk.evidence_alts.is_empty() {
+          let alt_base = u32::try_from(evidence_alts.len())
+            .expect("evidence alternatives pool exceeds u32 offset space");
+          if alt_base > 0 {
+            for row in &mut chunk.evidence {
+              vorpal_kg::EvidenceRow::rebase_packed_alt_off(row, alt_base);
+            }
+          }
+          evidence_alts.append(&mut chunk.evidence_alts);
+        }
         evidence.append(&mut chunk.evidence);
       },
     )?
   };
+  evidence_alts.shrink_to_fit();
   // The learned include-root support rides with the reach graph (v2): a scoped compose
   // installs it instead of learning from its own handful of imports.
   let root_support = table.include_root_support();
@@ -1401,7 +1525,7 @@ fn link_resolve<'i>(
   let reach_graph = vorpal_resolve::encode_reach_graph(&edge_strs, &root_support);
   drop(edge_strs);
   drop(include_edges);
-  Ok((stats, evidence, flows, reach_graph))
+  Ok((stats, evidence, evidence_alts, flows, reach_graph))
 }
 
 /// Fewer files than this per shard and the fan-out overhead outweighs the win: small trees
@@ -2106,16 +2230,201 @@ impl ExtractScratch {
   /// exactly like `fs::read_to_string`.
   pub fn read_source(&mut self, path: &Path) -> io::Result<&str> {
     use std::io::Read;
+    self.release_oversized();
     self.source.clear();
-    if self.source.capacity() > Self::RETAIN_LIMIT {
-      self.source.shrink_to(Self::RETAIN_LIMIT);
-    }
-    if self.encode.capacity() > Self::RETAIN_LIMIT {
-      self.encode.clear();
-      self.encode.shrink_to(Self::RETAIN_LIMIT);
-    }
     std::fs::File::open(path)?.read_to_string(&mut self.source)?;
     Ok(&self.source)
+  }
+
+  /// Immediately drop oversized scratch buffers (> `RETAIN_LIMIT`) rather than pinning
+  /// tens of megabytes across worker idle time or until the next `read_source` call.
+  pub fn release_oversized(&mut self) {
+    if self.source.capacity() > Self::RETAIN_LIMIT {
+      self.source = String::new();
+    }
+    if self.encode.capacity() > Self::RETAIN_LIMIT {
+      self.encode = Vec::new();
+    }
+  }
+
+  /// Whether either reusable buffer currently exceeds `RETAIN_LIMIT`.
+  pub fn is_oversized(&self) -> bool {
+    self.source.capacity() > Self::RETAIN_LIMIT || self.encode.capacity() > Self::RETAIN_LIMIT
+  }
+}
+
+/// Large-file AST-weighted admission thresholds & giant-file LPT scheduler.
+///
+/// Tree-sitter expands generated C/code files ~30–43× in AST memory while parsing.
+/// Admitting raw source bytes alone let 18 threads simultaneously parse 18 vendored
+/// `parser.c` files (11–12 GB Peak RSS) and left the 54.7 MB `julia/src/parser.c` late in
+/// bucket-major order as a single-core tail.
+///
+/// - Files `> LPT_GIANT_BYTES` (2 MiB) dispatch at `t = 0` via LPT (largest first!),
+///   carrying their original canonical `sequence` so committers and absorber fold shards
+///   in exact deterministic order.
+/// - Files `> LARGE_FILE_BYTES` (1 MiB) charge AST-weighted bytes against `ast_budget`
+///   (`size * AST_EXPANSION`, clamped to `ast_budget` so even a 55 MB file always makes
+///   progress when the large-file lane is empty).
+/// - Files `> GIANT_CLEANUP_BYTES` (4 MiB) drop `REUSED_PARSER`, drop oversized
+///   `ExtractScratch`, and synchronously purge the worker thread's own jemalloc arena
+///   BEFORE releasing their permit.
+/// - Huge files `> GIANT_CAP_BYTES` (16 MiB) are additionally concurrency-capped to
+///   `max_giants` (`2` by default), while 4–16 MiB files pack freely inside `ast_budget`
+///   without starving cores.
+const LARGE_FILE_BYTES: u64 = 1 << 20;
+const LPT_GIANT_BYTES: u64 = 2 << 20;
+const GIANT_CLEANUP_BYTES: u64 = 4 << 20;
+const GIANT_CAP_BYTES: u64 = 16 << 20;
+const AST_EXPANSION_FACTOR: u64 = 32;
+const DEFAULT_AST_BUDGET_BYTES: u64 = 1600 * 1024 * 1024;
+const DEFAULT_MAX_CONCURRENT_GIANTS: usize = 2;
+
+fn ast_budget_bytes() -> u64 {
+  std::env::var("VORPAL_AST_BUDGET_MB")
+    .ok()
+    .and_then(|v| v.parse::<u64>().ok())
+    .filter(|&mb| mb > 0)
+    .map(|mb| mb * 1024 * 1024)
+    .unwrap_or(DEFAULT_AST_BUDGET_BYTES)
+}
+
+fn max_concurrent_giants() -> usize {
+  std::env::var("VORPAL_MAX_GIANT_FILES")
+    .ok()
+    .and_then(|v| v.parse::<usize>().ok())
+    .filter(|&n| n > 0)
+    .unwrap_or(DEFAULT_MAX_CONCURRENT_GIANTS)
+}
+
+struct GiantSchedulerState<'a> {
+  queue: std::collections::VecDeque<(usize, &'a crate::FileStat)>,
+  active_giants: usize,
+  active_ast_bytes: u64,
+  max_giants: usize,
+  ast_budget: u64,
+}
+
+struct GiantScheduler<'a> {
+  state: std::sync::Mutex<GiantSchedulerState<'a>>,
+  avail: std::sync::Condvar,
+}
+
+impl<'a> GiantScheduler<'a> {
+  fn new(giants: Vec<(usize, &'a crate::FileStat)>) -> Self {
+    Self {
+      state: std::sync::Mutex::new(GiantSchedulerState {
+        queue: giants.into(),
+        active_giants: 0,
+        active_ast_bytes: 0,
+        max_giants: max_concurrent_giants(),
+        ast_budget: ast_budget_bytes(),
+      }),
+      avail: std::sync::Condvar::new(),
+    }
+  }
+
+  #[inline]
+  fn ast_weight(size: u64, ast_budget: u64) -> u64 {
+    if size <= LARGE_FILE_BYTES {
+      0
+    } else {
+      size.saturating_mul(AST_EXPANSION_FACTOR).min(ast_budget)
+    }
+  }
+
+  #[inline]
+  fn can_admit(st: &GiantSchedulerState<'_>, size: u64) -> bool {
+    let is_giant = size > GIANT_CAP_BYTES;
+    if is_giant && st.active_giants >= st.max_giants {
+      return false;
+    }
+    let w = Self::ast_weight(size, st.ast_budget);
+    if w > 0 && st.active_ast_bytes > 0 && st.active_ast_bytes + w > st.ast_budget {
+      return false;
+    }
+    true
+  }
+
+  /// Non-blocking steal of the largest admissible LPT giant file. Returns `None` without
+  /// parking when the giant queue is empty OR all giant slots / AST budget are busy (so
+  /// workers immediately fall through to normal files at full 18-thread parallelism).
+  fn try_take_giant(&self) -> Option<(usize, &'a crate::FileStat, u64, bool)> {
+    let mut st = self.state.lock().unwrap();
+    if st.queue.is_empty() {
+      return None;
+    }
+    let pos = st.queue.iter().position(|(_, e)| Self::can_admit(&st, e.size))?;
+    let (seq, entry) = st.queue.remove(pos)?;
+    let is_giant = entry.size > GIANT_CAP_BYTES;
+    let w = Self::ast_weight(entry.size, st.ast_budget);
+    if is_giant {
+      st.active_giants += 1;
+    }
+    st.active_ast_bytes += w;
+    Some((seq, entry, w, is_giant))
+  }
+
+  /// Blocking wait for the next admissible LPT giant once the normal queue is exhausted.
+  fn take_giant_blocking(
+    &self,
+    abort: &std::sync::atomic::AtomicBool,
+  ) -> Option<(usize, &'a crate::FileStat, u64, bool)> {
+    let mut st = self.state.lock().unwrap();
+    loop {
+      if st.queue.is_empty() || abort.load(std::sync::atomic::Ordering::Acquire) {
+        return None;
+      }
+      if let Some(pos) = st.queue.iter().position(|(_, e)| Self::can_admit(&st, e.size)) {
+        let (seq, entry) = st.queue.remove(pos)?;
+        let is_giant = entry.size > GIANT_CAP_BYTES;
+        let w = Self::ast_weight(entry.size, st.ast_budget);
+        if is_giant {
+          st.active_giants += 1;
+        }
+        st.active_ast_bytes += w;
+        return Some((seq, entry, w, is_giant));
+      }
+      st = self.avail.wait(st).unwrap();
+    }
+  }
+
+  /// Charge AST-weighted admission for medium-large files (`1 MiB < size <= 2 MiB`) that
+  /// traveled through the normal queue.
+  fn acquire_medium_large(
+    &self,
+    size: u64,
+    abort: &std::sync::atomic::AtomicBool,
+  ) -> Option<u64> {
+    let mut st = self.state.lock().unwrap();
+    let w = Self::ast_weight(size, st.ast_budget);
+    if w == 0 {
+      return Some(0);
+    }
+    loop {
+      if abort.load(std::sync::atomic::Ordering::Acquire) {
+        return None;
+      }
+      if st.active_ast_bytes == 0 || st.active_ast_bytes + w <= st.ast_budget {
+        st.active_ast_bytes += w;
+        return Some(w);
+      }
+      st = self.avail.wait(st).unwrap();
+    }
+  }
+
+  fn release(&self, weight: u64, is_giant: bool) {
+    let mut st = self.state.lock().unwrap();
+    st.active_ast_bytes = st.active_ast_bytes.saturating_sub(weight);
+    if is_giant {
+      st.active_giants = st.active_giants.saturating_sub(1);
+    }
+    self.avail.notify_all();
+  }
+
+  fn notify_abort(&self) {
+    let _st = self.state.lock().unwrap();
+    self.avail.notify_all();
   }
 }
 
@@ -2379,12 +2688,15 @@ where
     let mut flow = FlowSidecar::default();
     let (mut parsed, mut replayed) = (0u64, 0u64);
     for entry in entries {
+      let mut was_fresh = false;
       match work(entry, &mut scratch)? {
         StreamWork::Parsed(path, product) => {
+          was_fresh = true;
           parsed += 1;
           apply_product_with_args(interner, &path, product, &mut writer, &mut references, Some(&mut flow));
         }
         StreamWork::ParsedEncoded(path, bytes) => {
+          was_fresh = true;
           parsed += 1;
           let view = crate::product::decode_product_view(&bytes)
             .map_err(|err| io::Error::other(format!("fresh encode decode: {err}")))?;
@@ -2407,6 +2719,11 @@ where
         }
         StreamWork::Skipped => {}
       }
+      if entry.size > GIANT_CLEANUP_BYTES && (was_fresh || scratch.is_oversized()) {
+        vorpal_core::tree_sitter::reset_reused_parser();
+        scratch.release_oversized();
+        purge_current_thread_arena_sync();
+      }
     }
     sink.consume(references, flow, 0)?;
     return Ok((
@@ -2419,6 +2736,19 @@ where
     ));
   }
 
+  // LPT (Longest Processing Time first) pre-partition for giant files (> 2 MiB):
+  // Giants enter `giant_sched` sorted descending by size so workers start the heaviest
+  // files at `t = 0` (eliminating the single-core tail when a 55 MB parser.c lands mid/late
+  // in bucket-major order), while carrying their original canonical `sequence` so committers
+  // and `absorber` still fold shards in exact canonical deterministic order.
+  let mut lpt_giants: Vec<(usize, &crate::FileStat)> = entries
+    .iter()
+    .enumerate()
+    .filter(|(_, e)| e.size > LPT_GIANT_BYTES)
+    .collect();
+  lpt_giants.sort_unstable_by(|a, b| b.1.size.cmp(&a.1.size).then_with(|| a.0.cmp(&b.0)));
+  let giant_sched = GiantScheduler::new(lpt_giants);
+
   let num_shards = entries.len().div_ceil(shard_size);
   // Half the workers commit: replay-heavy runs are apply-bound, and with threads/4 the
   // committers were the throughput ceiling once shards got small enough to keep them all fed.
@@ -2429,6 +2759,7 @@ where
   let fail = |err: io::Error| {
     abort.store(true, std::sync::atomic::Ordering::Release);
     first_error.lock().unwrap().get_or_insert(err);
+    giant_sched.notify_abort();
   };
 
   // Admission → workers: a bounded MPMC of (sequence, entry); fixed capacity IS the
@@ -2539,7 +2870,9 @@ where
                     rec.from = NodeId::new(rec.from.raw() + id_base);
                     rec
                   }));
-                  budget.release(reserved);
+                  if reserved > 0 {
+                    budget.release(reserved);
+                  }
                   if was_parsed {
                     parsed += 1;
                   } else {
@@ -2575,23 +2908,55 @@ where
         let husk_rx = husk_rx.clone();
         let work = &work;
         let budget = &budget;
+        let giant_sched = &giant_sched;
         let abort = &abort;
         let fail = &fail;
         scope.spawn(move || {
           let mut scratch = ExtractScratch::default();
-          while let Ok((sequence, entry)) = work_rx.recv() {
-            if abort.load(std::sync::atomic::Ordering::Acquire) {
-              budget.release(entry.size);
-              continue;
-            }
-            let reserved = entry.size; // released with the same value; clamps match
+          let mut normals_done = false;
+          loop {
+            let (sequence, entry, reserved, ast_weight, is_cap_giant) =
+              if !abort.load(std::sync::atomic::Ordering::Acquire)
+                && let Some((seq, ent, w, g)) = giant_sched.try_take_giant()
+              {
+                (seq, ent, 0u64, w, g)
+              } else if !normals_done {
+                match work_rx.recv() {
+                  Ok((seq, ent)) => {
+                    let res = ent.size.max(1);
+                    if abort.load(std::sync::atomic::Ordering::Acquire) {
+                      budget.release(res);
+                      continue;
+                    }
+                    let w = if ent.size > LARGE_FILE_BYTES {
+                      let Some(w) = giant_sched.acquire_medium_large(ent.size, abort) else {
+                        budget.release(res);
+                        continue;
+                      };
+                      w
+                    } else {
+                      0
+                    };
+                    (seq, ent, res, w, false)
+                  }
+                  Err(_) => {
+                    normals_done = true;
+                    match giant_sched.take_giant_blocking(abort) {
+                      Some((seq, ent, w, g)) => (seq, ent, 0u64, w, g),
+                      None => break,
+                    }
+                  }
+                }
+              } else {
+                match giant_sched.take_giant_blocking(abort) {
+                  Some((seq, ent, w, g)) => (seq, ent, 0u64, w, g),
+                  None => break,
+                }
+              };
+
             // Apply HERE, on the worker: decode (for packed replays), intern, define, and
             // reference building all run on the wide 18-way side into a private per-file
             // writer; the committer only splices it in sequence order.
-            // (nodes, heap-byte, reference) capacity hints — each apply arm knows its
-            // product's exact shape before the writer exists, so the per-file column
-            // Vecs never walk the doubling ladder from zero (37% of a kernel build's
-            // reallocations, by the realloc sampler).
             let apply_one = |go: &mut dyn FnMut(&mut KgWriter, &mut Vec<Reference<'i>>, &mut FlowSidecar),
                              parsed_flag: bool,
                              sizes: (usize, usize, usize)| {
@@ -2609,11 +2974,16 @@ where
                 reserved,
               }))
             };
-            let slot = match work(entry, &mut scratch) {
+            let work_outcome = work(entry, &mut scratch);
+            let was_fresh_parse = matches!(
+              &work_outcome,
+              Ok(StreamWork::Parsed(..) | StreamWork::ParsedEncoded(..))
+            );
+            let slot_opt = match work_outcome {
               Ok(StreamWork::Parsed(path, product)) => {
                 let sizes = apply_sizes(&path, &product.items, product.refs.len());
                 let mut product = Some(product);
-                apply_one(&mut |w, r, f| {
+                Some(apply_one(&mut |w, r, f| {
                   let _ = apply_product_with_args(
                     interner,
                     &path,
@@ -2622,7 +2992,7 @@ where
                     r,
                     Some(f),
                   );
-                }, true, sizes)
+                }, true, sizes))
               }
               Ok(StreamWork::ParsedEncoded(path, bytes)) => {
                 // Apply from a view borrowed over the encoded bytes, then move the SAME
@@ -2640,23 +3010,28 @@ where
                       None => Err(no_fresh_sink()),
                     };
                     if let Err(err) = shipped {
-                      budget.release(reserved);
+                      if reserved > 0 {
+                        budget.release(reserved);
+                      }
                       fail(err);
-                      continue;
+                      None
+                    } else {
+                      Some(slot)
                     }
-                    slot
                   }
                   Err(err) => {
-                    budget.release(reserved);
+                    if reserved > 0 {
+                      budget.release(reserved);
+                    }
                     fail(io::Error::other(format!("fresh encode decode: {err}")));
-                    continue;
+                    None
                   }
                 }
               }
               Ok(StreamWork::Replayed(path, product)) => {
                 let sizes = apply_sizes(&path, &product.items, product.refs.len());
                 let mut product = Some(product);
-                apply_one(&mut |w, r, f| {
+                Some(apply_one(&mut |w, r, f| {
                   let _ = apply_product_with_args(
                     interner,
                     &path,
@@ -2665,7 +3040,7 @@ where
                     r,
                     Some(f),
                   );
-                }, false, sizes)
+                }, false, sizes))
               }
               Ok(StreamWork::ReplayedPacked(path)) => {
                 // Decode views straight out of the mapped pack and apply — validated by the
@@ -2677,25 +3052,47 @@ where
                 {
                   Some(view) => {
                     let sizes = apply_sizes(&path, &view.items, view.refs.len());
-                    apply_one(&mut |w, r, f| {
+                    Some(apply_one(&mut |w, r, f| {
                       apply_product_view_with_args(interner, &path, &view, w, r, Some(f))
-                    }, false, sizes)
+                    }, false, sizes))
                   }
                   None => {
-                    budget.release(reserved);
-                    Slot::Skipped
+                    if reserved > 0 {
+                      budget.release(reserved);
+                    }
+                    Some(Slot::Skipped)
                   }
                 }
               }
               Ok(StreamWork::Skipped) => {
-                budget.release(reserved);
-                Slot::Skipped
+                if reserved > 0 {
+                  budget.release(reserved);
+                }
+                Some(Slot::Skipped)
               }
               Err(err) => {
-                budget.release(reserved);
+                if reserved > 0 {
+                  budget.release(reserved);
+                }
                 fail(err);
-                continue;
+                None
               }
+            };
+            // After any giant file (> 4 MiB) was parsed, drop the worker's cached parser
+            // arenas, release oversized source/encode buffers immediately, and synchronously
+            // return this thread's freed dirty pages to the OS BEFORE releasing the permit
+            // so the next giant file does not stack on top of unpurged dirty pages (while
+            // leaving other active workers' arenas undisturbed).
+            if entry.size > GIANT_CLEANUP_BYTES && (was_fresh_parse || scratch.is_oversized()) {
+              vorpal_core::tree_sitter::reset_reused_parser();
+              scratch.release_oversized();
+              purge_current_thread_arena_sync();
+            }
+            if ast_weight > 0 || is_cap_giant {
+              giant_sched.release(ast_weight, is_cap_giant);
+            }
+            let Some(slot) = slot_opt else {
+              continue;
             };
             let shard = sequence / shard_size;
             if slot_txs[shard % committers].send((sequence, slot)).is_err() {
@@ -2739,17 +3136,17 @@ where
       (writer, sink, holdback, next_absorb, sink_error)
     });
 
-    // Admission, on the calling thread: manifest order, budget-gated — and nothing else.
-    // The scaling probe rides admission: the byte budget ties admission rate to completion
-    // rate, so a growing per-unit cost shows up here as a superlinear exponent (D7). The
-    // unit is BYTES, not files — parse work scales with bytes, and real trees order their
-    // paths with heavy byte skew (the kernel's midsection carries most of its bytes), which
-    // a per-file fit would misread as a fake quadratic.
+    // Admission, on the calling thread: manifest order for normal files (<= 2 MiB),
+    // budget-gated — giants (> 2 MiB) already started at `t = 0` via `giant_sched` without
+    // stalling normal-file admission or deadlocking `ByteBudget`.
     let mut scaling = vorpal_kg::ScalingProbe::new("stream");
     let mut bytes_admitted: u64 = 0;
     for (sequence, entry) in entries.iter().enumerate() {
       if abort.load(std::sync::atomic::Ordering::Acquire) {
         break;
+      }
+      if entry.size > LPT_GIANT_BYTES {
+        continue;
       }
       budget.reserve(entry.size.max(1));
       if work_tx.send((sequence, entry)).is_err() {

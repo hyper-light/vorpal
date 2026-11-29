@@ -210,6 +210,131 @@ impl EvidenceRow {
   fn key(&self) -> (u32, u32, u16, u32, u32) {
     (self.from, self.to, self.etype, self.span_start, self.span_end)
   }
+
+  /// Pack one occurrence into a compact 36-byte `[u32; 9]` row, appending any non-empty
+  /// tie-set alternatives to `alt_pool`. Over 90% of references have zero alternatives, so
+  /// storing alternatives out-of-line cuts bulk evidence memory from 64 B → 36 B per row
+  /// (~1.1–1.3 GB saved at Linux-kernel scale).
+  #[allow(clippy::too_many_arguments)]
+  pub fn pack_parts(
+    from: u32,
+    to: u32,
+    name_hash: u32,
+    etype: u16,
+    reason: u8,
+    confidence: u8,
+    outcome: EvidenceOutcome,
+    candidates: u32,
+    span_start: u32,
+    span_end: u32,
+    alts: &[u32],
+    alt_pool: &mut Vec<u32>,
+  ) -> [u32; 9] {
+    let alt_len = alts.len().min(ALT_CAP);
+    let alt_off = if alt_len == 0 {
+      0u32
+    } else {
+      let off = u32::try_from(alt_pool.len())
+        .expect("evidence alternatives pool exceeds u32 offset space");
+      alt_pool.extend_from_slice(&alts[..alt_len]);
+      off
+    };
+    [
+      from,
+      to,
+      name_hash,
+      u32::from(etype) | (u32::from(reason) << 16) | (u32::from(confidence) << 24),
+      u32::from(outcome.tag()) | ((alt_len as u32) << 8),
+      candidates,
+      span_start,
+      span_end,
+      alt_off,
+    ]
+  }
+
+  /// Shift a packed row's `alt_off` by `base` when splicing a worker chunk's local
+  /// alternatives pool onto the merged pool. No-op for rows with zero alternatives.
+  #[inline]
+  pub fn rebase_packed_alt_off(packed: &mut [u32; 9], base: u32) {
+    if packed_alt_len(packed) > 0 {
+      packed[8] = packed[8]
+        .checked_add(base)
+        .expect("evidence alternatives pool exceeds u32 offset space");
+    }
+  }
+
+  /// Inflate a 36-byte packed row back into a standalone [`EvidenceRow`].
+  pub fn unpack_packed(packed: [u32; 9], alt_pool: &[u32]) -> EvidenceRow {
+    let alts = packed_alts(&packed, alt_pool);
+    EvidenceRow {
+      from: packed_from(&packed),
+      to: packed_to(&packed),
+      name_hash: packed_name_hash(&packed),
+      etype: packed_etype(&packed),
+      reason: packed_reason(&packed),
+      confidence: packed_confidence(&packed),
+      outcome: EvidenceOutcome::from_tag(packed_outcome_tag(&packed)),
+      candidates: packed_candidates(&packed),
+      span_start: packed_span_start(&packed),
+      span_end: packed_span_end(&packed),
+      alternatives: AltSet::from_iter_capped(alts.iter().copied()),
+    }
+  }
+}
+
+#[inline]
+fn packed_from(r: &[u32; 9]) -> u32 {
+  r[0]
+}
+#[inline]
+fn packed_to(r: &[u32; 9]) -> u32 {
+  r[1]
+}
+#[inline]
+fn packed_name_hash(r: &[u32; 9]) -> u32 {
+  r[2]
+}
+#[inline]
+fn packed_etype(r: &[u32; 9]) -> u16 {
+  (r[3] & 0xFFFF) as u16
+}
+#[inline]
+fn packed_reason(r: &[u32; 9]) -> u8 {
+  ((r[3] >> 16) & 0xFF) as u8
+}
+#[inline]
+fn packed_confidence(r: &[u32; 9]) -> u8 {
+  ((r[3] >> 24) & 0xFF) as u8
+}
+#[inline]
+fn packed_outcome_tag(r: &[u32; 9]) -> u8 {
+  (r[4] & 0xFF) as u8
+}
+#[inline]
+fn packed_alt_len(r: &[u32; 9]) -> usize {
+  ((r[4] >> 8) & 0xFF) as usize
+}
+#[inline]
+fn packed_candidates(r: &[u32; 9]) -> u32 {
+  r[5]
+}
+#[inline]
+fn packed_span_start(r: &[u32; 9]) -> u32 {
+  r[6]
+}
+#[inline]
+fn packed_span_end(r: &[u32; 9]) -> u32 {
+  r[7]
+}
+#[inline]
+fn packed_alts<'a>(r: &[u32; 9], pool: &'a [u32]) -> &'a [u32] {
+  let len = packed_alt_len(r);
+  if len == 0 {
+    &[]
+  } else {
+    let off = r[8] as usize;
+    &pool[off..off + len]
+  }
 }
 
 /// Which evidence layout a writer publishes (readers sniff). `Bucketed` carries the
@@ -221,6 +346,34 @@ pub enum EvidenceLayout<'a> {
     nodes: &'a crate::kg::NodeIdMap,
     prior: Option<&'a Path>,
   },
+}
+
+impl EvidenceLayout<'_> {
+  /// Persist compact 36-byte packed rows + overflow alternatives pool under this layout —
+  /// byte-identical to [`save_with`] over the equivalent `Vec<EvidenceRow>`, without ever
+  /// materializing the 64-byte inline `AltSet` representation in RAM.
+  pub fn save_packed(
+    &self,
+    dir: &Path,
+    mut rows: Vec<[u32; 9]>,
+    alt_pool: Vec<u32>,
+  ) -> io::Result<()> {
+    match self {
+      EvidenceLayout::Flat => {
+        crate::phase_stamp("evidence: sort start");
+        sort_canonical_packed(&mut rows, &alt_pool);
+        crate::phase_stamp("evidence: encode start");
+        save_flat_packed(dir, &rows, &alt_pool)
+      }
+      EvidenceLayout::Bucketed { nodes, prior } => {
+        // Bucketed slabs sort every bucket canonically by the stored key inside
+        // `build_slab_packed`; an O(N) in-place bucket partition replaces the global
+        // 40M-row sort with zero extra row-buffer allocation and identical bytes.
+        crate::phase_stamp("evidence: encode start");
+        save_bucketed_packed(dir, rows, alt_pool, nodes, *prior)
+      }
+    }
+  }
 }
 
 /// Canonically sort rows: the total order that makes the artifact a pure function of the
@@ -239,20 +392,118 @@ fn sort_canonical(rows: &mut [EvidenceRow]) {
   });
 }
 
+fn sort_canonical_packed(rows: &mut [[u32; 9]], alt_pool: &[u32]) {
+  use rayon::prelude::*;
+  rows.par_sort_unstable_by(|a, b| {
+    (
+      packed_from(a),
+      packed_to(a),
+      packed_etype(a),
+      packed_span_start(a),
+      packed_span_end(a),
+    )
+      .cmp(&(
+        packed_from(b),
+        packed_to(b),
+        packed_etype(b),
+        packed_span_start(b),
+        packed_span_end(b),
+      ))
+      .then_with(|| packed_name_hash(a).cmp(&packed_name_hash(b)))
+      .then_with(|| packed_reason(a).cmp(&packed_reason(b)))
+      .then_with(|| packed_confidence(a).cmp(&packed_confidence(b)))
+      .then_with(|| packed_outcome_tag(a).cmp(&packed_outcome_tag(b)))
+      .then_with(|| packed_candidates(a).cmp(&packed_candidates(b)))
+      .then_with(|| packed_alts(a, alt_pool).cmp(packed_alts(b, alt_pool)))
+  });
+}
+
+/// Partition `rows` in-place by source bucket (`bases[b] <= from < bases[b + 1]`) using
+/// O(N) parallel counting + in-place cycle-swapping (American Flag partition). Uses only
+/// O(buckets) auxiliary memory (~4 KB for 256 buckets) instead of a global O(N log N) sort
+/// or a second full-sized row vector.
+fn partition_by_bucket<T: Sync>(
+  rows: &mut [T],
+  bases: &[u64],
+  from_of: impl Fn(&T) -> u32 + Sync,
+) -> io::Result<Vec<usize>> {
+  use rayon::prelude::*;
+  let buckets = bases.len() - 1;
+  let max_id = bases[buckets];
+  if rows.is_empty() {
+    return Ok(vec![0; buckets + 1]);
+  }
+  const CHUNK: usize = 64 * 1024;
+  let counts: io::Result<Vec<usize>> = rows
+    .par_chunks(CHUNK)
+    .map(|chunk| -> io::Result<Vec<usize>> {
+      let mut local = vec![0usize; buckets];
+      for row in chunk {
+        let raw = u64::from(from_of(row));
+        if raw >= max_id {
+          return Err(io::Error::other("evidence row beyond the node id space"));
+        }
+        let b = bases.partition_point(|&base| base <= raw) - 1;
+        local[b] += 1;
+      }
+      Ok(local)
+    })
+    .try_reduce(
+      || vec![0usize; buckets],
+      |mut a, b| {
+        for (x, y) in a.iter_mut().zip(b) {
+          *x += y;
+        }
+        Ok(a)
+      },
+    );
+  let counts = counts?;
+  let mut starts = Vec::with_capacity(buckets + 1);
+  let mut acc = 0usize;
+  for &c in &counts {
+    starts.push(acc);
+    acc += c;
+  }
+  starts.push(acc);
+
+  let mut write_pos = starts[..buckets].to_vec();
+  for b in 0..buckets {
+    while write_pos[b] < starts[b + 1] {
+      let idx = write_pos[b];
+      let raw = u64::from(from_of(&rows[idx]));
+      let target = bases.partition_point(|&base| base <= raw) - 1;
+      if target == b {
+        write_pos[b] += 1;
+      } else {
+        let dst = write_pos[target];
+        write_pos[target] += 1;
+        rows.swap(idx, dst);
+      }
+    }
+  }
+  Ok(starts)
+}
+
 /// Persist rows as `evidence.bin` under `dir` (tmp + rename) — the flat (v2) layout.
 pub fn save(dir: &Path, rows: Vec<EvidenceRow>) -> io::Result<()> {
   save_with(dir, rows, &EvidenceLayout::Flat)
 }
 
 /// Persist rows under an explicit layout. Rows arrive in arrival order and are sorted
-/// canonically here, so the bytes are a pure function of the occurrence set either way.
+/// canonically here (globally for flat; partitioned O(N) then sorted per-bucket inside
+/// `build_slab` for bucketed), so the bytes are a pure function of the occurrence set.
 pub fn save_with(dir: &Path, mut rows: Vec<EvidenceRow>, layout: &EvidenceLayout<'_>) -> io::Result<()> {
-  crate::phase_stamp("evidence: sort start");
-  sort_canonical(&mut rows);
-  crate::phase_stamp("evidence: encode start");
   match layout {
-    EvidenceLayout::Flat => save_flat(dir, &rows),
-    EvidenceLayout::Bucketed { nodes, prior } => save_bucketed(dir, &rows, nodes, *prior),
+    EvidenceLayout::Flat => {
+      crate::phase_stamp("evidence: sort start");
+      sort_canonical(&mut rows);
+      crate::phase_stamp("evidence: encode start");
+      save_flat(dir, &rows)
+    }
+    EvidenceLayout::Bucketed { nodes, prior } => {
+      crate::phase_stamp("evidence: encode start");
+      save_bucketed(dir, rows, nodes, *prior)
+    }
   }
 }
 
@@ -339,6 +590,83 @@ fn save_flat(dir: &Path, rows: &[EvidenceRow]) -> io::Result<()> {
   Ok(())
 }
 
+fn save_flat_packed(dir: &Path, rows: &[[u32; 9]], alt_pool: &[u32]) -> io::Result<()> {
+  use rayon::prelude::*;
+  const CHUNK: usize = 64 * 1024;
+  let chunk_alt_counts: Vec<u32> = rows
+    .par_chunks(CHUNK)
+    .map(|chunk| chunk.iter().map(|r| packed_alt_len(r) as u32).sum())
+    .collect();
+  let mut chunk_alt_offsets = Vec::with_capacity(chunk_alt_counts.len());
+  let mut running = 0u32;
+  for &count in &chunk_alt_counts {
+    chunk_alt_offsets.push(running);
+    running += count;
+  }
+  let pool_len = running as usize;
+
+  let mut rows_buf = vec![0u8; rows.len() * ROW];
+  let mut pool_buf = vec![0u8; pool_len * 4];
+  {
+    let mut pool_rest: &mut [u8] = &mut pool_buf;
+    let mut pool_slices = Vec::with_capacity(chunk_alt_counts.len());
+    for &count in &chunk_alt_counts {
+      let (head, tail) = pool_rest.split_at_mut(count as usize * 4);
+      pool_slices.push(head);
+      pool_rest = tail;
+    }
+    rows
+      .par_chunks(CHUNK)
+      .zip(rows_buf.par_chunks_mut(CHUNK * ROW))
+      .zip(pool_slices)
+      .zip(chunk_alt_offsets)
+      .for_each(|(((chunk, out_rows), out_pool), mut alt_off)| {
+        let mut pool_at = 0usize;
+        for (row, out) in chunk.iter().zip(out_rows.chunks_exact_mut(ROW)) {
+          let alts = packed_alts(row, alt_pool);
+          out[0..4].copy_from_slice(&packed_from(row).to_le_bytes());
+          out[4..8].copy_from_slice(&packed_to(row).to_le_bytes());
+          out[8..12].copy_from_slice(&packed_name_hash(row).to_le_bytes());
+          out[12..14].copy_from_slice(&packed_etype(row).to_le_bytes());
+          out[14] = packed_reason(row);
+          out[15] = packed_confidence(row);
+          out[16] = packed_outcome_tag(row);
+          out[17] = alts.len().min(255) as u8;
+          out[18] = 0;
+          out[19] = 0;
+          out[20..24].copy_from_slice(&packed_candidates(row).to_le_bytes());
+          out[24..28].copy_from_slice(&packed_span_start(row).to_le_bytes());
+          out[28..32].copy_from_slice(&packed_span_end(row).to_le_bytes());
+          out[32..36].copy_from_slice(&alt_off.to_le_bytes());
+          for &alt in alts {
+            out_pool[pool_at..pool_at + 4].copy_from_slice(&alt.to_le_bytes());
+            pool_at += 4;
+          }
+          alt_off += alts.len() as u32;
+        }
+      });
+  }
+  crate::phase_stamp("evidence: write start");
+
+  let tmp = dir.join("evidence.bin.tmp");
+  let mut out = fs::File::create(&tmp)?;
+  let mut header = [0u8; 24];
+  header[0..4].copy_from_slice(MAGIC);
+  header[4..8].copy_from_slice(&VERSION.to_le_bytes());
+  header[8..16].copy_from_slice(&(rows.len() as u64).to_le_bytes());
+  header[16..24].copy_from_slice(&(pool_len as u64).to_le_bytes());
+  out.write_all(&header)?;
+  out.write_all(&rows_buf)?;
+  out.write_all(&pool_buf)?;
+  drop(out);
+  crate::phase_stamp("evidence: save done");
+  fs::rename(&tmp, dir.join("evidence.bin"))?;
+  if dir.join(EVIDENCE_DIR).is_dir() {
+    let _ = fs::remove_dir_all(dir.join(EVIDENCE_DIR));
+  }
+  Ok(())
+}
+
 /// Dense id → stored `(file_key, ordinal)` coordinates.
 fn locate(nodes: &crate::kg::NodeIdMap, id: u32) -> io::Result<(u64, u32)> {
   if id == NO_EDGE {
@@ -416,105 +744,161 @@ pub(crate) fn build_slab(
   })
 }
 
-fn save_bucketed(
-  dir: &Path,
-  rows: &[EvidenceRow],
+fn build_slab_packed(
+  bucket: usize,
+  base: u64,
+  slab_rows: &[[u32; 9]],
+  alt_pool: &[u32],
   nodes: &crate::kg::NodeIdMap,
+) -> io::Result<BuiltSlab> {
+  let mut ordered: Vec<(u32, (u64, u32), &[u32; 9])> = slab_rows
+    .iter()
+    .map(|row| {
+      let from_local = (u64::from(packed_from(row)) - base) as u32;
+      locate(nodes, packed_to(row)).map(|to| (from_local, to, row))
+    })
+    .collect::<io::Result<Vec<_>>>()?;
+  ordered.sort_by(|a, b| {
+    (
+      a.0,
+      a.1,
+      packed_etype(a.2),
+      packed_span_start(a.2),
+      packed_span_end(a.2),
+    )
+      .cmp(&(
+        b.0,
+        b.1,
+        packed_etype(b.2),
+        packed_span_start(b.2),
+        packed_span_end(b.2),
+      ))
+      .then_with(|| packed_name_hash(a.2).cmp(&packed_name_hash(b.2)))
+      .then_with(|| packed_reason(a.2).cmp(&packed_reason(b.2)))
+      .then_with(|| packed_confidence(a.2).cmp(&packed_confidence(b.2)))
+      .then_with(|| packed_outcome_tag(a.2).cmp(&packed_outcome_tag(b.2)))
+      .then_with(|| packed_candidates(a.2).cmp(&packed_candidates(b.2)))
+      .then_with(|| packed_alts(a.2, alt_pool).cmp(packed_alts(b.2, alt_pool)))
+  });
+  let pool_entries: usize = ordered.iter().map(|(_, _, r)| packed_alt_len(r)).sum();
+  let mut bytes =
+    Vec::with_capacity(SLAB_HEADER + ordered.len() * ROW_V3 + pool_entries * POOL_V3);
+  bytes.extend_from_slice(SLAB_MAGIC);
+  bytes.extend_from_slice(&V3.to_le_bytes());
+  bytes.extend_from_slice(&(bucket as u32).to_le_bytes());
+  bytes.extend_from_slice(&(ordered.len() as u64).to_le_bytes());
+  bytes.extend_from_slice(&(pool_entries as u64).to_le_bytes());
+  let mut alt_off = 0u32;
+  for (from_local, (to_key, to_ord), row) in &ordered {
+    let alts = packed_alts(row, alt_pool);
+    bytes.extend_from_slice(&from_local.to_le_bytes());
+    bytes.extend_from_slice(&to_key.to_le_bytes());
+    bytes.extend_from_slice(&to_ord.to_le_bytes());
+    bytes.extend_from_slice(&packed_name_hash(row).to_le_bytes());
+    bytes.extend_from_slice(&packed_etype(row).to_le_bytes());
+    bytes.push(packed_reason(row));
+    bytes.push(packed_confidence(row));
+    bytes.push(packed_outcome_tag(row));
+    bytes.push(alts.len().min(255) as u8);
+    bytes.extend_from_slice(&packed_candidates(row).to_le_bytes());
+    bytes.extend_from_slice(&packed_span_start(row).to_le_bytes());
+    bytes.extend_from_slice(&packed_span_end(row).to_le_bytes());
+    bytes.extend_from_slice(&alt_off.to_le_bytes());
+    alt_off += alts.len() as u32;
+  }
+  for (_, _, row) in &ordered {
+    for &alt in packed_alts(row, alt_pool) {
+      let (key, ord) = locate(nodes, alt)?;
+      bytes.extend_from_slice(&key.to_le_bytes());
+      bytes.extend_from_slice(&ord.to_le_bytes());
+    }
+  }
+  let digest = xxhash_rust::xxh3::xxh3_64(&bytes);
+  Ok(BuiltSlab {
+    rows: ordered.len() as u64,
+    pool: pool_entries as u64,
+    bytes,
+    digest,
+  })
+}
+
+/// Land one built evidence slab: hard-link from `prior` when the TOC row matches, else
+/// write via tmp+rename. Consumes `slab` so its byte buffer drops immediately on return.
+fn land_evidence_slab(
+  evidence_dir: &Path,
+  bucket: usize,
+  slab: BuiltSlab,
   prior: Option<&Path>,
-) -> io::Result<()> {
-  use rayon::prelude::*;
-  let bases = nodes.bases();
-  if bases.len() < 2 {
-    return Err(io::Error::other("bucketed evidence requires node bases"));
-  }
-  let buckets = bases.len() - 1;
-  let evidence_dir = dir.join(EVIDENCE_DIR);
-  fs::create_dir_all(&evidence_dir)?;
-  // Rows are canonically sorted by dense (from, …), and dense ids are bucket-major, so
-  // the slab partition is a contiguous split — find each bucket's row range.
-  let mut starts = Vec::with_capacity(buckets + 1);
-  let mut cursor = 0usize;
-  for bucket in 0..buckets {
-    if cursor < rows.len() && u64::from(rows[cursor].from) < bases[bucket] {
-      return Err(io::Error::other("evidence row below its bucket base"));
-    }
-    starts.push(cursor);
-    while cursor < rows.len() && u64::from(rows[cursor].from) < bases[bucket + 1] {
-      cursor += 1;
-    }
-  }
-  starts.push(cursor);
-  if cursor != rows.len() {
-    return Err(io::Error::other("evidence row beyond the node id space"));
-  }
-
-  let prior_toc = prior.and_then(|p| EvidenceToc::load(&p.join(EVIDENCE_TOC)));
-  let prior_ok = prior_toc.as_ref().is_some_and(|toc| toc.rows.len() == buckets);
-
-  let built: io::Result<Vec<BuiltSlab>> = (0..buckets)
-    .into_par_iter()
-    .map(|bucket| build_slab(bucket, bases[bucket], &rows[starts[bucket]..starts[bucket + 1]], nodes))
-    .collect();
-  let built = built?;
-  crate::phase_stamp("evidence: write start");
-
-  for (bucket, slab) in built.iter().enumerate() {
-    let name = format!("{bucket:04}.bin");
-    let carried = prior_ok
-      && prior_toc.as_ref().is_some_and(|toc| {
-        let row = &toc.rows[bucket];
-        row.rows == slab.rows
-          && row.pool == slab.pool
-          && row.len == slab.bytes.len() as u64
-          && row.digest == slab.digest
-      });
-    if carried {
-      let from = prior
-        .map(|p| p.join(EVIDENCE_DIR).join(&name))
-        .expect("carried implies a prior");
-      let to = evidence_dir.join(&name);
-      if from == to {
-        continue; // legacy same-directory publish: already in place
-      }
+  prior_toc: Option<&EvidenceToc>,
+  prior_ok: bool,
+) -> io::Result<EvidenceTocRow> {
+  let len = slab.bytes.len() as u64;
+  let name = format!("{bucket:04}.bin");
+  let carried = prior_ok
+    && prior_toc.is_some_and(|toc| {
+      let row = &toc.rows[bucket];
+      row.rows == slab.rows && row.pool == slab.pool && row.len == len && row.digest == slab.digest
+    });
+  let mut landed = false;
+  if carried {
+    let from = prior
+      .map(|p| p.join(EVIDENCE_DIR).join(&name))
+      .expect("carried implies a prior");
+    let to = evidence_dir.join(&name);
+    if from == to {
+      landed = true; // legacy same-directory publish: already in place
+    } else {
       let _ = fs::remove_file(&to);
       if fs::hard_link(&from, &to).is_ok() {
-        continue;
+        landed = true;
       }
-      // Link refused (cross-device, permissions): fall through — same bytes, full cost.
     }
+  }
+  if !landed {
     let tmp = evidence_dir.join(format!("{name}.tmp"));
     fs::write(&tmp, &slab.bytes)?;
     fs::rename(&tmp, evidence_dir.join(&name))?;
   }
+  Ok(EvidenceTocRow {
+    rows: slab.rows,
+    pool: slab.pool,
+    len,
+    digest: slab.digest,
+  })
+}
+
+fn finalize_bucketed_family(
+  dir: &Path,
+  evidence_dir: &Path,
+  buckets: usize,
+  total_rows: usize,
+  toc_rows: &[EvidenceTocRow],
+  usage_pairs: Vec<(u32, u64)>,
+  prior: Option<&Path>,
+) -> io::Result<()> {
   // TOC last — the family's commit record.
   let toc_tmp = evidence_dir.join("toc.bin.tmp");
   let mut out = fs::File::create(&toc_tmp)?;
   out.write_all(TOC_MAGIC)?;
   out.write_all(&V3.to_le_bytes())?;
   out.write_all(&(buckets as u32).to_le_bytes())?;
-  out.write_all(&(rows.len() as u64).to_le_bytes())?;
-  for slab in &built {
+  out.write_all(&(total_rows as u64).to_le_bytes())?;
+  for slab in toc_rows {
     out.write_all(&slab.rows.to_le_bytes())?;
     out.write_all(&slab.pool.to_le_bytes())?;
-    out.write_all(&(slab.bytes.len() as u64).to_le_bytes())?;
+    out.write_all(&slab.len.to_le_bytes())?;
     out.write_all(&slab.digest.to_le_bytes())?;
   }
   drop(out);
   fs::rename(&toc_tmp, dir.join(EVIDENCE_TOC))?;
-  // The usage family (P4.5a) derives from the same occurrence set: one
-  // (referenced-name-hash, from-file-key) posting per row, deduped in its own saver.
-  // Same bucket count, same prior, same carry law.
-  let mut usage_pairs: Vec<(u32, u64)> = Vec::with_capacity(rows.len());
-  for row in rows {
-    if let Some((file_key, _)) = nodes.locate_bulk(row.from) {
-      usage_pairs.push((row.name_hash, file_key));
-    }
-  }
+  // The usage family (P4.5a) derives from the same occurrence set, already per-bucket
+  // deduped during the slab waves; the source rows have already been dropped before this
+  // runs so usage buffers never stack on top of the full evidence array.
   crate::usagestore::save(dir, usage_pairs, buckets as u32, prior)?;
   crate::phase_stamp("evidence: save done");
   // One truth per directory: retire the flat file and stale members.
   let _ = fs::remove_file(dir.join("evidence.bin"));
-  if let Ok(dirents) = fs::read_dir(&evidence_dir) {
+  if let Ok(dirents) = fs::read_dir(evidence_dir) {
     for entry in dirents.flatten() {
       if let Ok(name) = entry.file_name().into_string() {
         let stale = name
@@ -528,6 +912,147 @@ fn save_bucketed(
     }
   }
   Ok(())
+}
+
+fn save_bucketed(
+  dir: &Path,
+  mut rows: Vec<EvidenceRow>,
+  nodes: &crate::kg::NodeIdMap,
+  prior: Option<&Path>,
+) -> io::Result<()> {
+  use rayon::prelude::*;
+  let bases = nodes.bases();
+  if bases.len() < 2 {
+    return Err(io::Error::other("bucketed evidence requires node bases"));
+  }
+  let buckets = bases.len() - 1;
+  let evidence_dir = dir.join(EVIDENCE_DIR);
+  fs::create_dir_all(&evidence_dir)?;
+  let starts = partition_by_bucket(&mut rows, bases, |r| r.from)?;
+  let total_rows = rows.len();
+
+  let prior_toc = prior.and_then(|p| EvidenceToc::load(&p.join(EVIDENCE_TOC)));
+  let prior_ok = prior_toc.as_ref().is_some_and(|toc| toc.rows.len() == buckets);
+
+  // Bounded parallel waves (16 buckets at a time): build, extract deduped usage pairs,
+  // land to disk, and drop each slab buffer immediately so all 256 encoded slabs never
+  // coexist in RAM simultaneously.
+  type WaveItem = (EvidenceTocRow, Vec<(u32, u64)>);
+  const SLAB_WAVE: usize = 16;
+  let mut toc_rows: Vec<EvidenceTocRow> = Vec::with_capacity(buckets);
+  let mut usage_pairs: Vec<(u32, u64)> = Vec::new();
+  crate::phase_stamp("evidence: write start");
+  for wave_start in (0..buckets).step_by(SLAB_WAVE) {
+    let wave_end = (wave_start + SLAB_WAVE).min(buckets);
+    let wave: io::Result<Vec<WaveItem>> = (wave_start..wave_end)
+      .into_par_iter()
+      .map(|bucket| {
+        let slice = &rows[starts[bucket]..starts[bucket + 1]];
+        let slab = build_slab(bucket, bases[bucket], slice, nodes)?;
+        let toc_row = land_evidence_slab(
+          &evidence_dir,
+          bucket,
+          slab,
+          prior,
+          prior_toc.as_ref(),
+          prior_ok,
+        )?;
+        let mut bucket_usage: Vec<(u32, u64)> = Vec::with_capacity(slice.len());
+        for row in slice {
+          if let Some((file_key, _)) = nodes.locate_bulk(row.from) {
+            bucket_usage.push((row.name_hash, file_key));
+          }
+        }
+        bucket_usage.sort_unstable();
+        bucket_usage.dedup();
+        Ok((toc_row, bucket_usage))
+      })
+      .collect();
+    for (toc_row, bucket_usage) in wave? {
+      toc_rows.push(toc_row);
+      usage_pairs.extend(bucket_usage);
+    }
+  }
+  drop(rows);
+  finalize_bucketed_family(
+    dir,
+    &evidence_dir,
+    buckets,
+    total_rows,
+    &toc_rows,
+    usage_pairs,
+    prior,
+  )
+}
+
+fn save_bucketed_packed(
+  dir: &Path,
+  mut rows: Vec<[u32; 9]>,
+  alt_pool: Vec<u32>,
+  nodes: &crate::kg::NodeIdMap,
+  prior: Option<&Path>,
+) -> io::Result<()> {
+  use rayon::prelude::*;
+  let bases = nodes.bases();
+  if bases.len() < 2 {
+    return Err(io::Error::other("bucketed evidence requires node bases"));
+  }
+  let buckets = bases.len() - 1;
+  let evidence_dir = dir.join(EVIDENCE_DIR);
+  fs::create_dir_all(&evidence_dir)?;
+  let starts = partition_by_bucket(&mut rows, bases, packed_from)?;
+  let total_rows = rows.len();
+
+  let prior_toc = prior.and_then(|p| EvidenceToc::load(&p.join(EVIDENCE_TOC)));
+  let prior_ok = prior_toc.as_ref().is_some_and(|toc| toc.rows.len() == buckets);
+
+  type WaveItem = (EvidenceTocRow, Vec<(u32, u64)>);
+  const SLAB_WAVE: usize = 16;
+  let mut toc_rows: Vec<EvidenceTocRow> = Vec::with_capacity(buckets);
+  let mut usage_pairs: Vec<(u32, u64)> = Vec::new();
+  crate::phase_stamp("evidence: write start");
+  for wave_start in (0..buckets).step_by(SLAB_WAVE) {
+    let wave_end = (wave_start + SLAB_WAVE).min(buckets);
+    let wave: io::Result<Vec<WaveItem>> = (wave_start..wave_end)
+      .into_par_iter()
+      .map(|bucket| {
+        let slice = &rows[starts[bucket]..starts[bucket + 1]];
+        let slab = build_slab_packed(bucket, bases[bucket], slice, &alt_pool, nodes)?;
+        let toc_row = land_evidence_slab(
+          &evidence_dir,
+          bucket,
+          slab,
+          prior,
+          prior_toc.as_ref(),
+          prior_ok,
+        )?;
+        let mut bucket_usage: Vec<(u32, u64)> = Vec::with_capacity(slice.len());
+        for row in slice {
+          if let Some((file_key, _)) = nodes.locate_bulk(packed_from(row)) {
+            bucket_usage.push((packed_name_hash(row), file_key));
+          }
+        }
+        bucket_usage.sort_unstable();
+        bucket_usage.dedup();
+        Ok((toc_row, bucket_usage))
+      })
+      .collect();
+    for (toc_row, bucket_usage) in wave? {
+      toc_rows.push(toc_row);
+      usage_pairs.extend(bucket_usage);
+    }
+  }
+  drop(rows);
+  drop(alt_pool);
+  finalize_bucketed_family(
+    dir,
+    &evidence_dir,
+    buckets,
+    total_rows,
+    &toc_rows,
+    usage_pairs,
+    prior,
+  )
 }
 
 /// Whether `name` (generation-relative) is a bucketed-evidence member.
@@ -1160,6 +1685,94 @@ mod tests {
         );
       }
     }
+    let _ = fs::remove_dir_all(&base);
+  }
+
+  #[test]
+  fn packed_rows_save_byte_identical_flat_and_bucketed() {
+    let base = std::env::temp_dir().join(format!("vorpal-evidence-packed-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let (flat_a, flat_b, v3_a, v3_b) = (
+      base.join("flat_a"),
+      base.join("flat_b"),
+      base.join("v3_a"),
+      base.join("v3_b"),
+    );
+    for d in [&flat_a, &flat_b, &v3_a, &v3_b] {
+      fs::create_dir_all(d).unwrap();
+    }
+    let rows = arrival();
+    let mut alt_pool = Vec::new();
+    let packed: Vec<[u32; 9]> = rows
+      .iter()
+      .map(|r| {
+        EvidenceRow::pack_parts(
+          r.from,
+          r.to,
+          r.name_hash,
+          r.etype,
+          r.reason,
+          r.confidence,
+          r.outcome,
+          r.candidates,
+          r.span_start,
+          r.span_end,
+          r.alternatives.as_slice(),
+          &mut alt_pool,
+        )
+      })
+      .collect();
+    assert_eq!(std::mem::size_of::<[u32; 9]>(), 36);
+    for (orig, &p) in rows.iter().zip(&packed) {
+      assert_eq!(*orig, EvidenceRow::unpack_packed(p, &alt_pool));
+    }
+
+    // Flat byte-identity.
+    save(&flat_a, rows.clone()).unwrap();
+    EvidenceLayout::Flat
+      .save_packed(&flat_b, packed.clone(), alt_pool.clone())
+      .unwrap();
+    assert_eq!(
+      fs::read(flat_a.join("evidence.bin")).unwrap(),
+      fs::read(flat_b.join("evidence.bin")).unwrap(),
+      "packed flat evidence.bin diverges"
+    );
+
+    // Bucketed byte-identity (including usage family).
+    let bases: Vec<u64> = vec![0, 4, 4, 12];
+    crate::kg::write_node_bases_fixture(&v3_a, &bases).unwrap();
+    crate::kg::write_node_bases_fixture(&v3_b, &bases).unwrap();
+    let map = crate::kg::NodeIdMap::from_dir(&v3_a).unwrap();
+    let layout = EvidenceLayout::Bucketed {
+      nodes: &map,
+      prior: None,
+    };
+    save_with(&v3_a, rows, &layout).unwrap();
+    layout.save_packed(&v3_b, packed, alt_pool).unwrap();
+    assert_eq!(
+      fs::read(v3_a.join(EVIDENCE_TOC)).unwrap(),
+      fs::read(v3_b.join(EVIDENCE_TOC)).unwrap(),
+      "packed evidence TOC diverges"
+    );
+    for k in 0..3 {
+      let name = format!("{k:04}.bin");
+      assert_eq!(
+        fs::read(v3_a.join(EVIDENCE_DIR).join(&name)).unwrap(),
+        fs::read(v3_b.join(EVIDENCE_DIR).join(&name)).unwrap(),
+        "packed evidence slab {k} diverges"
+      );
+      let uname = format!("{k:04}.idx");
+      assert_eq!(
+        fs::read(v3_a.join(crate::USAGE_DIR).join(&uname)).unwrap(),
+        fs::read(v3_b.join(crate::USAGE_DIR).join(&uname)).unwrap(),
+        "packed usage slab {k} diverges"
+      );
+    }
+    assert_eq!(
+      fs::read(v3_a.join(crate::USAGE_TOC)).unwrap(),
+      fs::read(v3_b.join(crate::USAGE_TOC)).unwrap(),
+      "packed usage TOC diverges"
+    );
     let _ = fs::remove_dir_all(&base);
   }
 }

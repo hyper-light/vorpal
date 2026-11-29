@@ -308,6 +308,8 @@ impl KgWriter {
     self.sig_off.shrink_to_fit();
     self.sig_len.shrink_to_fit();
     self.content_hash.shrink_to_fit();
+    self.eid_lo.shrink_to_fit();
+    self.eid_hi.shrink_to_fit();
     self.flags.shrink_to_fit();
     self.span_start.shrink_to_fit();
     self.span_end.shrink_to_fit();
@@ -591,6 +593,7 @@ impl KgWriter {
     drop(std::mem::take(&mut self.flags));
     drop(std::mem::take(&mut self.span_start));
     drop(std::mem::take(&mut self.span_end));
+    drop(scc);
 
     crate::phase_stamp("seal: compact");
     let edges = std::mem::take(&mut self.edges);
