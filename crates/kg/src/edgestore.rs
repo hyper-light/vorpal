@@ -124,83 +124,81 @@ pub(crate) fn save(
   let prior_toc = prior.and_then(|p| Toc::load(&p.join(EDGES_TOC)));
   let prior_ok = prior_toc.as_ref().is_some_and(|toc| toc.rows.len() == buckets);
 
-  struct Built {
-    edges: u64,
-    bytes: Vec<u8>,
-    digest: u64,
-  }
-  let built: io::Result<Vec<Built>> = (0..buckets)
-    .into_par_iter()
-    .map(|bucket| {
-      let (lo, hi) = (bases[bucket], bases[bucket + 1]);
-      let mut count = 0usize;
-      for src in lo..hi {
-        count += graph.out_degree(src as u32);
-      }
-      let mut bytes = Vec::with_capacity(SLAB_HEADER + count * ROW);
-      bytes.extend_from_slice(SLAB_MAGIC);
-      bytes.extend_from_slice(&VERSION.to_le_bytes());
-      bytes.extend_from_slice(&(bucket as u32).to_le_bytes());
-      bytes.extend_from_slice(&(count as u64).to_le_bytes());
-      for src in lo..hi {
-        let src_local = (src - lo) as u32;
-        let u = src as u32;
-        for (&dst, &etype) in graph.out_targets(u).iter().zip(graph.out_edge_types(u)) {
-          let (dst_key, dst_ord) = nodes
-            .locate_bulk(dst)
-            .ok_or_else(|| io::Error::other("edge endpoint outside the node universe"))?;
-          bytes.extend_from_slice(&src_local.to_le_bytes());
-          bytes.extend_from_slice(&dst_key.to_le_bytes());
-          bytes.extend_from_slice(&dst_ord.to_le_bytes());
-          bytes.extend_from_slice(&etype.to_le_bytes());
+  const SLAB_WAVE: usize = 16;
+  let mut toc_rows: Vec<TocRow> = Vec::with_capacity(buckets);
+  for wave_start in (0..buckets).step_by(SLAB_WAVE) {
+    let wave_end = (wave_start + SLAB_WAVE).min(buckets);
+    let wave: io::Result<Vec<TocRow>> = (wave_start..wave_end)
+      .into_par_iter()
+      .map(|bucket| -> io::Result<TocRow> {
+        let (lo, hi) = (bases[bucket], bases[bucket + 1]);
+        let mut count = 0usize;
+        for src in lo..hi {
+          count += graph.out_degree(src as u32);
         }
-      }
-      let digest = xxhash_rust::xxh3::xxh3_64(&bytes);
-      Ok(Built {
-        edges: count as u64,
-        bytes,
-        digest,
+        let mut bytes = Vec::with_capacity(SLAB_HEADER + count * ROW);
+        bytes.extend_from_slice(SLAB_MAGIC);
+        bytes.extend_from_slice(&VERSION.to_le_bytes());
+        bytes.extend_from_slice(&(bucket as u32).to_le_bytes());
+        bytes.extend_from_slice(&(count as u64).to_le_bytes());
+        for src in lo..hi {
+          let src_local = (src - lo) as u32;
+          let u = src as u32;
+          for (&dst, &etype) in graph.out_targets(u).iter().zip(graph.out_edge_types(u)) {
+            let (dst_key, dst_ord) = nodes
+              .locate_bulk(dst)
+              .ok_or_else(|| io::Error::other("edge endpoint outside the node universe"))?;
+            bytes.extend_from_slice(&src_local.to_le_bytes());
+            bytes.extend_from_slice(&dst_key.to_le_bytes());
+            bytes.extend_from_slice(&dst_ord.to_le_bytes());
+            bytes.extend_from_slice(&etype.to_le_bytes());
+          }
+        }
+        let digest = xxhash_rust::xxh3::xxh3_64(&bytes);
+        let edges = count as u64;
+        let len = bytes.len() as u64;
+        let name = format!("{bucket:04}.bin");
+        let carried = prior_ok
+          && prior_toc.as_ref().is_some_and(|toc| {
+            let row = &toc.rows[bucket];
+            row.edges == edges && row.len == len && row.digest == digest
+          });
+        let mut landed = false;
+        if carried {
+          let from = prior
+            .map(|p| p.join(EDGES_DIR).join(&name))
+            .expect("carried implies a prior");
+          let to = edges_dir.join(&name);
+          if from == to {
+            landed = true; // legacy same-directory publish: already in place
+          } else {
+            let _ = fs::remove_file(&to);
+            if fs::hard_link(&from, &to).is_ok() {
+              landed = true;
+            }
+          }
+        }
+        if !landed {
+          let tmp = edges_dir.join(format!("{name}.tmp"));
+          fs::write(&tmp, &bytes)?;
+          fs::rename(&tmp, edges_dir.join(&name))?;
+        }
+        Ok(TocRow { edges, len, digest })
       })
-    })
-    .collect();
-  let built = built?;
-
-  for (bucket, slab) in built.iter().enumerate() {
-    let name = format!("{bucket:04}.bin");
-    let carried = prior_ok
-      && prior_toc.as_ref().is_some_and(|toc| {
-        let row = &toc.rows[bucket];
-        row.edges == slab.edges && row.len == slab.bytes.len() as u64 && row.digest == slab.digest
-      });
-    if carried {
-      let from = prior
-        .map(|p| p.join(EDGES_DIR).join(&name))
-        .expect("carried implies a prior");
-      let to = edges_dir.join(&name);
-      if from == to {
-        continue; // legacy same-directory publish: already in place
-      }
-      let _ = fs::remove_file(&to);
-      if fs::hard_link(&from, &to).is_ok() {
-        continue;
-      }
-      // Link refused: fall through to the write — same bytes, full cost.
-    }
-    let tmp = edges_dir.join(format!("{name}.tmp"));
-    fs::write(&tmp, &slab.bytes)?;
-    fs::rename(&tmp, edges_dir.join(&name))?;
+      .collect();
+    toc_rows.extend(wave?);
   }
   // TOC last — the family's commit record.
-  let total: u64 = built.iter().map(|s| s.edges).sum();
+  let total: u64 = toc_rows.iter().map(|s| s.edges).sum();
   let toc_tmp = edges_dir.join("toc.bin.tmp");
   let mut out = fs::File::create(&toc_tmp)?;
   out.write_all(TOC_MAGIC)?;
   out.write_all(&VERSION.to_le_bytes())?;
   out.write_all(&(buckets as u32).to_le_bytes())?;
   out.write_all(&total.to_le_bytes())?;
-  for slab in &built {
+  for slab in &toc_rows {
     out.write_all(&slab.edges.to_le_bytes())?;
-    out.write_all(&(slab.bytes.len() as u64).to_le_bytes())?;
+    out.write_all(&slab.len.to_le_bytes())?;
     out.write_all(&slab.digest.to_le_bytes())?;
   }
   drop(out);

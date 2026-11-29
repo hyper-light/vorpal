@@ -27,6 +27,11 @@ pub enum TSParseError {
   TreeUnavailable,
 }
 
+/// Source byte threshold above which a parse uses a fresh, immediately-dropped `Parser`
+/// instead of growing the thread-local `REUSED_PARSER` / `RANGED_PARSER` arenas to peak
+/// giant-file dimensions for the rest of the worker's lifetime.
+pub const GIANT_PARSE_BYTES: usize = 4 * 1024 * 1024;
+
 std::thread_local! {
   /// One reusable parser per worker thread. A fresh `Parser::new()` per file made bulk
   /// indexing recreate the GLR stack's node pool and the lexer's buffers tens of millions
@@ -42,20 +47,39 @@ std::thread_local! {
   static RANGED_PARSER: std::cell::RefCell<Option<Parser>> = const { std::cell::RefCell::new(None) };
 }
 
+/// Drop this thread's cached tree-sitter parsers so any large GLR stack / subtree-pool
+/// arena grown during a giant-file parse is returned to the allocator immediately rather
+/// than pinned across the rest of the build.
+pub fn reset_reused_parser() {
+  REUSED_PARSER.with(|slot| {
+    if let Ok(mut slot) = slot.try_borrow_mut() {
+      *slot = None;
+    }
+  });
+  RANGED_PARSER.with(|slot| {
+    if let Ok(mut slot) = slot.try_borrow_mut() {
+      *slot = None;
+    }
+  });
+}
+
 #[inline]
-fn parse_lang(
+fn parse_lang_with(
   parse_fn: impl Fn(&mut Parser) -> Option<Tree>,
   ts_lang: TSLanguage,
+  force_fresh: bool,
 ) -> Result<Tree, TSParseError> {
   // Reuse is ON by default — both lines measured it independently (−3 M
   // allocations per kernel index post-children-cache, CPU-neutral, artifacts
-  // byte-identical); `VORPAL_PARSER_REUSE=0` opts out for A/B runs. The
-  // shared slot never carries included-range state: injection parsing builds
-  // fresh parsers (see `REUSED_PARSER`'s doc).
+  // byte-identical); `VORPAL_PARSER_REUSE=0` opts out for A/B runs. Giant files
+  // (`force_fresh = true`, > 4 MiB) use a fresh parser that drops right after `parse`
+  // so their peak GLR/SubtreePool arena is freed immediately (before extraction even
+  // starts) and never pinned in `REUSED_PARSER`.
   use std::sync::OnceLock;
   static REUSE: OnceLock<bool> = OnceLock::new();
-  let reuse = *REUSE
-    .get_or_init(|| !std::env::var_os("VORPAL_PARSER_REUSE").is_some_and(|v| v == "0"));
+  let reuse = !force_fresh
+    && *REUSE
+      .get_or_init(|| !std::env::var_os("VORPAL_PARSER_REUSE").is_some_and(|v| v == "0"));
   if reuse {
     let reused = REUSED_PARSER.with(|slot| {
       // A nested parse while the slot is borrowed (defensive — none exists
@@ -98,11 +122,18 @@ pub struct StrDoc<L: LanguageExt> {
 
 impl<L: LanguageExt> StrDoc<L> {
   pub fn try_new(src: &str, lang: L) -> Result<Self, String> {
-    let src = src.to_string();
+    Self::from_owned(src.to_string(), lang)
+  }
+
+  /// Parse an already-owned `String` without duplicating its source bytes.
+  pub fn from_owned(src: String, lang: L) -> Result<Self, String> {
     let ts_lang = lang.get_ts_language();
-    let tree = parse_lang(|p| p.parse(src.as_bytes(), None), ts_lang).map_err(|e| e.to_string())?;
+    let force_fresh = src.len() > GIANT_PARSE_BYTES;
+    let tree = parse_lang_with(|p| p.parse(src.as_bytes(), None), ts_lang, force_fresh)
+      .map_err(|e| e.to_string())?;
     Ok(Self { src, lang, tree })
   }
+
   pub fn new(src: &str, lang: L) -> Self {
     Self::try_new(src, lang).expect("Parser tree error")
   }
@@ -136,6 +167,14 @@ impl<L: LanguageExt> StrDoc<L> {
 /// clears them after, so the whole-file slot never carries range state.
 pub fn parse_ranges<L: LanguageExt>(src: &str, lang: &L, ranges: &[tree_sitter::Range]) -> Result<Tree, String> {
   let ts_lang = lang.get_ts_language();
+  if src.len() > GIANT_PARSE_BYTES {
+    let mut parser = Parser::new();
+    parser.set_included_ranges(ranges).map_err(|e| format!("{e:?}"))?;
+    parser.set_language(&ts_lang).map_err(|e| e.to_string())?;
+    return parser
+      .parse(src.as_bytes(), None)
+      .ok_or_else(|| TSParseError::TreeUnavailable.to_string());
+  }
   RANGED_PARSER.with(|slot| -> Result<Tree, String> {
     let mut slot = slot.borrow_mut();
     let parser = slot.get_or_insert_with(Parser::new);
@@ -214,8 +253,13 @@ impl<L: LanguageExt> StrDoc<L> {
     let mut seed = old_tree.clone();
     seed.edit(&edit);
     let src = src.to_string();
-    let tree = parse_lang(|p| p.parse(src.as_bytes(), Some(&seed)), ts_lang.clone())
-      .map_err(|e| e.to_string())?;
+    let force_fresh = src.len() > GIANT_PARSE_BYTES;
+    let tree = parse_lang_with(
+      |p| p.parse(src.as_bytes(), Some(&seed)),
+      ts_lang.clone(),
+      force_fresh,
+    )
+    .map_err(|e| e.to_string())?;
     let delta = want_delta.then(|| IncrementalDelta {
       prefix,
       suffix,
@@ -231,7 +275,11 @@ impl<L: LanguageExt> StrDoc<L> {
   fn parse(&self, old_tree: Option<&Tree>) -> Result<Tree, TSParseError> {
     let source = self.get_source();
     let lang = self.get_lang().get_ts_language();
-    parse_lang(|p| p.parse(source.as_bytes(), old_tree), lang)
+    parse_lang_with(
+      |p| p.parse(source.as_bytes(), old_tree),
+      lang,
+      source.len() > GIANT_PARSE_BYTES,
+    )
   }
 }
 
@@ -572,6 +620,11 @@ impl<L: LanguageExt> Root<StrDoc<L>> {
     let doc = StrDoc::try_new(src, lang)?;
     Ok(Self { doc })
   }
+  /// [`StrDoc::from_owned`], wrapped as a root (avoids duplicating an owned source `String`).
+  pub fn from_owned(src: String, lang: L) -> Result<Self, String> {
+    let doc = StrDoc::from_owned(src, lang)?;
+    Ok(Self { doc })
+  }
   /// [`StrDoc::try_new_ranged`], wrapped as a root.
   pub fn try_new_ranged(src: &str, lang: L, ranges: &[tree_sitter::Range]) -> Result<Self, String> {
     let doc = StrDoc::try_new_ranged(src, lang, ranges)?;
@@ -684,7 +737,7 @@ mod test {
   use tree_sitter::Point;
 
   fn parse(src: &str) -> Result<Tree, TSParseError> {
-    parse_lang(|p| p.parse(src, None), Tsx.get_ts_language())
+    parse_lang_with(|p| p.parse(src, None), Tsx.get_ts_language(), false)
   }
 
   #[test]
@@ -747,7 +800,7 @@ mod test {
         inserted_text: " * b".into(),
       },
     );
-    let tree2 = parse_lang(|p| p.parse(&src, Some(&tree)), Tsx.get_ts_language())?;
+    let tree2 = parse_lang_with(|p| p.parse(&src, Some(&tree)), Tsx.get_ts_language(), false)?;
     assert_eq!(
       tree.root_node().to_sexp(),
       "(program (expression_statement (binary_expression left: (identifier) right: (identifier))))"
@@ -757,5 +810,15 @@ mod test {
       "(program (expression_statement (binary_expression left: (binary_expression left: (identifier) right: (identifier)) right: (identifier))))"
     );
     Ok(())
+  }
+
+  #[test]
+  fn test_from_owned_and_reset_reused_parser() {
+    let a = StrDoc::try_new("var x = 42", Tsx).unwrap();
+    let b = StrDoc::from_owned("var x = 42".to_string(), Tsx).unwrap();
+    assert_eq!(a.tree.root_node().to_sexp(), b.tree.root_node().to_sexp());
+    reset_reused_parser();
+    let c = StrDoc::from_owned("var x = 42".to_string(), Tsx).unwrap();
+    assert_eq!(a.tree.root_node().to_sexp(), c.tree.root_node().to_sexp());
   }
 }
