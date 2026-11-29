@@ -5,50 +5,59 @@
     "ann_fresh": true,
     "postings_fresh": true
   },
+  "tier_record": {
+    "tier": "lexical",
+    "model_id": "lexical-hash",
+    "weights_hash": null,
+    "retrofit": "none",
+    "train_kinds": "balance",
+    "bm25": true,
+    "bm25_gate": "probes=512 wins=49 losses=24 mean_on=0.3925 mean_off=0.3790"
+  },
   "dense_channel": "off",
   "known_index_misses": [],
   "overall": {
     "queries": 55,
-    "ndcg10": 0.425104,
-    "mrr": 0.414364,
-    "recall5": 0.463636
+    "ndcg10": 0.510967,
+    "mrr": 0.487623,
+    "recall5": 0.527273
   },
   "per_class": {
     "conjunctive": {
       "queries": 5,
-      "ndcg10": 0.257462,
-      "mrr": 0.24,
+      "ndcg10": 0.383429,
+      "mrr": 0.365385,
       "recall5": 0.4
     },
     "descriptive": {
       "queries": 13,
-      "ndcg10": 0.151283,
-      "mrr": 0.123077,
-      "recall5": 0.153846
+      "ndcg10": 0.287245,
+      "mrr": 0.231886,
+      "recall5": 0.307692
     },
     "exact": {
       "queries": 8,
-      "ndcg10": 0.989665,
+      "ndcg10": 0.98752,
       "mrr": 1.0,
       "recall5": 1.0
     },
     "paraphrase": {
       "queries": 10,
-      "ndcg10": 0.0,
-      "mrr": 0.0,
+      "ndcg10": 0.035621,
+      "mrr": 0.035281,
       "recall5": 0.0
     },
     "short-keyword": {
       "queries": 12,
-      "ndcg10": 0.572842,
-      "mrr": 0.579722,
-      "recall5": 0.625
+      "ndcg10": 0.770513,
+      "mrr": 0.763889,
+      "recall5": 0.791667
     },
     "subset": {
       "queries": 7,
-      "ndcg10": 0.762188,
-      "mrr": 0.719048,
-      "recall5": 0.857143
+      "ndcg10": 0.707047,
+      "mrr": 0.636905,
+      "recall5": 0.785714
     }
   },
   "per_query": [
@@ -86,7 +95,7 @@
       "class": "short-keyword",
       "query": "warm ann",
       "best_top_grade_rank": 0,
-      "ndcg10": 0.787155,
+      "ndcg10": 0.888708,
       "mrr": 1.0,
       "recall5": 0.5,
       "matched": [
@@ -94,6 +103,11 @@
           "rank": 0,
           "grade": 3,
           "name": "warm_ann"
+        },
+        {
+          "rank": 8,
+          "grade": 2,
+          "name": "ensure_ann"
         }
       ]
     },
@@ -115,13 +129,13 @@
     {
       "class": "subset",
       "query": "postings",
-      "best_top_grade_rank": 0,
-      "ndcg10": 1.0,
-      "mrr": 1.0,
-      "recall5": 1.0,
+      "best_top_grade_rank": 7,
+      "ndcg10": 0.315465,
+      "mrr": 0.125,
+      "recall5": 0.0,
       "matched": [
         {
-          "rank": 0,
+          "rank": 7,
           "grade": 3,
           "name": "Postings"
         }
@@ -160,11 +174,17 @@
     {
       "class": "paraphrase",
       "query": "near duplicate code detection",
-      "best_top_grade_rank": null,
+      "best_top_grade_rank": 20,
       "ndcg10": 0.0,
-      "mrr": 0.0,
+      "mrr": 0.047619,
       "recall5": 0.0,
-      "matched": []
+      "matched": [
+        {
+          "rank": 20,
+          "grade": 3,
+          "name": "similar_pairs"
+        }
+      ]
     },
     {
       "class": "paraphrase",
@@ -178,11 +198,17 @@
     {
       "class": "conjunctive",
       "query": "louvain community size cap",
-      "best_top_grade_rank": null,
+      "best_top_grade_rank": 12,
       "ndcg10": 0.0,
-      "mrr": 0.0,
+      "mrr": 0.076923,
       "recall5": 0.0,
-      "matched": []
+      "matched": [
+        {
+          "rank": 12,
+          "grade": 3,
+          "name": "cut"
+        }
+      ]
     },
     {
       "class": "exact",
@@ -218,7 +244,7 @@
       "class": "exact",
       "query": "generation_content_id_full",
       "best_top_grade_rank": 0,
-      "ndcg10": 1.0,
+      "ndcg10": 0.982842,
       "mrr": 1.0,
       "recall5": 1.0,
       "matched": [
@@ -228,7 +254,7 @@
           "name": "generation_content_id_full"
         },
         {
-          "rank": 1,
+          "rank": 2,
           "grade": 1,
           "name": "generation_content_id"
         }
@@ -306,13 +332,13 @@
     {
       "class": "short-keyword",
       "query": "louvain local move",
-      "best_top_grade_rank": 24,
-      "ndcg10": 0.0,
-      "mrr": 0.04,
-      "recall5": 0.0,
+      "best_top_grade_rank": 0,
+      "ndcg10": 0.917319,
+      "mrr": 1.0,
+      "recall5": 1.0,
       "matched": [
         {
-          "rank": 24,
+          "rank": 0,
           "grade": 3,
           "name": "local_moving"
         }
@@ -321,13 +347,13 @@
     {
       "class": "short-keyword",
       "query": "greedy beam search",
-      "best_top_grade_rank": 0,
-      "ndcg10": 1.0,
-      "mrr": 1.0,
+      "best_top_grade_rank": 2,
+      "ndcg10": 0.5,
+      "mrr": 0.333333,
       "recall5": 1.0,
       "matched": [
         {
-          "rank": 0,
+          "rank": 2,
           "grade": 3,
           "name": "greedy_search"
         }
@@ -336,28 +362,33 @@
     {
       "class": "short-keyword",
       "query": "ed25519 sign payload",
-      "best_top_grade_rank": 1,
-      "ndcg10": 0.578764,
-      "mrr": 0.5,
+      "best_top_grade_rank": 0,
+      "ndcg10": 0.956768,
+      "mrr": 1.0,
       "recall5": 1.0,
       "matched": [
         {
-          "rank": 1,
+          "rank": 0,
           "grade": 3,
           "name": "sign_payload"
+        },
+        {
+          "rank": 8,
+          "grade": 1,
+          "name": "sign_bytes_hex"
         }
       ]
     },
     {
       "class": "short-keyword",
       "query": "wordpiece tokenizer from json",
-      "best_top_grade_rank": 1,
-      "ndcg10": 0.496639,
-      "mrr": 0.5,
+      "best_top_grade_rank": 0,
+      "ndcg10": 0.787155,
+      "mrr": 1.0,
       "recall5": 0.5,
       "matched": [
         {
-          "rank": 1,
+          "rank": 0,
           "grade": 3,
           "name": "from_tokenizer_json"
         }
@@ -366,18 +397,18 @@
     {
       "class": "short-keyword",
       "query": "canary extraction verify",
-      "best_top_grade_rank": 1,
-      "ndcg10": 0.470202,
-      "mrr": 0.5,
+      "best_top_grade_rank": 2,
+      "ndcg10": 0.486397,
+      "mrr": 0.333333,
       "recall5": 0.5,
       "matched": [
         {
-          "rank": 1,
+          "rank": 2,
           "grade": 3,
           "name": "verify_extraction"
         },
         {
-          "rank": 15,
+          "rank": 5,
           "grade": 2,
           "name": "verify_default_extraction"
         }
@@ -386,18 +417,18 @@
     {
       "class": "short-keyword",
       "query": "compute dirty region",
-      "best_top_grade_rank": 2,
-      "ndcg10": 0.54134,
-      "mrr": 0.333333,
+      "best_top_grade_rank": 1,
+      "ndcg10": 0.70981,
+      "mrr": 0.5,
       "recall5": 1.0,
       "matched": [
         {
-          "rank": 1,
+          "rank": 0,
           "grade": 1,
           "name": "DirtyRegion"
         },
         {
-          "rank": 2,
+          "rank": 1,
           "grade": 3,
           "name": "compute_dirty"
         }
@@ -406,13 +437,13 @@
     {
       "class": "short-keyword",
       "query": "nearest index root ancestor",
-      "best_top_grade_rank": 11,
-      "ndcg10": 0.0,
-      "mrr": 0.083333,
-      "recall5": 0.0,
+      "best_top_grade_rank": 0,
+      "ndcg10": 1.0,
+      "mrr": 1.0,
+      "recall5": 1.0,
       "matched": [
         {
-          "rank": 11,
+          "rank": 0,
           "grade": 3,
           "name": "find_index_root"
         }
@@ -506,13 +537,13 @@
     {
       "class": "subset",
       "query": "content id",
-      "best_top_grade_rank": 4,
-      "ndcg10": 0.406066,
-      "mrr": 0.2,
+      "best_top_grade_rank": 1,
+      "ndcg10": 0.598192,
+      "mrr": 0.5,
       "recall5": 0.5,
       "matched": [
         {
-          "rank": 4,
+          "rank": 1,
           "grade": 3,
           "name": "generation_content_id"
         },
@@ -527,9 +558,9 @@
       "class": "subset",
       "query": "gen diff",
       "best_top_grade_rank": 0,
-      "ndcg10": 0.893577,
+      "ndcg10": 1.0,
       "mrr": 1.0,
-      "recall5": 0.5,
+      "recall5": 1.0,
       "matched": [
         {
           "rank": 0,
@@ -537,7 +568,7 @@
           "name": "GenDiff"
         },
         {
-          "rank": 7,
+          "rank": 1,
           "grade": 2,
           "name": "diff"
         }
@@ -546,20 +577,32 @@
     {
       "class": "descriptive",
       "query": "process unique staging suffix",
-      "best_top_grade_rank": null,
-      "ndcg10": 0.0,
-      "mrr": 0.0,
-      "recall5": 0.0,
-      "matched": []
+      "best_top_grade_rank": 1,
+      "ndcg10": 0.63093,
+      "mrr": 0.5,
+      "recall5": 1.0,
+      "matched": [
+        {
+          "rank": 1,
+          "grade": 3,
+          "name": "staging_nonce"
+        }
+      ]
     },
     {
       "class": "descriptive",
       "query": "per row int8 codes with scale",
-      "best_top_grade_rank": null,
-      "ndcg10": 0.0,
-      "mrr": 0.0,
+      "best_top_grade_rank": 7,
+      "ndcg10": 0.24832,
+      "mrr": 0.125,
       "recall5": 0.0,
-      "matched": []
+      "matched": [
+        {
+          "rank": 7,
+          "grade": 3,
+          "name": "quantize_row"
+        }
+      ]
     },
     {
       "class": "descriptive",
@@ -573,11 +616,17 @@
     {
       "class": "descriptive",
       "query": "first paragraph of definition body",
-      "best_top_grade_rank": null,
+      "best_top_grade_rank": 14,
       "ndcg10": 0.0,
-      "mrr": 0.0,
+      "mrr": 0.066667,
       "recall5": 0.0,
-      "matched": []
+      "matched": [
+        {
+          "rank": 14,
+          "grade": 3,
+          "name": "body_head"
+        }
+      ]
     },
     {
       "class": "descriptive",
@@ -591,46 +640,63 @@
     {
       "class": "descriptive",
       "query": "can this file event change the index",
-      "best_top_grade_rank": null,
-      "ndcg10": 0.0,
-      "mrr": 0.0,
+      "best_top_grade_rank": 6,
+      "ndcg10": 0.262385,
+      "mrr": 0.142857,
       "recall5": 0.0,
-      "matched": []
+      "matched": [
+        {
+          "rank": 6,
+          "grade": 3,
+          "name": "event_is_relevant"
+        }
+      ]
     },
     {
       "class": "descriptive",
       "query": "build symbol table from graph",
-      "best_top_grade_rank": null,
-      "ndcg10": 0.046679,
-      "mrr": 0.0,
+      "best_top_grade_rank": 24,
+      "ndcg10": 0.065523,
+      "mrr": 0.04,
       "recall5": 0.0,
       "matched": [
         {
-          "rank": 5,
+          "rank": 2,
           "grade": 1,
           "name": "SymbolTable"
+        },
+        {
+          "rank": 24,
+          "grade": 3,
+          "name": "from_kg"
         }
       ]
     },
     {
       "class": "descriptive",
       "query": "total order for evidence rows",
-      "best_top_grade_rank": null,
+      "best_top_grade_rank": 24,
       "ndcg10": 0.0,
-      "mrr": 0.0,
+      "mrr": 0.04,
       "recall5": 0.0,
-      "matched": []
+      "matched": [
+        {
+          "rank": 24,
+          "grade": 3,
+          "name": "sort_canonical"
+        }
+      ]
     },
     {
       "class": "descriptive",
       "query": "files that mention a name hash",
-      "best_top_grade_rank": 9,
-      "ndcg10": 0.289065,
-      "mrr": 0.1,
-      "recall5": 0.0,
+      "best_top_grade_rank": 1,
+      "ndcg10": 0.63093,
+      "mrr": 0.5,
+      "recall5": 1.0,
       "matched": [
         {
-          "rank": 9,
+          "rank": 1,
           "grade": 3,
           "name": "files_referencing"
         }
@@ -648,11 +714,17 @@
     {
       "class": "descriptive",
       "query": "spawn detached background warm",
-      "best_top_grade_rank": null,
-      "ndcg10": 0.0,
-      "mrr": 0.0,
+      "best_top_grade_rank": 9,
+      "ndcg10": 0.265165,
+      "mrr": 0.1,
       "recall5": 0.0,
-      "matched": []
+      "matched": [
+        {
+          "rank": 9,
+          "grade": 3,
+          "name": "maybe_spawn"
+        }
+      ]
     },
     {
       "class": "paraphrase",
@@ -675,20 +747,32 @@
     {
       "class": "paraphrase",
       "query": "run indexer as child process",
-      "best_top_grade_rank": null,
+      "best_top_grade_rank": 10,
       "ndcg10": 0.0,
-      "mrr": 0.0,
+      "mrr": 0.090909,
       "recall5": 0.0,
-      "matched": []
+      "matched": [
+        {
+          "rank": 10,
+          "grade": 3,
+          "name": "Supervisor"
+        }
+      ]
     },
     {
       "class": "paraphrase",
       "query": "why no edge to a name",
-      "best_top_grade_rank": null,
+      "best_top_grade_rank": 20,
       "ndcg10": 0.0,
-      "mrr": 0.0,
+      "mrr": 0.047619,
       "recall5": 0.0,
-      "matched": []
+      "matched": [
+        {
+          "rank": 20,
+          "grade": 3,
+          "name": "explain_absence_on"
+        }
+      ]
     },
     {
       "class": "paraphrase",
@@ -720,35 +804,63 @@
     {
       "class": "paraphrase",
       "query": "greedy longest match segmentation",
-      "best_top_grade_rank": null,
-      "ndcg10": 0.0,
-      "mrr": 0.0,
+      "best_top_grade_rank": 5,
+      "ndcg10": 0.356207,
+      "mrr": 0.166667,
       "recall5": 0.0,
-      "matched": []
+      "matched": [
+        {
+          "rank": 5,
+          "grade": 3,
+          "name": "word_pieces"
+        }
+      ]
     },
     {
       "class": "conjunctive",
       "query": "gpu weights resident once",
-      "best_top_grade_rank": null,
-      "ndcg10": 0.0,
-      "mrr": 0.0,
+      "best_top_grade_rank": 6,
+      "ndcg10": 0.382552,
+      "mrr": 0.166667,
       "recall5": 0.0,
-      "matched": []
+      "matched": [
+        {
+          "rank": 5,
+          "grade": 2,
+          "name": "GpuGemm"
+        },
+        {
+          "rank": 6,
+          "grade": 3,
+          "name": "make_resident"
+        }
+      ]
     },
     {
       "class": "conjunctive",
       "query": "bm25 ranking without posting index",
-      "best_top_grade_rank": null,
+      "best_top_grade_rank": 11,
       "ndcg10": 0.0,
-      "mrr": 0.0,
+      "mrr": 0.083333,
       "recall5": 0.0,
-      "matched": []
+      "matched": [
+        {
+          "rank": 11,
+          "grade": 3,
+          "name": "bm25_exhaustive"
+        },
+        {
+          "rank": 13,
+          "grade": 2,
+          "name": "bm25_ranked"
+        }
+      ]
     },
     {
       "class": "conjunctive",
       "query": "f16 model variant install",
       "best_top_grade_rank": 0,
-      "ndcg10": 0.932444,
+      "ndcg10": 0.955831,
       "mrr": 1.0,
       "recall5": 1.0,
       "matched": [
@@ -758,7 +870,7 @@
           "name": "install"
         },
         {
-          "rank": 3,
+          "rank": 2,
           "grade": 2,
           "name": "ModelVariant"
         }
@@ -767,13 +879,13 @@
     {
       "class": "conjunctive",
       "query": "retrofit edges from graph relations",
-      "best_top_grade_rank": 4,
-      "ndcg10": 0.354868,
-      "mrr": 0.2,
+      "best_top_grade_rank": 1,
+      "ndcg10": 0.578764,
+      "mrr": 0.5,
       "recall5": 1.0,
       "matched": [
         {
-          "rank": 4,
+          "rank": 1,
           "grade": 3,
           "name": "build_retro_edges"
         }

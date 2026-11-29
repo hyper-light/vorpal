@@ -1,0 +1,2856 @@
+{
+ "cells": [
+  {
+   "model_alias": "opus",
+   "models": [
+    "claude-opus-5-5"
+   ],
+   "corpus": "repo",
+   "question": "callers_tool_result",
+   "shape": "graph",
+   "arm": "grep",
+   "runs": 5,
+   "correct": 5,
+   "missing": [],
+   "foreign_shell_runs": 0,
+   "denied_calls": 0,
+   "warm": {
+    "turns": {
+     "median": 4.5,
+     "min": 3,
+     "max": 6,
+     "n": 4
+    },
+    "tokens": {
+     "median": 125900.0,
+     "min": 80495,
+     "max": 142489,
+     "n": 4
+    },
+    "cost": {
+     "median": 0.0492116,
+     "min": 0.028538200000000003,
+     "max": 0.0625584,
+     "n": 4
+    },
+    "wall_s": {
+     "median": 9.2,
+     "min": 5.2,
+     "max": 10.2,
+     "n": 4
+    },
+    "load_1m": {
+     "median": 20.0,
+     "min": 18.6,
+     "max": 22.7,
+     "n": 4
+    }
+   },
+   "cold_cost": 0.2033002,
+   "cold_cache_create": 19943
+  },
+  {
+   "model_alias": "opus",
+   "models": [
+    "claude-opus-5-5"
+   ],
+   "corpus": "repo",
+   "question": "callers_tool_result",
+   "shape": "graph",
+   "arm": "mcp",
+   "runs": 5,
+   "correct": 5,
+   "missing": [],
+   "foreign_shell_runs": 0,
+   "denied_calls": 0,
+   "warm": {
+    "turns": {
+     "median": 3.0,
+     "min": 3,
+     "max": 3,
+     "n": 4
+    },
+    "tokens": {
+     "median": 56364.5,
+     "min": 56354,
+     "max": 56375,
+     "n": 4
+    },
+    "cost": {
+     "median": 0.0165354,
+     "min": 0.0158412,
+     "max": 0.019157,
+     "n": 4
+    },
+    "wall_s": {
+     "median": 4.1,
+     "min": 3.6,
+     "max": 4.3,
+     "n": 4
+    },
+    "load_1m": {
+     "median": 19.55,
+     "min": 18.1,
+     "max": 20.5,
+     "n": 4
+    }
+   },
+   "cold_cost": 0.10811280000000001,
+   "cold_cache_create": 11783
+  },
+  {
+   "model_alias": "opus",
+   "models": [
+    "claude-opus-5-5"
+   ],
+   "corpus": "repo",
+   "question": "callers_tool_result",
+   "shape": "graph",
+   "arm": "cli",
+   "runs": 5,
+   "correct": 5,
+   "missing": [],
+   "foreign_shell_runs": 0,
+   "denied_calls": 0,
+   "warm": {
+    "turns": {
+     "median": 2.0,
+     "min": 2,
+     "max": 2,
+     "n": 4
+    },
+    "tokens": {
+     "median": 40263.0,
+     "min": 40262,
+     "max": 40263,
+     "n": 4
+    },
+    "cost": {
+     "median": 0.015332900000000002,
+     "min": 0.012767800000000001,
+     "max": 0.017650000000000002,
+     "n": 4
+    },
+    "wall_s": {
+     "median": 4.0,
+     "min": 3.2,
+     "max": 4.5,
+     "n": 4
+    },
+    "load_1m": {
+     "median": 19.5,
+     "min": 18.0,
+     "max": 20.0,
+     "n": 4
+    }
+   },
+   "cold_cost": 0.1042884,
+   "cold_cache_create": 11477
+  },
+  {
+   "model_alias": "opus",
+   "models": [
+    "claude-opus-5-5"
+   ],
+   "corpus": "repo",
+   "question": "reaches_run_install",
+   "shape": "graph",
+   "arm": "grep",
+   "runs": 5,
+   "correct": 5,
+   "missing": [],
+   "foreign_shell_runs": 0,
+   "denied_calls": 0,
+   "warm": {
+    "turns": {
+     "median": 3,
+     "min": 3,
+     "max": 3,
+     "n": 5
+    },
+    "tokens": {
+     "median": 71836,
+     "min": 71836,
+     "max": 71836,
+     "n": 5
+    },
+    "cost": {
+     "median": 0.03139,
+     "min": 0.02587,
+     "max": 0.15019939999999998,
+     "n": 5
+    },
+    "wall_s": {
+     "median": 8.0,
+     "min": 6.4,
+     "max": 9.3,
+     "n": 5
+    },
+    "load_1m": {
+     "median": 16.8,
+     "min": 16.3,
+     "max": 18.0,
+     "n": 5
+    }
+   },
+   "cold_cost": null,
+   "cold_cache_create": null
+  },
+  {
+   "model_alias": "opus",
+   "models": [
+    "claude-opus-5-5"
+   ],
+   "corpus": "repo",
+   "question": "reaches_run_install",
+   "shape": "graph",
+   "arm": "mcp",
+   "runs": 5,
+   "correct": 0,
+   "missing": [
+    "claude_desktop_config"
+   ],
+   "foreign_shell_runs": 0,
+   "denied_calls": 0,
+   "warm": {
+    "turns": {
+     "median": 3,
+     "min": 3,
+     "max": 3,
+     "n": 5
+    },
+    "tokens": {
+     "median": 57717,
+     "min": 57503,
+     "max": 58263,
+     "n": 5
+    },
+    "cost": {
+     "median": 0.035953200000000005,
+     "min": 0.023843000000000003,
+     "max": 0.106857,
+     "n": 5
+    },
+    "wall_s": {
+     "median": 6.4,
+     "min": 5.9,
+     "max": 7.3,
+     "n": 5
+    },
+    "load_1m": {
+     "median": 17.1,
+     "min": 15.6,
+     "max": 18.2,
+     "n": 5
+    }
+   },
+   "cold_cost": null,
+   "cold_cache_create": null
+  },
+  {
+   "model_alias": "opus",
+   "models": [
+    "claude-opus-5-5"
+   ],
+   "corpus": "repo",
+   "question": "reaches_run_install",
+   "shape": "graph",
+   "arm": "cli",
+   "runs": 5,
+   "correct": 0,
+   "missing": [
+    "claude_desktop_config"
+   ],
+   "foreign_shell_runs": 0,
+   "denied_calls": 0,
+   "warm": {
+    "turns": {
+     "median": 2,
+     "min": 2,
+     "max": 3,
+     "n": 5
+    },
+    "tokens": {
+     "median": 40509,
+     "min": 40509,
+     "max": 61297,
+     "n": 5
+    },
+    "cost": {
+     "median": 0.032813,
+     "min": 0.018717,
+     "max": 0.0961376,
+     "n": 5
+    },
+    "wall_s": {
+     "median": 7.2,
+     "min": 6.4,
+     "max": 8.8,
+     "n": 5
+    },
+    "load_1m": {
+     "median": 16.9,
+     "min": 15.5,
+     "max": 18.2,
+     "n": 5
+    }
+   },
+   "cold_cost": null,
+   "cold_cache_create": null
+  },
+  {
+   "model_alias": "opus",
+   "models": [
+    "claude-opus-5-5"
+   ],
+   "corpus": "kernel",
+   "question": "callers_vfs_read",
+   "shape": "graph",
+   "arm": "grep",
+   "runs": 5,
+   "correct": 5,
+   "missing": [],
+   "foreign_shell_runs": 0,
+   "denied_calls": 0,
+   "warm": {
+    "turns": {
+     "median": 5.0,
+     "min": 4,
+     "max": 5,
+     "n": 4
+    },
+    "tokens": {
+     "median": 68913.0,
+     "min": 55551,
+     "max": 97289,
+     "n": 4
+    },
+    "cost": {
+     "median": 0.079709,
+     "min": 0.0410474,
+     "max": 0.1385018,
+     "n": 4
+    },
+    "wall_s": {
+     "median": 10.5,
+     "min": 9.3,
+     "max": 14.7,
+     "n": 4
+    },
+    "load_1m": {
+     "median": 17.9,
+     "min": 15.2,
+     "max": 19.9,
+     "n": 4
+    }
+   },
+   "cold_cost": 0.1697844,
+   "cold_cache_create": 18047
+  },
+  {
+   "model_alias": "opus",
+   "models": [
+    "claude-opus-5-5"
+   ],
+   "corpus": "kernel",
+   "question": "callers_vfs_read",
+   "shape": "graph",
+   "arm": "mcp",
+   "runs": 5,
+   "correct": 5,
+   "missing": [],
+   "foreign_shell_runs": 0,
+   "denied_calls": 0,
+   "warm": {
+    "turns": {
+     "median": 3.0,
+     "min": 3,
+     "max": 3,
+     "n": 4
+    },
+    "tokens": {
+     "median": 45398.5,
+     "min": 45354,
+     "max": 45418,
+     "n": 4
+    },
+    "cost": {
+     "median": 0.023361600000000003,
+     "min": 0.0222356,
+     "max": 0.024889,
+     "n": 4
+    },
+    "wall_s": {
+     "median": 4.85,
+     "min": 4.6,
+     "max": 5.4,
+     "n": 4
+    },
+    "load_1m": {
+     "median": 17.9,
+     "min": 16.7,
+     "max": 20.5,
+     "n": 4
+    }
+   },
+   "cold_cost": 0.08159620000000001,
+   "cold_cache_create": 8203
+  },
+  {
+   "model_alias": "opus",
+   "models": [
+    "claude-opus-5-5"
+   ],
+   "corpus": "kernel",
+   "question": "callers_vfs_read",
+   "shape": "graph",
+   "arm": "cli",
+   "runs": 5,
+   "correct": 5,
+   "missing": [],
+   "foreign_shell_runs": 0,
+   "denied_calls": 0,
+   "warm": {
+    "turns": {
+     "median": 2.0,
+     "min": 2,
+     "max": 2,
+     "n": 4
+    },
+    "tokens": {
+     "median": 32912.0,
+     "min": 32911,
+     "max": 32912,
+     "n": 4
+    },
+    "cost": {
+     "median": 0.0126976,
+     "min": 0.012317600000000001,
+     "max": 0.015135599999999999,
+     "n": 4
+    },
+    "wall_s": {
+     "median": 4.95,
+     "min": 4.7,
+     "max": 5.2,
+     "n": 4
+    },
+    "load_1m": {
+     "median": 18.6,
+     "min": 16.3,
+     "max": 19.8,
+     "n": 4
+    }
+   },
+   "cold_cost": 0.0733872,
+   "cold_cache_create": 7832
+  },
+  {
+   "model_alias": "opus",
+   "models": [
+    "claude-opus-5-5"
+   ],
+   "corpus": "kernel",
+   "question": "callees_vfs_read",
+   "shape": "graph",
+   "arm": "grep",
+   "runs": 5,
+   "correct": 5,
+   "missing": [],
+   "foreign_shell_runs": 0,
+   "denied_calls": 0,
+   "warm": {
+    "turns": {
+     "median": 3,
+     "min": 2,
+     "max": 3,
+     "n": 5
+    },
+    "tokens": {
+     "median": 53765,
+     "min": 35943,
+     "max": 53807,
+     "n": 5
+    },
+    "cost": {
+     "median": 0.0252994,
+     "min": 0.014023800000000001,
+     "max": 0.058048,
+     "n": 5
+    },
+    "wall_s": {
+     "median": 6.2,
+     "min": 4.7,
+     "max": 6.6,
+     "n": 5
+    },
+    "load_1m": {
+     "median": 25.3,
+     "min": 20.6,
+     "max": 31.6,
+     "n": 5
+    }
+   },
+   "cold_cost": null,
+   "cold_cache_create": null
+  },
+  {
+   "model_alias": "opus",
+   "models": [
+    "claude-opus-5-5"
+   ],
+   "corpus": "kernel",
+   "question": "callees_vfs_read",
+   "shape": "graph",
+   "arm": "mcp",
+   "runs": 5,
+   "correct": 3,
+   "missing": [
+    "add_rchar",
+    "fsnotify_access",
+    "inc_syscr"
+   ],
+   "foreign_shell_runs": 0,
+   "denied_calls": 0,
+   "warm": {
+    "turns": {
+     "median": 3,
+     "min": 3,
+     "max": 5,
+     "n": 5
+    },
+    "tokens": {
+     "median": 45426,
+     "min": 45426,
+     "max": 79003,
+     "n": 5
+    },
+    "cost": {
+     "median": 0.032055600000000004,
+     "min": 0.0218756,
+     "max": 0.0698448,
+     "n": 5
+    },
+    "wall_s": {
+     "median": 8.3,
+     "min": 7.3,
+     "max": 13.6,
+     "n": 5
+    },
+    "load_1m": {
+     "median": 24.2,
+     "min": 20.3,
+     "max": 30.5,
+     "n": 5
+    }
+   },
+   "cold_cost": null,
+   "cold_cache_create": null
+  },
+  {
+   "model_alias": "opus",
+   "models": [
+    "claude-opus-5-5"
+   ],
+   "corpus": "kernel",
+   "question": "callees_vfs_read",
+   "shape": "graph",
+   "arm": "cli",
+   "runs": 5,
+   "correct": 4,
+   "missing": [
+    "add_rchar",
+    "fsnotify_access",
+    "inc_syscr"
+   ],
+   "foreign_shell_runs": 0,
+   "denied_calls": 4,
+   "warm": {
+    "turns": {
+     "median": 4,
+     "min": 3,
+     "max": 4,
+     "n": 5
+    },
+    "tokens": {
+     "median": 67707,
+     "min": 50248,
+     "max": 67933,
+     "n": 5
+    },
+    "cost": {
+     "median": 0.046201000000000006,
+     "min": 0.0361274,
+     "max": 0.0939488,
+     "n": 5
+    },
+    "wall_s": {
+     "median": 13.7,
+     "min": 11.1,
+     "max": 15.0,
+     "n": 5
+    },
+    "load_1m": {
+     "median": 24.3,
+     "min": 20.0,
+     "max": 28.3,
+     "n": 5
+    }
+   },
+   "cold_cost": null,
+   "cold_cache_create": null
+  },
+  {
+   "model_alias": "opus",
+   "models": [
+    "claude-opus-5-5"
+   ],
+   "corpus": "repo",
+   "question": "env_no_autowarm",
+   "shape": "text",
+   "arm": "grep",
+   "runs": 5,
+   "correct": 5,
+   "missing": [],
+   "foreign_shell_runs": 0,
+   "denied_calls": 0,
+   "warm": {
+    "turns": {
+     "median": 3,
+     "min": 3,
+     "max": 4,
+     "n": 5
+    },
+    "tokens": {
+     "median": 67479,
+     "min": 67468,
+     "max": 91419,
+     "n": 5
+    },
+    "cost": {
+     "median": 0.0337812,
+     "min": 0.0313092,
+     "max": 0.1170514,
+     "n": 5
+    },
+    "wall_s": {
+     "median": 7.9,
+     "min": 6.3,
+     "max": 9.1,
+     "n": 5
+    },
+    "load_1m": {
+     "median": 13.0,
+     "min": 10.8,
+     "max": 15.2,
+     "n": 5
+    }
+   },
+   "cold_cost": null,
+   "cold_cache_create": null
+  },
+  {
+   "model_alias": "opus",
+   "models": [
+    "claude-opus-5-5"
+   ],
+   "corpus": "repo",
+   "question": "env_no_autowarm",
+   "shape": "text",
+   "arm": "mcp",
+   "runs": 5,
+   "correct": 5,
+   "missing": [],
+   "foreign_shell_runs": 0,
+   "denied_calls": 0,
+   "warm": {
+    "turns": {
+     "median": 3,
+     "min": 3,
+     "max": 3,
+     "n": 5
+    },
+    "tokens": {
+     "median": 59508,
+     "min": 58938,
+     "max": 59508,
+     "n": 5
+    },
+    "cost": {
+     "median": 0.0502144,
+     "min": 0.023892000000000004,
+     "max": 0.121704,
+     "n": 5
+    },
+    "wall_s": {
+     "median": 5.7,
+     "min": 5.3,
+     "max": 8.1,
+     "n": 5
+    },
+    "load_1m": {
+     "median": 12.6,
+     "min": 10.8,
+     "max": 14.4,
+     "n": 5
+    }
+   },
+   "cold_cost": null,
+   "cold_cache_create": null
+  },
+  {
+   "model_alias": "opus",
+   "models": [
+    "claude-opus-5-5"
+   ],
+   "corpus": "repo",
+   "question": "env_no_autowarm",
+   "shape": "text",
+   "arm": "cli",
+   "runs": 5,
+   "correct": 5,
+   "missing": [],
+   "foreign_shell_runs": 0,
+   "denied_calls": 4,
+   "warm": {
+    "turns": {
+     "median": 4,
+     "min": 3,
+     "max": 4,
+     "n": 5
+    },
+    "tokens": {
+     "median": 84230,
+     "min": 63728,
+     "max": 84332,
+     "n": 5
+    },
+    "cost": {
+     "median": 0.059437000000000004,
+     "min": 0.0577314,
+     "max": 0.12428260000000001,
+     "n": 5
+    },
+    "wall_s": {
+     "median": 8.0,
+     "min": 6.3,
+     "max": 8.1,
+     "n": 5
+    },
+    "load_1m": {
+     "median": 12.0,
+     "min": 10.5,
+     "max": 14.2,
+     "n": 5
+    }
+   },
+   "cold_cost": null,
+   "cold_cache_create": null
+  },
+  {
+   "model_alias": "opus",
+   "models": [
+    "claude-opus-5-5"
+   ],
+   "corpus": "repo",
+   "question": "msg_enrolled_source",
+   "shape": "text",
+   "arm": "grep",
+   "runs": 5,
+   "correct": 5,
+   "missing": [],
+   "foreign_shell_runs": 0,
+   "denied_calls": 0,
+   "warm": {
+    "turns": {
+     "median": 3,
+     "min": 3,
+     "max": 5,
+     "n": 5
+    },
+    "tokens": {
+     "median": 66052,
+     "min": 65177,
+     "max": 112350,
+     "n": 5
+    },
+    "cost": {
+     "median": 0.028329800000000002,
+     "min": 0.021689800000000002,
+     "max": 0.11616440000000001,
+     "n": 5
+    },
+    "wall_s": {
+     "median": 4.3,
+     "min": 3.9,
+     "max": 8.0,
+     "n": 5
+    },
+    "load_1m": {
+     "median": 12.9,
+     "min": 11.6,
+     "max": 16.6,
+     "n": 5
+    }
+   },
+   "cold_cost": null,
+   "cold_cache_create": null
+  },
+  {
+   "model_alias": "opus",
+   "models": [
+    "claude-opus-5-5"
+   ],
+   "corpus": "repo",
+   "question": "msg_enrolled_source",
+   "shape": "text",
+   "arm": "mcp",
+   "runs": 5,
+   "correct": 5,
+   "missing": [],
+   "foreign_shell_runs": 0,
+   "denied_calls": 0,
+   "warm": {
+    "turns": {
+     "median": 3,
+     "min": 3,
+     "max": 3,
+     "n": 5
+    },
+    "tokens": {
+     "median": 57167,
+     "min": 57143,
+     "max": 57717,
+     "n": 5
+    },
+    "cost": {
+     "median": 0.0287992,
+     "min": 0.0150238,
+     "max": 0.09654059999999999,
+     "n": 5
+    },
+    "wall_s": {
+     "median": 3.5,
+     "min": 3.3,
+     "max": 5.6,
+     "n": 5
+    },
+    "load_1m": {
+     "median": 13.2,
+     "min": 12.4,
+     "max": 16.6,
+     "n": 5
+    }
+   },
+   "cold_cost": null,
+   "cold_cache_create": null
+  },
+  {
+   "model_alias": "opus",
+   "models": [
+    "claude-opus-5-5"
+   ],
+   "corpus": "repo",
+   "question": "msg_enrolled_source",
+   "shape": "text",
+   "arm": "cli",
+   "runs": 5,
+   "correct": 5,
+   "missing": [],
+   "foreign_shell_runs": 0,
+   "denied_calls": 3,
+   "warm": {
+    "turns": {
+     "median": 4,
+     "min": 3,
+     "max": 4,
+     "n": 5
+    },
+    "tokens": {
+     "median": 81949,
+     "min": 61671,
+     "max": 82239,
+     "n": 5
+    },
+    "cost": {
+     "median": 0.03179320000000001,
+     "min": 0.0284562,
+     "max": 0.10796539999999999,
+     "n": 5
+    },
+    "wall_s": {
+     "median": 4.4,
+     "min": 4.2,
+     "max": 5.2,
+     "n": 5
+    },
+    "load_1m": {
+     "median": 13.5,
+     "min": 12.6,
+     "max": 16.4,
+     "n": 5
+    }
+   },
+   "cold_cost": null,
+   "cold_cache_create": null
+  },
+  {
+   "model_alias": "opus",
+   "models": [
+    "claude-opus-5-5"
+   ],
+   "corpus": "kernel",
+   "question": "msg_kernel_panic",
+   "shape": "text",
+   "arm": "grep",
+   "runs": 5,
+   "correct": 5,
+   "missing": [],
+   "foreign_shell_runs": 0,
+   "denied_calls": 2,
+   "warm": {
+    "turns": {
+     "median": 4,
+     "min": 3,
+     "max": 4,
+     "n": 5
+    },
+    "tokens": {
+     "median": 72567,
+     "min": 55720,
+     "max": 76043,
+     "n": 5
+    },
+    "cost": {
+     "median": 0.0420532,
+     "min": 0.0363452,
+     "max": 0.0900782,
+     "n": 5
+    },
+    "wall_s": {
+     "median": 7.1,
+     "min": 5.4,
+     "max": 9.3,
+     "n": 5
+    },
+    "load_1m": {
+     "median": 20.5,
+     "min": 18.6,
+     "max": 22.5,
+     "n": 5
+    }
+   },
+   "cold_cost": null,
+   "cold_cache_create": null
+  },
+  {
+   "model_alias": "opus",
+   "models": [
+    "claude-opus-5-5"
+   ],
+   "corpus": "kernel",
+   "question": "msg_kernel_panic",
+   "shape": "text",
+   "arm": "mcp",
+   "runs": 5,
+   "correct": 5,
+   "missing": [],
+   "foreign_shell_runs": 0,
+   "denied_calls": 0,
+   "warm": {
+    "turns": {
+     "median": 3,
+     "min": 3,
+     "max": 3,
+     "n": 5
+    },
+    "tokens": {
+     "median": 45858,
+     "min": 45714,
+     "max": 45858,
+     "n": 5
+    },
+    "cost": {
+     "median": 0.019296,
+     "min": 0.014022,
+     "max": 0.0644714,
+     "n": 5
+    },
+    "wall_s": {
+     "median": 8.1,
+     "min": 6.5,
+     "max": 8.5,
+     "n": 5
+    },
+    "load_1m": {
+     "median": 19.5,
+     "min": 17.5,
+     "max": 21.9,
+     "n": 5
+    }
+   },
+   "cold_cost": null,
+   "cold_cache_create": null
+  },
+  {
+   "model_alias": "opus",
+   "models": [
+    "claude-opus-5-5"
+   ],
+   "corpus": "kernel",
+   "question": "msg_kernel_panic",
+   "shape": "text",
+   "arm": "cli",
+   "runs": 5,
+   "correct": 5,
+   "missing": [],
+   "foreign_shell_runs": 0,
+   "denied_calls": 3,
+   "warm": {
+    "turns": {
+     "median": 4,
+     "min": 3,
+     "max": 4,
+     "n": 5
+    },
+    "tokens": {
+     "median": 67179,
+     "min": 50402,
+     "max": 71305,
+     "n": 5
+    },
+    "cost": {
+     "median": 0.0647336,
+     "min": 0.0261556,
+     "max": 0.0677784,
+     "n": 5
+    },
+    "wall_s": {
+     "median": 8.2,
+     "min": 5.1,
+     "max": 9.5,
+     "n": 5
+    },
+    "load_1m": {
+     "median": 18.9,
+     "min": 18.4,
+     "max": 20.1,
+     "n": 5
+    }
+   },
+   "cold_cost": null,
+   "cold_cache_create": null
+  },
+  {
+   "model_alias": "opus",
+   "models": [
+    "claude-opus-5-5"
+   ],
+   "corpus": "kernel",
+   "question": "files_gfp_nofail_ext4",
+   "shape": "text",
+   "arm": "grep",
+   "runs": 5,
+   "correct": 5,
+   "missing": [],
+   "foreign_shell_runs": 0,
+   "denied_calls": 0,
+   "warm": {
+    "turns": {
+     "median": 2,
+     "min": 2,
+     "max": 2,
+     "n": 5
+    },
+    "tokens": {
+     "median": 35371,
+     "min": 35371,
+     "max": 35371,
+     "n": 5
+    },
+    "cost": {
+     "median": 0.011329400000000002,
+     "min": 0.011129400000000001,
+     "max": 0.0484184,
+     "n": 5
+    },
+    "wall_s": {
+     "median": 3.6,
+     "min": 3.4,
+     "max": 4.2,
+     "n": 5
+    },
+    "load_1m": {
+     "median": 37.3,
+     "min": 19.0,
+     "max": 46.9,
+     "n": 5
+    }
+   },
+   "cold_cost": null,
+   "cold_cache_create": null
+  },
+  {
+   "model_alias": "opus",
+   "models": [
+    "claude-opus-5-5"
+   ],
+   "corpus": "kernel",
+   "question": "files_gfp_nofail_ext4",
+   "shape": "text",
+   "arm": "mcp",
+   "runs": 5,
+   "correct": 5,
+   "missing": [],
+   "foreign_shell_runs": 0,
+   "denied_calls": 0,
+   "warm": {
+    "turns": {
+     "median": 3,
+     "min": 3,
+     "max": 3,
+     "n": 5
+    },
+    "tokens": {
+     "median": 46968,
+     "min": 46946,
+     "max": 46970,
+     "n": 5
+    },
+    "cost": {
+     "median": 0.029263000000000004,
+     "min": 0.015644400000000003,
+     "max": 0.0761954,
+     "n": 5
+    },
+    "wall_s": {
+     "median": 7.6,
+     "min": 5.3,
+     "max": 9.5,
+     "n": 5
+    },
+    "load_1m": {
+     "median": 36.8,
+     "min": 20.9,
+     "max": 46.3,
+     "n": 5
+    }
+   },
+   "cold_cost": null,
+   "cold_cache_create": null
+  },
+  {
+   "model_alias": "opus",
+   "models": [
+    "claude-opus-5-5"
+   ],
+   "corpus": "kernel",
+   "question": "files_gfp_nofail_ext4",
+   "shape": "text",
+   "arm": "cli",
+   "runs": 5,
+   "correct": 5,
+   "missing": [],
+   "foreign_shell_runs": 0,
+   "denied_calls": 6,
+   "warm": {
+    "turns": {
+     "median": 5,
+     "min": 3,
+     "max": 6,
+     "n": 5
+    },
+    "tokens": {
+     "median": 85975,
+     "min": 51488,
+     "max": 104928,
+     "n": 5
+    },
+    "cost": {
+     "median": 0.053884,
+     "min": 0.0362232,
+     "max": 0.10637880000000001,
+     "n": 5
+    },
+    "wall_s": {
+     "median": 10.8,
+     "min": 6.2,
+     "max": 15.3,
+     "n": 5
+    },
+    "load_1m": {
+     "median": 36.8,
+     "min": 20.6,
+     "max": 49.0,
+     "n": 5
+    }
+   },
+   "cold_cost": null,
+   "cold_cache_create": null
+  },
+  {
+   "model_alias": "sonnet",
+   "models": [
+    "claude-sonnet-5-5"
+   ],
+   "corpus": "repo",
+   "question": "callers_tool_result",
+   "shape": "graph",
+   "arm": "grep",
+   "runs": 5,
+   "correct": 5,
+   "missing": [],
+   "foreign_shell_runs": 0,
+   "denied_calls": 0,
+   "warm": {
+    "turns": {
+     "median": 2.0,
+     "min": 2,
+     "max": 4,
+     "n": 4
+    },
+    "tokens": {
+     "median": 50575.5,
+     "min": 50558,
+     "max": 70449,
+     "n": 4
+    },
+    "cost": {
+     "median": 0.03554955,
+     "min": 0.0104434,
+     "max": 0.0428414,
+     "n": 4
+    },
+    "wall_s": {
+     "median": 7.449999999999999,
+     "min": 6.3,
+     "max": 8.1,
+     "n": 4
+    },
+    "load_1m": {
+     "median": 32.85,
+     "min": 23.4,
+     "max": 41.7,
+     "n": 4
+    }
+   },
+   "cold_cost": 0.0820098,
+   "cold_cache_create": 18278
+  },
+  {
+   "model_alias": "sonnet",
+   "models": [
+    "claude-sonnet-5-5"
+   ],
+   "corpus": "repo",
+   "question": "callers_tool_result",
+   "shape": "graph",
+   "arm": "mcp",
+   "runs": 5,
+   "correct": 5,
+   "missing": [],
+   "foreign_shell_runs": 0,
+   "denied_calls": 0,
+   "warm": {
+    "turns": {
+     "median": 3.0,
+     "min": 3,
+     "max": 3,
+     "n": 4
+    },
+    "tokens": {
+     "median": 56159.0,
+     "min": 56159,
+     "max": 56159,
+     "n": 4
+    },
+    "cost": {
+     "median": 0.008716100000000001,
+     "min": 0.0083811,
+     "max": 0.009001100000000001,
+     "n": 4
+    },
+    "wall_s": {
+     "median": 6.6,
+     "min": 6.2,
+     "max": 6.9,
+     "n": 4
+    },
+    "load_1m": {
+     "median": 30.25,
+     "min": 21.9,
+     "max": 39.7,
+     "n": 4
+    }
+   },
+   "cold_cost": 0.054183999999999996,
+   "cold_cache_create": 11711
+  },
+  {
+   "model_alias": "sonnet",
+   "models": [
+    "claude-sonnet-5-5"
+   ],
+   "corpus": "repo",
+   "question": "callers_tool_result",
+   "shape": "graph",
+   "arm": "cli",
+   "runs": 5,
+   "correct": 5,
+   "missing": [],
+   "foreign_shell_runs": 0,
+   "denied_calls": 1,
+   "warm": {
+    "turns": {
+     "median": 2.0,
+     "min": 2,
+     "max": 3,
+     "n": 4
+    },
+    "tokens": {
+     "median": 40087.0,
+     "min": 40087,
+     "max": 60445,
+     "n": 4
+    },
+    "cost": {
+     "median": 0.0064863,
+     "min": 0.0057063,
+     "max": 0.010600100000000001,
+     "n": 4
+    },
+    "wall_s": {
+     "median": 5.95,
+     "min": 5.1,
+     "max": 8.6,
+     "n": 4
+    },
+    "load_1m": {
+     "median": 28.200000000000003,
+     "min": 20.9,
+     "max": 38.3,
+     "n": 4
+    }
+   },
+   "cold_cost": 0.0852005,
+   "cold_cache_create": 20178
+  },
+  {
+   "model_alias": "sonnet",
+   "models": [
+    "claude-sonnet-5-5"
+   ],
+   "corpus": "repo",
+   "question": "reaches_run_install",
+   "shape": "graph",
+   "arm": "grep",
+   "runs": 5,
+   "correct": 5,
+   "missing": [],
+   "foreign_shell_runs": 0,
+   "denied_calls": 0,
+   "warm": {
+    "turns": {
+     "median": 5,
+     "min": 5,
+     "max": 6,
+     "n": 5
+    },
+    "tokens": {
+     "median": 94584,
+     "min": 93293,
+     "max": 120215,
+     "n": 5
+    },
+    "cost": {
+     "median": 0.042772700000000004,
+     "min": 0.0366836,
+     "max": 0.0700818,
+     "n": 5
+    },
+    "wall_s": {
+     "median": 12.4,
+     "min": 11.7,
+     "max": 14.6,
+     "n": 5
+    },
+    "load_1m": {
+     "median": 13.6,
+     "min": 12.9,
+     "max": 18.9,
+     "n": 5
+    }
+   },
+   "cold_cost": null,
+   "cold_cache_create": null
+  },
+  {
+   "model_alias": "sonnet",
+   "models": [
+    "claude-sonnet-5-5"
+   ],
+   "corpus": "repo",
+   "question": "reaches_run_install",
+   "shape": "graph",
+   "arm": "mcp",
+   "runs": 5,
+   "correct": 0,
+   "missing": [
+    "claude_desktop_config"
+   ],
+   "foreign_shell_runs": 0,
+   "denied_calls": 0,
+   "warm": {
+    "turns": {
+     "median": 3,
+     "min": 3,
+     "max": 3,
+     "n": 5
+    },
+    "tokens": {
+     "median": 56713,
+     "min": 56713,
+     "max": 56739,
+     "n": 5
+    },
+    "cost": {
+     "median": 0.0115191,
+     "min": 0.0110265,
+     "max": 0.0512071,
+     "n": 5
+    },
+    "wall_s": {
+     "median": 8.0,
+     "min": 7.6,
+     "max": 8.3,
+     "n": 5
+    },
+    "load_1m": {
+     "median": 14.1,
+     "min": 12.7,
+     "max": 17.1,
+     "n": 5
+    }
+   },
+   "cold_cost": null,
+   "cold_cache_create": null
+  },
+  {
+   "model_alias": "sonnet",
+   "models": [
+    "claude-sonnet-5-5"
+   ],
+   "corpus": "repo",
+   "question": "reaches_run_install",
+   "shape": "graph",
+   "arm": "cli",
+   "runs": 5,
+   "correct": 0,
+   "missing": [
+    "claude_desktop_config"
+   ],
+   "foreign_shell_runs": 0,
+   "denied_calls": 0,
+   "warm": {
+    "turns": {
+     "median": 2,
+     "min": 2,
+     "max": 2,
+     "n": 5
+    },
+    "tokens": {
+     "median": 40338,
+     "min": 40338,
+     "max": 40338,
+     "n": 5
+    },
+    "cost": {
+     "median": 0.0098814,
+     "min": 0.0095214,
+     "max": 0.046764200000000006,
+     "n": 5
+    },
+    "wall_s": {
+     "median": 7.5,
+     "min": 6.4,
+     "max": 7.6,
+     "n": 5
+    },
+    "load_1m": {
+     "median": 14.0,
+     "min": 12.4,
+     "max": 16.3,
+     "n": 5
+    }
+   },
+   "cold_cost": null,
+   "cold_cache_create": null
+  },
+  {
+   "model_alias": "sonnet",
+   "models": [
+    "claude-sonnet-5-5"
+   ],
+   "corpus": "kernel",
+   "question": "callers_vfs_read",
+   "shape": "graph",
+   "arm": "grep",
+   "runs": 5,
+   "correct": 0,
+   "missing": [
+    "ksys_pread64",
+    "ksys_read",
+    "read_code"
+   ],
+   "foreign_shell_runs": 0,
+   "denied_calls": 0,
+   "warm": {
+    "turns": {
+     "median": 3.0,
+     "min": 3,
+     "max": 3,
+     "n": 4
+    },
+    "tokens": {
+     "median": 62936.0,
+     "min": 62878,
+     "max": 62999,
+     "n": 4
+    },
+    "cost": {
+     "median": 0.05128405,
+     "min": 0.050443100000000005,
+     "max": 0.0520634,
+     "n": 4
+    },
+    "wall_s": {
+     "median": 12.15,
+     "min": 11.0,
+     "max": 12.5,
+     "n": 4
+    },
+    "load_1m": {
+     "median": 21.7,
+     "min": 19.5,
+     "max": 22.9,
+     "n": 4
+    }
+   },
+   "cold_cost": 0.085866,
+   "cold_cache_create": 18052
+  },
+  {
+   "model_alias": "sonnet",
+   "models": [
+    "claude-sonnet-5-5"
+   ],
+   "corpus": "kernel",
+   "question": "callers_vfs_read",
+   "shape": "graph",
+   "arm": "mcp",
+   "runs": 5,
+   "correct": 5,
+   "missing": [],
+   "foreign_shell_runs": 0,
+   "denied_calls": 0,
+   "warm": {
+    "turns": {
+     "median": 3.0,
+     "min": 3,
+     "max": 3,
+     "n": 4
+    },
+    "tokens": {
+     "median": 45139.0,
+     "min": 45117,
+     "max": 45139,
+     "n": 4
+    },
+    "cost": {
+     "median": 0.007774100000000001,
+     "min": 0.0075669,
+     "max": 0.009741099999999999,
+     "n": 4
+    },
+    "wall_s": {
+     "median": 7.35,
+     "min": 6.6,
+     "max": 10.6,
+     "n": 4
+    },
+    "load_1m": {
+     "median": 20.9,
+     "min": 19.0,
+     "max": 22.9,
+     "n": 4
+    }
+   },
+   "cold_cost": 0.0390128,
+   "cold_cache_create": 8081
+  },
+  {
+   "model_alias": "sonnet",
+   "models": [
+    "claude-sonnet-5-5"
+   ],
+   "corpus": "kernel",
+   "question": "callers_vfs_read",
+   "shape": "graph",
+   "arm": "cli",
+   "runs": 5,
+   "correct": 5,
+   "missing": [],
+   "foreign_shell_runs": 0,
+   "denied_calls": 0,
+   "warm": {
+    "turns": {
+     "median": 2.0,
+     "min": 2,
+     "max": 2,
+     "n": 4
+    },
+    "tokens": {
+     "median": 32737.0,
+     "min": 32737,
+     "max": 32737,
+     "n": 4
+    },
+    "cost": {
+     "median": 0.005821300000000001,
+     "min": 0.005701300000000001,
+     "max": 0.006141300000000001,
+     "n": 4
+    },
+    "wall_s": {
+     "median": 6.199999999999999,
+     "min": 5.9,
+     "max": 7.2,
+     "n": 4
+    },
+    "load_1m": {
+     "median": 21.35,
+     "min": 18.8,
+     "max": 21.8,
+     "n": 4
+    }
+   },
+   "cold_cost": 0.036316600000000004,
+   "cold_cache_create": 7727
+  },
+  {
+   "model_alias": "sonnet",
+   "models": [
+    "claude-sonnet-5-5"
+   ],
+   "corpus": "kernel",
+   "question": "callees_vfs_read",
+   "shape": "graph",
+   "arm": "grep",
+   "runs": 5,
+   "correct": 5,
+   "missing": [],
+   "foreign_shell_runs": 0,
+   "denied_calls": 0,
+   "warm": {
+    "turns": {
+     "median": 3,
+     "min": 3,
+     "max": 3,
+     "n": 5
+    },
+    "tokens": {
+     "median": 53732,
+     "min": 53732,
+     "max": 53745,
+     "n": 5
+    },
+    "cost": {
+     "median": 0.0110046,
+     "min": 0.0105946,
+     "max": 0.0328581,
+     "n": 5
+    },
+    "wall_s": {
+     "median": 8.7,
+     "min": 8.2,
+     "max": 8.8,
+     "n": 5
+    },
+    "load_1m": {
+     "median": 14.9,
+     "min": 13.8,
+     "max": 18.0,
+     "n": 5
+    }
+   },
+   "cold_cost": null,
+   "cold_cache_create": null
+  },
+  {
+   "model_alias": "sonnet",
+   "models": [
+    "claude-sonnet-5-5"
+   ],
+   "corpus": "kernel",
+   "question": "callees_vfs_read",
+   "shape": "graph",
+   "arm": "mcp",
+   "runs": 5,
+   "correct": 0,
+   "missing": [
+    "add_rchar",
+    "fsnotify_access",
+    "inc_syscr"
+   ],
+   "foreign_shell_runs": 0,
+   "denied_calls": 0,
+   "warm": {
+    "turns": {
+     "median": 3,
+     "min": 3,
+     "max": 3,
+     "n": 5
+    },
+    "tokens": {
+     "median": 45210,
+     "min": 45210,
+     "max": 45210,
+     "n": 5
+    },
+    "cost": {
+     "median": 0.009756200000000001,
+     "min": 0.0083762,
+     "max": 0.0345464,
+     "n": 5
+    },
+    "wall_s": {
+     "median": 9.3,
+     "min": 7.3,
+     "max": 9.8,
+     "n": 5
+    },
+    "load_1m": {
+     "median": 14.4,
+     "min": 13.3,
+     "max": 17.8,
+     "n": 5
+    }
+   },
+   "cold_cost": null,
+   "cold_cache_create": null
+  },
+  {
+   "model_alias": "sonnet",
+   "models": [
+    "claude-sonnet-5-5"
+   ],
+   "corpus": "kernel",
+   "question": "callees_vfs_read",
+   "shape": "graph",
+   "arm": "cli",
+   "runs": 5,
+   "correct": 0,
+   "missing": [
+    "add_rchar",
+    "fsnotify_access",
+    "inc_syscr"
+   ],
+   "foreign_shell_runs": 0,
+   "denied_calls": 0,
+   "warm": {
+    "turns": {
+     "median": 2,
+     "min": 2,
+     "max": 2,
+     "n": 5
+    },
+    "tokens": {
+     "median": 32800,
+     "min": 32800,
+     "max": 32800,
+     "n": 5
+    },
+    "cost": {
+     "median": 0.008117599999999999,
+     "min": 0.0072976,
+     "max": 0.0321024,
+     "n": 5
+    },
+    "wall_s": {
+     "median": 8.3,
+     "min": 7.2,
+     "max": 11.2,
+     "n": 5
+    },
+    "load_1m": {
+     "median": 15.0,
+     "min": 14.3,
+     "max": 18.4,
+     "n": 5
+    }
+   },
+   "cold_cost": null,
+   "cold_cache_create": null
+  },
+  {
+   "model_alias": "sonnet",
+   "models": [
+    "claude-sonnet-5-5"
+   ],
+   "corpus": "repo",
+   "question": "env_no_autowarm",
+   "shape": "text",
+   "arm": "grep",
+   "runs": 5,
+   "correct": 5,
+   "missing": [],
+   "foreign_shell_runs": 0,
+   "denied_calls": 0,
+   "warm": {
+    "turns": {
+     "median": 3,
+     "min": 2,
+     "max": 3,
+     "n": 5
+    },
+    "tokens": {
+     "median": 67228,
+     "min": 43964,
+     "max": 67295,
+     "n": 5
+    },
+    "cost": {
+     "median": 0.016066,
+     "min": 0.010644,
+     "max": 0.0541123,
+     "n": 5
+    },
+    "wall_s": {
+     "median": 9.3,
+     "min": 7.1,
+     "max": 9.5,
+     "n": 5
+    },
+    "load_1m": {
+     "median": 19.0,
+     "min": 15.1,
+     "max": 22.0,
+     "n": 5
+    }
+   },
+   "cold_cost": null,
+   "cold_cache_create": null
+  },
+  {
+   "model_alias": "sonnet",
+   "models": [
+    "claude-sonnet-5-5"
+   ],
+   "corpus": "repo",
+   "question": "env_no_autowarm",
+   "shape": "text",
+   "arm": "mcp",
+   "runs": 5,
+   "correct": 5,
+   "missing": [],
+   "foreign_shell_runs": 0,
+   "denied_calls": 0,
+   "warm": {
+    "turns": {
+     "median": 3,
+     "min": 3,
+     "max": 3,
+     "n": 5
+    },
+    "tokens": {
+     "median": 59046,
+     "min": 59046,
+     "max": 59046,
+     "n": 5
+    },
+    "cost": {
+     "median": 0.011309800000000002,
+     "min": 0.011149800000000001,
+     "max": 0.0603017,
+     "n": 5
+    },
+    "wall_s": {
+     "median": 7.8,
+     "min": 6.1,
+     "max": 8.0,
+     "n": 5
+    },
+    "load_1m": {
+     "median": 19.2,
+     "min": 15.6,
+     "max": 21.7,
+     "n": 5
+    }
+   },
+   "cold_cost": null,
+   "cold_cache_create": null
+  },
+  {
+   "model_alias": "sonnet",
+   "models": [
+    "claude-sonnet-5-5"
+   ],
+   "corpus": "repo",
+   "question": "env_no_autowarm",
+   "shape": "text",
+   "arm": "cli",
+   "runs": 5,
+   "correct": 5,
+   "missing": [],
+   "foreign_shell_runs": 0,
+   "denied_calls": 10,
+   "warm": {
+    "turns": {
+     "median": 6,
+     "min": 5,
+     "max": 7,
+     "n": 5
+    },
+    "tokens": {
+     "median": 128309,
+     "min": 106434,
+     "max": 149677,
+     "n": 5
+    },
+    "cost": {
+     "median": 0.0427251,
+     "min": 0.035301200000000005,
+     "max": 0.0763115,
+     "n": 5
+    },
+    "wall_s": {
+     "median": 17.7,
+     "min": 12.6,
+     "max": 20.0,
+     "n": 5
+    },
+    "load_1m": {
+     "median": 19.9,
+     "min": 15.5,
+     "max": 21.9,
+     "n": 5
+    }
+   },
+   "cold_cost": null,
+   "cold_cache_create": null
+  },
+  {
+   "model_alias": "sonnet",
+   "models": [
+    "claude-sonnet-5-5"
+   ],
+   "corpus": "repo",
+   "question": "msg_enrolled_source",
+   "shape": "text",
+   "arm": "grep",
+   "runs": 5,
+   "correct": 5,
+   "missing": [],
+   "foreign_shell_runs": 0,
+   "denied_calls": 1,
+   "warm": {
+    "turns": {
+     "median": 4,
+     "min": 4,
+     "max": 5,
+     "n": 5
+    },
+    "tokens": {
+     "median": 89008,
+     "min": 88779,
+     "max": 111558,
+     "n": 5
+    },
+    "cost": {
+     "median": 0.0150343,
+     "min": 0.013166,
+     "max": 0.0566192,
+     "n": 5
+    },
+    "wall_s": {
+     "median": 8.4,
+     "min": 7.2,
+     "max": 10.9,
+     "n": 5
+    },
+    "load_1m": {
+     "median": 24.9,
+     "min": 20.1,
+     "max": 26.8,
+     "n": 5
+    }
+   },
+   "cold_cost": null,
+   "cold_cache_create": null
+  },
+  {
+   "model_alias": "sonnet",
+   "models": [
+    "claude-sonnet-5-5"
+   ],
+   "corpus": "repo",
+   "question": "msg_enrolled_source",
+   "shape": "text",
+   "arm": "mcp",
+   "runs": 5,
+   "correct": 5,
+   "missing": [],
+   "foreign_shell_runs": 0,
+   "denied_calls": 0,
+   "warm": {
+    "turns": {
+     "median": 3,
+     "min": 3,
+     "max": 3,
+     "n": 5
+    },
+    "tokens": {
+     "median": 56951,
+     "min": 56951,
+     "max": 56951,
+     "n": 5
+    },
+    "cost": {
+     "median": 0.0074103,
+     "min": 0.0074103,
+     "max": 0.048204300000000005,
+     "n": 5
+    },
+    "wall_s": {
+     "median": 5.0,
+     "min": 4.0,
+     "max": 5.3,
+     "n": 5
+    },
+    "load_1m": {
+     "median": 23.9,
+     "min": 20.7,
+     "max": 25.6,
+     "n": 5
+    }
+   },
+   "cold_cost": null,
+   "cold_cache_create": null
+  },
+  {
+   "model_alias": "sonnet",
+   "models": [
+    "claude-sonnet-5-5"
+   ],
+   "corpus": "repo",
+   "question": "msg_enrolled_source",
+   "shape": "text",
+   "arm": "cli",
+   "runs": 5,
+   "correct": 5,
+   "missing": [],
+   "foreign_shell_runs": 0,
+   "denied_calls": 11,
+   "warm": {
+    "turns": {
+     "median": 8,
+     "min": 5,
+     "max": 10,
+     "n": 5
+    },
+    "tokens": {
+     "median": 150430,
+     "min": 102644,
+     "max": 206336,
+     "n": 5
+    },
+    "cost": {
+     "median": 0.034913200000000005,
+     "min": 0.021686900000000002,
+     "max": 0.0998086,
+     "n": 5
+    },
+    "wall_s": {
+     "median": 18.9,
+     "min": 11.6,
+     "max": 24.8,
+     "n": 5
+    },
+    "load_1m": {
+     "median": 23.3,
+     "min": 20.1,
+     "max": 23.9,
+     "n": 5
+    }
+   },
+   "cold_cost": null,
+   "cold_cache_create": null
+  },
+  {
+   "model_alias": "sonnet",
+   "models": [
+    "claude-sonnet-5-5"
+   ],
+   "corpus": "kernel",
+   "question": "msg_kernel_panic",
+   "shape": "text",
+   "arm": "grep",
+   "runs": 5,
+   "correct": 5,
+   "missing": [],
+   "foreign_shell_runs": 0,
+   "denied_calls": 0,
+   "warm": {
+    "turns": {
+     "median": 4,
+     "min": 4,
+     "max": 4,
+     "n": 5
+    },
+    "tokens": {
+     "median": 73493,
+     "min": 73319,
+     "max": 73493,
+     "n": 5
+    },
+    "cost": {
+     "median": 0.0126524,
+     "min": 0.011384500000000002,
+     "max": 0.036145,
+     "n": 5
+    },
+    "wall_s": {
+     "median": 9.4,
+     "min": 8.5,
+     "max": 10.6,
+     "n": 5
+    },
+    "load_1m": {
+     "median": 16.3,
+     "min": 14.7,
+     "max": 40.7,
+     "n": 5
+    }
+   },
+   "cold_cost": null,
+   "cold_cache_create": null
+  },
+  {
+   "model_alias": "sonnet",
+   "models": [
+    "claude-sonnet-5-5"
+   ],
+   "corpus": "kernel",
+   "question": "msg_kernel_panic",
+   "shape": "text",
+   "arm": "mcp",
+   "runs": 5,
+   "correct": 5,
+   "missing": [],
+   "foreign_shell_runs": 0,
+   "denied_calls": 0,
+   "warm": {
+    "turns": {
+     "median": 3,
+     "min": 3,
+     "max": 3,
+     "n": 5
+    },
+    "tokens": {
+     "median": 45546,
+     "min": 45546,
+     "max": 45546,
+     "n": 5
+    },
+    "cost": {
+     "median": 0.0064498,
+     "min": 0.0064498,
+     "max": 0.0315931,
+     "n": 5
+    },
+    "wall_s": {
+     "median": 9.2,
+     "min": 8.1,
+     "max": 12.0,
+     "n": 5
+    },
+    "load_1m": {
+     "median": 15.9,
+     "min": 14.0,
+     "max": 41.7,
+     "n": 5
+    }
+   },
+   "cold_cost": null,
+   "cold_cache_create": null
+  },
+  {
+   "model_alias": "sonnet",
+   "models": [
+    "claude-sonnet-5-5"
+   ],
+   "corpus": "kernel",
+   "question": "msg_kernel_panic",
+   "shape": "text",
+   "arm": "cli",
+   "runs": 5,
+   "correct": 3,
+   "missing": [
+    "vpanic"
+   ],
+   "foreign_shell_runs": 0,
+   "denied_calls": 8,
+   "warm": {
+    "turns": {
+     "median": 7,
+     "min": 4,
+     "max": 9,
+     "n": 5
+    },
+    "tokens": {
+     "median": 127126,
+     "min": 67409,
+     "max": 160766,
+     "n": 5
+    },
+    "cost": {
+     "median": 0.0442529,
+     "min": 0.0160531,
+     "max": 0.058670700000000006,
+     "n": 5
+    },
+    "wall_s": {
+     "median": 20.8,
+     "min": 9.4,
+     "max": 25.0,
+     "n": 5
+    },
+    "load_1m": {
+     "median": 18.1,
+     "min": 15.9,
+     "max": 44.9,
+     "n": 5
+    }
+   },
+   "cold_cost": null,
+   "cold_cache_create": null
+  },
+  {
+   "model_alias": "sonnet",
+   "models": [
+    "claude-sonnet-5-5"
+   ],
+   "corpus": "kernel",
+   "question": "files_gfp_nofail_ext4",
+   "shape": "text",
+   "arm": "grep",
+   "runs": 5,
+   "correct": 5,
+   "missing": [],
+   "foreign_shell_runs": 0,
+   "denied_calls": 0,
+   "warm": {
+    "turns": {
+     "median": 2,
+     "min": 2,
+     "max": 2,
+     "n": 5
+    },
+    "tokens": {
+     "median": 35260,
+     "min": 35260,
+     "max": 35260,
+     "n": 5
+    },
+    "cost": {
+     "median": 0.0055436,
+     "min": 0.0055436,
+     "max": 0.0242246,
+     "n": 5
+    },
+    "wall_s": {
+     "median": 5.2,
+     "min": 4.6,
+     "max": 5.6,
+     "n": 5
+    },
+    "load_1m": {
+     "median": 32.2,
+     "min": 28.2,
+     "max": 36.5,
+     "n": 5
+    }
+   },
+   "cold_cost": null,
+   "cold_cache_create": null
+  },
+  {
+   "model_alias": "sonnet",
+   "models": [
+    "claude-sonnet-5-5"
+   ],
+   "corpus": "kernel",
+   "question": "files_gfp_nofail_ext4",
+   "shape": "text",
+   "arm": "mcp",
+   "runs": 5,
+   "correct": 5,
+   "missing": [],
+   "foreign_shell_runs": 0,
+   "denied_calls": 0,
+   "warm": {
+    "turns": {
+     "median": 3,
+     "min": 3,
+     "max": 3,
+     "n": 5
+    },
+    "tokens": {
+     "median": 46753,
+     "min": 46752,
+     "max": 47348,
+     "n": 5
+    },
+    "cost": {
+     "median": 0.0151319,
+     "min": 0.00839,
+     "max": 0.0379317,
+     "n": 5
+    },
+    "wall_s": {
+     "median": 9.3,
+     "min": 9.0,
+     "max": 9.4,
+     "n": 5
+    },
+    "load_1m": {
+     "median": 30.9,
+     "min": 26.7,
+     "max": 34.9,
+     "n": 5
+    }
+   },
+   "cold_cost": null,
+   "cold_cache_create": null
+  },
+  {
+   "model_alias": "sonnet",
+   "models": [
+    "claude-sonnet-5-5"
+   ],
+   "corpus": "kernel",
+   "question": "files_gfp_nofail_ext4",
+   "shape": "text",
+   "arm": "cli",
+   "runs": 5,
+   "correct": 5,
+   "missing": [],
+   "foreign_shell_runs": 2,
+   "denied_calls": 9,
+   "warm": {
+    "turns": {
+     "median": 5,
+     "min": 5,
+     "max": 6,
+     "n": 5
+    },
+    "tokens": {
+     "median": 85613,
+     "min": 84878,
+     "max": 103571,
+     "n": 5
+    },
+    "cost": {
+     "median": 0.0269128,
+     "min": 0.0209413,
+     "max": 0.0462404,
+     "n": 5
+    },
+    "wall_s": {
+     "median": 14.0,
+     "min": 13.0,
+     "max": 15.2,
+     "n": 5
+    },
+    "load_1m": {
+     "median": 30.7,
+     "min": 23.9,
+     "max": 35.4,
+     "n": 5
+    }
+   },
+   "cold_cost": null,
+   "cold_cache_create": null
+  }
+ ],
+ "pooled": [
+  {
+   "model_alias": "opus",
+   "shape": "graph",
+   "arm": "grep",
+   "runs": 20,
+   "correct": 20,
+   "warm": {
+    "turns": {
+     "median": 3.0,
+     "min": 2,
+     "max": 6,
+     "n": 18
+    },
+    "tokens": {
+     "median": 71836.0,
+     "min": 35943,
+     "max": 142489,
+     "n": 18
+    },
+    "cost": {
+     "median": 0.0369587,
+     "min": 0.014023800000000001,
+     "max": 0.15019939999999998,
+     "n": 18
+    },
+    "wall_s": {
+     "median": 8.2,
+     "min": 4.7,
+     "max": 14.7,
+     "n": 18
+    },
+    "load_1m": {
+     "median": 19.05,
+     "min": 15.2,
+     "max": 31.6,
+     "n": 18
+    }
+   }
+  },
+  {
+   "model_alias": "opus",
+   "shape": "graph",
+   "arm": "mcp",
+   "runs": 20,
+   "correct": 13,
+   "warm": {
+    "turns": {
+     "median": 3.0,
+     "min": 3,
+     "max": 5,
+     "n": 18
+    },
+    "tokens": {
+     "median": 56354.0,
+     "min": 45354,
+     "max": 79003,
+     "n": 18
+    },
+    "cost": {
+     "median": 0.023880500000000002,
+     "min": 0.0158412,
+     "max": 0.106857,
+     "n": 18
+    },
+    "wall_s": {
+     "median": 6.1,
+     "min": 3.6,
+     "max": 13.6,
+     "n": 18
+    },
+    "load_1m": {
+     "median": 18.75,
+     "min": 15.6,
+     "max": 30.5,
+     "n": 18
+    }
+   }
+  },
+  {
+   "model_alias": "opus",
+   "shape": "graph",
+   "arm": "cli",
+   "runs": 20,
+   "correct": 14,
+   "warm": {
+    "turns": {
+     "median": 2.0,
+     "min": 2,
+     "max": 4,
+     "n": 18
+    },
+    "tokens": {
+     "median": 40509.0,
+     "min": 32911,
+     "max": 67933,
+     "n": 18
+    },
+    "cost": {
+     "median": 0.019597,
+     "min": 0.012317600000000001,
+     "max": 0.0961376,
+     "n": 18
+    },
+    "wall_s": {
+     "median": 6.45,
+     "min": 3.2,
+     "max": 15.0,
+     "n": 18
+    },
+    "load_1m": {
+     "median": 19.25,
+     "min": 15.5,
+     "max": 28.3,
+     "n": 18
+    }
+   }
+  },
+  {
+   "model_alias": "opus",
+   "shape": "text",
+   "arm": "grep",
+   "runs": 20,
+   "correct": 20,
+   "warm": {
+    "turns": {
+     "median": 3.0,
+     "min": 2,
+     "max": 5,
+     "n": 20
+    },
+    "tokens": {
+     "median": 66760.0,
+     "min": 35371,
+     "max": 112350,
+     "n": 20
+    },
+    "cost": {
+     "median": 0.0350632,
+     "min": 0.011129400000000001,
+     "max": 0.1170514,
+     "n": 20
+    },
+    "wall_s": {
+     "median": 6.35,
+     "min": 3.4,
+     "max": 9.3,
+     "n": 20
+    },
+    "load_1m": {
+     "median": 17.6,
+     "min": 10.8,
+     "max": 46.9,
+     "n": 20
+    }
+   }
+  },
+  {
+   "model_alias": "opus",
+   "shape": "text",
+   "arm": "mcp",
+   "runs": 20,
+   "correct": 20,
+   "warm": {
+    "turns": {
+     "median": 3.0,
+     "min": 3,
+     "max": 3,
+     "n": 20
+    },
+    "tokens": {
+     "median": 52056.5,
+     "min": 45714,
+     "max": 59508,
+     "n": 20
+    },
+    "cost": {
+     "median": 0.027500700000000003,
+     "min": 0.014022,
+     "max": 0.121704,
+     "n": 20
+    },
+    "wall_s": {
+     "median": 6.050000000000001,
+     "min": 3.3,
+     "max": 9.5,
+     "n": 20
+    },
+    "load_1m": {
+     "median": 17.05,
+     "min": 10.8,
+     "max": 46.3,
+     "n": 20
+    }
+   }
+  },
+  {
+   "model_alias": "opus",
+   "shape": "text",
+   "arm": "cli",
+   "runs": 20,
+   "correct": 20,
+   "warm": {
+    "turns": {
+     "median": 4.0,
+     "min": 3,
+     "max": 6,
+     "n": 20
+    },
+    "tokens": {
+     "median": 76627.0,
+     "min": 50402,
+     "max": 104928,
+     "n": 20
+    },
+    "cost": {
+     "median": 0.0560585,
+     "min": 0.0261556,
+     "max": 0.12428260000000001,
+     "n": 20
+    },
+    "wall_s": {
+     "median": 7.95,
+     "min": 4.2,
+     "max": 15.3,
+     "n": 20
+    },
+    "load_1m": {
+     "median": 17.4,
+     "min": 10.5,
+     "max": 49.0,
+     "n": 20
+    }
+   }
+  },
+  {
+   "model_alias": "sonnet",
+   "shape": "graph",
+   "arm": "grep",
+   "runs": 20,
+   "correct": 15,
+   "warm": {
+    "turns": {
+     "median": 3.0,
+     "min": 2,
+     "max": 6,
+     "n": 18
+    },
+    "tokens": {
+     "median": 62878.5,
+     "min": 50558,
+     "max": 120215,
+     "n": 18
+    },
+    "cost": {
+     "median": 0.042605500000000004,
+     "min": 0.0104434,
+     "max": 0.0700818,
+     "n": 18
+    },
+    "wall_s": {
+     "median": 9.9,
+     "min": 6.3,
+     "max": 14.6,
+     "n": 18
+    },
+    "load_1m": {
+     "median": 18.45,
+     "min": 12.9,
+     "max": 41.7,
+     "n": 18
+    }
+   }
+  },
+  {
+   "model_alias": "sonnet",
+   "shape": "graph",
+   "arm": "mcp",
+   "runs": 20,
+   "correct": 10,
+   "warm": {
+    "turns": {
+     "median": 3.0,
+     "min": 3,
+     "max": 3,
+     "n": 18
+    },
+    "tokens": {
+     "median": 50684.5,
+     "min": 45117,
+     "max": 56739,
+     "n": 18
+    },
+    "cost": {
+     "median": 0.00955365,
+     "min": 0.0075669,
+     "max": 0.0512071,
+     "n": 18
+    },
+    "wall_s": {
+     "median": 7.75,
+     "min": 6.2,
+     "max": 10.6,
+     "n": 18
+    },
+    "load_1m": {
+     "median": 17.450000000000003,
+     "min": 12.7,
+     "max": 39.7,
+     "n": 18
+    }
+   }
+  },
+  {
+   "model_alias": "sonnet",
+   "shape": "graph",
+   "arm": "cli",
+   "runs": 20,
+   "correct": 10,
+   "warm": {
+    "turns": {
+     "median": 2.0,
+     "min": 2,
+     "max": 3,
+     "n": 18
+    },
+    "tokens": {
+     "median": 36443.5,
+     "min": 32737,
+     "max": 60445,
+     "n": 18
+    },
+    "cost": {
+     "median": 0.007777599999999999,
+     "min": 0.005701300000000001,
+     "max": 0.046764200000000006,
+     "n": 18
+    },
+    "wall_s": {
+     "median": 7.300000000000001,
+     "min": 5.1,
+     "max": 11.2,
+     "n": 18
+    },
+    "load_1m": {
+     "median": 17.35,
+     "min": 12.4,
+     "max": 38.3,
+     "n": 18
+    }
+   }
+  },
+  {
+   "model_alias": "sonnet",
+   "shape": "text",
+   "arm": "grep",
+   "runs": 20,
+   "correct": 20,
+   "warm": {
+    "turns": {
+     "median": 3.5,
+     "min": 2,
+     "max": 5,
+     "n": 20
+    },
+    "tokens": {
+     "median": 70307.0,
+     "min": 35260,
+     "max": 111558,
+     "n": 20
+    },
+    "cost": {
+     "median": 0.01402745,
+     "min": 0.0055436,
+     "max": 0.0566192,
+     "n": 20
+    },
+    "wall_s": {
+     "median": 8.65,
+     "min": 4.6,
+     "max": 10.9,
+     "n": 20
+    },
+    "load_1m": {
+     "median": 21.65,
+     "min": 14.7,
+     "max": 40.7,
+     "n": 20
+    }
+   }
+  },
+  {
+   "model_alias": "sonnet",
+   "shape": "text",
+   "arm": "mcp",
+   "runs": 20,
+   "correct": 20,
+   "warm": {
+    "turns": {
+     "median": 3.0,
+     "min": 3,
+     "max": 3,
+     "n": 20
+    },
+    "tokens": {
+     "median": 52149.5,
+     "min": 45546,
+     "max": 59046,
+     "n": 20
+    },
+    "cost": {
+     "median": 0.009870150000000001,
+     "min": 0.0064498,
+     "max": 0.0603017,
+     "n": 20
+    },
+    "wall_s": {
+     "median": 8.05,
+     "min": 4.0,
+     "max": 12.0,
+     "n": 20
+    },
+    "load_1m": {
+     "median": 21.6,
+     "min": 14.0,
+     "max": 41.7,
+     "n": 20
+    }
+   }
+  },
+  {
+   "model_alias": "sonnet",
+   "shape": "text",
+   "arm": "cli",
+   "runs": 20,
+   "correct": 18,
+   "warm": {
+    "turns": {
+     "median": 6.0,
+     "min": 4,
+     "max": 10,
+     "n": 20
+    },
+    "tokens": {
+     "median": 127540.0,
+     "min": 67409,
+     "max": 206336,
+     "n": 20
+    },
+    "cost": {
+     "median": 0.03946245,
+     "min": 0.0160531,
+     "max": 0.0998086,
+     "n": 20
+    },
+    "wall_s": {
+     "median": 16.8,
+     "min": 9.4,
+     "max": 25.0,
+     "n": 20
+    },
+    "load_1m": {
+     "median": 21.6,
+     "min": 15.5,
+     "max": 44.9,
+     "n": 20
+    }
+   }
+  }
+ ]
+}

@@ -6462,3 +6462,199 @@ Per question (warm medians; refused counts denied shell calls over all five runs
   `BIN = os.path.abspath(sys.argv[1]); ...` since before this record, so the rewrite is a
   no-op and their copy of the shared gate takes `OUT` from the kernel-copy argument. Their
   own outputs use the right directory.
+
+
+## v0.11.0 README benchmark refresh (2026-11-28, `25cb957`)
+
+Full re-measurement of every README search-quality, query-latency/RSS/disk, filtering,
+scan-vs-ripgrep, per-call MCP-vs-`rg+read`, and 240-run Claude Code E2E cost table on
+**v0.11.0** (`25cb957`, release binary, Apple M5 Max, macOS 26.4.1, rustc 1.98.0). Corpora:
+Linux kernel at `1590cf032971` (75,954 files → 8,891,771 nodes), CPython at `b86a41cbf63`
+(3,841 files → 162,945 nodes), and this repo at `25cb957` (1,956 files → 82,755 nodes).
+
+### Search quality (NDCG@10 / MRR / recall@5, `xtask/labels/`)
+
+Every tier built fresh, warmed with `--text-index` (10-minute dense cap on CPython and this
+repo, complete; 5-minute cap on the kernel), and scored both pre-fill (`VORPAL_DENSE_CHANNEL=off`)
+and dense-filled. Per-query JSONs: `evals/results/searcheval/readme/<corpus>-<tier>.json`.
+
+| Corpus (queries) | Default | + learned | + encoder (pre-fill) | + encoder (dense filled) |
+|---|---:|---:|---:|---:|
+| Linux kernel (57) | 0.384 / 0.387 / 0.421 | 0.442 / 0.473 / 0.433 | **0.472 / 0.501 / 0.471** | 0.458 / 0.470 / 0.465 (Fisher opt-in: **0.471 / 0.478 / 0.491**) |
+| CPython (56) | 0.309 / 0.289 / 0.357 | 0.364 / 0.342 / 0.411 | 0.434 / 0.416 / 0.482 | **0.511 / 0.503 / 0.536** |
+| This repo `25cb957` (55) | 0.511 / 0.488 / 0.527 | 0.529 / 0.480 / 0.609 | 0.691 / 0.662 / 0.773 | **0.764 / 0.743 / 0.836** |
+
+Per-class NDCG@10 (default / learned / encoder pre-fill / encoder dense-filled):
+
+- **Kernel (57):** conjunctive (4) `0.594 / 0.628 / 0.704 / 0.706` (Fisher `0.737`);
+  descriptive (14) `0.125 / 0.132 / 0.229 / 0.265` (Fisher `0.306`); exact (8)
+  `1.000 / 1.000 / 1.000 / 1.000`; paraphrase (10) `0.010 / 0.093 / 0.135 / 0.136` (R@5
+  `0.200` pre-fill); short-keyword (14) `0.346 / 0.419 / 0.404 / 0.373` (R@5 `0.429` dense,
+  Fisher `0.410`); subset (7) `0.691 / 0.864 / 0.843 / 0.711` (Fisher `0.656`).
+- **CPython (56):** conjunctive (5) `0.097 / 0.336 / 0.525 / 0.635`; descriptive (14)
+  `0.080 / 0.175 / 0.230 / 0.329`; exact (8) `0.954 / 0.954 / 0.954 / 0.954`; paraphrase
+  (10) `0.000 / 0.000 / 0.000 / 0.000` (MRR `0.004` dense); short-keyword (13)
+  `0.467 / 0.456 / 0.591 / 0.767`; subset (6) `0.330 / 0.452 / 0.529 / 0.536`.
+- **This repo (55):** conjunctive (5) `0.383 / 0.567 / 0.730 / 0.686`; descriptive (13)
+  `0.287 / 0.379 / 0.642 / 0.790`; exact (8) `0.988 / 0.986 / 0.986 / 0.990`; paraphrase
+  (10) `0.036 / 0.096 / 0.331 / 0.387` (R@5 `0.600` pre-fill); short-keyword (12)
+  `0.771 / 0.640 / 0.795 / 0.931`; subset (7) `0.707 / 0.684 / 0.754 / 0.766`.
+
+BM25 gate tallies (512 paired probes) and learned `weights_hash`:
+
+- Kernel: default ON (`41/9`), learned ON (`35/17`, `9e18344a…`), learned+f16 ON (`35/17`,
+  same `9e18344a…`); Fisher calibration `probes=128 wins=13 losses=3 fisher=0.1895
+  rrf=0.1486 accepted=true`.
+- CPython: default ON (`62/38`), learned ON (`73/23`, `5bde9f45…`), learned+f16 ON
+  (`73/23`, same `5bde9f45…`).
+- This repo: default ON (`49/24`), learned OFF (`55/41`, `fb109759…`), learned+f16 ON
+  (`66/28`, `b3058abb…` — differed slightly because the driver wrote the earlier tiers'
+  JSON outputs into `evals/results/searcheval/readme/` inside the indexed repo between runs).
+
+### Daemon latency, RSS, one-shot search, and on-disk tiers
+
+30 stdio round trips per tool from a client process against a warm daemon, RSS sampled
+after every call; `--expect` bit-exact PASS verified on all three dense-filled encoder
+tiers (warm `searcheval` mean at k=25: `22.0 ms` CPython, `44.8 ms` this repo, `62.7 ms`
+kernel). Encoder inference is 100 % CPU via the ~122 MiB zero-copy mmap Int8 cache
+(`VQ8C`, NEON `i8mm` on M5 Max).
+
+| Index · tier | Search med | Search p95 | First search | Graph med | Peak RSS | One-shot | Disk (total / tiers) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Kernel · default | 4.71 ms | 36.9 ms | 0.31 s | 0.34 ms | 2.42 GB | 0.30 s | 8.75 GB / 3.42 GiB |
+| Kernel · learned | 8.87 ms | 84.1 ms | 0.42 s | 0.30 ms | 2.96 GB | — | 9.64 GB / 4.27 GiB |
+| Kernel · learned + f16 | 26.0 ms | 1.69 s | 1.25 s | 0.23 ms | 4.34 GB | — | 10.44 GB / 5.03 GiB |
+| CPython · default | 0.94 ms | 1.24 ms | 14.7 ms | 0.22 ms | 147 MB | 0.020 s | 230 MB / 70 MiB |
+| CPython · learned | 4.89 ms | 6.00 ms | 43.3 ms | 0.35 ms | 277 MB | — | 411 MB / 243 MiB |
+| CPython · learned + f16 | 20.1 ms | 987 ms | 0.65 s | 0.24 ms | 996 MB | — | 478 MB / 307 MiB |
+| This repo · default | 0.51 ms | 1.09 ms | 9.3 ms | 0.16 ms | 89 MB | 0.016 s | 0.91 GB / 35 MiB |
+| This repo · learned | 6.65 ms | 15.5 ms | 28.7 ms | 0.72 ms | 143 MB | — | 0.99 GB / 105 MiB |
+| This repo · learned + f16 | 44.7 ms | 1.38 s | 1.26 s | 0.28 ms | 828 MB | — | 1.02 GB / 139 MiB |
+
+Kernel search-tier file sizes: `ann.bin` 2,864 MiB (default) / 2,671 MiB (learned),
+`postings.bin` v5 222 MiB, `sketch.bin` 294 MiB, `communities.bin` 33.9 MiB,
+`ann.model.bin` 1,040 MiB, `ann.distill` v5 527 MiB, `ann.dense.graph` (Starling 2-bit
+RaBitQ+) 199 MiB, `ann.dense` 19.3 MiB, `ann.vocab.dense` 18.3 MiB, `ann.exit.bin` 2.3 MiB.
+
+### Local indexing re-check, kernel filtering, scan vs `rg`, and per-call MCP vs `rg + read`
+
+- **Indexing re-check (best of 3 under shared-machine load, NOT the 88 % quiet gate):**
+  kernel 75,954 files → 8,891,771 nodes, 14.14 s cold / 0.13 s unchanged / 5.97 GB RSS /
+  4.84 GB disk; CPython 3,841 files → 162,945 nodes, 1.11 s cold / 0.019 s unchanged /
+  0.77 GB RSS / 0.16 GB disk; this repo 1,956 files → 82,755 nodes, 8.54 s cold / 0.017 s
+  unchanged / 12.02 GB RSS / 0.86 GB disk.
+- **Kernel filtering (warm daemon, medians of 20 calls):**
+  - `graph callers kmalloc` (page of 100): 54.0 ms (22.4 KB, 2,440 total) whole → 13.1 ms
+    `fs` (424 in, 2,016 outside) → 3.69 ms (4.9 KB, 14 in, 2,426 outside) `fs/ext4`.
+  - `search "read file into user buffer"`, k=8: 12.1 ms whole → 19.7 ms `fs` → 21.3 ms
+    `fs/ext4`.
+  - `text_search kmalloc\(`: 24.8 ms (1,000-line cap) → 4.97 ms (490 lines) → 1.46 ms (15
+    lines).
+  - `code_search kmalloc($A, $B)`, k=10: 33.2 ms → 13.3 ms → 10.8 ms.
+- **`vorpal scan` vs `ripgrep` (kernel, `evals/scan-rule.yml`):** `vorpal scan` 1.79 s warm
+  (3.12 s first run) vs `rg` 0.78 s (3,387 lines).
+- **Per-call MCP vs `rg + read` (`evals/mcp_percall.py`, median of 5 after warmup):**
+  - Repo: `callers tool_result` 0.11 ms vs 18.0 ms; `callees tool_result` 0.34 ms;
+    `reachable run_install` 0.11 ms vs 8.5 ms; `snippet render_toml` 0.10 ms vs 47.5 ms;
+    `search 'stdio pump reader thread'` 0.76 ms vs 17.8 ms; cold open 111.3 ms.
+  - Kernel: `callers schedule_timeout_interruptible` (100) 3.38 ms vs 864.2 ms; `callers
+    vfs_read` 0.15 ms (819 B `structuredContent`) vs 798.3 ms; `callees vfs_read` 0.14 ms
+    vs 803.0 ms; `node schedule_timeout` 0.07 ms vs 811.7 ms; `snippet vfs_read` 0.11 ms vs
+    860.6 ms; `reachable vfs_read` depth 2 0.15 ms; cold open 226.0 ms.
+
+### Agent E2E cost benchmark (`evals/results/agent-e2e/2026-11-28/`)
+
+240 runs on 2026-11-28 with **v0.11.0** (`25cb957`), Claude Code 2.1.332 (`--effort high`),
+Opus 5.5 (`claude-opus-5-5`) and Sonnet 5.5 (`claude-sonnet-5-5`), 5 runs/cell, **all three
+arms interleaved run by run on both models** at even machine load (median 1-minute load
+average 17–22 across every arm). Zero errored runs.
+
+Pooled by question shape (correct over all 20 runs; turns, tokens, cost, wall, and load are
+warm medians):
+
+| Model | Questions | Tools | Correct | Turns | Tokens | Cost | Wall | Load |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| Opus | graph | grep + read | 20/20 | 3 (2–6) | 72 K | $0.037 ($0.014–0.150) | 8.2 s | 19.1 |
+| Opus | graph | MCP | 13/20 | 3 (3–5) | 56 K | $0.024 ($0.016–0.107) | 6.1 s | 18.8 |
+| Opus | graph | MCP or CLI | 14/20 | 2 (2–4) | 41 K | $0.020 ($0.012–0.096) | 6.5 s | 19.2 |
+| Opus | text | grep + read | 20/20 | 3 (2–5) | 67 K | $0.035 ($0.011–0.117) | 6.3 s | 17.6 |
+| Opus | text | MCP | 20/20 | 3 (3–3) | 52 K | $0.028 ($0.014–0.122) | 6.1 s | 17.1 |
+| Opus | text | MCP or CLI | 20/20 | 4 (3–6) | 77 K | $0.056 ($0.026–0.124) | 8.0 s | 17.4 |
+| Sonnet | graph | grep + read | 15/20 | 3 (2–6) | 63 K | $0.043 ($0.010–0.070) | 9.9 s | 18.4 |
+| Sonnet | graph | MCP | 10/20 | 3 (3–3) | 51 K | $0.010 ($0.008–0.051) | 7.8 s | 17.5 |
+| Sonnet | graph | MCP or CLI | 10/20 | 2 (2–3) | 36 K | $0.008 ($0.006–0.047) | 7.3 s | 17.4 |
+| Sonnet | text | grep + read | 20/20 | 3.5 (2–5) | 70 K | $0.014 ($0.006–0.057) | 8.7 s | 21.6 |
+| Sonnet | text | MCP | 20/20 | 3 (3–3) | 52 K | $0.010 ($0.006–0.060) | 8.1 s | 21.6 |
+| Sonnet | text | MCP or CLI | 18/20 | 6 (4–10) | 128 K | $0.039 ($0.016–0.100) | 16.8 s | 21.6 |
+
+Per question (warm medians; refused counts denied shell calls over all 5 runs):
+
+| Model | Question | Tools | Correct | Turns | Tokens | Cost | Wall | Refused |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| Opus | repo: callers of `tool_result` | grep + read | 5/5 | 4.5 | 125.9 K | $0.049 | 9.2 s |  |
+| Opus | repo: callers of `tool_result` | MCP | 5/5 | 3 | 56.4 K | $0.017 | 4.1 s |  |
+| Opus | repo: callers of `tool_result` | MCP or CLI | 5/5 | 2 | 40.3 K | $0.015 | 4.0 s |  |
+| Opus | repo: what `run_install` reaches | grep + read | 5/5 | 3 | 71.8 K | $0.031 | 8.0 s |  |
+| Opus | repo: what `run_install` reaches | MCP | 0/5 | 3 | 57.7 K | $0.036 | 6.4 s |  |
+| Opus | repo: what `run_install` reaches | MCP or CLI | 0/5 | 2 | 40.5 K | $0.033 | 7.2 s |  |
+| Opus | kernel: callers of `vfs_read` | grep + read | 5/5 | 5 | 68.9 K | $0.080 | 10.5 s |  |
+| Opus | kernel: callers of `vfs_read` | MCP | 5/5 | 3 | 45.4 K | $0.023 | 4.8 s |  |
+| Opus | kernel: callers of `vfs_read` | MCP or CLI | 5/5 | 2 | 32.9 K | $0.013 | 5.0 s |  |
+| Opus | kernel: callees of `vfs_read` | grep + read | 5/5 | 3 | 53.8 K | $0.025 | 6.2 s |  |
+| Opus | kernel: callees of `vfs_read` | MCP | 3/5 | 3 | 45.4 K | $0.032 | 8.3 s |  |
+| Opus | kernel: callees of `vfs_read` | MCP or CLI | 4/5 | 4 | 67.7 K | $0.046 | 13.7 s | 4 |
+| Opus | repo: files reading `VORPAL_NO_AUTOWARM` | grep + read | 5/5 | 3 | 67.5 K | $0.034 | 7.9 s |  |
+| Opus | repo: files reading `VORPAL_NO_AUTOWARM` | MCP | 5/5 | 3 | 59.5 K | $0.050 | 5.7 s |  |
+| Opus | repo: files reading `VORPAL_NO_AUTOWARM` | MCP or CLI | 5/5 | 4 | 84.2 K | $0.059 | 8.0 s | 4 |
+| Opus | repo: source of an error message | grep + read | 5/5 | 3 | 66.1 K | $0.028 | 4.3 s |  |
+| Opus | repo: source of an error message | MCP | 5/5 | 3 | 57.2 K | $0.029 | 3.5 s |  |
+| Opus | repo: source of an error message | MCP or CLI | 5/5 | 4 | 81.9 K | $0.032 | 4.4 s | 3 |
+| Opus | kernel: who prints `Kernel panic` | grep + read | 5/5 | 4 | 72.6 K | $0.042 | 7.1 s | 2 |
+| Opus | kernel: who prints `Kernel panic` | MCP | 5/5 | 3 | 45.9 K | $0.019 | 8.1 s |  |
+| Opus | kernel: who prints `Kernel panic` | MCP or CLI | 5/5 | 4 | 67.2 K | $0.065 | 8.2 s | 3 |
+| Opus | kernel: ext4 files using `__GFP_NOFAIL` | grep + read | 5/5 | 2 | 35.4 K | $0.011 | 3.6 s |  |
+| Opus | kernel: ext4 files using `__GFP_NOFAIL` | MCP | 5/5 | 3 | 47.0 K | $0.029 | 7.6 s |  |
+| Opus | kernel: ext4 files using `__GFP_NOFAIL` | MCP or CLI | 5/5 | 5 | 86.0 K | $0.054 | 10.8 s | 6 |
+| Sonnet | repo: callers of `tool_result` | grep + read | 5/5 | 2 | 50.6 K | $0.036 | 7.4 s |  |
+| Sonnet | repo: callers of `tool_result` | MCP | 5/5 | 3 | 56.2 K | $0.009 | 6.6 s |  |
+| Sonnet | repo: callers of `tool_result` | MCP or CLI | 5/5 | 2 | 40.1 K | $0.006 | 6.0 s | 1 |
+| Sonnet | repo: what `run_install` reaches | grep + read | 5/5 | 5 | 94.6 K | $0.043 | 12.4 s |  |
+| Sonnet | repo: what `run_install` reaches | MCP | 0/5 | 3 | 56.7 K | $0.012 | 8.0 s |  |
+| Sonnet | repo: what `run_install` reaches | MCP or CLI | 0/5 | 2 | 40.3 K | $0.010 | 7.5 s |  |
+| Sonnet | kernel: callers of `vfs_read` | grep + read | 0/5 | 3 | 62.9 K | $0.051 | 12.2 s |  |
+| Sonnet | kernel: callers of `vfs_read` | MCP | 5/5 | 3 | 45.1 K | $0.008 | 7.3 s |  |
+| Sonnet | kernel: callers of `vfs_read` | MCP or CLI | 5/5 | 2 | 32.7 K | $0.006 | 6.2 s |  |
+| Sonnet | kernel: callees of `vfs_read` | grep + read | 5/5 | 3 | 53.7 K | $0.011 | 8.7 s |  |
+| Sonnet | kernel: callees of `vfs_read` | MCP | 0/5 | 3 | 45.2 K | $0.010 | 9.3 s |  |
+| Sonnet | kernel: callees of `vfs_read` | MCP or CLI | 0/5 | 2 | 32.8 K | $0.008 | 8.3 s |  |
+| Sonnet | repo: files reading `VORPAL_NO_AUTOWARM` | grep + read | 5/5 | 3 | 67.2 K | $0.016 | 9.3 s |  |
+| Sonnet | repo: files reading `VORPAL_NO_AUTOWARM` | MCP | 5/5 | 3 | 59.0 K | $0.011 | 7.8 s |  |
+| Sonnet | repo: files reading `VORPAL_NO_AUTOWARM` | MCP or CLI | 5/5 | 6 | 128.3 K | $0.043 | 17.7 s | 10 |
+| Sonnet | repo: source of an error message | grep + read | 5/5 | 4 | 89.0 K | $0.015 | 8.4 s | 1 |
+| Sonnet | repo: source of an error message | MCP | 5/5 | 3 | 57.0 K | $0.007 | 5.0 s |  |
+| Sonnet | repo: source of an error message | MCP or CLI | 5/5 | 8 | 150.4 K | $0.035 | 18.9 s | 11 |
+| Sonnet | kernel: who prints `Kernel panic` | grep + read | 5/5 | 4 | 73.5 K | $0.013 | 9.4 s |  |
+| Sonnet | kernel: who prints `Kernel panic` | MCP | 5/5 | 3 | 45.5 K | $0.006 | 9.2 s |  |
+| Sonnet | kernel: who prints `Kernel panic` | MCP or CLI | 3/5 | 7 | 127.1 K | $0.044 | 20.8 s | 8 |
+| Sonnet | kernel: ext4 files using `__GFP_NOFAIL` | grep + read | 5/5 | 2 | 35.3 K | $0.006 | 5.2 s |  |
+| Sonnet | kernel: ext4 files using `__GFP_NOFAIL` | MCP | 5/5 | 3 | 46.8 K | $0.015 | 9.3 s |  |
+| Sonnet | kernel: ext4 files using `__GFP_NOFAIL` | MCP or CLI | 5/5 | 5 | 85.6 K | $0.027 | 14.0 s | 9 |
+
+- **Shell & refusal counts:** grep arm used shell commands in 16/80 runs (Opus 13, Sonnet 3;
+  3 denied calls). MCP-or-CLI arm had 59 denied shell calls across 80 runs (Opus 20, Sonnet
+  39) and 2 `foreign_shell` runs (`sonnet`, `files_gfp_nofail_ext4` runs 2 & 3, piping
+  `vorpal run` output through `cut | sort -u`).
+- **Notable failure modes:**
+  - `sonnet` + `grep` missed 5/5 on `callers_vfs_read`: Grep returned the 3 call-site lines,
+    and Sonnet stopped without reading the files (explicitly noting in 3 runs that it named
+    enclosing functions from memory, missing `read_code`, and omitting all three names in 2
+    runs); both vorpal arms returned all three resolved callers in one lookup (5/5).
+  - `opus` + `mcp` on `callees_vfs_read` (3/5): run 4 opened the body with `snippet`; runs
+    1 and 2 named the missing inline helpers from kernel pretraining while flagging that the
+    index did not list them. `opus` + `cli` (4/5) called `vorpal graph snippet vfs_read` in
+    4 runs (run 2 tried `sed`, was denied, and stopped).
+  - `sonnet` + `cli` on `msg_kernel_panic` (3/5): runs 3 and 5 inspected `panic()` instead
+    of `vpanic()`, missing `vpanic`.
+- **Cold-prefix costs (first run per model × arm × corpus):** Opus grep `$0.170–0.203`, MCP
+  `$0.082–0.108`, CLI `$0.073–0.104`; Sonnet grep `$0.082–0.086`, MCP `$0.039–0.054`, CLI
+  `$0.036–0.085`.
