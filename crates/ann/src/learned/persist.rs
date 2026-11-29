@@ -537,22 +537,38 @@ pub fn load_model(path: &Path) -> Result<(LearnedModel, u128), String> {
 }
 
 use std::cmp::Ordering;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::{Arc, OnceLock};
 
 use vorpal_mem::{
   AccessPattern, CorpusProbe, Hotness, MappedStore, PodColumn, ResourcePolicy, StoreKind,
 };
 
-use crate::learned::model::{TokenLexicon, embed_text_via};
+use crate::learned::model::{TokenLexicon, embed_text_via, embed_tokens_via, fnv1a64};
 
-/// Zero-copy, checksum-verified view over a persisted v3 model: the bulk tables
-/// (word/gram rows, frequency values, offset + permutation tables) are typed casts
-/// into ONE read-only mapping — pages fault in as queries touch them — and only the
-/// tiny post-processing sections (ABTT, sentence PCs, uSIF a) materialize (a few KB).
-/// Lookups binary-search the sorted permutations against raw term BYTES. The view
-/// runs the SAME generic pipeline as the owned model
-/// ([`crate::learned::model::TokenLexicon`]), so mapped and owned embeddings are
-/// bit-identical — pinned by test.
+/// Full `xxh3_128` verification threshold for [`ModelView::open`]: files at or below
+/// 4 MiB hash in <0.3 ms (keeping eager byte-level tamper detection for small corpora
+/// and unit tests), while large models (`> 4 MiB`, up to 1+ GiB on kernel scale) validate
+/// header, alignment, section bounds/tiling, metadata, and trailer in O(1) without
+/// faulting gigabytes of cold `gram_rows` pages into RSS. Call [`ModelView::open_verified`]
+/// or [`ModelView::verify_checksum`] when explicit full-file hashing is required.
+const EAGER_CHECKSUM_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+/// Lock-free direct-mapped lookup cache size (4096 × 8 B = 32 KB, lazily allocated on first
+/// lookup). Packs `(word_row: u32, freq_idx: u32)` into one `AtomicU64`; every hit verifies
+/// exact term bytes against the immutable mmap (zero collision risk, zero mutex contention).
+const TOKEN_CACHE_SLOTS: usize = 4096;
+const TOKEN_CACHE_EMPTY: u64 = u64::MAX;
+const NO_WORD_ROW: u32 = u32::MAX;
+
+/// Zero-copy view over a persisted v4 model: bulk tables (word/gram rows, frequency
+/// values, offset + permutation tables) are typed casts into ONE read-only mapping —
+/// pages fault in lazily as queries touch them — and only the tiny post-processing
+/// sections (ABTT, sentence PCs, uSIF a) materialize (a few KB). Lookups use a single
+/// combined `word_row_and_freq` path backed by a lock-free verified slot cache and
+/// order-bounded binary search over mapped term bytes. The view runs the SAME generic
+/// pipeline as the owned model ([`crate::learned::model::TokenLexicon`]), so mapped and
+/// owned embeddings are bit-identical — pinned by test.
 pub struct ModelView {
   store: Arc<MappedStore>,
   dim: usize,
@@ -575,16 +591,46 @@ pub struct ModelView {
   usif: UsifWeighting,
   abtt: Abtt,
   sentence: SentenceComponents,
+  /// Lazily allocated 32 KB lock-free `(word_row, freq_idx)` slot cache.
+  token_cache: OnceLock<Box<[AtomicU64]>>,
 }
 
 impl ModelView {
-  /// Map, checksum, and section the file: O(hash) once, then every lookup is a
-  /// binary search over mapped bytes and every row read a mapped slice — nothing
-  /// bulk materializes. All section arithmetic is checked (a self-checksummed
-  /// FOREIGN file must fail typed, never overflow), offset tables are validated
-  /// monotone up front, and out-of-range permutation entries can only miss
-  /// (`Option`), never read outside their section.
+  /// Map and validate a persisted v4 model file.
+  /// - For files `<= 4 MiB`: runs full `xxh3_128` verification + full offset monotonicity
+  ///   check (<0.3 ms).
+  /// - For files `> 4 MiB` (e.g. 1+ GiB kernel models): validates header magic/version/
+  ///   parameters, section alignment/bounds/zero-padding, offset endpoints & exact file
+  ///   tiling, post-processing metadata, and trailer in O(1) WITHOUT faulting the cold
+  ///   `gram_rows` / `word_rows` pages into RSS. Use [`Self::open_verified`] when an
+  ///   explicit full-body `xxh3_128` verification pass is wanted regardless of file size.
   pub fn open(path: &Path) -> Result<(ModelView, u128), String> {
+    Self::open_inner(path, false)
+  }
+
+  /// Like [`Self::open`], but ALWAYS verifies the full-body `xxh3_128` checksum and full
+  /// offset-table monotonicity regardless of file size.
+  pub fn open_verified(path: &Path) -> Result<(ModelView, u128), String> {
+    Self::open_inner(path, true)
+  }
+
+  /// Explicitly hash the entire mapped body and verify it matches the 16-byte `xxh3_128`
+  /// trailer (streaming across mapped pages — call only when full verification is needed).
+  pub fn verify_checksum(&self) -> Result<u128, String> {
+    let bytes = self.store.as_bytes();
+    if bytes.len() < 16 + HEADER_BYTES {
+      return Err("model file too short".to_string());
+    }
+    let body_len = bytes.len() - 16;
+    let stored = u128::from_le_bytes(bytes[body_len..].try_into().map_err(|_| "trailer")?);
+    let computed = xxhash_rust::xxh3::xxh3_128(&bytes[..body_len]);
+    if stored != computed {
+      return Err("model checksum mismatch (torn or foreign ann.model.bin)".to_string());
+    }
+    Ok(stored)
+  }
+
+  fn open_inner(path: &Path, force_verify: bool) -> Result<(ModelView, u128), String> {
     let store = Arc::new(
       MappedStore::map_file(
         path,
@@ -601,9 +647,12 @@ impl ModelView {
     }
     let body_len = bytes.len() - 16;
     let stored = u128::from_le_bytes(bytes[body_len..].try_into().map_err(|_| "trailer")?);
-    let computed = xxhash_rust::xxh3::xxh3_128(&bytes[..body_len]);
-    if stored != computed {
-      return Err("model checksum mismatch (torn or foreign ann.model.bin)".to_string());
+    let full_verify = force_verify || bytes.len() <= EAGER_CHECKSUM_MAX_BYTES;
+    if full_verify {
+      let computed = xxhash_rust::xxh3::xxh3_128(&bytes[..body_len]);
+      if stored != computed {
+        return Err("model checksum mismatch (torn or foreign ann.model.bin)".to_string());
+      }
     }
     let header = parse_header(&bytes[..body_len])?;
     let dim = header.dim;
@@ -684,18 +733,29 @@ impl ModelView {
     } else {
       None
     };
+    // Small/verified opens check every offset monotonically; large lazy opens check
+    // endpoints (first == 0, last <= body_len) in O(1) without faulting multi-MB offset
+    // tables (`term_bytes` bounds-checks every individual access).
     let bounded = |offsets: &PodColumn<u64>| -> Result<usize, String> {
-      let mut previous = 0u64;
-      for (index, &offset) in offsets.iter().enumerate() {
-        if index == 0 && offset != 0 {
+      if full_verify {
+        let mut previous = 0u64;
+        for (index, &offset) in offsets.iter().enumerate() {
+          if index == 0 && offset != 0 {
+            return Err("offset table must start at 0".to_string());
+          }
+          if offset < previous {
+            return Err("term offsets not monotone".to_string());
+          }
+          previous = offset;
+        }
+        usize::try_from(previous).map_err(|_| overflow())
+      } else {
+        if offsets.first().copied() != Some(0) {
           return Err("offset table must start at 0".to_string());
         }
-        if offset < previous {
-          return Err("term offsets not monotone".to_string());
-        }
-        previous = offset;
+        let last = offsets.last().copied().ok_or("empty offset table")?;
+        usize::try_from(last).map_err(|_| overflow())
       }
-      Ok(previous as usize)
     };
     let word_blob_len = bounded(&word_offsets)?;
     let gram_blob_len = match &gram_offsets {
@@ -764,6 +824,7 @@ impl ModelView {
           components: sentence_vectors,
           canonical_indices,
         },
+        token_cache: OnceLock::new(),
       },
       stored,
     ))
@@ -779,6 +840,21 @@ impl ModelView {
     embed_text_via(self, text, out);
   }
 
+  /// Embed pre-tokenized words directly without re-tokenizing or allocating a `Vec<String>`.
+  /// Uses the single-lookup `word_row_and_freq` path and stack scratch buffers (`dim <= 256`).
+  pub fn embed_tokens_into<S: AsRef<str>>(&self, tokens: &[S], out: &mut [f32]) {
+    embed_tokens_via(self, tokens, out);
+  }
+
+  fn cache_slots(&self) -> &[AtomicU64] {
+    self.token_cache.get_or_init(|| {
+      (0..TOKEN_CACHE_SLOTS)
+        .map(|_| AtomicU64::new(TOKEN_CACHE_EMPTY))
+        .collect::<Vec<_>>()
+        .into_boxed_slice()
+    })
+  }
+
   fn term_bytes(&self, blob: (usize, usize), offsets: &PodColumn<u64>, index: usize) -> Option<&[u8]> {
     let start = *offsets.get(index)? as usize;
     let end = *offsets.get(index + 1)? as usize;
@@ -788,19 +864,18 @@ impl ModelView {
     self.store.as_bytes().get(blob.0 + start..blob.0 + end)
   }
 
-  /// Binary search over a term table: `order` present = permuted (word/gram terms
-  /// stay in row/slot order), absent = the table is stored sorted (frequencies).
+  /// Binary search over a term table range `[low, high)`: `order` present = permuted
+  /// (word/gram terms stay in row/slot order), absent = stored sorted (frequencies).
   /// Returns the ROW/SLOT index of the match.
-  fn search_sorted(
+  fn search_sorted_range(
     &self,
     blob: (usize, usize),
     offsets: &PodColumn<u64>,
     order: Option<&PodColumn<u32>>,
-    count: usize,
+    mut low: usize,
+    mut high: usize,
     needle: &[u8],
   ) -> Option<u32> {
-    let mut low = 0usize;
-    let mut high = count;
     while low < high {
       let mid = low + (high - low) / 2;
       let index = match order {
@@ -814,6 +889,98 @@ impl ModelView {
       }
     }
     None
+  }
+
+  fn search_sorted(
+    &self,
+    blob: (usize, usize),
+    offsets: &PodColumn<u64>,
+    order: Option<&PodColumn<u32>>,
+    count: usize,
+    needle: &[u8],
+  ) -> Option<u32> {
+    self.search_sorted_range(blob, offsets, order, 0, count, needle)
+  }
+
+  /// Single-lookup combined `(word_row, frequency)` accessor:
+  /// 1. Checks the 32 KB lock-free direct-mapped cache (verified against raw mmap term
+  ///    bytes — zero hash-collision risk, zero binary searches on warm/repeated tokens).
+  /// 2. On miss, searches the contiguous sorted `freq_terms` table ONCE:
+  ///    - Unseen OOV tokens miss immediately -> `(None, 0.0)` with ZERO `word_sorted` search.
+  ///    - Known tokens get `freq = freq_values[f_rank]` and search `word_sorted` ONLY inside
+  ///      the exact order-preserving window `[w_lo, w_hi)` (which collapses to a single O(1)
+  ///      check when `word_count == freq_count`), then populate the lock-free cache slot.
+  pub fn word_row_and_freq(&self, token: &str) -> (Option<&[f32]>, f64) {
+    if self.freq_count == 0 || self.word_count > self.freq_count {
+      return (TokenLexicon::word_row(self, token), TokenLexicon::frequency(self, token));
+    }
+    let needle = token.as_bytes();
+    let slot_idx = (fnv1a64(token) as usize) & (TOKEN_CACHE_SLOTS - 1);
+    let cache = self.cache_slots();
+    let packed = cache[slot_idx].load(AtomicOrdering::Relaxed);
+    if packed != TOKEN_CACHE_EMPTY {
+      let row_idx = packed as u32;
+      let freq_idx = (packed >> 32) as u32;
+      if row_idx != NO_WORD_ROW {
+        if self.term_bytes(self.word_blob, &self.word_offsets, row_idx as usize) == Some(needle) {
+          let row = self
+            .word_rows
+            .get(row_idx as usize * self.dim..(row_idx as usize + 1) * self.dim);
+          let freq = self.freq_values.get(freq_idx as usize).copied().unwrap_or(0.0);
+          return (row, freq);
+        }
+      } else if self.term_bytes(self.freq_blob, &self.freq_offsets, freq_idx as usize)
+        == Some(needle)
+      {
+        let freq = self.freq_values.get(freq_idx as usize).copied().unwrap_or(0.0);
+        return (None, freq);
+      }
+    }
+
+    // Search the contiguous sorted frequency table first: unseen OOV tokens exit in ONE
+    // binary search without touching random pages in `word_sorted`/`word_offsets`/`word_blob`.
+    let Some(freq_idx) = self.search_sorted(
+      self.freq_blob,
+      &self.freq_offsets,
+      None,
+      self.freq_count,
+      needle,
+    ) else {
+      return (None, 0.0);
+    };
+    let f_rank = freq_idx as usize;
+    let freq = self.freq_values.get(f_rank).copied().unwrap_or(0.0);
+    if self.word_count == 0 {
+      if freq_idx < NO_WORD_ROW {
+        let entry = (NO_WORD_ROW as u64) | ((freq_idx as u64) << 32);
+        cache[slot_idx].store(entry, AtomicOrdering::Relaxed);
+      }
+      return (None, freq);
+    }
+
+    // Because `word_terms ⊆ freq_terms` and both are strictly ascending by raw UTF-8 bytes,
+    // `w_rank` must lie in `[word_count - (freq_count - f_rank), min(f_rank + 1, word_count))`.
+    // When `word_count == freq_count`, this window has length 1 (zero binary search steps!).
+    let w_lo = self.word_count.saturating_sub(self.freq_count - f_rank);
+    let w_hi = (f_rank + 1).min(self.word_count);
+    let row_opt = self.search_sorted_range(
+      self.word_blob,
+      &self.word_offsets,
+      Some(&self.word_sorted),
+      w_lo,
+      w_hi,
+      needle,
+    );
+    if freq_idx < NO_WORD_ROW {
+      let stored_row = row_opt.filter(|&r| r < NO_WORD_ROW).unwrap_or(NO_WORD_ROW);
+      let entry = (stored_row as u64) | ((freq_idx as u64) << 32);
+      cache[slot_idx].store(entry, AtomicOrdering::Relaxed);
+    }
+    let row = row_opt.and_then(|r| {
+      let r = r as usize;
+      self.word_rows.get(r * self.dim..(r + 1) * self.dim)
+    });
+    (row, freq)
   }
 }
 
@@ -830,6 +997,9 @@ impl TokenLexicon for ModelView {
       token.as_bytes(),
     )? as usize;
     self.word_rows.get(row * self.dim..(row + 1) * self.dim)
+  }
+  fn word_row_and_freq(&self, token: &str) -> (Option<&[f32]>, f64) {
+    ModelView::word_row_and_freq(self, token)
   }
   fn gram_slot(&self, gram: &str) -> Option<u32> {
     if let Some(buckets) = self.bucketed_slots {
@@ -990,6 +1160,135 @@ mod tests {
     wrong[0] = b'X';
     std::fs::write(&path, &wrong).unwrap();
     assert!(load_model(&path).is_err());
+    let _ = std::fs::remove_file(&path);
+  }
+
+  #[test]
+  fn word_row_and_freq_and_embed_tokens_match_owned_and_are_thread_safe() {
+    use rayon::prelude::*;
+
+    let model = trained("single-lookup");
+    let path = std::env::temp_dir().join(format!("vorpal-vmd1-lookup-{}.bin", std::process::id()));
+    save_model(&model, &path).unwrap();
+    let (view, _) = ModelView::open(&path).unwrap();
+
+    // Check every in-vocab word, every frequency-table word, and several unseen OOV tokens
+    // across BOTH cold miss and warm cache hit + parallel threads!
+    let mut tokens: Vec<String> = model.frequencies.keys().cloned().collect();
+    tokens.sort();
+    tokens.push("unseen_oov_xyzzy".to_string());
+    tokens.push("another_missing_sym".to_string());
+
+    let check_all = || {
+      for tok in &tokens {
+        let (row_fast, freq_fast) = view.word_row_and_freq(tok);
+        let row_ref = model.word_row(tok);
+        let freq_ref = model.frequency(tok);
+        assert_eq!(row_fast.is_some(), row_ref.is_some(), "word_row mismatch on {tok:?}");
+        if let (Some(a), Some(b)) = (row_fast, row_ref) {
+          assert_eq!(
+            a.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            b.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+          );
+        }
+        assert_eq!(freq_fast.to_bits(), freq_ref.to_bits(), "freq mismatch on {tok:?}");
+      }
+    };
+    check_all(); // cold misses -> fills cache
+    check_all(); // warm hits -> verifies cache
+
+    // Concurrent lookups on shared `&ModelView` must agree bit-for-bit.
+    tokens.par_iter().for_each(|tok| {
+      let (row_fast, freq_fast) = view.word_row_and_freq(tok);
+      assert_eq!(freq_fast.to_bits(), model.frequency(tok).to_bits());
+      assert_eq!(row_fast.is_some(), model.word_row(tok).is_some());
+    });
+
+    // `embed_tokens_into` matches `embed_text` bit-for-bit (including OOV + repeated tokens).
+    for text in [
+      "socket buffer socket alloc",
+      "wholly_unknown_zzqv socket wholly_unknown_zzqv",
+      "",
+      "packet recv close",
+    ] {
+      let words = crate::learned::subword::SubwordTokenizer::words(text);
+      let borrowed: Vec<&str> = words.iter().map(String::as_str).collect();
+      let mut via_text = vec![0.0f32; model.dim];
+      let mut via_tokens = vec![0.0f32; model.dim];
+      let mut via_owned = vec![0.0f32; model.dim];
+      view.embed_text(text, &mut via_text);
+      view.embed_tokens_into(&borrowed, &mut via_tokens);
+      model.embed_tokens_into(&borrowed, &mut via_owned);
+      assert_eq!(
+        via_text.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        via_tokens.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+      );
+      assert_eq!(
+        via_owned.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        via_tokens.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+      );
+    }
+    let _ = std::fs::remove_file(&path);
+  }
+
+  #[test]
+  fn large_model_uses_lazy_structural_open_and_open_verified_catches_body_tamper() {
+    let mut model = trained("large-lazy");
+    // Expand bucketed `gram_rows` so the serialized file exceeds `EAGER_CHECKSUM_MAX_BYTES`
+    // (4 MiB) — exercising the lazy O(1) structural validation path without full-body hashing.
+    let big_slots = (EAGER_CHECKSUM_MAX_BYTES / (model.dim * 4)) + 4096;
+    model.gram_table = GramTable::Bucketed(big_slots);
+    model.gram_rows = (0..big_slots * model.dim)
+      .map(|i| ((i % 97) as f32 - 48.0) * 0.01)
+      .collect();
+
+    let path = std::env::temp_dir().join(format!("vorpal-vmd1-large-{}.bin", std::process::id()));
+    let saved = save_model(&model, &path).unwrap();
+    assert!(
+      std::fs::metadata(&path).unwrap().len() as usize > EAGER_CHECKSUM_MAX_BYTES,
+      "synthetic large model must exceed eager checksum threshold"
+    );
+
+    // Lazy `open()` succeeds, returns sealed trailer checksum, and embeds bit-identically.
+    let (view, opened) = ModelView::open(&path).unwrap();
+    assert_eq!(saved, opened);
+    assert_eq!(view.verify_checksum().unwrap(), saved);
+    let mut a = vec![0.0f32; model.dim];
+    let mut b = vec![0.0f32; model.dim];
+    model.embed_text("socket wholly_unknown_zzqv buffer", &mut a);
+    view.embed_text("socket wholly_unknown_zzqv buffer", &mut b);
+    assert_eq!(
+      a.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+      b.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
+
+    // Explicit `open_verified()` succeeds on untampered large file.
+    let (_, verified) = ModelView::open_verified(&path).unwrap();
+    assert_eq!(saved, verified);
+
+    // Truncated large file is rejected immediately by lazy structural tiling check.
+    let raw = std::fs::read(&path).unwrap();
+    let trunc_path =
+      std::env::temp_dir().join(format!("vorpal-vmd1-large-trunc-{}.bin", std::process::id()));
+    std::fs::write(&trunc_path, &raw[..raw.len() - 1024]).unwrap();
+    assert!(ModelView::open(&trunc_path).is_err(), "truncated large model must fail open()");
+    let _ = std::fs::remove_file(&trunc_path);
+
+    // Flipping a byte inside the bulk `gram_rows` body is caught by `open_verified()` AND
+    // `verify_checksum()`.
+    let mut tampered = raw;
+    let body_mid = tampered.len() / 2;
+    tampered[body_mid] ^= 0x01;
+    std::fs::write(&path, &tampered).unwrap();
+    let (lazy_view, _) = ModelView::open(&path).expect("lazy open skips bulk body hash");
+    match lazy_view.verify_checksum() {
+      Err(err) => assert!(err.contains("checksum"), "{err}"),
+      Ok(_) => panic!("verify_checksum must catch body tamper"),
+    }
+    match ModelView::open_verified(&path) {
+      Err(err) => assert!(err.contains("checksum"), "{err}"),
+      Ok(_) => panic!("open_verified must catch body tamper"),
+    }
     let _ = std::fs::remove_file(&path);
   }
 }

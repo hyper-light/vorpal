@@ -4,31 +4,43 @@
 //! Layout: 8-byte LE header length, JSON tensor table, then the data region.
 //! Validation is total and typed — every span must sit inside the data region
 //! with `product(shape) × dtype size` bytes and dtype-aligned starts; a file
-//! mixing dtypes (which the installer never writes) is refused. F32 files serve
-//! ZERO-COPY from the cold mapping (`StoreKind::VectorsFull` — the OS pager
-//! carries the ~550 MB working set). F16 files upconvert ONCE at open into an
-//! owned f32 arena: halved disk, full-size RSS while a handle is live — the
-//! stated f16 trade, with the f16-native kernel as the recorded follow-up lead.
+//! mixing dtypes (which the installer never writes) is refused. BOTH F32 and F16
+//! files stay ZERO-COPY mmap'd (`StoreKind::VectorsFull`): quantized paths
+//! (`GemmPath::Int8`, `Int4`, `Mixed48`, `Tmac`) decode only the tiny norm /
+//! token_type vectors (~150 KB) and the handful of batch token embedding rows
+//! on demand straight from the F16 mmap — NEVER allocating the 548 MB F32 arena!
+//! A full F32 arena is materialized lazily ONLY if a caller explicitly requests
+//! `&[f32]` slices from an F16 file (e.g. `FixedOrder` / `Throughput` / `Gpu`).
 
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use crate::encoder::f16::{f16_bits_to_f32, f32_to_f16_bits};
 
-enum TensorStorage {
-  /// All-F32 file: slices come straight from the mapping.
-  Mapped(vorpal_mem::MappedStore),
-  /// All-F16 file: one owned f32 arena built at open; table offsets address it.
-  Owned(Vec<f32>),
+/// Homogeneous element dtype stored in a validated safetensors file.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SafeTensorDtype {
+  F32,
+  F16,
+}
+
+struct LazyF32Arena {
+  arena: Vec<f32>,
+  /// name → (cell_start, cell_len) into `arena`.
+  offsets: HashMap<String, (usize, usize)>,
 }
 
 pub struct SafeTensors {
-  storage: TensorStorage,
+  store: vorpal_mem::MappedStore,
   data_start: usize,
-  /// name → (offset, length, shape). For `Mapped`: BYTES into the data region.
-  /// For `Owned`: F32 CELLS into the arena.
+  dtype: SafeTensorDtype,
+  /// name → (byte_offset_in_data, byte_len, shape).
   table: HashMap<String, (usize, usize, Vec<usize>)>,
+  /// Lazily upconverted full F32 arena for F16 files — built ONLY if a caller
+  /// explicitly asks for `&[f32]` slices via `matrix()` / `vector()`.
+  f32_arena: OnceLock<LazyF32Arena>,
 }
 
 /// Parse and validate a safetensors header: returns (data_start, table entries
@@ -152,56 +164,246 @@ impl SafeTensors {
     if f16_count != 0 && f16_count != entries.len() {
       return Err("safetensors: mixed F16/F32 dtypes (the installer never writes this)".to_string());
     }
+    let dtype = if f16_count == 0 {
+      SafeTensorDtype::F32
+    } else {
+      SafeTensorDtype::F16
+    };
     let mut table = HashMap::with_capacity(entries.len());
-    if f16_count == 0 {
-      for (name, _, shape, start, end) in entries {
-        table.insert(name, (start, end - start, shape));
-      }
-      return Ok(SafeTensors {
-        storage: TensorStorage::Mapped(store),
-        data_start,
-        table,
-      });
-    }
-    // All-F16: upconvert once into a single arena, in ascending file-offset
-    // order (deterministic layout).
-    let total_cells: usize = entries.iter().map(|(.., start, end)| (end - start) / 2).sum();
-    let mut arena = Vec::with_capacity(total_cells);
-    let mut ordered: Vec<&(String, String, Vec<usize>, usize, usize)> = entries.iter().collect();
-    ordered.sort_by_key(|(.., start, _)| *start);
-    let bytes = store.as_bytes();
-    let mut placed: HashMap<&str, (usize, usize)> = HashMap::with_capacity(entries.len());
-    for (name, _, _, start, end) in ordered {
-      let cell_start = arena.len();
-      for pair in bytes[data_start + start..data_start + end].chunks_exact(2) {
-        let bits = u16::from_le_bytes([pair[0], pair[1]]);
-        arena.push(f16_bits_to_f32(bits));
-      }
-      placed.insert(name.as_str(), (cell_start, arena.len() - cell_start));
-    }
-    for (name, _, shape, ..) in &entries {
-      let (cell_start, cell_len) = placed[name.as_str()];
-      table.insert(name.clone(), (cell_start, cell_len, shape.clone()));
+    for (name, _, shape, start, end) in entries {
+      table.insert(name, (start, end - start, shape));
     }
     Ok(SafeTensors {
-      storage: TensorStorage::Owned(arena),
-      data_start: 0,
+      store,
+      data_start,
+      dtype,
       table,
+      f32_arena: OnceLock::new(),
+    })
+  }
+
+  /// The file's homogeneous dtype (`F32` or `F16`).
+  pub fn dtype(&self) -> SafeTensorDtype {
+    self.dtype
+  }
+
+  /// Whether this file holds F16 weights (kept zero-copy mmap'd; never eagerly upconverted).
+  pub fn is_f16(&self) -> bool {
+    self.dtype == SafeTensorDtype::F16
+  }
+
+  /// Whether the full lazy F32 arena has been materialized (always `false` for F32 files
+  /// and for F16 files served exclusively through quantized / on-demand paths).
+  pub fn has_f32_arena(&self) -> bool {
+    self.f32_arena.get().is_some()
+  }
+
+  fn entry(&self, name: &str) -> Result<(usize, usize, &[usize]), String> {
+    self
+      .table
+      .get(name)
+      .map(|(offset, len, shape)| (*offset, *len, shape.as_slice()))
+      .ok_or_else(|| format!("safetensors: no tensor named {name}"))
+  }
+
+  /// Validate a `[rows, cols]` tensor exists with the exact shape (zero page faults in data).
+  pub fn check_matrix(&self, name: &str, rows: usize, cols: usize) -> Result<(), String> {
+    let (_, _, shape) = self.entry(name)?;
+    if shape != [rows, cols] {
+      return Err(format!(
+        "safetensors: {name} has shape {shape:?}, expected [{rows}, {cols}]"
+      ));
+    }
+    Ok(())
+  }
+
+  /// Validate a `[len]` tensor exists with the exact shape (zero page faults in data).
+  pub fn check_vector(&self, name: &str, len: usize) -> Result<(), String> {
+    let (_, _, shape) = self.entry(name)?;
+    if shape != [len] {
+      return Err(format!(
+        "safetensors: {name} has shape {shape:?}, expected [{len}]"
+      ));
+    }
+    Ok(())
+  }
+
+  /// Zero-copy raw byte slice for a shape-checked `[rows, cols]` tensor straight from the mmap.
+  pub fn raw_matrix_bytes(&self, name: &str, rows: usize, cols: usize) -> Result<&[u8], String> {
+    let (offset, len, shape) = self.entry(name)?;
+    if shape != [rows, cols] {
+      return Err(format!(
+        "safetensors: {name} has shape {shape:?}, expected [{rows}, {cols}]"
+      ));
+    }
+    let start = self.data_start + offset;
+    Ok(&self.store.as_bytes()[start..start + len])
+  }
+
+  /// Decode `raw` (F32 or F16 bytes per `self.dtype`) into `out` (length must match cell count).
+  fn decode_raw_into(&self, name: &str, raw: &[u8], out: &mut [f32]) -> Result<(), String> {
+    match self.dtype {
+      SafeTensorDtype::F32 => {
+        let floats: &[f32] =
+          bytemuck::try_cast_slice(raw).map_err(|e| format!("safetensors: cast {name}: {e}"))?;
+        if floats.len() != out.len() {
+          return Err(format!(
+            "safetensors: {name} length {} disagrees with destination {}",
+            floats.len(),
+            out.len()
+          ));
+        }
+        out.copy_from_slice(floats);
+      }
+      SafeTensorDtype::F16 => {
+        if raw.len() != out.len() * 2 {
+          return Err(format!(
+            "safetensors: {name} byte length {} disagrees with destination {}",
+            raw.len(),
+            out.len()
+          ));
+        }
+        for (slot, pair) in out.iter_mut().zip(raw.chunks_exact(2)) {
+          *slot = f16_bits_to_f32(u16::from_le_bytes([pair[0], pair[1]]));
+        }
+      }
+    }
+    Ok(())
+  }
+
+  /// Decode an entire tensor on demand from the mmap into a fresh `Vec<f32>` (never
+  /// materializes the full F32 arena).
+  pub fn decode_tensor_f32(&self, name: &str) -> Result<(Vec<f32>, Vec<usize>), String> {
+    let (offset, len, shape) = self.entry(name)?;
+    let cell_bytes = match self.dtype {
+      SafeTensorDtype::F32 => 4usize,
+      SafeTensorDtype::F16 => 2usize,
+    };
+    let cells = len / cell_bytes;
+    let start = self.data_start + offset;
+    let raw = &self.store.as_bytes()[start..start + len];
+    let mut out = vec![0.0f32; cells];
+    self.decode_raw_into(name, raw, &mut out)?;
+    Ok((out, shape.to_vec()))
+  }
+
+  /// Decode a shape-checked `[len]` vector directly from the mmap into a `Vec<f32>`.
+  pub fn decode_vector_f32(&self, name: &str, len: usize) -> Result<Vec<f32>, String> {
+    let (offset, byte_len, shape) = self.entry(name)?;
+    if shape != [len] {
+      return Err(format!(
+        "safetensors: {name} has shape {shape:?}, expected [{len}]"
+      ));
+    }
+    let start = self.data_start + offset;
+    let raw = &self.store.as_bytes()[start..start + byte_len];
+    let mut out = vec![0.0f32; len];
+    self.decode_raw_into(name, raw, &mut out)?;
+    Ok(out)
+  }
+
+  /// Decode a shape-checked `[rows, cols]` matrix directly from the mmap into a reusable
+  /// buffer `out` (resized to `rows * cols`), allowing streaming quantization without
+  /// materializing a 548 MB full-model F32 arena.
+  pub fn decode_matrix_f32_into(
+    &self,
+    name: &str,
+    rows: usize,
+    cols: usize,
+    out: &mut Vec<f32>,
+  ) -> Result<(), String> {
+    let raw = self.raw_matrix_bytes(name, rows, cols)?;
+    let cells = rows
+      .checked_mul(cols)
+      .ok_or_else(|| format!("safetensors: {name} matrix shape overflows"))?;
+    out.resize(cells, 0.0);
+    self.decode_raw_into(name, raw, out)
+  }
+
+  /// Decode a shape-checked `[rows, cols]` matrix directly from the mmap into a `Vec<f32>`.
+  pub fn decode_matrix_f32(
+    &self,
+    name: &str,
+    rows: usize,
+    cols: usize,
+  ) -> Result<Vec<f32>, String> {
+    let mut out = Vec::new();
+    self.decode_matrix_f32_into(name, rows, cols, &mut out)?;
+    Ok(out)
+  }
+
+  /// Decode ONE row (`row_idx` of `[rows, cols]`) directly from the mmap into `out`
+  /// (length `cols`), touching only that row's pages and never materializing the F32 arena.
+  pub fn decode_row_f32(
+    &self,
+    name: &str,
+    rows: usize,
+    cols: usize,
+    row_idx: usize,
+    out: &mut [f32],
+  ) -> Result<(), String> {
+    if row_idx >= rows {
+      return Err(format!(
+        "safetensors: {name} row {row_idx} out of range ({rows})"
+      ));
+    }
+    if out.len() != cols {
+      return Err(format!(
+        "safetensors: {name} row output length {} disagrees with cols {cols}",
+        out.len()
+      ));
+    }
+    let raw = self.raw_matrix_bytes(name, rows, cols)?;
+    let cell_bytes = match self.dtype {
+      SafeTensorDtype::F32 => 4usize,
+      SafeTensorDtype::F16 => 2usize,
+    };
+    let row_bytes = cols * cell_bytes;
+    let row_start = row_idx * row_bytes;
+    self.decode_raw_into(name, &raw[row_start..row_start + row_bytes], out)
+  }
+
+  /// Lazily upconvert an all-F16 file into one contiguous f32 arena in ascending
+  /// file-offset order (deterministic layout) — triggered ONLY when a caller explicitly
+  /// asks for `&[f32]` slices on an F16 file.
+  fn ensure_f32_arena(&self) -> &LazyF32Arena {
+    self.f32_arena.get_or_init(|| {
+      let mut ordered: Vec<(&String, usize, usize)> = self
+        .table
+        .iter()
+        .map(|(name, &(offset, len, _))| (name, offset, len))
+        .collect();
+      ordered.sort_by_key(|&(_, offset, _)| offset);
+      let total_cells: usize = ordered.iter().map(|&(_, _, len)| len / 2).sum();
+      let mut arena = Vec::with_capacity(total_cells);
+      let mut offsets = HashMap::with_capacity(ordered.len());
+      let bytes = self.store.as_bytes();
+      for (name, offset, len) in ordered {
+        let cell_start = arena.len();
+        let start = self.data_start + offset;
+        for pair in bytes[start..start + len].chunks_exact(2) {
+          let bits = u16::from_le_bytes([pair[0], pair[1]]);
+          arena.push(f16_bits_to_f32(bits));
+        }
+        offsets.insert(name.clone(), (cell_start, arena.len() - cell_start));
+      }
+      LazyF32Arena { arena, offsets }
     })
   }
 
   fn tensor(&self, name: &str) -> Result<(&[f32], &[usize]), String> {
-    let (offset, len, shape) = self
-      .table
-      .get(name)
-      .ok_or_else(|| format!("safetensors: no tensor named {name}"))?;
-    let floats: &[f32] = match &self.storage {
-      TensorStorage::Mapped(store) => {
+    let (offset, len, shape) = self.entry(name)?;
+    let floats: &[f32] = match self.dtype {
+      SafeTensorDtype::F32 => {
         let start = self.data_start + offset;
-        bytemuck::try_cast_slice(&store.as_bytes()[start..start + len])
+        bytemuck::try_cast_slice(&self.store.as_bytes()[start..start + len])
           .map_err(|e| format!("safetensors: cast {name}: {e}"))?
       }
-      TensorStorage::Owned(arena) => &arena[*offset..offset + len],
+      SafeTensorDtype::F16 => {
+        let lazy = self.ensure_f32_arena();
+        let (cell_start, cell_len) = lazy.offsets[name];
+        &lazy.arena[cell_start..cell_start + cell_len]
+      }
     };
     Ok((floats, shape))
   }

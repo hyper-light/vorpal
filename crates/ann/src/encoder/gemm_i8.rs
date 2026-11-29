@@ -561,6 +561,25 @@ impl Int8Layer {
 #[inline]
 pub(super) fn quantize_block(src: &[f32], dst: &mut [i8]) -> f32 {
   debug_assert!(src.len() <= Q8_BLOCK && dst.len() == Q8_BLOCK);
+  if src.len() == Q8_BLOCK {
+    let mut peak = 0.0f32;
+    for &v in &src[..Q8_BLOCK] {
+      let a = v.abs();
+      if a > peak {
+        peak = a;
+      }
+    }
+    if peak == 0.0 || !peak.is_finite() {
+      dst[..Q8_BLOCK].fill(0);
+      return 0.0;
+    }
+    let scale = peak / 127.0;
+    let inv = 1.0 / scale;
+    for i in 0..Q8_BLOCK {
+      dst[i] = (src[i] * inv).round().clamp(-127.0, 127.0) as i8;
+    }
+    return scale;
+  }
   let peak = src.iter().fold(0.0f32, |m, v| m.max(v.abs()));
   if peak == 0.0 || !peak.is_finite() {
     dst.fill(0);
@@ -577,6 +596,7 @@ pub(super) fn quantize_block(src: &[f32], dst: &mut [i8]) -> f32 {
 
 /// Pre-quantized group-32 `i8` activations (`xq`, `xs`) — shared across `fc11` + `fc12`
 /// and produced directly by fused `layer_norm_and_quantize_q8` in `forward.rs`!
+#[derive(Default)]
 pub(super) struct QuantizedActivations {
   pub codes: Vec<i8>,
   pub scales: Vec<f32>,
@@ -587,14 +607,26 @@ pub(super) struct QuantizedActivations {
 
 impl QuantizedActivations {
   pub(super) fn quantize(x: &[f32], rows: usize, cols: usize) -> Self {
+    let mut act = Self::default();
+    act.quantize_into(x, rows, cols);
+    act
+  }
+
+  /// Quantize `x[rows × cols]` into `self`, reusing `codes` and `scales` capacities
+  /// across GEMMs and layers with zero heap allocations on warm calls.
+  pub(super) fn quantize_into(&mut self, x: &[f32], rows: usize, cols: usize) {
     let blocks = cols.div_ceil(Q8_BLOCK);
     let stride = blocks * Q8_BLOCK;
-    let mut codes = vec![0i8; rows * stride];
-    let mut scales = vec![0.0f32; rows * blocks];
+    self.codes.resize(rows * stride, 0);
+    self.scales.resize(rows * blocks, 0.0);
+    self.rows = rows;
+    self.cols = cols;
+    self.blocks = blocks;
     if rows <= 32 {
-      for ((row_codes, row_scales), row) in codes
+      for ((row_codes, row_scales), row) in self
+        .codes
         .chunks_exact_mut(stride)
-        .zip(scales.chunks_exact_mut(blocks))
+        .zip(self.scales.chunks_exact_mut(blocks))
         .zip(x[..rows * cols].chunks_exact(cols))
       {
         for (b, scale_slot) in row_scales.iter_mut().enumerate().take(blocks) {
@@ -604,9 +636,10 @@ impl QuantizedActivations {
         }
       }
     } else {
-      codes
+      self
+        .codes
         .par_chunks_exact_mut(stride)
-        .zip(scales.par_chunks_exact_mut(blocks))
+        .zip(self.scales.par_chunks_exact_mut(blocks))
         .zip(x[..rows * cols].par_chunks_exact(cols))
         .for_each(|((row_codes, row_scales), row)| {
           for (b, scale_slot) in row_scales.iter_mut().enumerate().take(blocks) {
@@ -615,13 +648,6 @@ impl QuantizedActivations {
             *scale_slot = quantize_block(&row[start..end], &mut row_codes[start..start + Q8_BLOCK]);
           }
         });
-    }
-    Self {
-      codes,
-      scales,
-      rows,
-      cols,
-      blocks,
     }
   }
 }
@@ -692,9 +718,18 @@ pub fn detect() -> Int8Isa {
 }
 
 /// `(x_codes, x_scales, w_codes, w_scales, w_sums, blocks_per_row, out, ldc)`:
-/// computes `MR × NR` exact group-32 rescaled `f32` outputs directly into `out`.
+/// computes `MR × NR` exact group-32 rescaled `f32` outputs directly into `out[r * ldc + c]`.
 type TileFn =
-  unsafe fn(&[i8], &[f32], &[i8], &[f32], &[i32], usize, &mut [f32], usize);
+  unsafe fn(&[i8], &[f32], &[i8], &[f32], &[i32], usize, *mut f32, usize);
+
+/// Raw pointer wrapper for disjoint parallel rectangle writes into a single `out` matrix
+/// without constructing aliasing `&mut [f32]` slices across row-strided column bands.
+#[derive(Clone, Copy)]
+struct SendMutPtr(*mut f32);
+// SAFETY: Callers partition `out` into provably disjoint `(row_range, col_range)` rectangles;
+// every shard only writes elements strictly inside its own exclusive rectangle.
+unsafe impl Send for SendMutPtr {}
+unsafe impl Sync for SendMutPtr {}
 
 struct Tiles {
   mr: usize,
@@ -820,8 +855,25 @@ pub fn gemm_i8_under(
   if rows == 0 {
     return Ok(());
   }
-  let act = QuantizedActivations::quantize(x, rows, dim_in);
-  gemm_i8_prequant_under(isa, &act, w, out)
+  thread_local! {
+    static ACT_SCRATCH: std::cell::RefCell<QuantizedActivations> =
+      std::cell::RefCell::new(QuantizedActivations::default());
+  }
+  ACT_SCRATCH.with(|cell| {
+    if let Ok(mut act) = cell.try_borrow_mut() {
+      act.quantize_into(x, rows, dim_in);
+      let res = gemm_i8_prequant_under(isa, &act, w, out);
+      // Avoid retaining giant scratch buffers (> 16 MB) after huge doc batches.
+      if act.codes.capacity() > 16 * 1024 * 1024 {
+        act.codes = Vec::new();
+        act.scales = Vec::new();
+      }
+      res
+    } else {
+      let act = QuantizedActivations::quantize(x, rows, dim_in);
+      gemm_i8_prequant_under(isa, &act, w, out)
+    }
+  })
 }
 
 fn gemm_i8_prequant_under(
@@ -848,24 +900,58 @@ fn gemm_i8_prequant_under(
   let tiles = tiles_for(isa);
   let max_threads = super::forward::throughput_shards().max(1);
   let panel = panel_rows(stride, tiles.nr);
-  // Wave B2: 2D sharding strategy!
-  // For small-M query/mini-batches (`rows < max_threads * mr`), sharding along M starves
-  // full `mr=4` SMMLA tiles AND forces every core to re-read the entire 113 MB weight matrix
-  // redundantly. Sharding along output columns N (aligned to multiples of `nr`) reads every
-  // weight byte ONCE across all cores while running full `mr×nr` SMMLA tiles on every core!
-  if rows < max_threads.saturating_mul(tiles.mr) && rows_out >= tiles.nr.saturating_mul(2) {
-    let n_tiles = rows_out.div_ceil(tiles.nr);
-    let n_shards = max_threads.min(n_tiles).max(1);
-    let cols_per_shard = n_tiles.div_ceil(n_shards) * tiles.nr;
-    let col_bands: Vec<(usize, usize)> = (0..rows_out)
-      .step_by(cols_per_shard)
-      .map(|c0| (c0, (c0 + cols_per_shard).min(rows_out)))
-      .collect();
-    let band_outs: Vec<(usize, usize, Vec<f32>)> = col_bands
-      .into_par_iter()
-      .map(|(col_start, col_end)| {
-        let band_cols = col_end - col_start;
-        let mut band = vec![0.0f32; rows * band_cols];
+  // Scale shard count proportionally to work (~1.5M MACs per shard) so tiny M=1..4 GEMMs
+  // stay serial/narrow without Rayon barrier stalls while M=16..256 saturate memory + SMMLA.
+  const MIN_MACS_PER_SHARD: usize = 1_500_000;
+  let total_macs = rows.saturating_mul(dim_in).saturating_mul(rows_out);
+  let work_shards = (total_macs / MIN_MACS_PER_SHARD).max(1);
+  let eff_threads = max_threads.min(work_shards).max(1);
+
+  if eff_threads <= 1 {
+    // Zero Rayon overhead for tiny/single-threaded GEMMs.
+    // SAFETY: `out` has `rows * rows_out` elements; single thread owns `[0..rows) × [0..rows_out)`.
+    unsafe {
+      shard_driver_cols(
+        isa,
+        tiles,
+        xq,
+        xs,
+        w,
+        blocks,
+        rows,
+        0,
+        rows_out,
+        panel,
+        out.as_mut_ptr(),
+        rows_out,
+      );
+    }
+    return Ok(());
+  }
+
+  // Wave B2 + zero-alloc direct write:
+  // For small-M query/mini-batches (`rows < eff_threads * mr`), shard evenly along output
+  // columns N (multiples of `col_align`) writing directly into disjoint `(row, col)` bands
+  // of `out` with ZERO per-shard `Vec<f32>` allocations and ZERO copy-back!
+  if rows < eff_threads.saturating_mul(tiles.mr) && rows_out >= tiles.nr.saturating_mul(2) {
+    // Pick the largest cache-line alignment (32→16→nr) that keeps shard load balanced
+    // (avoiding e.g. 24 groups across 18 shards = 2:1 straggler imbalance on `fc2`).
+    let balanced = |align: usize| -> bool {
+      let g = rows_out.div_ceil(align);
+      g >= eff_threads && (g.is_multiple_of(eff_threads) || g >= eff_threads.saturating_mul(4))
+    };
+    let col_align = if balanced(tiles.nr.max(32)) {
+      tiles.nr.max(32)
+    } else if balanced(tiles.nr.max(16)) {
+      tiles.nr.max(16)
+    } else {
+      tiles.nr
+    };
+    let n_groups = rows_out.div_ceil(col_align);
+    let n_shards = eff_threads.min(n_groups).max(1);
+    if n_shards <= 1 {
+      // SAFETY: `out` has `rows * rows_out` elements; single thread owns `[0..rows) × [0..rows_out)`.
+      unsafe {
         shard_driver_cols(
           isa,
           tiles,
@@ -873,23 +959,50 @@ fn gemm_i8_prequant_under(
           xs,
           w,
           blocks,
-          col_start,
-          col_end,
+          rows,
+          0,
+          rows_out,
           panel,
-          &mut band,
+          out.as_mut_ptr(),
+          rows_out,
         );
-        (col_start, band_cols, band)
-      })
-      .collect();
-    for (col_start, band_cols, band) in band_outs {
-      for r in 0..rows {
-        let dst = &mut out[r * rows_out + col_start..r * rows_out + col_start + band_cols];
-        let src = &band[r * band_cols..(r + 1) * band_cols];
-        dst.copy_from_slice(src);
       }
+    } else {
+      // Even group distribution: first `extra` shards get `base + 1` groups, rest get `base`.
+      let base = n_groups / n_shards;
+      let extra = n_groups % n_shards;
+      let out_ptr = SendMutPtr(out.as_mut_ptr());
+      (0..n_shards).into_par_iter().for_each(|shard_idx| {
+        let g_start = shard_idx * base + shard_idx.min(extra);
+        let g_count = base + usize::from(shard_idx < extra);
+        let col_start = g_start * col_align;
+        let col_end = ((g_start + g_count) * col_align).min(rows_out);
+        if col_start >= col_end {
+          return;
+        }
+        let ptr = out_ptr;
+        // SAFETY: `col_start..col_end` partitions `0..rows_out` into disjoint intervals across
+        // shards; each shard writes only `out[r * rows_out + c]` for `r in 0..rows`, `c in col_start..col_end`.
+        unsafe {
+          shard_driver_cols(
+            isa,
+            tiles,
+            xq,
+            xs,
+            w,
+            blocks,
+            rows,
+            col_start,
+            col_end,
+            panel,
+            ptr.0,
+            rows_out,
+          );
+        }
+      });
     }
   } else {
-    let shards = max_threads.clamp(1, rows);
+    let shards = eff_threads.clamp(1, rows);
     let shard_rows = rows.div_ceil(shards);
     out
       .par_chunks_mut(shard_rows * rows_out)
@@ -899,18 +1012,23 @@ fn gemm_i8_prequant_under(
         let count = out_shard.len() / rows_out;
         let x_codes = &xq[first * stride..(first + count) * stride];
         let x_scales = &xs[first * blocks..(first + count) * blocks];
-        shard_driver_cols(
-          isa,
-          tiles,
-          x_codes,
-          x_scales,
-          w,
-          blocks,
-          0,
-          rows_out,
-          panel,
-          out_shard,
-        );
+        // SAFETY: `out_shard` has `count * rows_out` exclusive elements.
+        unsafe {
+          shard_driver_cols(
+            isa,
+            tiles,
+            x_codes,
+            x_scales,
+            w,
+            blocks,
+            count,
+            0,
+            rows_out,
+            panel,
+            out_shard.as_mut_ptr(),
+            rows_out,
+          );
+        }
       });
   }
   Ok(())
@@ -958,27 +1076,31 @@ pub fn present_kernels() -> Vec<Int8Isa> {
 }
 
 /// One shard over output column range `col_start..col_end` (w panels outermost, x tiles
-/// within, w tiles innermost), writing directly into `out` (`[rows × band_cols]`, row
-/// stride `band_cols = col_end - col_start`).
+/// within, w tiles innermost), writing directly into `out_base[r * ldc + c]` for
+/// `r in 0..rows`, `c in col_start..col_end`.
+///
+/// # Safety
+/// Caller must ensure `out_base` points to a valid allocation covering `(rows - 1) * ldc + col_end`
+/// `f32` elements and no concurrent writer accesses `[0..rows) × [col_start..col_end)`.
 #[allow(clippy::too_many_arguments)]
-fn shard_driver_cols(
+unsafe fn shard_driver_cols(
   isa: Int8Isa,
   tiles: &Tiles,
   x_codes: &[i8],
   x_scales: &[f32],
   w: &QuantizedMatrix,
   blocks: usize,
+  rows: usize,
   col_start: usize,
   col_end: usize,
   panel: usize,
-  out: &mut [f32],
+  out_base: *mut f32,
+  ldc: usize,
 ) {
   let _ = isa;
   let w_codes = &w.codes;
   let w_scales = &w.scales;
   let w_sums = &w.sums;
-  let band_cols = col_end - col_start;
-  let rows = out.len() / band_cols;
   let stride = blocks * Q8_BLOCK;
   let (mr, nr) = (tiles.mr, tiles.nr);
   let mut col0 = col_start;
@@ -989,11 +1111,11 @@ fn shard_driver_cols(
       let tile_rows = mr.min(rows - row0);
       let x_c = &x_codes[row0 * stride..(row0 + tile_rows) * stride];
       let x_s = &x_scales[row0 * blocks..(row0 + tile_rows) * blocks];
-      let out_tile = &mut out[row0 * band_cols..(row0 + tile_rows) * band_cols];
+      let out_row_base = unsafe { out_base.add(row0 * ldc) };
       let mut col = col0;
       while col < col0 + cols {
-        let local_col = col - col_start;
         let tile_cols = nr.min(col0 + cols - col);
+        let out_tile_ptr = unsafe { out_row_base.add(col) };
         #[cfg(target_arch = "aarch64")]
         if isa == Int8Isa::NeonI8mm
           && tile_cols == 8
@@ -1012,8 +1134,8 @@ fn shard_driver_cols(
                 p_codes,
                 p_scales,
                 blocks,
-                &mut out_tile[local_col..],
-                band_cols,
+                out_tile_ptr,
+                ldc,
               ),
               _ => neon::tile_i8mm_packed_mx8(
                 x_c,
@@ -1022,8 +1144,8 @@ fn shard_driver_cols(
                 p_codes,
                 p_scales,
                 blocks,
-                &mut out_tile[local_col..],
-                band_cols,
+                out_tile_ptr,
+                ldc,
               ),
             }
           }
@@ -1046,17 +1168,16 @@ fn shard_driver_cols(
         };
         match kernel {
           Some(kernel) => unsafe {
-            kernel(x_c, x_s, w_c, w_s, w_m, blocks, &mut out_tile[local_col..], band_cols)
+            kernel(x_c, x_s, w_c, w_s, w_m, blocks, out_tile_ptr, ldc)
           },
           None => {
             for i in 0..tile_rows {
               let xc_row = &x_c[i * stride..(i + 1) * stride];
               let xs_row = &x_s[i * blocks..(i + 1) * blocks];
-              let out_row =
-                &mut out_tile[i * band_cols + local_col..i * band_cols + local_col + tile_cols];
+              let out_row_ptr = unsafe { out_tile_ptr.add(i * ldc) };
               if tile_cols == nr {
                 unsafe {
-                  (tiles.row_tail)(xc_row, xs_row, w_c, w_s, w_m, blocks, out_row, band_cols)
+                  (tiles.row_tail)(xc_row, xs_row, w_c, w_s, w_m, blocks, out_row_ptr, ldc)
                 }
               } else {
                 for j in 0..tile_cols {
@@ -1071,8 +1192,8 @@ fn shard_driver_cols(
                       ws_row,
                       wm_row,
                       blocks,
-                      &mut out_row[j..],
-                      band_cols,
+                      out_row_ptr.add(j),
+                      ldc,
                     )
                   }
                 }
@@ -1097,7 +1218,7 @@ unsafe fn tile_portable(
   w_scales: &[f32],
   _w_sums: &[i32],
   blocks: usize,
-  out: &mut [f32],
+  out: *mut f32,
   _ldc: usize,
 ) {
   let mut total = 0.0f64;
@@ -1112,7 +1233,7 @@ unsafe fn tile_portable(
     let scale = x_scales[b] as f64 * w_scales[b] as f64;
     total += dot as f64 * scale;
   }
-  out[0] = total as f32;
+  unsafe { *out = total as f32 };
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -1131,13 +1252,12 @@ mod neon {
     w_scales: &[f32],
     _w_sums: &[i32],
     blocks: usize,
-    out: &mut [f32],
+    out: *mut f32,
     ldc: usize,
   ) {
     let stride = blocks * Q8_BLOCK;
     debug_assert!(x_codes.len() >= MR * stride && w_codes.len() >= NR * stride);
     debug_assert!(x_scales.len() >= MR * blocks && w_scales.len() >= NR * blocks);
-    debug_assert!(out.len() >= (MR - 1) * ldc + NR);
 
     let mut acc_f = [[0.0f64; NR]; MR];
     for b in 0..blocks {
@@ -1176,7 +1296,7 @@ mod neon {
     }
     for (i, row) in acc_f.iter().enumerate() {
       for (j, &val) in row.iter().enumerate() {
-        out[i * ldc + j] = val as f32;
+        unsafe { *out.add(i * ldc + j) = val as f32 };
       }
     }
   }
@@ -1193,7 +1313,7 @@ mod neon {
     w_scales: &[f32],
     _w_sums: &[i32],
     blocks: usize,
-    out: &mut [f32],
+    out: *mut f32,
     ldc: usize,
   ) {
     let stride = blocks * Q8_BLOCK;
@@ -1201,7 +1321,6 @@ mod neon {
     let nr = 2 * NR2;
     debug_assert!(x_codes.len() >= mr * stride && w_codes.len() >= nr * stride);
     debug_assert!(x_scales.len() >= mr * blocks && w_scales.len() >= nr * blocks);
-    debug_assert!(out.len() >= (mr - 1) * ldc + nr);
 
     // Two `float64x2_t` accumulators per 2×2 block (`lo = [r0c0, r0c1]`, `hi = [r1c0, r1c1]`):
     // stays entirely in NEON registers (zero stack spill), using exact non-fused IEEE-754
@@ -1286,15 +1405,15 @@ mod neon {
         let c1 = c0 + 1;
         let mut lo = [0.0f64; 2];
         let mut hi = [0.0f64; 2];
-        // SAFETY: `lo`/`hi` hold 2 f64 slots.
+        // SAFETY: `lo`/`hi` hold 2 f64 slots; caller guarantees disjoint `(r, c)` writes.
         unsafe {
           vst1q_f64(lo.as_mut_ptr(), acc_lo[p][q]);
           vst1q_f64(hi.as_mut_ptr(), acc_hi[p][q]);
+          *out.add(r0 * ldc + c0) = lo[0] as f32;
+          *out.add(r0 * ldc + c1) = lo[1] as f32;
+          *out.add(r1 * ldc + c0) = hi[0] as f32;
+          *out.add(r1 * ldc + c1) = hi[1] as f32;
         }
-        out[r0 * ldc + c0] = lo[0] as f32;
-        out[r0 * ldc + c1] = lo[1] as f32;
-        out[r1 * ldc + c0] = hi[0] as f32;
-        out[r1 * ldc + c1] = hi[1] as f32;
       }
     }
   }
@@ -1310,13 +1429,12 @@ mod neon {
     w_packed: &[i8],
     w_scales_f32: &[f32],
     blocks: usize,
-    out: &mut [f32],
+    out: *mut f32,
     ldc: usize,
   ) {
     let stride = blocks * Q8_BLOCK;
     debug_assert!(x_codes.len() >= 4 * stride && x_scales.len() >= 4 * blocks);
     debug_assert!(w_packed.len() >= blocks * 256 && w_scales_f32.len() >= blocks * 8);
-    debug_assert!(out.len() >= 3 * ldc + 8);
 
     let mut acc_lo = [[vdupq_n_f64(0.0); 4]; 2];
     let mut acc_hi = [[vdupq_n_f64(0.0); 4]; 2];
@@ -1398,11 +1516,11 @@ mod neon {
         unsafe {
           vst1q_f64(lo.as_mut_ptr(), acc_lo[p][q]);
           vst1q_f64(hi.as_mut_ptr(), acc_hi[p][q]);
+          *out.add(r0 * ldc + c0) = lo[0] as f32;
+          *out.add(r0 * ldc + c1) = lo[1] as f32;
+          *out.add(r1 * ldc + c0) = hi[0] as f32;
+          *out.add(r1 * ldc + c1) = hi[1] as f32;
         }
-        out[r0 * ldc + c0] = lo[0] as f32;
-        out[r0 * ldc + c1] = lo[1] as f32;
-        out[r1 * ldc + c0] = hi[0] as f32;
-        out[r1 * ldc + c1] = hi[1] as f32;
       }
     }
   }
@@ -1419,7 +1537,7 @@ mod neon {
     w_packed: &[i8],
     w_scales_f32: &[f32],
     blocks: usize,
-    out: &mut [f32],
+    out: *mut f32,
     ldc: usize,
   ) {
     debug_assert!((1..=3).contains(&tile_rows));
@@ -1503,14 +1621,18 @@ mod neon {
         let c0 = 2 * q;
         let c1 = c0 + 1;
         let mut lo = [0.0f64; 2];
-        unsafe { vst1q_f64(lo.as_mut_ptr(), acc_lo[p][q]) };
-        out[r0 * ldc + c0] = lo[0] as f32;
-        out[r0 * ldc + c1] = lo[1] as f32;
+        unsafe {
+          vst1q_f64(lo.as_mut_ptr(), acc_lo[p][q]);
+          *out.add(r0 * ldc + c0) = lo[0] as f32;
+          *out.add(r0 * ldc + c1) = lo[1] as f32;
+        }
         if r1 < tile_rows {
           let mut hi = [0.0f64; 2];
-          unsafe { vst1q_f64(hi.as_mut_ptr(), acc_hi[p][q]) };
-          out[r1 * ldc + c0] = hi[0] as f32;
-          out[r1 * ldc + c1] = hi[1] as f32;
+          unsafe {
+            vst1q_f64(hi.as_mut_ptr(), acc_hi[p][q]);
+            *out.add(r1 * ldc + c0) = hi[0] as f32;
+            *out.add(r1 * ldc + c1) = hi[1] as f32;
+          }
         }
       }
     }
@@ -1545,7 +1667,7 @@ mod x86 {
     w_scales: &[f32],
     w_sums: &[i32],
     blocks: usize,
-    out: &mut [f32],
+    out: *mut f32,
     ldc: usize,
   ) {
     let stride = blocks * Q8_BLOCK;
@@ -1599,7 +1721,7 @@ mod x86 {
     }
     for (i, row) in acc_f.iter().enumerate() {
       for (j, &val) in row.iter().enumerate() {
-        out[i * ldc + j] = val as f32;
+        unsafe { *out.add(i * ldc + j) = val as f32 };
       }
     }
   }
@@ -1614,7 +1736,7 @@ mod x86 {
     w_scales: &[f32],
     w_sums: &[i32],
     blocks: usize,
-    out: &mut [f32],
+    out: *mut f32,
     ldc: usize,
   ) {
     let stride = blocks * Q8_BLOCK;
@@ -1640,7 +1762,7 @@ mod x86 {
     }
     for (i, row) in acc_f.iter().enumerate() {
       for (j, &val) in row.iter().enumerate() {
-        out[i * ldc + j] = val as f32;
+        unsafe { *out.add(i * ldc + j) = val as f32 };
       }
     }
   }
@@ -1655,7 +1777,7 @@ mod x86 {
     w_scales: &[f32],
     _w_sums: &[i32],
     blocks: usize,
-    out: &mut [f32],
+    out: *mut f32,
     ldc: usize,
   ) {
     let stride = blocks * Q8_BLOCK;
@@ -1687,7 +1809,7 @@ mod x86 {
     }
     for (i, row) in acc_f.iter().enumerate() {
       for (j, &val) in row.iter().enumerate() {
-        out[i * ldc + j] = val as f32;
+        unsafe { *out.add(i * ldc + j) = val as f32 };
       }
     }
   }

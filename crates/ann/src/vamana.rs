@@ -116,16 +116,22 @@ impl VisitStamps {
     }
   }
 
+  /// Grow `mark` if `n` exceeds the pooled array's length. Safe without clearing
+  /// existing entries because `begin()` never leaves `self.epoch == 0`.
+  pub fn ensure_len(&mut self, n: usize) {
+    if self.mark.len() < n {
+      self.mark.resize(n, 0);
+    }
+  }
+
   fn begin(&mut self) {
-    // u16 epochs halve the resident mark array (~4.6 MB/million rows); the wrap-around
-    // clear runs once per 65k searches per instance — noise.
-    self.epoch = match self.epoch.checked_add(1) {
-      Some(e) => e,
-      None => {
-        self.mark.fill(0);
-        1
-      }
-    };
+    // u16 epochs halve the resident mark array (~2 bytes/node); the wrap-around
+    // clear runs once per 65,535 searches per pooled instance — noise.
+    self.epoch = self.epoch.wrapping_add(1);
+    if self.epoch == 0 {
+      self.mark.fill(0);
+      self.epoch = 1;
+    }
   }
 
   /// Stage `v`'s mark slot into cache ahead of the `seen` probe (a random 2-byte load into
@@ -145,6 +151,81 @@ impl VisitStamps {
     } else {
       *slot = self.epoch;
       false
+    }
+  }
+}
+
+/// Bounded thread-safe pool of generation-bumped [`VisitStamps`] arrays so
+/// `AnnIndex::search(&self, ...)` avoids allocating and zeroing `2 * n` bytes
+/// (17.8 MB at 8.9M nodes) on every search call. Starts empty (0 bytes at open)
+/// and retains at most `max_pooled` warm instances.
+pub(crate) struct VisitStampsPool {
+  pool: std::sync::Mutex<Vec<VisitStamps>>,
+  max_pooled: usize,
+}
+
+impl VisitStampsPool {
+  /// Default bounded pool retaining up to 4 warm stamp arrays for concurrent queries.
+  pub fn new() -> Self {
+    Self::with_max_pooled(4)
+  }
+
+  pub fn with_max_pooled(max_pooled: usize) -> Self {
+    Self {
+      pool: std::sync::Mutex::new(Vec::new()),
+      max_pooled: max_pooled.max(1),
+    }
+  }
+
+  /// Check out a warm [`VisitStamps`] sized for at least `n` nodes; automatically
+  /// returned to the pool on drop (even across panics).
+  pub fn checkout(&self, n: usize) -> VisitStampsGuard<'_> {
+    let mut stamps = self
+      .pool
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner())
+      .pop()
+      .unwrap_or_else(|| VisitStamps::new(n));
+    stamps.ensure_len(n);
+    VisitStampsGuard {
+      pool: self,
+      stamps: Some(stamps),
+    }
+  }
+}
+
+pub(crate) struct VisitStampsGuard<'a> {
+  pool: &'a VisitStampsPool,
+  stamps: Option<VisitStamps>,
+}
+
+impl std::ops::Deref for VisitStampsGuard<'_> {
+  type Target = VisitStamps;
+
+  #[inline]
+  fn deref(&self) -> &Self::Target {
+    self.stamps.as_ref().expect("guard holds VisitStamps until Drop")
+  }
+}
+
+impl std::ops::DerefMut for VisitStampsGuard<'_> {
+  #[inline]
+  fn deref_mut(&mut self) -> &mut Self::Target {
+    self.stamps.as_mut().expect("guard holds VisitStamps until Drop")
+  }
+}
+
+impl Drop for VisitStampsGuard<'_> {
+  fn drop(&mut self) {
+    if let Some(stamps) = self.stamps.take() {
+      let mut guard = self
+        .pool
+        .pool
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+      if guard.len() < self.pool.max_pooled {
+        guard.push(stamps);
+      }
     }
   }
 }
@@ -784,4 +865,63 @@ fn robust_prune_with_hubness<M: QuantSpace>(
   }
   let _ = p;
   (result, rt)
+}
+
+#[cfg(test)]
+mod stamp_pool_tests {
+  use super::*;
+
+  #[test]
+  fn visit_stamps_pool_reuses_buffer_grows_wraps_and_respects_bound() {
+    let pool = VisitStampsPool::with_max_pooled(2);
+
+    // 1. Reuse across sequential checkouts (same heap backing pointer, zero realloc).
+    let first_ptr = {
+      let mut s = pool.checkout(64);
+      s.begin();
+      assert!(!s.seen(5));
+      assert!(s.seen(5));
+      s.mark.as_ptr()
+    };
+    {
+      let mut s = pool.checkout(64);
+      assert_eq!(s.mark.as_ptr(), first_ptr, "warm checkout must reuse pooled allocation");
+      s.begin();
+      assert!(!s.seen(5), "bumped epoch must treat prior query's marks as unseen");
+      assert!(s.seen(5));
+    }
+
+    // 2. Resizing when `n` grows preserves epoch validity without stale hits.
+    {
+      let mut s = pool.checkout(128);
+      s.begin();
+      assert_eq!(s.mark.len(), 128);
+      assert!(!s.seen(127));
+      assert!(s.seen(127));
+    }
+
+    // 3. u16 wrap-around clears marks cleanly every 65,535 generations.
+    {
+      let mut s = pool.checkout(16);
+      s.epoch = u16::MAX - 1;
+      s.begin();
+      assert_eq!(s.epoch, u16::MAX);
+      assert!(!s.seen(3));
+      assert!(s.seen(3));
+      // Next begin wraps u16::MAX -> 0 -> fills 0 -> epoch = 1!
+      s.begin();
+      assert_eq!(s.epoch, 1);
+      assert!(!s.seen(3), "wrap-around must clear prior marks");
+      assert!(s.seen(3));
+    }
+
+    // 4. Bounded retention: 4 simultaneous checkouts drop down to max_pooled = 2.
+    {
+      let _a = pool.checkout(32);
+      let _b = pool.checkout(32);
+      let _c = pool.checkout(32);
+      let _d = pool.checkout(32);
+    }
+    assert_eq!(pool.pool.lock().unwrap().len(), 2);
+  }
 }

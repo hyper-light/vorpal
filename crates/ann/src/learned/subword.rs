@@ -29,27 +29,78 @@ impl SubwordTokenizer {
     tokenize(text)
   }
 
+  /// Zero-allocation character n-gram visitor emitting the EXACT same slices in the
+  /// EXACT same order as [`Self::grams`] (by `n` in `MIN_GRAM..=MAX_GRAM`, then position).
+  pub fn for_each_gram(word: &str, mut visit: impl FnMut(&str)) {
+    if word.is_ascii() {
+      let wrapped_len = word.len() + 2;
+      if wrapped_len < MIN_GRAM {
+        return;
+      }
+      if wrapped_len <= 128 {
+        let mut buf = [0u8; 128];
+        buf[0] = b'<';
+        buf[1..1 + word.len()].copy_from_slice(word.as_bytes());
+        buf[1 + word.len()] = b'>';
+        // SAFETY: `<`, ASCII `word`, and `>` are all single-byte UTF-8.
+        let s = std::str::from_utf8(&buf[..wrapped_len]).expect("ascii");
+        for n in MIN_GRAM..=MAX_GRAM {
+          if wrapped_len < n {
+            break;
+          }
+          if n == wrapped_len {
+            continue;
+          }
+          for start in 0..=wrapped_len - n {
+            visit(&s[start..start + n]);
+          }
+        }
+        return;
+      }
+      let mut s = String::with_capacity(wrapped_len);
+      s.push('<');
+      s.push_str(word);
+      s.push('>');
+      for n in MIN_GRAM..=MAX_GRAM {
+        if wrapped_len < n {
+          break;
+        }
+        if n == wrapped_len {
+          continue;
+        }
+        for start in 0..=wrapped_len - n {
+          visit(&s[start..start + n]);
+        }
+      }
+      return;
+    }
+
+    // Non-ASCII fallback: build wrapped string once and slice by char byte boundaries.
+    let mut wrapped = String::with_capacity(word.len() + 2);
+    wrapped.push('<');
+    wrapped.push_str(word);
+    wrapped.push('>');
+    let mut starts: Vec<usize> = wrapped.char_indices().map(|(idx, _)| idx).collect();
+    let char_len = starts.len();
+    starts.push(wrapped.len());
+    for n in MIN_GRAM..=MAX_GRAM {
+      if char_len < n {
+        break;
+      }
+      if n == char_len {
+        continue;
+      }
+      for i in 0..=char_len - n {
+        visit(&wrapped[starts[i]..starts[i + n]]);
+      }
+    }
+  }
+
   /// The character n-grams of one (already lowercased) word token, with boundary
   /// markers. Deterministic order: by n, then by position.
   pub fn grams(word: &str) -> Vec<String> {
-    let wrapped: Vec<char> = std::iter::once('<')
-      .chain(word.chars())
-      .chain(std::iter::once('>'))
-      .collect();
     let mut grams = Vec::new();
-    for n in MIN_GRAM..=MAX_GRAM {
-      if wrapped.len() < n {
-        break;
-      }
-      for window in wrapped.windows(n) {
-        // Skip the gram equal to the whole wrapped word: the word itself is already a
-        // first-class vocabulary entry (fastText makes the same distinction).
-        if n == wrapped.len() {
-          continue;
-        }
-        grams.push(window.iter().collect());
-      }
-    }
+    Self::for_each_gram(word, |g| grams.push(g.to_string()));
     grams
   }
 }

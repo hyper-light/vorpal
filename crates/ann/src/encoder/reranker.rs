@@ -19,7 +19,7 @@ use std::sync::OnceLock;
 
 use super::forward::{
   AttentionMask, GemmPath, LayerWeights, ModelWeights, NormKind, NormPlacement, PoolingKind,
-  SequenceClassifierHead, TransformerSpec, score_pairs_cached_prefix,
+  SequenceClassifierHead, TransformerSpec, WordEmbeddings, score_pairs_cached_prefix,
 };
 use super::gemm_i8::{self, Int8Isa, Int8Layer, QuantizedMatrix};
 use super::safetensors::SafeTensors;
@@ -92,9 +92,28 @@ impl RerankerTokenizer {
   }
 }
 
+struct SmallRerankerLayerNorms {
+  norm1_weight: Vec<f32>,
+  norm1_bias: Vec<f32>,
+  norm2_weight: Vec<f32>,
+  norm2_bias: Vec<f32>,
+}
+
+struct SmallRerankerWeights {
+  token_type_row0: Vec<f32>,
+  emb_ln_weight: Vec<f32>,
+  emb_ln_bias: Vec<f32>,
+  final_norm_weight: Option<Vec<f32>>,
+  final_norm_bias: Option<Vec<f32>>,
+  head_weight: Vec<f32>,
+  head_bias: f32,
+  layers: Vec<SmallRerankerLayerNorms>,
+}
+
 /// Owned vendored CPU cross-encoder handle (`CrossEncoder`).
 pub struct CrossEncoder {
   weights: SafeTensors,
+  small_f32: Option<SmallRerankerWeights>,
   tokenizer: RerankerTokenizer,
   dim: usize,
   heads: usize,
@@ -209,26 +228,27 @@ impl CrossEncoder {
     };
 
     let has_token_type = weights
-      .matrix("embeddings.token_type_embeddings.weight", 2, dim)
+      .check_matrix("embeddings.token_type_embeddings.weight", 2, dim)
       .is_ok();
-    let has_emb_ln = weights.vector("emb_ln.weight", dim).is_ok();
-    let has_final_norm = weights.vector("final_norm.weight", dim).is_ok();
-    let has_final_norm_bias = weights.vector("final_norm.bias", dim).is_ok();
-    let (head_weight_name, head_bias_name) = if weights.matrix("score.weight", 1, dim).is_ok()
-      || weights.vector("score.weight", dim).is_ok()
+    let has_emb_ln = weights.check_vector("emb_ln.weight", dim).is_ok();
+    let has_final_norm = weights.check_vector("final_norm.weight", dim).is_ok();
+    let has_final_norm_bias = weights.check_vector("final_norm.bias", dim).is_ok();
+    let (head_weight_name, head_bias_name) = if weights.check_matrix("score.weight", 1, dim).is_ok()
+      || weights.check_vector("score.weight", dim).is_ok()
     {
       ("score.weight".to_string(), "score.bias".to_string())
-    } else if weights.matrix("classifier.weight", 1, dim).is_ok()
-      || weights.vector("classifier.weight", dim).is_ok()
+    } else if weights.check_matrix("classifier.weight", 1, dim).is_ok()
+      || weights.check_vector("classifier.weight", dim).is_ok()
     {
       ("classifier.weight".to_string(), "classifier.bias".to_string())
     } else {
       return Err("reranker safetensors: missing `score.weight` or `classifier.weight`".to_string());
     };
-    let has_head_bias = weights.vector(&head_bias_name, 1).is_ok();
+    let has_head_bias = weights.check_vector(&head_bias_name, 1).is_ok();
 
-    let reranker = Self {
+    let mut reranker = Self {
       weights,
+      small_f32: None,
       tokenizer,
       dim,
       heads,
@@ -250,10 +270,160 @@ impl CrossEncoder {
       identity,
       int8: OnceLock::new(),
     };
-    // Validate every tensor shape at open — never defer to first query.
-    reranker.model_weights(None)?;
-    reranker.classifier_head()?;
+    // Validate every tensor shape at open without materializing an F32 arena.
+    reranker.validate_tensors()?;
+    if reranker.weights.is_f16() {
+      reranker.small_f32 = Some(reranker.decode_small_f32_weights()?);
+    }
     Ok(reranker)
+  }
+
+  fn validate_tensors(&self) -> Result<(), String> {
+    let qkv_out = self.qkv_out();
+    self
+      .weights
+      .check_matrix("embeddings.word_embeddings.weight", self.vocab_rows, self.dim)?;
+    if self.has_token_type {
+      self
+        .weights
+        .check_matrix("embeddings.token_type_embeddings.weight", 2, self.dim)?;
+    }
+    if self.has_emb_ln {
+      self.weights.check_vector("emb_ln.weight", self.dim)?;
+      if self.spec.norm_kind == NormKind::LayerNorm {
+        self.weights.check_vector("emb_ln.bias", self.dim)?;
+      }
+    }
+    for layer in 0..self.layers {
+      let prefix = format!("encoder.layers.{layer}.");
+      self
+        .weights
+        .check_matrix(&format!("{prefix}attn.Wqkv.weight"), qkv_out, self.dim)?;
+      self
+        .weights
+        .check_matrix(&format!("{prefix}attn.out_proj.weight"), self.dim, self.dim)?;
+      self
+        .weights
+        .check_vector(&format!("{prefix}norm1.weight"), self.dim)?;
+      self
+        .weights
+        .check_vector(&format!("{prefix}norm2.weight"), self.dim)?;
+      if self.spec.norm_kind == NormKind::LayerNorm {
+        self
+          .weights
+          .check_vector(&format!("{prefix}norm1.bias"), self.dim)?;
+        self
+          .weights
+          .check_vector(&format!("{prefix}norm2.bias"), self.dim)?;
+      }
+      self
+        .weights
+        .check_matrix(&format!("{prefix}mlp.fc11.weight"), self.inner, self.dim)?;
+      self
+        .weights
+        .check_matrix(&format!("{prefix}mlp.fc12.weight"), self.inner, self.dim)?;
+      self
+        .weights
+        .check_matrix(&format!("{prefix}mlp.fc2.weight"), self.dim, self.inner)?;
+    }
+    self
+      .weights
+      .check_matrix(&self.head_weight_name, 1, self.dim)
+      .or_else(|_| self.weights.check_vector(&self.head_weight_name, self.dim))?;
+    if self.has_head_bias {
+      self.weights.check_vector(&self.head_bias_name, 1)?;
+    }
+    if self.has_final_norm {
+      self.weights.check_vector("final_norm.weight", self.dim)?;
+    }
+    if self.has_final_norm_bias {
+      self.weights.check_vector("final_norm.bias", self.dim)?;
+    }
+    Ok(())
+  }
+
+  fn decode_small_f32_weights(&self) -> Result<SmallRerankerWeights, String> {
+    let token_type_row0 = if self.has_token_type {
+      let mut row = vec![0.0f32; self.dim];
+      self.weights.decode_row_f32(
+        "embeddings.token_type_embeddings.weight",
+        2,
+        self.dim,
+        0,
+        &mut row,
+      )?;
+      row
+    } else {
+      Vec::new()
+    };
+    let (emb_ln_weight, emb_ln_bias) = if self.has_emb_ln {
+      let w = self.weights.decode_vector_f32("emb_ln.weight", self.dim)?;
+      let b = if self.spec.norm_kind == NormKind::LayerNorm {
+        self.weights.decode_vector_f32("emb_ln.bias", self.dim)?
+      } else {
+        Vec::new()
+      };
+      (w, b)
+    } else {
+      (Vec::new(), Vec::new())
+    };
+    let mut layers = Vec::with_capacity(self.layers);
+    for layer in 0..self.layers {
+      let prefix = format!("encoder.layers.{layer}.");
+      let norm1_bias = if self.spec.norm_kind == NormKind::LayerNorm {
+        self
+          .weights
+          .decode_vector_f32(&format!("{prefix}norm1.bias"), self.dim)?
+      } else {
+        Vec::new()
+      };
+      let norm2_bias = if self.spec.norm_kind == NormKind::LayerNorm {
+        self
+          .weights
+          .decode_vector_f32(&format!("{prefix}norm2.bias"), self.dim)?
+      } else {
+        Vec::new()
+      };
+      layers.push(SmallRerankerLayerNorms {
+        norm1_weight: self
+          .weights
+          .decode_vector_f32(&format!("{prefix}norm1.weight"), self.dim)?,
+        norm1_bias,
+        norm2_weight: self
+          .weights
+          .decode_vector_f32(&format!("{prefix}norm2.weight"), self.dim)?,
+        norm2_bias,
+      });
+    }
+    let head_weight = self
+      .weights
+      .decode_matrix_f32(&self.head_weight_name, 1, self.dim)
+      .or_else(|_| self.weights.decode_vector_f32(&self.head_weight_name, self.dim))?;
+    let head_bias = if self.has_head_bias {
+      self.weights.decode_vector_f32(&self.head_bias_name, 1)?[0]
+    } else {
+      0.0f32
+    };
+    let final_norm_weight = if self.has_final_norm {
+      Some(self.weights.decode_vector_f32("final_norm.weight", self.dim)?)
+    } else {
+      None
+    };
+    let final_norm_bias = if self.has_final_norm_bias {
+      Some(self.weights.decode_vector_f32("final_norm.bias", self.dim)?)
+    } else {
+      None
+    };
+    Ok(SmallRerankerWeights {
+      token_type_row0,
+      emb_ln_weight,
+      emb_ln_bias,
+      final_norm_weight,
+      final_norm_bias,
+      head_weight,
+      head_bias,
+      layers,
+    })
   }
 
   /// Structural identity digest of the opened cross-encoder.
@@ -288,92 +458,185 @@ impl CrossEncoder {
     self.dim + 2 * self.kv_heads * head_dim
   }
 
+  fn quantize_matrix_streamed(
+    &self,
+    name: &str,
+    rows: usize,
+    cols: usize,
+    scratch: &mut Vec<f32>,
+  ) -> Result<QuantizedMatrix, String> {
+    if self.weights.is_f16() {
+      self.weights.decode_matrix_f32_into(name, rows, cols, scratch)?;
+      QuantizedMatrix::quantize(scratch, rows, cols)
+    } else {
+      let mat = self.weights.matrix(name, rows, cols)?;
+      QuantizedMatrix::quantize(mat, rows, cols)
+    }
+  }
+
   fn int8_layers(&self) -> Result<&[Int8Layer], String> {
     let built = self.int8.get_or_init(|| {
-      let weights = self.model_weights(None)?;
       let (dim, inner, qkv_out) = (self.dim, self.inner, self.qkv_out());
-      weights
-        .layers
-        .iter()
-        .map(|layer| {
-          Ok(Int8Layer {
-            wqkv: QuantizedMatrix::quantize(layer.wqkv, qkv_out, dim)?,
-            out_proj: QuantizedMatrix::quantize(layer.out_proj, dim, dim)?,
-            fc11: QuantizedMatrix::quantize(layer.fc11, inner, dim)?,
-            fc12: QuantizedMatrix::quantize(layer.fc12, inner, dim)?,
-            fc2: QuantizedMatrix::quantize(layer.fc2, dim, inner)?,
-          })
-        })
-        .collect::<Result<Vec<_>, String>>()
+      let mut scratch = Vec::new();
+      let mut layers = Vec::with_capacity(self.layers);
+      for layer in 0..self.layers {
+        let prefix = format!("encoder.layers.{layer}.");
+        layers.push(Int8Layer {
+          wqkv: self.quantize_matrix_streamed(
+            &format!("{prefix}attn.Wqkv.weight"),
+            qkv_out,
+            dim,
+            &mut scratch,
+          )?,
+          out_proj: self.quantize_matrix_streamed(
+            &format!("{prefix}attn.out_proj.weight"),
+            dim,
+            dim,
+            &mut scratch,
+          )?,
+          fc11: self.quantize_matrix_streamed(
+            &format!("{prefix}mlp.fc11.weight"),
+            inner,
+            dim,
+            &mut scratch,
+          )?,
+          fc12: self.quantize_matrix_streamed(
+            &format!("{prefix}mlp.fc12.weight"),
+            inner,
+            dim,
+            &mut scratch,
+          )?,
+          fc2: self.quantize_matrix_streamed(
+            &format!("{prefix}mlp.fc2.weight"),
+            dim,
+            inner,
+            &mut scratch,
+          )?,
+        });
+      }
+      Ok(layers)
     });
     built.as_deref().map_err(Clone::clone)
   }
 
-  fn model_weights<'a>(&'a self, int8: Option<&'a [Int8Layer]>) -> Result<ModelWeights<'a>, String> {
+  fn model_weights<'a>(
+    &'a self,
+    int8: Option<&'a [Int8Layer]>,
+    need_f32_gemm: bool,
+  ) -> Result<ModelWeights<'a>, String> {
     let qkv_out = self.qkv_out();
     let empty: &'a [f32] = &[];
     let mut layers = Vec::with_capacity(self.layers);
     for layer in 0..self.layers {
       let prefix = format!("encoder.layers.{layer}.");
-      let norm1_bias = if self.spec.norm_kind == NormKind::LayerNorm {
-        self.weights.vector(&format!("{prefix}norm1.bias"), self.dim)?
-      } else {
-        empty
+      let (norm1_weight, norm1_bias, norm2_weight, norm2_bias) = match &self.small_f32 {
+        Some(small) => {
+          let l = &small.layers[layer];
+          (
+            l.norm1_weight.as_slice(),
+            l.norm1_bias.as_slice(),
+            l.norm2_weight.as_slice(),
+            l.norm2_bias.as_slice(),
+          )
+        }
+        None => {
+          let norm1_bias = if self.spec.norm_kind == NormKind::LayerNorm {
+            self.weights.vector(&format!("{prefix}norm1.bias"), self.dim)?
+          } else {
+            empty
+          };
+          let norm2_bias = if self.spec.norm_kind == NormKind::LayerNorm {
+            self.weights.vector(&format!("{prefix}norm2.bias"), self.dim)?
+          } else {
+            empty
+          };
+          (
+            self.weights.vector(&format!("{prefix}norm1.weight"), self.dim)?,
+            norm1_bias,
+            self.weights.vector(&format!("{prefix}norm2.weight"), self.dim)?,
+            norm2_bias,
+          )
+        }
       };
-      let norm2_bias = if self.spec.norm_kind == NormKind::LayerNorm {
-        self.weights.vector(&format!("{prefix}norm2.bias"), self.dim)?
+      let (wqkv, out_proj, fc11, fc12, fc2) = if need_f32_gemm {
+        (
+          self
+            .weights
+            .matrix(&format!("{prefix}attn.Wqkv.weight"), qkv_out, self.dim)?,
+          self
+            .weights
+            .matrix(&format!("{prefix}attn.out_proj.weight"), self.dim, self.dim)?,
+          self
+            .weights
+            .matrix(&format!("{prefix}mlp.fc11.weight"), self.inner, self.dim)?,
+          self
+            .weights
+            .matrix(&format!("{prefix}mlp.fc12.weight"), self.inner, self.dim)?,
+          self
+            .weights
+            .matrix(&format!("{prefix}mlp.fc2.weight"), self.dim, self.inner)?,
+        )
       } else {
-        empty
+        (empty, empty, empty, empty, empty)
       };
       layers.push(LayerWeights {
         int8: int8.and_then(|l| l.get(layer)),
         int4: None,
         tmac: None,
-        wqkv: self
-          .weights
-          .matrix(&format!("{prefix}attn.Wqkv.weight"), qkv_out, self.dim)?,
-        out_proj: self
-          .weights
-          .matrix(&format!("{prefix}attn.out_proj.weight"), self.dim, self.dim)?,
-        norm1_weight: self.weights.vector(&format!("{prefix}norm1.weight"), self.dim)?,
+        wqkv,
+        out_proj,
+        norm1_weight,
         norm1_bias,
-        norm2_weight: self.weights.vector(&format!("{prefix}norm2.weight"), self.dim)?,
+        norm2_weight,
         norm2_bias,
-        fc11: self
-          .weights
-          .matrix(&format!("{prefix}mlp.fc11.weight"), self.inner, self.dim)?,
-        fc12: self
-          .weights
-          .matrix(&format!("{prefix}mlp.fc12.weight"), self.inner, self.dim)?,
-        fc2: self
-          .weights
-          .matrix(&format!("{prefix}mlp.fc2.weight"), self.dim, self.inner)?,
+        fc11,
+        fc12,
+        fc2,
       });
     }
-    let token_type_row0 = if self.has_token_type {
-      &self
-        .weights
-        .matrix("embeddings.token_type_embeddings.weight", 2, self.dim)?[..self.dim]
-    } else {
-      empty
-    };
-    let (emb_ln_weight, emb_ln_bias) = if self.has_emb_ln {
-      let w = self.weights.vector("emb_ln.weight", self.dim)?;
-      let b = if self.spec.norm_kind == NormKind::LayerNorm {
-        self.weights.vector("emb_ln.bias", self.dim)?
-      } else {
-        empty
-      };
-      (w, b)
-    } else {
-      (empty, empty)
-    };
-    Ok(ModelWeights {
-      word_embeddings: self.weights.matrix(
+    let word_embeddings = if self.weights.is_f16() {
+      WordEmbeddings::F16(self.weights.raw_matrix_bytes(
         "embeddings.word_embeddings.weight",
         self.vocab_rows,
         self.dim,
-      )?,
+      )?)
+    } else {
+      WordEmbeddings::F32(self.weights.matrix(
+        "embeddings.word_embeddings.weight",
+        self.vocab_rows,
+        self.dim,
+      )?)
+    };
+    let (token_type_row0, emb_ln_weight, emb_ln_bias) = match &self.small_f32 {
+      Some(small) => (
+        small.token_type_row0.as_slice(),
+        small.emb_ln_weight.as_slice(),
+        small.emb_ln_bias.as_slice(),
+      ),
+      None => {
+        let token_type_row0 = if self.has_token_type {
+          &self
+            .weights
+            .matrix("embeddings.token_type_embeddings.weight", 2, self.dim)?[..self.dim]
+        } else {
+          empty
+        };
+        let (emb_ln_weight, emb_ln_bias) = if self.has_emb_ln {
+          let w = self.weights.vector("emb_ln.weight", self.dim)?;
+          let b = if self.spec.norm_kind == NormKind::LayerNorm {
+            self.weights.vector("emb_ln.bias", self.dim)?
+          } else {
+            empty
+          };
+          (w, b)
+        } else {
+          (empty, empty)
+        };
+        (token_type_row0, emb_ln_weight, emb_ln_bias)
+      }
+    };
+    Ok(ModelWeights {
+      word_embeddings,
       token_type_row0,
       emb_ln_weight,
       emb_ln_bias,
@@ -388,6 +651,14 @@ impl CrossEncoder {
   }
 
   fn classifier_head(&self) -> Result<SequenceClassifierHead<'_>, String> {
+    if let Some(small) = &self.small_f32 {
+      return Ok(SequenceClassifierHead {
+        final_norm_weight: small.final_norm_weight.as_deref(),
+        final_norm_bias: small.final_norm_bias.as_deref(),
+        weight: small.head_weight.as_slice(),
+        bias: small.head_bias,
+      });
+    }
     let weight = self
       .weights
       .matrix(&self.head_weight_name, 1, self.dim)
@@ -442,7 +713,8 @@ impl CrossEncoder {
       GemmPath::Int8 => Some(self.int8_layers()?),
       _ => None,
     };
-    let weights = self.model_weights(int8)?;
+    let need_f32_gemm = path != GemmPath::Int8;
+    let weights = self.model_weights(int8, need_f32_gemm)?;
     let head = self.classifier_head()?;
     score_pairs_cached_prefix(&weights, &prefix, &borrowed, path, self.spec, &head)
   }
@@ -572,6 +844,27 @@ mod tests {
     // Corrupt directory refuses cleanly with a typed error.
     let bad = dir.join("missing");
     assert!(CrossEncoder::open(&bad).is_err());
+
+    // F16 cross-encoder stays zero-copy mmap under Int8 (no F32 arena materialized).
+    let f16_dir = std::env::temp_dir().join(format!("vorpal-ce-f16-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&f16_dir);
+    std::fs::create_dir_all(&f16_dir).unwrap();
+    for small in ["config.json", "tokenizer.json"] {
+      std::fs::copy(dir.join(small), f16_dir.join(small)).unwrap();
+    }
+    super::super::safetensors::convert_safetensors_f32_to_f16(
+      &dir.join("model.safetensors"),
+      &f16_dir.join("model.safetensors"),
+    )
+    .unwrap();
+    let ce_f16 = CrossEncoder::open(&f16_dir).expect("opens F16 causal reranker");
+    assert!(ce_f16.weights.is_f16());
+    assert!(!ce_f16.weights.has_f32_arena());
+    let scores_f16_i8 = ce_f16.score_candidates("socket buffer", &docs, GemmPath::Int8).unwrap();
+    assert!(!ce_f16.weights.has_f32_arena(), "CrossEncoder Int8 must never materialize F32 arena");
+    assert!((scores_f16_i8[0] - scores_i8[0]).abs() < 0.05);
+
     let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&f16_dir);
   }
 }

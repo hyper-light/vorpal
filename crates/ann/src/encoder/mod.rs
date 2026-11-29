@@ -41,7 +41,7 @@ mod tokenizer_bpe;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use forward::{LayerWeights, ModelWeights};
+use forward::{LayerWeights, ModelWeights, WordEmbeddings};
 use gemm_i4::Int4Layer;
 use gemm_i8::Int8Layer;
 use gemm_tmac::TmacLayer;
@@ -67,7 +67,7 @@ pub use gemm_tmac::{
 };
 #[cfg(feature = "encoder-gpu")]
 pub use gemm_wgpu::{GpuGemm, Tile, TransferReport};
-pub use safetensors::{convert_safetensors_f32_to_f16, safetensors_is_f16};
+pub use safetensors::{SafeTensorDtype, SafeTensors, convert_safetensors_f32_to_f16, safetensors_is_f16};
 
 /// The doc-side execution rung, chosen ONCE per model open (lazily on first
 /// doc-side use — the query-side rerank pays nothing).
@@ -184,8 +184,27 @@ pub type GemmShape<'a> = (usize, &'a [f32], usize);
 /// documents embed without it).
 pub const QUERY_PREFIX: &str = "Represent this query for searching relevant code: ";
 
+struct SmallLayerNorms {
+  norm1_weight: Vec<f32>,
+  norm1_bias: Vec<f32>,
+  norm2_weight: Vec<f32>,
+  norm2_bias: Vec<f32>,
+}
+
+/// Tiny non-GEMM F32 vectors (~153 KB total for 12 layers × 768 dim) decoded once
+/// from an F16 safetensors file so quantized paths (`Int8`, `Int4`, `Mixed48`, `Tmac`)
+/// serve straight from mmap without ever materializing the 548 MB F32 arena.
+struct SmallEncoderWeights {
+  token_type_row0: Vec<f32>,
+  emb_ln_weight: Vec<f32>,
+  emb_ln_bias: Vec<f32>,
+  layers: Vec<SmallLayerNorms>,
+}
+
 pub struct CodeEncoder {
   weights: safetensors::SafeTensors,
+  /// Populated ONLY for F16 safetensors (~153 KB); `None` for F32 (zero-copy mmap).
+  small_f32: Option<SmallEncoderWeights>,
   tokenizer: tokenizer::WordPiece,
   dim: usize,
   heads: usize,
@@ -287,8 +306,9 @@ impl CodeEncoder {
       hasher.update(&tokenizer_bytes);
       hasher.digest128()
     };
-    let encoder = CodeEncoder {
+    let mut encoder = CodeEncoder {
       weights,
+      small_f32: None,
       tokenizer,
       dim,
       heads,
@@ -305,15 +325,123 @@ impl CodeEncoder {
       int4: OnceLock::new(),
       tmac: OnceLock::new(),
     };
-    // Fail at open, not first embed: every tensor must exist with its exact shape.
-    encoder.model_weights(None, None, None)?;
+    // Fail at open, not first embed: every tensor must exist with its exact shape
+    // (header-only check — zero bulk data-page faults and zero 548 MB F32 upconversion!).
+    encoder.validate_tensors()?;
+    if encoder.weights.is_f16() {
+      encoder.small_f32 = Some(encoder.decode_small_f32_weights()?);
+    }
     Ok(encoder)
+  }
+
+  /// Validate every required NomicBert tensor exists with its exact shape without
+  /// materializing or paging any bulk weight tensor.
+  fn validate_tensors(&self) -> Result<(), String> {
+    self
+      .weights
+      .check_matrix("embeddings.word_embeddings.weight", self.vocab_rows, self.dim)?;
+    self
+      .weights
+      .check_matrix("embeddings.token_type_embeddings.weight", 2, self.dim)?;
+    self.weights.check_vector("emb_ln.weight", self.dim)?;
+    self.weights.check_vector("emb_ln.bias", self.dim)?;
+    for layer in 0..self.layers {
+      let prefix = format!("encoder.layers.{layer}.");
+      self
+        .weights
+        .check_matrix(&format!("{prefix}attn.Wqkv.weight"), 3 * self.dim, self.dim)?;
+      self
+        .weights
+        .check_matrix(&format!("{prefix}attn.out_proj.weight"), self.dim, self.dim)?;
+      self
+        .weights
+        .check_vector(&format!("{prefix}norm1.weight"), self.dim)?;
+      self
+        .weights
+        .check_vector(&format!("{prefix}norm1.bias"), self.dim)?;
+      self
+        .weights
+        .check_vector(&format!("{prefix}norm2.weight"), self.dim)?;
+      self
+        .weights
+        .check_vector(&format!("{prefix}norm2.bias"), self.dim)?;
+      self
+        .weights
+        .check_matrix(&format!("{prefix}mlp.fc11.weight"), self.inner, self.dim)?;
+      self
+        .weights
+        .check_matrix(&format!("{prefix}mlp.fc12.weight"), self.inner, self.dim)?;
+      self
+        .weights
+        .check_matrix(&format!("{prefix}mlp.fc2.weight"), self.dim, self.inner)?;
+    }
+    Ok(())
+  }
+
+  /// Decode only the tiny LayerNorm and `token_type_embeddings` row-0 vectors (~153 KB
+  /// total for 12 layers × 768 dim) straight from the mmap.
+  fn decode_small_f32_weights(&self) -> Result<SmallEncoderWeights, String> {
+    let mut token_type_row0 = vec![0.0f32; self.dim];
+    self.weights.decode_row_f32(
+      "embeddings.token_type_embeddings.weight",
+      2,
+      self.dim,
+      0,
+      &mut token_type_row0,
+    )?;
+    let emb_ln_weight = self.weights.decode_vector_f32("emb_ln.weight", self.dim)?;
+    let emb_ln_bias = self.weights.decode_vector_f32("emb_ln.bias", self.dim)?;
+    let mut layers = Vec::with_capacity(self.layers);
+    for layer in 0..self.layers {
+      let prefix = format!("encoder.layers.{layer}.");
+      layers.push(SmallLayerNorms {
+        norm1_weight: self
+          .weights
+          .decode_vector_f32(&format!("{prefix}norm1.weight"), self.dim)?,
+        norm1_bias: self
+          .weights
+          .decode_vector_f32(&format!("{prefix}norm1.bias"), self.dim)?,
+        norm2_weight: self
+          .weights
+          .decode_vector_f32(&format!("{prefix}norm2.weight"), self.dim)?,
+        norm2_bias: self
+          .weights
+          .decode_vector_f32(&format!("{prefix}norm2.bias"), self.dim)?,
+      });
+    }
+    Ok(SmallEncoderWeights {
+      token_type_row0,
+      emb_ln_weight,
+      emb_ln_bias,
+      layers,
+    })
+  }
+
+  /// Quantize one named `[rows, cols]` matrix by streaming straight from mmap into a
+  /// single reusable `scratch` buffer on F16 files (peak ~9 MB instead of 548 MB!), or
+  /// borrowing zero-copy directly on F32 files.
+  fn quantize_matrix_streamed<T>(
+    &self,
+    name: &str,
+    rows: usize,
+    cols: usize,
+    scratch: &mut Vec<f32>,
+    quantize: impl FnOnce(&[f32], usize, usize) -> Result<T, String>,
+  ) -> Result<T, String> {
+    if self.weights.is_f16() {
+      self.weights.decode_matrix_f32_into(name, rows, cols, scratch)?;
+      quantize(scratch, rows, cols)
+    } else {
+      let mat = self.weights.matrix(name, rows, cols)?;
+      quantize(mat, rows, cols)
+    }
   }
 
   /// The int8 projections (module doc of `gemm_i8`): loads zero-copy via mmap from
   /// `model.vorpal.q8.<isa>.bin` when coherent (<0.3 ms CLI startup), else quantizes
-  /// compactly in parallel (`~127 MB` on `i8mm` — dropping redundant unpacked copies)
-  /// and atomically persists the cache beside `model.safetensors` when writable.
+  /// compactly layer-by-layer from the mmap (streaming through one ~9 MB scratch buffer
+  /// on F16 files — never allocating a 548 MB F32 arena!) and atomically persists the
+  /// cache beside `model.safetensors` when writable.
   fn int8_layers(&self) -> Result<&[Int8Layer], String> {
     let built = self.int8.get_or_init(|| {
       let cache_path = self.weights_path.with_file_name(gemm_i8::int8_cache_filename());
@@ -322,22 +450,56 @@ impl CodeEncoder {
       {
         return Ok(loaded);
       }
-      let weights = self.model_weights(None, None, None)?;
       let (dim, inner) = (self.dim, self.inner);
-      let layers = weights
-        .layers
-        .iter()
-        .map(|layer| {
-          Ok(Int8Layer {
-            wqkv: QuantizedMatrix::quantize_compact(layer.wqkv, 3 * dim, dim)?,
-            out_proj: QuantizedMatrix::quantize_compact(layer.out_proj, dim, dim)?,
-            fc11: QuantizedMatrix::quantize_compact(layer.fc11, inner, dim)?,
-            fc12: QuantizedMatrix::quantize_compact(layer.fc12, inner, dim)?,
-            fc2: QuantizedMatrix::quantize_compact(layer.fc2, dim, inner)?,
-          })
-        })
-        .collect::<Result<Vec<_>, String>>()?;
-      let _ = gemm_i8::save_int8_cache(&cache_path, self.identity, dim, inner, &layers);
+      let mut scratch = Vec::new();
+      let mut layers = Vec::with_capacity(self.layers);
+      for layer in 0..self.layers {
+        let prefix = format!("encoder.layers.{layer}.");
+        layers.push(Int8Layer {
+          wqkv: self.quantize_matrix_streamed(
+            &format!("{prefix}attn.Wqkv.weight"),
+            3 * dim,
+            dim,
+            &mut scratch,
+            QuantizedMatrix::quantize_compact,
+          )?,
+          out_proj: self.quantize_matrix_streamed(
+            &format!("{prefix}attn.out_proj.weight"),
+            dim,
+            dim,
+            &mut scratch,
+            QuantizedMatrix::quantize_compact,
+          )?,
+          fc11: self.quantize_matrix_streamed(
+            &format!("{prefix}mlp.fc11.weight"),
+            inner,
+            dim,
+            &mut scratch,
+            QuantizedMatrix::quantize_compact,
+          )?,
+          fc12: self.quantize_matrix_streamed(
+            &format!("{prefix}mlp.fc12.weight"),
+            inner,
+            dim,
+            &mut scratch,
+            QuantizedMatrix::quantize_compact,
+          )?,
+          fc2: self.quantize_matrix_streamed(
+            &format!("{prefix}mlp.fc2.weight"),
+            dim,
+            inner,
+            &mut scratch,
+            QuantizedMatrix::quantize_compact,
+          )?,
+        });
+      }
+      drop(scratch);
+      if gemm_i8::save_int8_cache(&cache_path, self.identity, dim, inner, &layers).is_ok()
+        && let Some(mapped) =
+          gemm_i8::load_int8_cache(&cache_path, self.identity, self.layers, dim, inner)
+      {
+        return Ok(mapped);
+      }
       Ok(layers)
     });
     built.as_deref().map_err(Clone::clone)
@@ -348,25 +510,65 @@ impl CodeEncoder {
     self.int8.get().and_then(|r| r.as_ref().ok()).map_or(0, |layers| layers.iter().map(Int8Layer::bytes).sum())
   }
 
+  /// Whether the underlying `model.safetensors` is F16 (kept zero-copy mmap'd).
+  pub fn weights_is_f16(&self) -> bool {
+    self.weights.is_f16()
+  }
+
+  /// Whether the lazy full-model F32 arena was materialized (always `false` under `Int8`
+  /// / `Int4` / `Mixed48` / `Tmac`, and `false` for F32 files).
+  pub fn has_f32_arena(&self) -> bool {
+    self.weights.has_f32_arena()
+  }
+
   /// The group-32 int4 projections (`gemm_i4`), quantized once per handle at
-  /// first use — rows in parallel; ~64 MB for CodeRankEmbed-137M.
+  /// first use — streamed layer-by-layer from mmap; ~64 MB for CodeRankEmbed-137M.
   fn int4_layers(&self) -> Result<&[Int4Layer], String> {
     let built = self.int4.get_or_init(|| {
-      let weights = self.model_weights(None, None, None)?;
       let (dim, inner) = (self.dim, self.inner);
-      weights
-        .layers
-        .iter()
-        .map(|layer| {
-          Ok(Int4Layer {
-            wqkv: QuantizedMatrixI4::quantize(layer.wqkv, 3 * dim, dim)?,
-            out_proj: QuantizedMatrixI4::quantize(layer.out_proj, dim, dim)?,
-            fc11: QuantizedMatrixI4::quantize(layer.fc11, inner, dim)?,
-            fc12: QuantizedMatrixI4::quantize(layer.fc12, inner, dim)?,
-            fc2: QuantizedMatrixI4::quantize(layer.fc2, dim, inner)?,
-          })
-        })
-        .collect::<Result<Vec<_>, String>>()
+      let mut scratch = Vec::new();
+      let mut layers = Vec::with_capacity(self.layers);
+      for layer in 0..self.layers {
+        let prefix = format!("encoder.layers.{layer}.");
+        layers.push(Int4Layer {
+          wqkv: self.quantize_matrix_streamed(
+            &format!("{prefix}attn.Wqkv.weight"),
+            3 * dim,
+            dim,
+            &mut scratch,
+            QuantizedMatrixI4::quantize,
+          )?,
+          out_proj: self.quantize_matrix_streamed(
+            &format!("{prefix}attn.out_proj.weight"),
+            dim,
+            dim,
+            &mut scratch,
+            QuantizedMatrixI4::quantize,
+          )?,
+          fc11: self.quantize_matrix_streamed(
+            &format!("{prefix}mlp.fc11.weight"),
+            inner,
+            dim,
+            &mut scratch,
+            QuantizedMatrixI4::quantize,
+          )?,
+          fc12: self.quantize_matrix_streamed(
+            &format!("{prefix}mlp.fc12.weight"),
+            inner,
+            dim,
+            &mut scratch,
+            QuantizedMatrixI4::quantize,
+          )?,
+          fc2: self.quantize_matrix_streamed(
+            &format!("{prefix}mlp.fc2.weight"),
+            dim,
+            inner,
+            &mut scratch,
+            QuantizedMatrixI4::quantize,
+          )?,
+        });
+      }
+      Ok(layers)
     });
     built.as_deref().map_err(Clone::clone)
   }
@@ -376,24 +578,54 @@ impl CodeEncoder {
     self.int4.get().and_then(|r| r.as_ref().ok()).map_or(0, |layers| layers.iter().map(Int4Layer::bytes).sum())
   }
 
-  /// QuIP# 2-bit `T-MAC` LUT projections (~32 MB total for 137M params).
+  /// QuIP# 2-bit `T-MAC` LUT projections (~32 MB total for 137M params), streamed
+  /// layer-by-layer from mmap without allocating a 548 MB intermediate arena.
   fn tmac_layers(&self) -> Result<&[TmacLayer], String> {
     let built = self.tmac.get_or_init(|| {
-      let weights = self.model_weights(None, None, None)?;
       let (dim, inner) = (self.dim, self.inner);
-      weights
-        .layers
-        .iter()
-        .map(|layer| {
-          Ok(TmacLayer {
-            wqkv: QuantizedMatrixTmac::quantize(layer.wqkv, 3 * dim, dim)?,
-            out_proj: QuantizedMatrixTmac::quantize(layer.out_proj, dim, dim)?,
-            fc11: QuantizedMatrixTmac::quantize(layer.fc11, inner, dim)?,
-            fc12: QuantizedMatrixTmac::quantize(layer.fc12, inner, dim)?,
-            fc2: QuantizedMatrixTmac::quantize(layer.fc2, dim, inner)?,
-          })
-        })
-        .collect::<Result<Vec<_>, String>>()
+      let mut scratch = Vec::new();
+      let mut layers = Vec::with_capacity(self.layers);
+      for layer in 0..self.layers {
+        let prefix = format!("encoder.layers.{layer}.");
+        layers.push(TmacLayer {
+          wqkv: self.quantize_matrix_streamed(
+            &format!("{prefix}attn.Wqkv.weight"),
+            3 * dim,
+            dim,
+            &mut scratch,
+            QuantizedMatrixTmac::quantize,
+          )?,
+          out_proj: self.quantize_matrix_streamed(
+            &format!("{prefix}attn.out_proj.weight"),
+            dim,
+            dim,
+            &mut scratch,
+            QuantizedMatrixTmac::quantize,
+          )?,
+          fc11: self.quantize_matrix_streamed(
+            &format!("{prefix}mlp.fc11.weight"),
+            inner,
+            dim,
+            &mut scratch,
+            QuantizedMatrixTmac::quantize,
+          )?,
+          fc12: self.quantize_matrix_streamed(
+            &format!("{prefix}mlp.fc12.weight"),
+            inner,
+            dim,
+            &mut scratch,
+            QuantizedMatrixTmac::quantize,
+          )?,
+          fc2: self.quantize_matrix_streamed(
+            &format!("{prefix}mlp.fc2.weight"),
+            dim,
+            inner,
+            &mut scratch,
+            QuantizedMatrixTmac::quantize,
+          )?,
+        });
+      }
+      Ok(layers)
     });
     built.as_deref().map_err(Clone::clone)
   }
@@ -408,47 +640,97 @@ impl CodeEncoder {
     int8: Option<&'a [Int8Layer]>,
     int4: Option<&'a [Int4Layer]>,
     tmac: Option<&'a [TmacLayer]>,
+    need_f32_gemm: bool,
   ) -> Result<ModelWeights<'a>, String> {
+    let empty: &'a [f32] = &[];
     let mut layers = Vec::with_capacity(self.layers);
     for layer in 0..self.layers {
       let prefix = format!("encoder.layers.{layer}.");
+      let (norm1_weight, norm1_bias, norm2_weight, norm2_bias) = match &self.small_f32 {
+        Some(small) => {
+          let l = &small.layers[layer];
+          (
+            l.norm1_weight.as_slice(),
+            l.norm1_bias.as_slice(),
+            l.norm2_weight.as_slice(),
+            l.norm2_bias.as_slice(),
+          )
+        }
+        None => (
+          self.weights.vector(&format!("{prefix}norm1.weight"), self.dim)?,
+          self.weights.vector(&format!("{prefix}norm1.bias"), self.dim)?,
+          self.weights.vector(&format!("{prefix}norm2.weight"), self.dim)?,
+          self.weights.vector(&format!("{prefix}norm2.bias"), self.dim)?,
+        ),
+      };
+      let (wqkv, out_proj, fc11, fc12, fc2) = if need_f32_gemm {
+        (
+          self
+            .weights
+            .matrix(&format!("{prefix}attn.Wqkv.weight"), 3 * self.dim, self.dim)?,
+          self
+            .weights
+            .matrix(&format!("{prefix}attn.out_proj.weight"), self.dim, self.dim)?,
+          self
+            .weights
+            .matrix(&format!("{prefix}mlp.fc11.weight"), self.inner, self.dim)?,
+          self
+            .weights
+            .matrix(&format!("{prefix}mlp.fc12.weight"), self.inner, self.dim)?,
+          self
+            .weights
+            .matrix(&format!("{prefix}mlp.fc2.weight"), self.dim, self.inner)?,
+        )
+      } else {
+        (empty, empty, empty, empty, empty)
+      };
       layers.push(LayerWeights {
         int8: int8.and_then(|layers| layers.get(layer)),
         int4: int4.and_then(|layers| layers.get(layer)),
         tmac: tmac.and_then(|layers| layers.get(layer)),
-        wqkv: self
-          .weights
-          .matrix(&format!("{prefix}attn.Wqkv.weight"), 3 * self.dim, self.dim)?,
-        out_proj: self
-          .weights
-          .matrix(&format!("{prefix}attn.out_proj.weight"), self.dim, self.dim)?,
-        norm1_weight: self.weights.vector(&format!("{prefix}norm1.weight"), self.dim)?,
-        norm1_bias: self.weights.vector(&format!("{prefix}norm1.bias"), self.dim)?,
-        norm2_weight: self.weights.vector(&format!("{prefix}norm2.weight"), self.dim)?,
-        norm2_bias: self.weights.vector(&format!("{prefix}norm2.bias"), self.dim)?,
-        fc11: self
-          .weights
-          .matrix(&format!("{prefix}mlp.fc11.weight"), self.inner, self.dim)?,
-        fc12: self
-          .weights
-          .matrix(&format!("{prefix}mlp.fc12.weight"), self.inner, self.dim)?,
-        fc2: self
-          .weights
-          .matrix(&format!("{prefix}mlp.fc2.weight"), self.dim, self.inner)?,
+        wqkv,
+        out_proj,
+        norm1_weight,
+        norm1_bias,
+        norm2_weight,
+        norm2_bias,
+        fc11,
+        fc12,
+        fc2,
       });
     }
-    let token_type = self
-      .weights
-      .matrix("embeddings.token_type_embeddings.weight", 2, self.dim)?;
-    Ok(ModelWeights {
-      word_embeddings: self.weights.matrix(
+    let word_embeddings = if self.weights.is_f16() {
+      WordEmbeddings::F16(self.weights.raw_matrix_bytes(
         "embeddings.word_embeddings.weight",
         self.vocab_rows,
         self.dim,
-      )?,
-      token_type_row0: &token_type[..self.dim],
-      emb_ln_weight: self.weights.vector("emb_ln.weight", self.dim)?,
-      emb_ln_bias: self.weights.vector("emb_ln.bias", self.dim)?,
+      )?)
+    } else {
+      WordEmbeddings::F32(self.weights.matrix(
+        "embeddings.word_embeddings.weight",
+        self.vocab_rows,
+        self.dim,
+      )?)
+    };
+    let (token_type_row0, emb_ln_weight, emb_ln_bias) = match &self.small_f32 {
+      Some(small) => (
+        small.token_type_row0.as_slice(),
+        small.emb_ln_weight.as_slice(),
+        small.emb_ln_bias.as_slice(),
+      ),
+      None => (
+        &self
+          .weights
+          .matrix("embeddings.token_type_embeddings.weight", 2, self.dim)?[..self.dim],
+        self.weights.vector("emb_ln.weight", self.dim)?,
+        self.weights.vector("emb_ln.bias", self.dim)?,
+      ),
+    };
+    Ok(ModelWeights {
+      word_embeddings,
+      token_type_row0,
+      emb_ln_weight,
+      emb_ln_bias,
       layers,
       dim: self.dim,
       heads: self.heads,
@@ -477,7 +759,7 @@ impl CodeEncoder {
   #[cfg(feature = "encoder-gpu")]
   pub fn open_gpu_with(&self, tile: Option<Tile>) -> Result<GpuGemm, String> {
     let mut gpu = GpuGemm::open_with(&[self.dim, self.inner], tile)?;
-    let weights = self.model_weights(None, None, None)?;
+    let weights = self.model_weights(None, None, None, true)?;
     for layer in &weights.layers {
       for matrix in [layer.wqkv, layer.out_proj, layer.fc11, layer.fc12, layer.fc2] {
         gpu.make_resident(matrix)?;
@@ -489,7 +771,7 @@ impl CodeEncoder {
   /// The six GEMM shapes of one layer as `(dim_in, weight, rows_out)` — the
   /// bench's dispatch-only ceiling walks them with the resident weights.
   pub fn layer_gemm_shapes(&self, layer: usize) -> Result<Vec<GemmShape<'_>>, String> {
-    let weights = self.model_weights(None, None, None)?;
+    let weights = self.model_weights(None, None, None, true)?;
     let layer = weights
       .layers
       .get(layer)
@@ -567,7 +849,7 @@ impl CodeEncoder {
 
   /// CLS embedding BEFORE normalization — the reference-parity surface.
   pub fn embed_raw(&self, text: &str) -> Result<Vec<f32>, String> {
-    forward::forward(&self.model_weights(None, None, None)?, &self.clamped_ids(text))
+    forward::forward(&self.model_weights(None, None, None, true)?, &self.clamped_ids(text))
   }
 
   /// Query-side GEMM path: defaults to group-32 `Int8` (`Q8_0`, 0.9977 cosine
@@ -606,7 +888,11 @@ impl CodeEncoder {
       GemmPath::Tmac => Some(self.tmac_layers()?),
       _ => None,
     };
-    self.model_weights(int8, int4, tmac)
+    let need_f32_gemm = !matches!(
+      path,
+      GemmPath::Int8 | GemmPath::Int4 | GemmPath::Mixed48 | GemmPath::Tmac
+    );
+    self.model_weights(int8, int4, tmac, need_f32_gemm)
   }
 
   /// L2-normalized embeddings for a BATCH of texts in ONE forward pass (the
@@ -754,5 +1040,206 @@ impl CodeEncoder {
     rows
       .pop()
       .ok_or_else(|| "encoder: query batch returned no row (invariant)".to_string())
+  }
+}
+
+#[cfg(test)]
+mod f16_mmap_tests {
+  use super::*;
+  use std::collections::BTreeMap;
+
+  fn write_tiny_nomic_dir(dir: &Path, round_to_f16_first: bool) {
+    let _ = std::fs::remove_dir_all(dir);
+    std::fs::create_dir_all(dir).unwrap();
+    let (dim, heads, layers, inner, vocab) = (64usize, 4usize, 2usize, 128usize, 64usize);
+
+    let config = serde_json::json!({
+      "model_type": "nomic_bert",
+      "activation_function": "swiglu",
+      "prenorm": false,
+      "causal": false,
+      "use_rms_norm": false,
+      "rotary_emb_interleaved": false,
+      "qkv_proj_bias": false,
+      "mlp_fc1_bias": false,
+      "mlp_fc2_bias": false,
+      "rotary_emb_fraction": 1.0,
+      "n_embd": dim,
+      "n_head": heads,
+      "n_layer": layers,
+      "n_inner": inner,
+      "vocab_size": vocab,
+      "max_trained_positions": 128,
+      "layer_norm_epsilon": 1e-12,
+      "rotary_emb_base": 10000.0
+    });
+    std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
+
+    let mut vocab_map = serde_json::Map::new();
+    let tokens = [
+      "[UNK]", "[CLS]", "[SEP]", "socket", "buffer", "alloc", "fn", "memory", "page", "free",
+      "represent", "this", "query", "for", "searching", "relevant", "code", ":", "##s", "##ing",
+    ];
+    for (idx, tok) in tokens.iter().enumerate() {
+      vocab_map.insert((*tok).to_string(), serde_json::Value::from(idx as u32));
+    }
+    let tok = serde_json::json!({
+      "model": {
+        "type": "WordPiece",
+        "unk_token": "[UNK]",
+        "continuing_subword_prefix": "##",
+        "max_input_chars_per_word": 100,
+        "vocab": vocab_map
+      },
+      "normalizer": {
+        "type": "BertNormalizer",
+        "clean_text": true,
+        "handle_chinese_chars": true,
+        "strip_accents": true,
+        "lowercase": true
+      },
+      "pre_tokenizer": { "type": "BertPreTokenizer" }
+    });
+    std::fs::write(dir.join("tokenizer.json"), tok.to_string()).unwrap();
+
+    let mut seed = 0xF160_0001_CAFE_BEEFu64;
+    let mut det = |n: usize, scale: f32| -> Vec<f32> {
+      (0..n)
+        .map(|_| {
+          seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+          let v = (((seed >> 40) as f32 / (1u64 << 23) as f32) - 1.0) * scale;
+          if round_to_f16_first {
+            f16_bits_to_f32(f32_to_f16_bits(v))
+          } else {
+            v
+          }
+        })
+        .collect()
+    };
+
+    let mut tensors: BTreeMap<String, (Vec<usize>, Vec<f32>)> = BTreeMap::new();
+    tensors.insert(
+      "embeddings.word_embeddings.weight".to_string(),
+      (vec![vocab, dim], det(vocab * dim, 0.5)),
+    );
+    tensors.insert(
+      "embeddings.token_type_embeddings.weight".to_string(),
+      (vec![2, dim], det(2 * dim, 0.05)),
+    );
+    tensors.insert("emb_ln.weight".to_string(), (vec![dim], det(dim, 1.0)));
+    tensors.insert("emb_ln.bias".to_string(), (vec![dim], det(dim, 0.05)));
+    for l in 0..layers {
+      let p = format!("encoder.layers.{l}.");
+      tensors.insert(format!("{p}attn.Wqkv.weight"), (vec![3 * dim, dim], det(3 * dim * dim, 0.2)));
+      tensors.insert(format!("{p}attn.out_proj.weight"), (vec![dim, dim], det(dim * dim, 0.2)));
+      tensors.insert(format!("{p}norm1.weight"), (vec![dim], det(dim, 1.0)));
+      tensors.insert(format!("{p}norm1.bias"), (vec![dim], det(dim, 0.05)));
+      tensors.insert(format!("{p}norm2.weight"), (vec![dim], det(dim, 1.0)));
+      tensors.insert(format!("{p}norm2.bias"), (vec![dim], det(dim, 0.05)));
+      tensors.insert(format!("{p}mlp.fc11.weight"), (vec![inner, dim], det(inner * dim, 0.2)));
+      tensors.insert(format!("{p}mlp.fc12.weight"), (vec![inner, dim], det(inner * dim, 0.2)));
+      tensors.insert(format!("{p}mlp.fc2.weight"), (vec![dim, inner], det(dim * inner, 0.2)));
+    }
+
+    let mut header = serde_json::Map::new();
+    let mut data: Vec<u8> = Vec::new();
+    for (name, (shape, vals)) in &tensors {
+      let start = data.len();
+      for &v in vals {
+        data.extend_from_slice(&v.to_le_bytes());
+      }
+      let end = data.len();
+      header.insert(
+        name.clone(),
+        serde_json::json!({
+          "dtype": "F32",
+          "shape": shape,
+          "data_offsets": [start, end],
+        }),
+      );
+    }
+    let mut header_str = serde_json::Value::Object(header).to_string();
+    while (8 + header_str.len()) % 8 != 0 {
+      header_str.push(' ');
+    }
+    let mut out = Vec::with_capacity(8 + header_str.len() + data.len());
+    out.extend_from_slice(&(header_str.len() as u64).to_le_bytes());
+    out.extend_from_slice(header_str.as_bytes());
+    out.extend_from_slice(&data);
+    std::fs::write(dir.join("model.safetensors"), out).unwrap();
+  }
+
+  #[test]
+  fn f16_encoder_stays_zero_copy_mmap_under_int8_and_matches_f32_bitwise() {
+    let base = std::env::temp_dir().join(format!("vorpal-f16-enc-{}", std::process::id()));
+    let f32_dir = base.join("f32");
+    let f16_dir = base.join("f16");
+    write_tiny_nomic_dir(&f32_dir, true);
+    let _ = std::fs::remove_dir_all(&f16_dir);
+    std::fs::create_dir_all(&f16_dir).unwrap();
+    for small in ["config.json", "tokenizer.json"] {
+      std::fs::copy(f32_dir.join(small), f16_dir.join(small)).unwrap();
+    }
+    convert_safetensors_f32_to_f16(
+      &f32_dir.join("model.safetensors"),
+      &f16_dir.join("model.safetensors"),
+    )
+    .unwrap();
+
+    let f32_enc = CodeEncoder::open(&f32_dir).unwrap();
+    let f16_enc = CodeEncoder::open(&f16_dir).unwrap();
+    assert!(!f32_enc.weights_is_f16());
+    assert!(f16_enc.weights_is_f16());
+    assert!(!f16_enc.has_f32_arena(), "open() must NEVER materialize F32 arena for F16 weights");
+
+    let texts = ["socket buffer alloc", "fn memory page free"];
+    let f32_i8 = f32_enc.embed_batch_with(&texts, GemmPath::Int8).unwrap();
+    let f16_i8 = f16_enc.embed_batch_with(&texts, GemmPath::Int8).unwrap();
+    assert!(
+      !f16_enc.has_f32_arena(),
+      "Int8 streaming build + embed must NEVER materialize F32 arena for F16 weights"
+    );
+    for (a, b) in f32_i8.iter().zip(&f16_i8) {
+      assert_eq!(
+        a.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        b.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        "F16 zero-copy Int8 must match F32-of-F16 Int8 bit-for-bit"
+      );
+    }
+
+    // Int4 and Tmac also keep the 548 MB F32 arena unallocated!
+    let f32_i4 = f32_enc.embed_batch_with(&texts, GemmPath::Int4).unwrap();
+    let f16_i4 = f16_enc.embed_batch_with(&texts, GemmPath::Int4).unwrap();
+    let f32_tm = f32_enc.embed_batch_with(&texts, GemmPath::Tmac).unwrap();
+    let f16_tm = f16_enc.embed_batch_with(&texts, GemmPath::Tmac).unwrap();
+    assert!(!f16_enc.has_f32_arena(), "Int4/Tmac must NEVER materialize F32 arena");
+    assert_eq!(
+      f32_i4.iter().flatten().map(|v| v.to_bits()).collect::<Vec<_>>(),
+      f16_i4.iter().flatten().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
+    assert_eq!(
+      f32_tm.iter().flatten().map(|v| v.to_bits()).collect::<Vec<_>>(),
+      f16_tm.iter().flatten().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
+
+    // Reopen hits the zero-copy mmap Q8 cache and stays bit-identical without F32 arena.
+    let f16_reopened = CodeEncoder::open(&f16_dir).unwrap();
+    let f16_cached = f16_reopened.embed_batch_with(&texts, GemmPath::Int8).unwrap();
+    assert!(!f16_reopened.has_f32_arena());
+    assert_eq!(
+      f16_i8.iter().flatten().map(|v| v.to_bits()).collect::<Vec<_>>(),
+      f16_cached.iter().flatten().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
+
+    // Explicit FixedOrder fallback lazily materializes the F32 arena and matches bit-for-bit!
+    let f32_fixed = f32_enc.embed_batch_with(&texts, GemmPath::FixedOrder).unwrap();
+    let f16_fixed = f16_enc.embed_batch_with(&texts, GemmPath::FixedOrder).unwrap();
+    assert!(f16_enc.has_f32_arena(), "FixedOrder fallback materializes lazy F32 arena on demand");
+    assert_eq!(
+      f32_fixed.iter().flatten().map(|v| v.to_bits()).collect::<Vec<_>>(),
+      f16_fixed.iter().flatten().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
   }
 }

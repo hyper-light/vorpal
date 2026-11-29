@@ -9,7 +9,8 @@ use vorpal_mem::PodColumn;
 use crate::qmatrix::{QuantMatrix, QuantMatrixQ4, QuantMatrixRBQ2, QuantSpace, StarlingStore};
 use crate::quant::SignQuantizer;
 use crate::vamana::{
-  Adjacency, BuildParams, Vamana, VisitStamps, greedy_search, greedy_search_converged,
+  Adjacency, BuildParams, Vamana, VisitStamps, VisitStampsPool, greedy_search,
+  greedy_search_converged,
 };
 use crate::{l2_sq, normalize};
 
@@ -205,6 +206,9 @@ pub struct AnnIndex {
   calibration: Option<(u32, f32)>,
   /// Lazily verified: `ids` ascend (see [`AnnIndex::ids_ascending`]).
   ids_sorted: std::sync::OnceLock<bool>,
+  /// Generation-bumped pool of `VisitStamps` so `search(&self, ...)` reuses stamp
+  /// buffers across queries (zero alloc & zero 17.8 MB clear per warm query).
+  visit_stamps: VisitStampsPool,
 }
 
 /// The Vamana graph's storage form. Both expose identical rows via [`Adjacency`].
@@ -377,6 +381,7 @@ impl AnnIndex {
       medoid: 0,
       calibration: None,
       ids_sorted: std::sync::OnceLock::new(),
+      visit_stamps: VisitStampsPool::new(),
     }
   }
 
@@ -494,6 +499,7 @@ impl AnnIndex {
       medoid: vamana.medoid,
       calibration,
       ids_sorted: std::sync::OnceLock::new(),
+      visit_stamps: VisitStampsPool::new(),
     }
   }
 
@@ -600,6 +606,7 @@ impl AnnIndex {
       medoid: vamana.medoid,
       calibration,
       ids_sorted: std::sync::OnceLock::new(),
+      visit_stamps: VisitStampsPool::new(),
     }
   }
 
@@ -715,6 +722,7 @@ impl AnnIndex {
       medoid: vamana.medoid,
       calibration,
       ids_sorted: std::sync::OnceLock::new(),
+      visit_stamps: VisitStampsPool::new(),
     }
   }
 
@@ -1174,7 +1182,7 @@ impl AnnIndex {
         // labelled gate at ~8× fewer hops. The multiplier is read once (env override for
         // tuning) — never per query, which would put an env syscall on the hot path.
         let l = (k * ann_beam_mult()).clamp(64, n);
-        let mut stamps = VisitStamps::new(n);
+        let mut stamps = self.visit_stamps.checkout(n);
         let adjacency = self.graph.adjacency();
         let mut pool = greedy_search(
           &adjacency,
@@ -1200,7 +1208,7 @@ impl AnnIndex {
         let quant = self.quant_q4.as_ref().expect("vamana-q4 tier carries 4-bit codes");
         let query = quant.quantize_query(&q);
         let l = (k * ann_beam_mult()).clamp(64, n);
-        let mut stamps = VisitStamps::new(n);
+        let mut stamps = self.visit_stamps.checkout(n);
         let adjacency = self.graph.adjacency();
         let mut pool = greedy_search(
           &adjacency,
@@ -1229,7 +1237,7 @@ impl AnnIndex {
           .expect("vamana-rbq2 tier carries co-located starling records");
         let query = starling.quantize_query(&q);
         let l = (k * ann_beam_mult()).clamp(64, n);
-        let mut stamps = VisitStamps::new(n);
+        let mut stamps = self.visit_stamps.checkout(n);
         let adjacency = Adjacency::Starling {
           offsets: &starling.offsets,
           blob: &starling.blob,
@@ -1584,6 +1592,7 @@ impl AnnIndex {
         base_stamp,
         calibration: None,
         ids_sorted: std::sync::OnceLock::new(),
+        visit_stamps: VisitStampsPool::new(),
         dim,
         vectors: Vec::new(),
         ids: PodColumn::from_vec(Vec::new()),
@@ -1622,6 +1631,7 @@ impl AnnIndex {
         base_stamp,
         calibration: None,
         ids_sorted: std::sync::OnceLock::new(),
+        visit_stamps: VisitStampsPool::new(),
         dim,
         vectors: Vec::new(),
         ids,
@@ -1654,6 +1664,7 @@ impl AnnIndex {
         base_stamp,
         calibration: None,
         ids_sorted: std::sync::OnceLock::new(),
+        visit_stamps: VisitStampsPool::new(),
         dim,
         vectors: Vec::new(),
         ids,
@@ -1685,6 +1696,7 @@ impl AnnIndex {
       base_stamp,
       calibration: None,
       ids_sorted: std::sync::OnceLock::new(),
+      visit_stamps: VisitStampsPool::new(),
       dim,
       vectors,
       ids,
@@ -1975,5 +1987,18 @@ mod range_scan_tests {
     assert_eq!(hits, 10, "self-query top-5 recall must be 10/10 under Starling 2-bit RaBitQ+");
     let _ = fs::remove_file(&path);
     let _ = fs::remove_file(&q4_path);
+  }
+
+  #[test]
+  fn pooled_visit_stamps_concurrent_search_is_bit_identical_to_serial() {
+    use rayon::prelude::*;
+    let dim = 64;
+    let n = 400usize;
+    let rows: Vec<(u64, Vec<f32>)> = (0..n as u64).map(|i| (i * 3 + 1, vector_for(i, dim))).collect();
+    let index = AnnIndex::build(dim, rows.clone(), Some(AnnConfig::Vamana));
+    let queries: Vec<Vec<f32>> = (0..32u64).map(|q| vector_for(10_000 + q, dim)).collect();
+    let serial: Vec<Vec<(u64, f32)>> = queries.iter().map(|q| index.search(q, 15)).collect();
+    let parallel: Vec<Vec<(u64, f32)>> = queries.par_iter().map(|q| index.search(q, 15)).collect();
+    assert_eq!(serial, parallel, "concurrent pooled VisitStamps search must match serial bit-for-bit");
   }
 }

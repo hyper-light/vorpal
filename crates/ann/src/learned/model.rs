@@ -138,6 +138,11 @@ pub(super) trait TokenLexicon {
   fn dim(&self) -> usize;
   /// The stored (COMPOSED) row for an in-vocabulary word.
   fn word_row(&self, token: &str) -> Option<&[f32]>;
+  /// Combined lookup of `(word_row, frequency)` so mapped views avoid a redundant
+  /// second lookup per token on the hot embedding path.
+  fn word_row_and_freq(&self, token: &str) -> (Option<&[f32]>, f64) {
+    (self.word_row(token), self.frequency(token))
+  }
   fn gram_slot(&self, gram: &str) -> Option<u32>;
   fn gram_row(&self, slot: u32) -> Option<&[f32]>;
   /// Unigram probability over the FULL corpus vocabulary (0.0 for unseen).
@@ -178,42 +183,52 @@ impl TokenLexicon for LearnedModel {
   }
 }
 
-/// Raw factor-space composition over any [`TokenLexicon`]: in-vocabulary words return
-/// their stored distributional vector directly; OOV tokens compose as the deterministic
-/// mean of their folded subword gram vectors (matching the norm scale of in-vocab rows
-/// before ABTT centering). No ABTT, no normalization.
-pub(super) fn compose_raw_via<L: TokenLexicon + ?Sized>(lex: &L, token: &str, out: &mut [f32]) {
-  if let Some(row) = lex.word_row(token) {
+/// Raw factor-space composition using an already-fetched `word_row` and a caller-provided
+/// reusable `gram_acc` scratch slice (`len == dim`) for OOV 3..6-gram averaging — zero
+/// per-OOV heap allocations!
+fn compose_raw_from_row_via<L: TokenLexicon + ?Sized>(
+  lex: &L,
+  token: &str,
+  word_row: Option<&[f32]>,
+  out: &mut [f32],
+  gram_acc: &mut [f64],
+) {
+  if let Some(row) = word_row {
     out.copy_from_slice(row);
     return;
   }
-  let dim = lex.dim();
-  let mut acc = vec![0.0f64; dim];
+  gram_acc.fill(0.0);
   let mut matched = 0usize;
-  for gram in SubwordTokenizer::grams(token) {
-    if let Some(slot) = lex.gram_slot(&gram) {
-      if let Some(row) = lex.gram_row(slot) {
-        matched += 1;
-        for (slot_acc, &value) in acc.iter_mut().zip(row) {
-          *slot_acc += value as f64;
-        }
+  SubwordTokenizer::for_each_gram(token, |gram| {
+    if let Some(slot) = lex.gram_slot(gram)
+      && let Some(row) = lex.gram_row(slot)
+    {
+      matched += 1;
+      for (slot_acc, &value) in gram_acc.iter_mut().zip(row) {
+        *slot_acc += value as f64;
       }
     }
-  }
+  });
   if matched == 0 {
     out.fill(0.0);
     return;
   }
   let inv = 1.0 / matched as f64;
-  for (slot, &sum) in out.iter_mut().zip(&acc) {
+  for (slot, &sum) in out.iter_mut().zip(gram_acc.iter()) {
     *slot = (sum * inv) as f32;
   }
 }
 
-/// One token's finished vector: compose → ABTT → unit-normalize (uSIF normalizes word
-/// vectors before weighting — the paper's own §1 estimator description).
-pub(super) fn token_vector_via<L: TokenLexicon + ?Sized>(lex: &L, token: &str, out: &mut [f32]) -> bool {
-  compose_raw_via(lex, token, out);
+/// One token's finished vector using a pre-fetched `word_row` and reusable `gram_acc`:
+/// compose → ABTT → unit-normalize (uSIF normalizes word vectors before weighting).
+fn token_vector_from_row_via<L: TokenLexicon + ?Sized>(
+  lex: &L,
+  token: &str,
+  word_row: Option<&[f32]>,
+  out: &mut [f32],
+  gram_acc: &mut [f64],
+) -> bool {
+  compose_raw_from_row_via(lex, token, word_row, out, gram_acc);
   if out.iter().all(|v| *v == 0.0) {
     return false;
   }
@@ -229,20 +244,81 @@ pub(super) fn token_vector_via<L: TokenLexicon + ?Sized>(lex: &L, token: &str, o
   true
 }
 
-/// uSIF pooling WITHOUT sentence-component removal (training fits the components from
-/// exactly this): c̃ = (1/|s|) Σ w(p) · v(token).
-pub(super) fn pooled_document_via<L: TokenLexicon + ?Sized>(
+/// Raw factor-space composition over any [`TokenLexicon`] (convenience wrapper
+/// delegating to [`compose_raw_from_row_via`] with stack scratch for `dim <= 256`).
+#[cfg(test)]
+pub(super) fn compose_raw_via<L: TokenLexicon + ?Sized>(lex: &L, token: &str, out: &mut [f32]) {
+  let dim = lex.dim();
+  let row = lex.word_row(token);
+  if dim <= DIMENSION_CLAMP.1 {
+    let mut gram_stack = [0.0f64; DIMENSION_CLAMP.1];
+    compose_raw_from_row_via(lex, token, row, out, &mut gram_stack[..dim]);
+  } else {
+    let mut gram_acc = vec![0.0f64; dim];
+    compose_raw_from_row_via(lex, token, row, out, &mut gram_acc);
+  }
+}
+
+/// One token's finished vector (convenience wrapper delegating to
+/// [`token_vector_from_row_via`] with stack scratch for `dim <= 256`).
+#[cfg(test)]
+pub(super) fn token_vector_via<L: TokenLexicon + ?Sized>(
   lex: &L,
-  doc: &[String],
+  token: &str,
+  out: &mut [f32],
+) -> bool {
+  let dim = lex.dim();
+  let row = lex.word_row(token);
+  if dim <= DIMENSION_CLAMP.1 {
+    let mut gram_stack = [0.0f64; DIMENSION_CLAMP.1];
+    token_vector_from_row_via(lex, token, row, out, &mut gram_stack[..dim])
+  } else {
+    let mut gram_acc = vec![0.0f64; dim];
+    token_vector_from_row_via(lex, token, row, out, &mut gram_acc)
+  }
+}
+
+/// uSIF pooling WITHOUT sentence-component removal (training fits the components from
+/// exactly this): c̃ = (1/|s|) Σ w(p) · v(token). Uses a single combined `word_row_and_freq`
+/// lookup per token and stack scratch buffers for all `dim <= 256` (zero heap allocs!).
+pub(super) fn pooled_document_via<L: TokenLexicon + ?Sized, S: AsRef<str>>(
+  lex: &L,
+  doc: &[S],
   out: &mut [f32],
 ) -> Result<(), ()> {
+  let dim = lex.dim();
+  if dim <= DIMENSION_CLAMP.1 {
+    let mut token_stack = [0.0f32; DIMENSION_CLAMP.1];
+    let mut gram_stack = [0.0f64; DIMENSION_CLAMP.1];
+    pooled_document_with_scratch(
+      lex,
+      doc,
+      out,
+      &mut token_stack[..dim],
+      &mut gram_stack[..dim],
+    )
+  } else {
+    let mut token_vec = vec![0.0f32; dim];
+    let mut gram_acc = vec![0.0f64; dim];
+    pooled_document_with_scratch(lex, doc, out, &mut token_vec, &mut gram_acc)
+  }
+}
+
+fn pooled_document_with_scratch<L: TokenLexicon + ?Sized, S: AsRef<str>>(
+  lex: &L,
+  doc: &[S],
+  out: &mut [f32],
+  token_vec: &mut [f32],
+  gram_acc: &mut [f64],
+) -> Result<(), ()> {
   out.fill(0.0);
-  let mut token_vec = vec![0.0f32; lex.dim()];
   let mut used = 0usize;
   for token in doc {
-    if token_vector_via(lex, token, &mut token_vec) {
-      let weight = lex.usif().weight(lex.frequency(token)) as f32;
-      for (slot, value) in out.iter_mut().zip(&token_vec) {
+    let tok = token.as_ref();
+    let (word_row, freq) = lex.word_row_and_freq(tok);
+    if token_vector_from_row_via(lex, tok, word_row, token_vec, gram_acc) {
+      let weight = lex.usif().weight(freq) as f32;
+      for (slot, &value) in out.iter_mut().zip(token_vec.iter()) {
         *slot += weight * value;
       }
       used += 1;
@@ -258,13 +334,15 @@ pub(super) fn pooled_document_via<L: TokenLexicon + ?Sized>(
   Ok(())
 }
 
-/// Embed arbitrary text: tokenize (the system-wide rules) → uSIF pooling → piecewise
-/// sentence-component removal → final L2 normalization. No representable token = the
-/// zero vector ("no semantic signal", exactly like the lexical embedder's empty case).
-pub(super) fn embed_text_via<L: TokenLexicon + ?Sized>(lex: &L, text: &str, out: &mut [f32]) {
+/// Embed pre-tokenized words through the ONE generic pipeline (zero per-token heap
+/// allocations for `dim <= 256`, single combined `word_row_and_freq` lookup per token).
+pub(super) fn embed_tokens_via<L: TokenLexicon + ?Sized, S: AsRef<str>>(
+  lex: &L,
+  tokens: &[S],
+  out: &mut [f32],
+) {
   debug_assert_eq!(out.len(), lex.dim());
-  let tokens = SubwordTokenizer::words(text);
-  if tokens.is_empty() || pooled_document_via(lex, &tokens, out).is_err() {
+  if tokens.is_empty() || pooled_document_via(lex, tokens, out).is_err() {
     out.fill(0.0);
     return;
   }
@@ -278,6 +356,15 @@ pub(super) fn embed_text_via<L: TokenLexicon + ?Sized>(lex: &L, text: &str, out:
   } else {
     out.fill(0.0);
   }
+}
+
+/// Embed arbitrary text: tokenize (the system-wide rules) → uSIF pooling → piecewise
+/// sentence-component removal → final L2 normalization. No representable token = the
+/// zero vector ("no semantic signal", exactly like the lexical embedder's empty case).
+pub(super) fn embed_text_via<L: TokenLexicon + ?Sized>(lex: &L, text: &str, out: &mut [f32]) {
+  debug_assert_eq!(out.len(), lex.dim());
+  let tokens = SubwordTokenizer::words(text);
+  embed_tokens_via(lex, &tokens, out);
 }
 
 /// Bounded-RAM sequential cache for filtered positive PPMI triples `(a, b, f32)` written
@@ -1045,6 +1132,11 @@ impl LearnedModel {
   /// as "no semantic signal", exactly like the lexical embedder's empty case.
   pub fn embed_text(&self, text: &str, out: &mut [f32]) {
     embed_text_via(self, text, out);
+  }
+
+  /// Embed pre-tokenized words directly without re-tokenizing or allocating a `Vec<String>`.
+  pub fn embed_tokens_into<S: AsRef<str>>(&self, tokens: &[S], out: &mut [f32]) {
+    embed_tokens_via(self, tokens, out);
   }
 }
 

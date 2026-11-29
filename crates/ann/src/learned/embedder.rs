@@ -42,10 +42,24 @@ impl LearnedStaticEmbedder {
     }
   }
 
-  /// Open the persisted model as a checksum-verified, zero-copy mapped view. Returns
-  /// the embedder and the file's sealed checksum (the tier's `weights_hash`).
+  /// Open the persisted model as a zero-copy mapped view (`ModelView::open`: full
+  /// `xxh3_128` verification for files `<= 4 MiB`, O(1) structural open without faulting
+  /// gigabyte cold pages for larger files). Returns the embedder and sealed checksum.
   pub fn open_mapped(path: &Path) -> Result<(Self, u128), String> {
     let (view, checksum) = ModelView::open(path)?;
+    Ok((
+      Self {
+        dim: view.dim(),
+        backing: ModelBacking::Mapped(view),
+      },
+      checksum,
+    ))
+  }
+
+  /// Open the persisted model with unconditional full-body `xxh3_128` verification
+  /// regardless of file size (`ModelView::open_verified`).
+  pub fn open_mapped_verified(path: &Path) -> Result<(Self, u128), String> {
+    let (view, checksum) = ModelView::open_verified(path)?;
     Ok((
       Self {
         dim: view.dim(),
@@ -62,6 +76,14 @@ impl LearnedStaticEmbedder {
     match &self.backing {
       ModelBacking::Owned(model) => model.embed_text(text, out),
       ModelBacking::Mapped(view) => view.embed_text(text, out),
+    }
+  }
+
+  /// Embed pre-tokenized words directly into `out` without re-tokenizing or allocating.
+  pub fn embed_tokens_into<S: AsRef<str>>(&self, tokens: &[S], out: &mut [f32]) {
+    match &self.backing {
+      ModelBacking::Owned(model) => model.embed_tokens_into(tokens, out),
+      ModelBacking::Mapped(view) => view.embed_tokens_into(tokens, out),
     }
   }
 
