@@ -276,8 +276,10 @@ pub(crate) fn scan_chunk_rows() -> u32 {
 
 /// The beam width the Vamana search uses for `k` results over `n` rows — exposed so a
 /// caller can predict a beam's cost from measured per-width samples.
+/// Floored at 64 and capped at `n`; below 64 rows the beam covers the whole corpus.
 pub fn beam_width(k: usize, n: usize) -> usize {
-  (k * ann_beam_mult()).clamp(64, n.max(1))
+  let hi = n.max(1);
+  k.saturating_mul(ann_beam_mult()).clamp(64.min(hi), hi)
 }
 
 fn ann_beam_mult() -> usize {
@@ -797,11 +799,12 @@ impl AnnIndex {
     }
   }
 
-  /// Whether this tier carries the quantized traversal graph the live daemon overlay
-  /// wraps (Vamana builds only). Flat tiers — every corpus at or below the
-  /// [`AnnConfig::for_n`] floor, and the opt-in FlatQuantized config — have none: the
-  /// live tier declines them by design and search serves through the committed flat
-  /// scan, which is already exact at those sizes.
+  /// Whether this tier carries the quantized structure the live daemon overlay wraps: the
+  /// Vamana graph or the IvfI8 posting lists (an empty IvfI8 base included — the overlay
+  /// serves its appended rows by exact scan). Flat tiers — every corpus at or below the
+  /// [`AnnConfig::for_n`] floor, and the opt-in FlatQuantized config — have none: the live
+  /// tier declines them by design and search serves through the committed flat scan, which
+  /// is already exact at those sizes.
   pub fn has_quantized_graph(&self) -> bool {
     self.quant.is_some() || self.ivf.is_some()
   }
@@ -1420,7 +1423,7 @@ impl AnnIndex {
       AnnConfig::FlatQuantized => {
         let quantizer = SignQuantizer::new(self.dim);
         let qcode = quantizer.encode(&q);
-        let pool = (k * 16).clamp(256, n);
+        let pool = k.saturating_mul(16).clamp(256.min(n), n);
         let mut by_hamming: Vec<(u32, u32)> = (0..n as u32)
           .map(|i| {
             let code =
@@ -1445,7 +1448,7 @@ impl AnnIndex {
         // rerank didn't already recover. 2× (floored at 64) keeps recall@5 = 1.0 on the
         // labelled gate at ~8× fewer hops. The multiplier is read once (env override for
         // tuning) — never per query, which would put an env syscall on the hot path.
-        let l = (k * ann_beam_mult()).clamp(64, n);
+        let l = beam_width(k, n);
         let mut stamps = self.visit_sets.checkout(n);
         let adjacency = self.graph.adjacency();
         let mut pool = greedy_search(
@@ -1471,7 +1474,7 @@ impl AnnIndex {
       AnnConfig::VamanaQ4 => {
         let quant = self.quant_q4.as_ref().expect("vamana-q4 tier carries 4-bit codes");
         let query = quant.quantize_query(&q);
-        let l = (k * ann_beam_mult()).clamp(64, n);
+        let l = beam_width(k, n);
         let mut stamps = self.visit_sets.checkout(n);
         let adjacency = self.graph.adjacency();
         let mut pool = greedy_search(
@@ -1500,7 +1503,7 @@ impl AnnIndex {
           .as_ref()
           .expect("vamana-rbq2 tier carries co-located starling records");
         let query = starling.quantize_query(&q);
-        let l = (k * ann_beam_mult()).clamp(64, n);
+        let l = beam_width(k, n);
         let mut stamps = self.visit_sets.checkout(n);
         let adjacency = Adjacency::Starling {
           offsets: &starling.offsets,
@@ -1545,8 +1548,11 @@ impl AnnIndex {
       AnnConfig::IvfI8 => {
         let ivf = self.ivf.as_ref().expect("ivf-i8 tier carries postings");
         let query = ivf.quantize_query(&q);
-        let nprobe = ivf.nprobe_for_take(k);
-        let rows = ivf.search_rows(&query, k, nprobe, ivf.default_probe_coarse);
+        let crate::ivf::ProbeWidth {
+          nprobe,
+          probe_coarse,
+        } = ivf.probes_for_take(k);
+        let rows = ivf.search_rows(&query, k, nprobe, probe_coarse);
         return rows
           .into_iter()
           .map(|(orig_row, d)| (self.ids[orig_row as usize], d))
@@ -1835,9 +1841,9 @@ impl AnnIndex {
     let dim = take32(4)? as usize;
     let n = take64(8)? as usize;
     let config = match take32(16)? {
-      0 => AnnConfig::FlatExact,
-      1 => AnnConfig::FlatQuantized,
-      2 => AnnConfig::Vamana,
+      0 if file_magic == MAGIC => AnnConfig::FlatExact,
+      1 if file_magic == MAGIC => AnnConfig::FlatQuantized,
+      2 if file_magic == MAGIC => AnnConfig::Vamana,
       3 if file_magic == MAGIC_V7 => AnnConfig::VamanaQ4,
       4 if file_magic == MAGIC_V8 => AnnConfig::VamanaRBQ2,
       5 if file_magic == MAGIC_V9 => AnnConfig::IvfI8,
@@ -1850,7 +1856,15 @@ impl AnnIndex {
     let base_stamp = take64(40)?;
 
     if config == AnnConfig::IvfI8 {
-      let (ivf, ids) = IvfI8::from_mapped_store(&store, dim, n, edges, None)?;
+      let header = crate::ivf::Ann9Header {
+        dim,
+        n,
+        k_coarse: code_words,
+        k_fine_total: medoid as usize,
+        flags,
+        total_postings: edges,
+      };
+      let (ivf, ids) = IvfI8::from_mapped_store(&store, header, None)?;
       return Ok(AnnIndex {
         base_stamp,
         calibration: None,
@@ -2495,5 +2509,155 @@ mod range_scan_tests {
       hits * 1_000 >= want * 997,
       "IVF-i8 out-of-distribution recall@100 {hits}/{want} below 0.997"
     );
+  }
+
+  fn axis(dim: usize, axis: usize) -> Vec<f32> {
+    let mut v = vec![0.0f32; dim];
+    v[axis] = 1.0;
+    v
+  }
+
+  #[test]
+  fn searches_below_the_beam_floor_return_the_nearest_row() {
+    let dim = 16;
+    for n in [1usize, 2, 10, 63] {
+      let fill = |i: usize, dst: &mut [f32]| dst[i % dim] = 1.0;
+      let query = axis(dim, 0);
+      let ivf = AnnIndex::build_rows_ivf(dim, (0..n as u64).collect(), false, fill);
+      assert_eq!(
+        ivf.search(&query, 1).first().map(|hit| hit.0),
+        Some(0),
+        "IvfI8 n={n}"
+      );
+      let overlay = crate::AnnOverlay::adopt(ivf).expect("ivf tier adopts");
+      assert_eq!(
+        overlay.search_pool(&query, 1).first().map(|hit| hit.0),
+        Some(0),
+        "overlay n={n}"
+      );
+
+      let rows: Vec<(u64, Vec<f32>)> = (0..n).map(|i| (i as u64, axis(dim, i % dim))).collect();
+      let quantized = AnnIndex::build(dim, rows, Some(AnnConfig::FlatQuantized));
+      assert_eq!(
+        quantized.search(&query, 1).first().map(|hit| hit.0),
+        Some(0),
+        "FlatQuantized n={n}"
+      );
+    }
+  }
+
+  #[test]
+  fn empty_ivf_overlay_serves_rows_inserted_after_adoption() {
+    let dim = 32;
+    let base = AnnIndex::build_rows_ivf(dim, Vec::new(), false, |_, _| {});
+    let mut overlay = crate::AnnOverlay::adopt(base).expect("empty ivf tier adopts");
+    let near = axis(dim, 0);
+    overlay.insert(42, &near);
+    overlay.insert(7, &axis(dim, 1));
+    let pool = overlay.search_pool(&near, 10);
+    assert_eq!(
+      pool.iter().map(|hit| hit.0).collect::<Vec<_>>(),
+      vec![42, 7]
+    );
+    let exact: Vec<u64> = overlay
+      .scan_filtered(&near, 10, |_| true)
+      .into_iter()
+      .map(|(row, _)| overlay.stable_id_of(row))
+      .collect();
+    assert_eq!(exact, vec![42, 7]);
+    overlay.delete(42);
+    assert_eq!(
+      overlay
+        .search_pool(&near, 10)
+        .iter()
+        .map(|hit| hit.0)
+        .collect::<Vec<_>>(),
+      vec![7]
+    );
+  }
+
+  /// Byte offsets of one saved `ANN9` file's sections, from its own header.
+  struct Ann9Layout {
+    list_offsets: usize,
+    orig_to_posting: usize,
+    posting_rows: usize,
+  }
+
+  fn ann9_layout(bytes: &[u8]) -> Ann9Layout {
+    let u32_at = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+    let n = u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as usize;
+    let (k_coarse, k_fine) = (u32_at(20), u32_at(24));
+    let list_offsets = 80 + n * 8;
+    let orig_to_posting = list_offsets + (k_fine + 1) * 8 + (k_coarse + 1) * 8;
+    Ann9Layout {
+      list_offsets,
+      orig_to_posting,
+      posting_rows: orig_to_posting + n * 4,
+    }
+  }
+
+  #[test]
+  fn corrupt_ann9_files_load_as_invalid_data_without_panicking() {
+    let dim = 16;
+    let n = 1_200usize;
+    let index = AnnIndex::build_rows_ivf(dim, (0..n as u64).collect(), false, |i, dst| {
+      dst.copy_from_slice(&vector_for(i as u64 + 1, dim))
+    });
+    let path = std::env::temp_dir().join(format!("vorpal-ann9-corrupt-{}.bin", std::process::id()));
+    index.save(&path).unwrap();
+    let good = fs::read(&path).unwrap();
+    let layout = ann9_layout(&good);
+    let total_postings = u64::from_le_bytes(good[32..40].try_into().unwrap());
+    let k_fine = u32::from_le_bytes(good[24..28].try_into().unwrap());
+    assert!(k_fine >= 2, "fixture needs two fine lists, got {k_fine}");
+    let put32 =
+      |bytes: &mut Vec<u8>, at: usize, v: u32| bytes[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    let put64 =
+      |bytes: &mut Vec<u8>, at: usize, v: u64| bytes[at..at + 8].copy_from_slice(&v.to_le_bytes());
+
+    let mut cases: Vec<(&str, Vec<u8>)> = Vec::new();
+    let mut overflow = good.clone();
+    put64(&mut overflow, 8, u64::MAX / 4);
+    cases.push(("row count whose section size overflows", overflow));
+    let mut no_coarse = good.clone();
+    put32(&mut no_coarse, 20, 0);
+    put32(&mut no_coarse, 48, 0);
+    cases.push(("k_coarse == 0 with fine lists", no_coarse));
+    let mut posting_row = good.clone();
+    put32(&mut posting_row, layout.posting_rows, n as u32);
+    cases.push(("posting row >= n", posting_row));
+    let mut row_posting = good.clone();
+    put32(
+      &mut row_posting,
+      layout.orig_to_posting,
+      total_postings as u32,
+    );
+    cases.push(("row posting >= total_postings", row_posting));
+    let mut descending = good.clone();
+    put64(&mut descending, layout.list_offsets + 8, total_postings + 1);
+    cases.push(("list_offsets that step past the tail", descending));
+    let mut flags = good.clone();
+    put32(&mut flags, 28, crate::ivf::IVF_FLAG_SOAR);
+    cases.push(("common header flags disagree with the sub-header", flags));
+    let mut trailing = good.clone();
+    trailing.extend_from_slice(&[0u8; 8]);
+    cases.push(("trailing bytes", trailing));
+
+    for (what, bytes) in cases {
+      fs::write(&path, &bytes).unwrap();
+      let loaded = std::panic::catch_unwind(|| AnnIndex::load(&path));
+      match loaded {
+        Ok(Err(err)) => assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{what}: {err}"),
+        Ok(Ok(_)) => panic!("{what}: corrupt file loaded"),
+        Err(_) => panic!("{what}: load panicked"),
+      }
+    }
+    fs::write(&path, &good).unwrap();
+    assert_eq!(
+      AnnIndex::load(&path).unwrap().len(),
+      n,
+      "the unmodified file still loads"
+    );
+    let _ = fs::remove_file(&path);
   }
 }

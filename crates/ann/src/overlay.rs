@@ -443,7 +443,8 @@ impl AnnOverlay {
       self.new_ids.push(id);
       self.dead.push(false);
       self.id_to_row.insert(id, new_row);
-      if let Some(slot) = self.ivf_patches.get_mut(fid) {
+      // Without a fine list (empty base) `search_overlay` scans appended rows exactly.
+      if let Some(slot) = fid.and_then(|fid| self.ivf_patches.get_mut(fid)) {
         slot.push(new_row);
       }
       return;
