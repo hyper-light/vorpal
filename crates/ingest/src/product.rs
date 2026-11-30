@@ -368,6 +368,7 @@ pub(crate) fn encode_parts_into(
   buf: &mut Vec<u8>,
 ) {
   let rollback = buf.len();
+  buf.reserve(64 + parts.items.len() * 64 + parts.refs.len() * 32);
   buf.extend_from_slice(PRODUCT_MAGIC);
   push_u32(buf, PRODUCT_FORMAT_VERSION);
   buf.extend_from_slice(&source_size.to_le_bytes());

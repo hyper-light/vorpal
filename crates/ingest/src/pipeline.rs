@@ -1350,9 +1350,9 @@ impl StreamStats {
         if matches!(
           writer.node_kind(row),
           Some(vorpal_kg::SymbolKind::Route | vorpal_kg::SymbolKind::Channel)
-        ) && let Some((id, name, ..)) = writer.definition(row)
+        ) && let Some(name) = writer.node_name_owned(row)
         {
-          routes.push((id.raw(), name.to_string()));
+          routes.push((row as u64, name));
         }
       }
       let (matched, report) = crate::requests::match_requests(&routes, &req_rows);
@@ -1496,6 +1496,9 @@ fn link_resolve<'i>(
   // `reach.bin` graph scoped composes replay from (see resolve::reach).
   let include_edges = vorpal_resolve::include_edges(interner, &table, spill.imports());
   let reach = vorpal_resolve::IncludeReach::from_edges(&include_edges);
+  // Purge import-binding and include-reach scratch pages before allocating the bulk
+  // evidence array so transient pages do not stack onto the resolve peak.
+  release_freed_pages();
   phase_trace("link: include-reach done");
   // Edges stream straight into the writer's edge log, in resolution order. Evidence rows
   // pack into 36 bytes (`[u32; 9]`) with non-empty tie-set alternatives stored in a compact
@@ -2112,60 +2115,55 @@ pub(crate) fn build_symbol_table_over<'i>(
     let mut table = SymbolTable::new();
     table.reserve(ranges.iter().map(std::ops::Range::len).sum());
     // Rows are contiguous per file and members are contiguous per owner, so both the path
-    // intern and the owner peek repeat their previous answer almost every row. Memoize on the
-    // heap slice identity (writer paths intern once per file into the heap, so equal paths ARE
-    // the same `&str` — pointer+length equality is exact), collapsing ~node_count interner
-    // round-trips per build to ~distinct-file count. `intern`/`peek` are idempotent, so the
-    // memo returns byte-identical ids and the table layout is unchanged.
-    let mut last_path: Option<(*const u8, usize, vorpal_resolve::NameId<'i>)> = None;
+    // intern and the owner peek repeat their previous answer almost every row. Memoize on
+    // `(path_off, path_len)` (writer paths intern once per file into the heap, so equal
+    // `(off, len)` keys ARE identical paths even across bounded disk read windows), collapsing
+    // ~node_count interner round-trips per build to ~distinct-file count.
+    let mut last_path: Option<((u32, u32), vorpal_resolve::NameId<'i>)> = None;
     let mut last_owner: Option<(u32, Option<vorpal_resolve::NameId<'i>>)> = None;
-    for row in ranges.iter().flat_map(Clone::clone) {
-      let (id, name, path, kind, exported) = writer.definition(row).expect("row < node_count");
-      if kind == SymbolKind::File {
+    writer.visit_table_rows(ranges, &owner_of, |row| {
+      if row.kind == SymbolKind::File {
         // File nodes are the targets of path-form imports (`import "./util"`).
-        table.insert_file(interner, path, id);
-      } else if kind != SymbolKind::Import {
-        // Import/alias nodes are wiring, not definitions: offering them as resolution targets
-        // let a `use foo` in one file steal call edges meant for the real `foo`.
-        // Owners resolve by `peek`: an owner name no reference ever interned can never match
-        // a qualifier, but member-ness must survive — the unmatchable sentinel keeps such
-        // members out of the top-level (module-stem) matching path.
-        let owner = match owner_of[row] {
-          None => None,
-          Some(src) => match last_owner {
-            Some((cached_src, cached)) if cached_src == src => cached,
-            _ => {
-              let looked_up = writer.definition(src as usize).map(|(_, owner_name, _, _, _)| {
-                interner
-                  .peek(owner_name)
-                  .unwrap_or_else(|| unmatchable_owner(interner))
-              });
-              last_owner = Some((src, looked_up));
-              looked_up
-            }
-          },
-        };
-        let path_id = match last_path {
-          Some((ptr, len, id)) if ptr == path.as_ptr() && len == path.len() => id,
-          _ => {
-            let id = interner.intern(path);
-            last_path = Some((path.as_ptr(), path.len(), id));
-            id
-          }
-        };
-        table.insert_if_referenced(
-          interner,
-          name,
-          Symbol {
-            id,
-            kind,
-            path: path_id,
-            exported,
-            owner,
-          },
-        );
+        table.insert_file(interner, row.path, row.id);
+        return;
       }
-    }
+      // Import/alias nodes are already skipped by `visit_table_rows`.
+      let owner = match row.owner {
+        None => None,
+        Some((src, None)) => match last_owner {
+          Some((cached_src, cached)) if cached_src == src => cached,
+          _ => None,
+        },
+        Some((src, Some(owner_name))) => {
+          let looked_up = Some(
+            interner
+              .peek(owner_name)
+              .unwrap_or_else(|| unmatchable_owner(interner)),
+          );
+          last_owner = Some((src, looked_up));
+          looked_up
+        }
+      };
+      let path_id = match last_path {
+        Some((key, id)) if key == row.path_key => id,
+        _ => {
+          let id = interner.intern(row.path);
+          last_path = Some((row.path_key, id));
+          id
+        }
+      };
+      table.insert_if_referenced(
+        interner,
+        row.name,
+        Symbol {
+          id: row.id,
+          kind: row.kind,
+          path: path_id,
+          exported: row.exported,
+          owner,
+        },
+      );
+    });
     table
   };
 
@@ -2412,6 +2410,27 @@ impl ByteBudget {
     }
   }
 
+  /// Non-blocking reservation attempt for batched admission: returns `Some(want)` when
+  /// space is immediately available, `None` when callers must flush held work before blocking.
+  pub fn try_reserve(&self, bytes: u64) -> Option<u64> {
+    use std::sync::atomic::Ordering;
+    let want = bytes.clamp(1, self.capacity);
+    loop {
+      let current = self.used.load(Ordering::Acquire);
+      if current + want > self.capacity {
+        return None;
+      }
+      if self
+        .used
+        .compare_exchange(current, current + want, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+      {
+        self.peak.fetch_max(current + want, Ordering::AcqRel);
+        return Some(want);
+      }
+    }
+  }
+
   pub fn release(&self, bytes: u64) {
     use std::sync::atomic::Ordering;
     let amount = bytes.clamp(1, self.capacity);
@@ -2534,17 +2553,17 @@ impl ExtractScratch {
 /// Because `lpt_threshold <= LARGE_FILE_BYTES`, every AST-weighted file (`> 1 MiB`) enters
 /// `GiantScheduler` rather than the normal queue, so normal workers never park on AST budget
 /// while holding a `ByteBudget` reservation.
-const MIN_LPT_BYTES: u64 = 256 << 10;
+const MIN_LPT_BYTES: u64 = 128 << 10;
 const LARGE_FILE_BYTES: u64 = 1 << 20;
 const GIANT_CLEANUP_BYTES: u64 = 4 << 20;
 const GIANT_CAP_BYTES: u64 = 16 << 20;
 const AST_EXPANSION_FACTOR: u64 = 32;
 
 /// Derive the LPT pre-schedule cutoff from corpus total bytes and worker count, clamped so
-/// small/medium corpora hoist 256 KiB–2 MiB stragglers to `t = 0` and large corpora always
+/// small/medium corpora hoist ~200 KiB–2 MiB stragglers to `t = 0` and large corpora always
 /// route every AST-weighted (`> 1 MiB`) file through `GiantScheduler`.
 fn adaptive_lpt_threshold(total_bytes: u64, threads: usize) -> u64 {
-  let denom = (threads.max(1) as u64).saturating_mul(8);
+  let denom = (threads.max(1) as u64).saturating_mul(20);
   (total_bytes / denom).clamp(MIN_LPT_BYTES, LARGE_FILE_BYTES)
 }
 
@@ -3049,14 +3068,11 @@ where
   let giant_sched = GiantScheduler::new(lpt_giants);
 
   let num_shards = entries.len().div_ceil(shard_size);
-  // Keep `workers + committers <= threads` so stream threads do not oversubscribe cores:
-  // workers perform parse/extract/direct-apply while committers only reorder and splice.
-  let committers = (threads / 8).max(1).min(num_shards);
-  let workers = if threads > 1 {
-    (threads - committers).max(1)
-  } else {
-    1
-  };
+  // Committers only reorder and splice pre-applied per-file writers (~4% of 1 core total on
+  // Linux kernel), so keeping a single committer per 16 cores and giving all `threads` cores
+  // to parse/extract/direct-apply workers avoids idling 2 full cores on 18-core hosts.
+  let committers = (threads / 16).max(1).min(num_shards);
+  let workers = threads.max(1);
   let budget = ByteBudget::new(budget_bytes);
   let abort = std::sync::atomic::AtomicBool::new(false);
   let first_error: std::sync::Mutex<Option<io::Error>> = std::sync::Mutex::new(None);
@@ -3066,14 +3082,13 @@ where
     giant_sched.notify_abort();
   };
 
-  // Admission → workers: a bounded MPMC of (sequence, entry); fixed capacity IS the
-  // backpressure.
-  // Queue DEPTH is decoupled from the byte budget: entries are 16-byte (sequence, &stat)
-  // pairs whose source bytes are already reserved, so a deep queue costs kilobytes while
-  // absorbing admission jitter — at threads*2 the queue drained in single-digit
-  // milliseconds whenever admission paused, starving every parser.
-  let (work_tx, work_rx) =
-    crossbeam_channel::bounded::<(usize, &crate::FileStat)>((workers * 64).clamp(64, 4096));
+  // Admission → workers: bounded MPMC of small normal-file batches, amortizing channel
+  // waker/yield overhead by up to 16× while staying bounded by the byte budget.
+  let max_batch = (entries.len() / (workers * 64)).clamp(1, 16);
+  let batch_byte_cap = budget_bytes / (workers as u64 * 4);
+  let (work_tx, work_rx) = crossbeam_channel::bounded::<Vec<(usize, &crate::FileStat)>>(
+    ((workers * 64) / max_batch).clamp(64, 1024),
+  );
   // Workers → committers: one bounded channel per committer thread; shard k routes to
   // committer k % committers.
   let (slot_txs, slot_rxs): (Vec<_>, Vec<_>) = (0..committers)
@@ -3149,10 +3164,12 @@ where
                   // rebase by the same base; `rets` are entity-path keyed and never rebase.
                   let (writer, references, flow) = writers.get_mut(&shard).expect("owned shard");
                   let id_base = writer.absorb(&mut file_writer);
-                  // Husk back to the workers: cleared-with-capacity, so the next file's
-                  // apply allocates nothing for columns, heap, edges, or the canonical map.
-                  file_writer.reset_for_reuse();
-                  let _ = husk_tx.try_send(file_writer);
+                  // Husk back to the workers: cleared-with-capacity unless oversized from a
+                  // large file (capped to 512 KiB so pooled husks stay lean across the stream).
+                  if file_writer.retained_capacity_bytes() <= (512 << 10) {
+                    file_writer.reset_for_reuse();
+                    let _ = husk_tx.try_send(file_writer);
+                  }
                   references.extend(file_references.into_iter().map(|mut reference| {
                     reference.from = NodeId::new(reference.from.raw() + id_base);
                     reference
@@ -3218,18 +3235,37 @@ where
         scope.spawn(move || {
           let mut scratch = ExtractScratch::default();
           let mut normals_done = false;
+          let mut local_batch: std::vec::IntoIter<(usize, &crate::FileStat)> =
+            Vec::new().into_iter();
           loop {
             let (sequence, entry, reserved, ast_weight, is_cap_giant) =
               if !abort.load(std::sync::atomic::Ordering::Acquire)
                 && let Some((seq, ent, w, g)) = giant_sched.try_take_giant()
               {
                 (seq, ent, 0u64, w, g)
+              } else if let Some((seq, ent)) = local_batch.next() {
+                let res = ent.size.max(1);
+                if abort.load(std::sync::atomic::Ordering::Acquire) {
+                  budget.release(res);
+                  for (_, rem) in local_batch.by_ref() {
+                    budget.release(rem.size.max(1));
+                  }
+                  continue;
+                }
+                (seq, ent, res, 0, false)
               } else if !normals_done {
                 match work_rx.recv() {
-                  Ok((seq, ent)) => {
+                  Ok(batch) => {
+                    local_batch = batch.into_iter();
+                    let Some((seq, ent)) = local_batch.next() else {
+                      continue;
+                    };
                     let res = ent.size.max(1);
                     if abort.load(std::sync::atomic::Ordering::Acquire) {
                       budget.release(res);
+                      for (_, rem) in local_batch.by_ref() {
+                        budget.release(rem.size.max(1));
+                      }
                       continue;
                     }
                     (seq, ent, res, 0, false)
@@ -3469,6 +3505,28 @@ where
     // without stalling normal-file admission or deadlocking `ByteBudget`.
     let mut scaling = vorpal_kg::ScalingProbe::new("stream");
     let mut bytes_admitted: u64 = 0;
+    let mut batch: Vec<(usize, &crate::FileStat)> = Vec::with_capacity(max_batch);
+    let mut batch_bytes: u64 = 0;
+    fn flush_batch<'a>(
+      batch: &mut Vec<(usize, &'a crate::FileStat)>,
+      batch_bytes: &mut u64,
+      max_batch: usize,
+      work_tx: &crossbeam_channel::Sender<Vec<(usize, &'a crate::FileStat)>>,
+      budget: &ByteBudget,
+    ) -> bool {
+      if batch.is_empty() {
+        return true;
+      }
+      let send_vec = std::mem::replace(batch, Vec::with_capacity(max_batch));
+      *batch_bytes = 0;
+      if let Err(err) = work_tx.send(send_vec) {
+        for (_, ent) in err.0 {
+          budget.release(ent.size.max(1));
+        }
+        return false;
+      }
+      true
+    }
     for (sequence, entry) in entries.iter().enumerate() {
       if abort.load(std::sync::atomic::Ordering::Acquire) {
         break;
@@ -3476,13 +3534,27 @@ where
       if entry.size > lpt_threshold {
         continue;
       }
-      budget.reserve(entry.size.max(1));
-      if work_tx.send((sequence, entry)).is_err() {
+      let need = entry.size.max(1);
+      // Flush held batch before blocking on `ByteBudget` or exceeding batch caps so a
+      // starved budget can never deadlock waiting for entries still buffered locally.
+      if !batch.is_empty()
+        && (batch.len() >= max_batch || batch_bytes.saturating_add(need) > batch_byte_cap)
+        && !flush_batch(&mut batch, &mut batch_bytes, max_batch, &work_tx, &budget)
+      {
         break;
       }
-      bytes_admitted += entry.size.max(1);
+      if budget.try_reserve(need).is_none() {
+        if !flush_batch(&mut batch, &mut batch_bytes, max_batch, &work_tx, &budget) {
+          break;
+        }
+        budget.reserve(need);
+      }
+      batch.push((sequence, entry));
+      batch_bytes = batch_bytes.saturating_add(need);
+      bytes_admitted += need;
       scaling.tick(bytes_admitted);
     }
+    let _ = flush_batch(&mut batch, &mut batch_bytes, max_batch, &work_tx, &budget);
     scaling.finish(bytes_admitted);
     drop(work_tx);
     // Drop the caller's sender so the absorber's drain ends when the committers exit.
