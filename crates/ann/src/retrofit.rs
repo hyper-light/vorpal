@@ -205,11 +205,27 @@ fn gershgorin_rho(edges: &RetroEdges, clamped: Option<&[bool]>, alpha: f64) -> f
   rho
 }
 
+/// Stage row `i` of a `dim`-wide f32 matrix into cache ahead of its use. The 64 B stride
+/// covers both 64 B (x86) and 128 B (Apple Silicon) cache lines, as in
+/// [`crate::qmatrix::QuantMatrix::prefetch_row`].
+#[inline]
+fn prefetch_row(m: &[f32], i: usize, dim: usize) {
+  let row = &m[i * dim..(i + 1) * dim];
+  let base = row.as_ptr().cast::<u8>();
+  let bytes = std::mem::size_of_val(row);
+  let mut off = 0usize;
+  while off < bytes {
+    vorpal_mem::prefetch_read(base.wrapping_add(off));
+    off += 64;
+  }
+}
+
 /// One Chebyshev-extrapolated Jacobi sweep (Golub & Varga 1961): computes
 /// `X_{k+1}[i] = ω · (J_i(X_k) − X_{k-1}[i]) + X_{k-1}[i]` directly in-place over
 /// `prev_and_next` (which enters holding `X_{k-1}` and exits holding `X_{k+1}`), using
 /// ZERO extra working buffer. Rows are independent and write-disjoint → bit-identical
-/// at any thread count.
+/// at any thread count. With `settled`, `prev_and_next` already holds the anchor on every
+/// clamped or edgeless row (an earlier sweep wrote it there), so those rows are skipped.
 #[allow(clippy::too_many_arguments)]
 fn sweep_chebyshev(
   x: &[f32],
@@ -219,6 +235,7 @@ fn sweep_chebyshev(
   clamped: Option<&[bool]>,
   alpha: f64,
   omega: f64,
+  settled: bool,
   prev_and_next: &mut [f32],
 ) {
   prev_and_next
@@ -227,17 +244,22 @@ fn sweep_chebyshev(
     .for_each_init(
       || vec![0.0f64; dim],
       |acc, (i, row_buf)| {
-        let anchor = &anchors[i * dim..(i + 1) * dim];
         let (start, end) = (edges.offsets[i] as usize, edges.offsets[i + 1] as usize);
         if clamped.is_some_and(|c| c[i]) || start == end {
-          row_buf.copy_from_slice(anchor);
+          if !settled {
+            row_buf.copy_from_slice(&anchors[i * dim..(i + 1) * dim]);
+          }
           return;
         }
+        let anchor = &anchors[i * dim..(i + 1) * dim];
         for (slot_acc, &anc) in acc.iter_mut().zip(anchor) {
           *slot_acc = alpha * anc as f64;
         }
         let mut weight_sum = 0.0f64;
         for slot in start..end {
+          if slot + 1 < end {
+            prefetch_row(x, edges.targets[slot + 1] as usize, dim);
+          }
           let weight = edges.weights[slot] as f64;
           weight_sum += weight;
           let neighbor = edges.targets[slot] as usize;
@@ -256,7 +278,9 @@ fn sweep_chebyshev(
     );
 }
 
-/// Plain Jacobi sweep parameterized by optional `clamped` mask and `alpha` weight.
+/// Plain Jacobi sweep parameterized by optional `clamped` mask and `alpha` weight. With
+/// `settled`, `next` already holds the anchor on every clamped or edgeless row.
+#[allow(clippy::too_many_arguments)]
 fn sweep_masked(
   x: &[f32],
   anchors: &[f32],
@@ -264,6 +288,7 @@ fn sweep_masked(
   edges: &RetroEdges,
   clamped: Option<&[bool]>,
   alpha: f64,
+  settled: bool,
   next: &mut [f32],
 ) {
   next
@@ -272,17 +297,22 @@ fn sweep_masked(
     .for_each_init(
       || vec![0.0f64; dim],
       |acc, (i, row_out)| {
-        let anchor = &anchors[i * dim..(i + 1) * dim];
         let (start, end) = (edges.offsets[i] as usize, edges.offsets[i + 1] as usize);
         if clamped.is_some_and(|c| c[i]) || start == end {
-          row_out.copy_from_slice(anchor);
+          if !settled {
+            row_out.copy_from_slice(&anchors[i * dim..(i + 1) * dim]);
+          }
           return;
         }
+        let anchor = &anchors[i * dim..(i + 1) * dim];
         for (slot_acc, &anc) in acc.iter_mut().zip(anchor) {
           *slot_acc = alpha * anc as f64;
         }
         let mut weight_sum = 0.0f64;
         for slot in start..end {
+          if slot + 1 < end {
+            prefetch_row(x, edges.targets[slot + 1] as usize, dim);
+          }
           let weight = edges.weights[slot] as f64;
           weight_sum += weight;
           let neighbor = edges.targets[slot] as usize;
@@ -300,7 +330,9 @@ fn sweep_masked(
 }
 
 /// Fixed-order Ψ evaluation parameterized by optional `clamped` mask and `alpha` weight:
-/// `Σ_{i free} α·‖xᵢ − qᵢ‖² + Σ_{(i,j)} ½ wᵢⱼ·‖xᵢ − xⱼ‖²`.
+/// `Σ_{i free} α·‖xᵢ − qᵢ‖² + Σ_{(i,j)} ½ wᵢⱼ·‖xᵢ − xⱼ‖²`. With `edgeless_at_anchor`
+/// (true of any matrix a sweep wrote), every edgeless row equals its anchor bit-for-bit,
+/// so its term is exactly `+0.0` and the row is skipped without changing the sum.
 fn psi_masked(
   x: &[f32],
   anchors: &[f32],
@@ -308,6 +340,7 @@ fn psi_masked(
   edges: &RetroEdges,
   clamped: Option<&[bool]>,
   alpha: f64,
+  edgeless_at_anchor: bool,
 ) -> f64 {
   const CHUNK_ROWS: usize = 4096;
   let partials: Vec<f64> = x
@@ -317,6 +350,10 @@ fn psi_masked(
       let mut total = 0.0f64;
       for (local, row) in rows.chunks_exact(dim).enumerate() {
         let i = chunk_index * CHUNK_ROWS + local;
+        let (start, end) = (edges.offsets[i] as usize, edges.offsets[i + 1] as usize);
+        if edgeless_at_anchor && start == end {
+          continue;
+        }
         if !clamped.is_some_and(|c| c[i]) {
           let anchor = &anchors[i * dim..(i + 1) * dim];
           let mut anc_dist = 0.0f64;
@@ -326,8 +363,10 @@ fn psi_masked(
           }
           total += alpha * anc_dist;
         }
-        let (start, end) = (edges.offsets[i] as usize, edges.offsets[i + 1] as usize);
         for slot in start..end {
+          if slot + 1 < end {
+            prefetch_row(x, edges.targets[slot + 1] as usize, dim);
+          }
           let neighbor = edges.targets[slot] as usize;
           let weight = edges.weights[slot] as f64;
           let other = &x[neighbor * dim..(neighbor + 1) * dim];
@@ -382,7 +421,7 @@ fn retrofit_core(
   }
   edges.validate(n)?;
 
-  let initial_psi = psi_masked(x, anchors, dim, edges, clamped, alpha);
+  let initial_psi = psi_masked(x, anchors, dim, edges, clamped, alpha, false);
   let floor = initial_psi * f32::EPSILON as f64;
   let rho = gershgorin_rho(edges, clamped, alpha);
   let rho_sq = rho * rho;
@@ -391,14 +430,18 @@ fn retrofit_core(
   let mut previous_psi = initial_psi;
   let mut sweeps = 0usize;
   let mut in_next = false;
+  // Sweeps alternate destinations (`next`, then `x`, then `next`, ...), and every sweep
+  // writes the anchor into clamped and edgeless rows; from the third sweep on, the
+  // destination already holds them.
+  let settled = |sweeps: usize| sweeps >= 2;
   let (mut current, mut scratch) = (x, next);
   loop {
     let current_psi = if sweeps == 0 || !use_cheb {
-      sweep_masked(current, anchors, dim, edges, clamped, alpha, scratch);
+      sweep_masked(current, anchors, dim, edges, clamped, alpha, settled(sweeps), scratch);
       std::mem::swap(&mut current, &mut scratch);
       in_next = !in_next;
       sweeps += 1;
-      let p = psi_masked(current, anchors, dim, edges, clamped, alpha);
+      let p = psi_masked(current, anchors, dim, edges, clamped, alpha, true);
       if p > previous_psi {
         return Err(format!(
           "retrofit: Ψ increased at sweep {sweeps} ({previous_psi} → {p})"
@@ -412,8 +455,18 @@ fn retrofit_core(
       } else {
         1.0 / (1.0 - 0.25 * rho_sq * omega)
       };
-      sweep_chebyshev(current, anchors, dim, edges, clamped, alpha, omega, scratch);
-      let cand_psi = psi_masked(scratch, anchors, dim, edges, clamped, alpha);
+      sweep_chebyshev(
+        current,
+        anchors,
+        dim,
+        edges,
+        clamped,
+        alpha,
+        omega,
+        settled(sweeps),
+        scratch,
+      );
+      let cand_psi = psi_masked(scratch, anchors, dim, edges, clamped, alpha, true);
       if cand_psi <= previous_psi {
         std::mem::swap(&mut current, &mut scratch);
         in_next = !in_next;
@@ -423,11 +476,11 @@ fn retrofit_core(
         // Extrapolated step overshot near machine floor; `current` STILL holds X_k.
         // Fall back to a proven-descent plain Jacobi step and finish with Jacobi.
         use_cheb = false;
-        sweep_masked(current, anchors, dim, edges, clamped, alpha, scratch);
+        sweep_masked(current, anchors, dim, edges, clamped, alpha, true, scratch);
         std::mem::swap(&mut current, &mut scratch);
         in_next = !in_next;
         sweeps += 1;
-        let p = psi_masked(current, anchors, dim, edges, clamped, alpha);
+        let p = psi_masked(current, anchors, dim, edges, clamped, alpha, true);
         if p > previous_psi {
           return Err(format!(
             "retrofit: Ψ increased at sweep {sweeps} ({previous_psi} → {p})"
@@ -1580,4 +1633,107 @@ mod tests {
       single.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
     );
   }
+}
+
+#[cfg(test)]
+mod sweep_parity_tests {
+  use super::*;
+
+  /// Sparse symmetric graph over `n` rows where roughly 40% of rows have no edges, with
+  /// varied weights — the shape where edgeless and clamped rows take the skip paths.
+  fn sparse_edges(n: usize) -> RetroEdges {
+    let mut adj: Vec<Vec<(u32, f32)>> = vec![Vec::new(); n];
+    let mut s = 0x2545_F491_4F6C_DD1Du64;
+    for a in 0..n {
+      if a % 5 < 2 {
+        continue;
+      }
+      for _ in 0..3 {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        let b = (s % n as u64) as usize;
+        if b == a || b % 5 < 2 {
+          continue;
+        }
+        let w = 0.25 + (s >> 59) as f32 * 0.5;
+        adj[a].push((b as u32, w));
+        adj[b].push((a as u32, w));
+      }
+    }
+    let mut offsets = vec![0u64];
+    let mut targets = Vec::new();
+    let mut weights = Vec::new();
+    for list in &mut adj {
+      list.sort_by_key(|&(t, _)| t);
+      for &(t, w) in list.iter() {
+        targets.push(t);
+        weights.push(w);
+      }
+      offsets.push(targets.len() as u64);
+    }
+    RetroEdges {
+      offsets,
+      targets,
+      weights,
+    }
+  }
+
+  fn fingerprint(x: &[f32], report: &RetrofitReport) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut eat = |v: u64| {
+      for b in v.to_le_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+      }
+    };
+    for &v in x {
+      eat(v.to_bits() as u64);
+    }
+    eat(report.sweeps as u64);
+    eat(report.initial_psi.to_bits());
+    eat(report.final_psi.to_bits());
+    h
+  }
+
+  fn run_both(anchors: &[f32], dim: usize, edges: &RetroEdges) -> (u64, u64) {
+    let n = anchors.len() / dim;
+    let mut x = anchors.to_vec();
+    let mut next = vec![0.0f32; anchors.len()];
+    let free = retrofit_into(anchors, &mut x, &mut next, dim, edges).unwrap();
+    let plain = fingerprint(&x, &free);
+    let clamped: Vec<bool> = (0..n).map(|i| i % 7 == 3).collect();
+    let mut x = anchors.to_vec();
+    let mut next = vec![0.0f32; anchors.len()];
+    let report = retrofit_clamped_into(anchors, &clamped, 0.5, &mut x, &mut next, dim, edges).unwrap();
+    (plain, fingerprint(&x, &report))
+  }
+
+  #[test]
+  fn retrofit_output_is_thread_invariant_and_matches_pre_rewrite_golden() {
+    let (n, dim) = (600usize, 24usize);
+    let mut s = 0x9E37_79B9_7F4A_7C15u64;
+    let anchors: Vec<f32> = (0..n * dim)
+      .map(|_| {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        ((s >> 40) as f32 / (1u64 << 24) as f32) - 0.5
+      })
+      .collect();
+    let edges = sparse_edges(n);
+    let many = run_both(&anchors, dim, &edges);
+    let one = rayon::ThreadPoolBuilder::new()
+      .num_threads(1)
+      .build()
+      .unwrap()
+      .install(|| run_both(&anchors, dim, &edges));
+    eprintln!("retrofit fingerprints: {:#018x} {:#018x}", one.0, one.1);
+    assert_eq!(one, many, "retrofit output must not depend on thread count");
+    assert_eq!(one, PRE_REWRITE_GOLDEN, "retrofit output drifted from the pre-rewrite solver");
+  }
+
+  /// Fingerprints of this exact input under the solver as of 42587b0 (before the
+  /// edgeless-row skips and neighbor prefetch) — the independent oracle for bit-identity.
+  const PRE_REWRITE_GOLDEN: (u64, u64) = (0xe4f5_fc9f_7773_0452, 0x66cb_3540_ade9_2456);
 }

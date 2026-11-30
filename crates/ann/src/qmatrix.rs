@@ -428,6 +428,20 @@ pub(crate) trait QuantSpace: Sync {
   fn dist_sq(&self, a: u32, b: u32) -> f32;
   fn dist_sq_x4(&self, rows: [u32; 4], q: u32) -> [f32; 4];
   fn prefetch_row(&self, i: u32);
+  /// Hash of row `i`'s stored representation: its codes plus every per-row scalar the
+  /// distance reads. Equal rows hash equal.
+  fn row_hash(&self, i: u32) -> u64;
+  /// Whether rows `a` and `b` store identical representations (so every distance from
+  /// either is identical).
+  fn same_row(&self, a: u32, b: u32) -> bool;
+}
+
+fn hash_row(codes: &[impl std::hash::Hash], scalars: [f32; 2]) -> u64 {
+  use std::hash::{Hash, Hasher};
+  let mut h = std::hash::DefaultHasher::new();
+  codes.hash(&mut h);
+  scalars.map(f32::to_bits).hash(&mut h);
+  h.finish()
 }
 
 impl QuantSpace for QuantMatrix {
@@ -474,6 +488,18 @@ impl QuantSpace for QuantMatrix {
   #[inline]
   fn prefetch_row(&self, i: u32) {
     QuantMatrix::prefetch_row(self, i);
+  }
+
+  fn row_hash(&self, i: u32) -> u64 {
+    let i = i as usize;
+    hash_row(self.row_codes(i as u32), [self.scales[i], self.snorm[i]])
+  }
+
+  fn same_row(&self, a: u32, b: u32) -> bool {
+    let (ai, bi) = (a as usize, b as usize);
+    self.row_codes(a) == self.row_codes(b)
+      && self.scales[ai].to_bits() == self.scales[bi].to_bits()
+      && self.snorm[ai].to_bits() == self.snorm[bi].to_bits()
   }
 }
 
@@ -772,6 +798,18 @@ impl QuantSpace for QuantMatrixQ4 {
   #[inline]
   fn prefetch_row(&self, i: u32) {
     QuantMatrixQ4::prefetch_row(self, i);
+  }
+
+  fn row_hash(&self, i: u32) -> u64 {
+    let i = i as usize;
+    hash_row(self.row_codes(i as u32), [self.scales[i], self.snorm[i]])
+  }
+
+  fn same_row(&self, a: u32, b: u32) -> bool {
+    let (ai, bi) = (a as usize, b as usize);
+    self.row_codes(a) == self.row_codes(b)
+      && self.scales[ai].to_bits() == self.scales[bi].to_bits()
+      && self.snorm[ai].to_bits() == self.snorm[bi].to_bits()
   }
 }
 
@@ -1193,6 +1231,18 @@ impl QuantSpace for QuantMatrixRBQ2 {
   #[inline]
   fn prefetch_row(&self, i: u32) {
     QuantMatrixRBQ2::prefetch_row(self, i);
+  }
+
+  fn row_hash(&self, i: u32) -> u64 {
+    let i = i as usize;
+    hash_row(self.row_codes(i as u32), [self.o_dot_y[i], self.inv_y_norm[i]])
+  }
+
+  fn same_row(&self, a: u32, b: u32) -> bool {
+    let (ai, bi) = (a as usize, b as usize);
+    self.row_codes(a) == self.row_codes(b)
+      && self.o_dot_y[ai].to_bits() == self.o_dot_y[bi].to_bits()
+      && self.inv_y_norm[ai].to_bits() == self.inv_y_norm[bi].to_bits()
   }
 }
 

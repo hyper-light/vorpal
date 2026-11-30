@@ -1762,6 +1762,28 @@ mod range_scan_tests {
   }
 
   #[test]
+  fn saved_vamana_tier_is_byte_identical_across_thread_counts() {
+    let dim = 32;
+    let rows: Vec<(u64, Vec<f32>)> = (0..2500u64).map(|i| (i * 3 + 7, vector_for(i, dim))).collect();
+    let saved_with = |threads: usize, tag: &str| -> Vec<u8> {
+      let built = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build()
+        .unwrap()
+        .install(|| AnnIndex::build(dim, rows.clone(), Some(AnnConfig::Vamana)));
+      let path = std::env::temp_dir().join(format!("vorpal-ann-threads-{tag}-{}.bin", std::process::id()));
+      built.with_base_stamp(5).save(&path).unwrap();
+      let bytes = fs::read(&path).unwrap();
+      let _ = fs::remove_file(&path);
+      bytes
+    };
+    let one = saved_with(1, "one");
+    let many = saved_with(7, "many");
+    assert!(!one.is_empty());
+    assert!(one == many, "ann.bin bytes must not depend on the build's thread count");
+  }
+
+  #[test]
   fn csls_hubness_round_trips_and_penalizes_cluster_hubs() {
     let dim = 32;
     let mut rows: Vec<(u64, Vec<f32>)> = (0..400u64).map(|i| (i, vector_for(i, dim))).collect();
