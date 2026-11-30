@@ -427,19 +427,53 @@ fn open_names_index(
   Some((hashes, ids))
 }
 
-/// Write `name` under `dir` through a `.tmp` sibling, then atomically swap it in.
+/// Write `name` under `dir` through a unique sibling temp file, then atomically swap it in.
 fn write_via_tmp(
   dir: &Path,
   name: &str,
   write: impl FnOnce(&mut std::io::BufWriter<fs::File>) -> io::Result<()>,
 ) -> io::Result<()> {
   use std::io::Write;
-  let tmp = dir.join(format!("{name}.tmp"));
-  let mut out = std::io::BufWriter::with_capacity(1 << 20, fs::File::create(&tmp)?);
+  use std::sync::atomic::{AtomicU64, Ordering};
+
+  struct TempFileGuard {
+    path: PathBuf,
+    armed: bool,
+  }
+  impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+      if self.armed {
+        let _ = fs::remove_file(&self.path);
+      }
+    }
+  }
+
+  static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(0);
+  let pid = std::process::id();
+  let (tmp, file) = loop {
+    let seq = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
+    let candidate = dir.join(format!(".{name}.{pid}.{seq}.tmp"));
+    match fs::OpenOptions::new()
+      .write(true)
+      .create_new(true)
+      .open(&candidate)
+    {
+      Ok(file) => break (candidate, file),
+      Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+      Err(err) => return Err(err),
+    }
+  };
+  let mut guard = TempFileGuard {
+    path: tmp,
+    armed: true,
+  };
+  let mut out = std::io::BufWriter::with_capacity(1 << 20, file);
   write(&mut out)?;
   out.flush()?;
   drop(out);
-  replace_file(&tmp, &dir.join(name))
+  replace_file(&guard.path, &dir.join(name))?;
+  guard.armed = false;
+  Ok(())
 }
 
 /// Atomic-replace rename (POSIX semantics; Windows needs the destination cleared first).
@@ -606,6 +640,62 @@ impl HeapSlab {
   }
 }
 
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileIdentity {
+  dev: u64,
+  ino: u64,
+}
+
+#[cfg(unix)]
+impl FileIdentity {
+  fn from_metadata(meta: &fs::Metadata) -> Self {
+    use std::os::unix::fs::MetadataExt;
+    Self {
+      dev: meta.dev(),
+      ino: meta.ino(),
+    }
+  }
+
+  fn of_file(file: &fs::File) -> Option<Self> {
+    file.metadata().ok().map(|m| Self::from_metadata(&m))
+  }
+
+  fn of_path(path: &Path) -> Option<Self> {
+    fs::metadata(path).ok().map(|m| Self::from_metadata(&m))
+  }
+}
+
+/// Provenance of a single-slab graph's flat string heap on disk, separating the streamed
+/// staging file from a flat-loaded generation's `strings.heap`.
+enum HeapOrigin {
+  /// In-RAM seal or bucketed load: no single flat heap file on disk.
+  None,
+  /// Cold streaming seal (`KgWriter::stream_heap_to`) backed by `HeapSlab::Disk`'s open fd.
+  /// `published` guards the one-shot fast-path rename so concurrent or repeated saves fall
+  /// back to copying from the open fd without racing on `strings.heap.tmp`.
+  Streamed {
+    staged_path: PathBuf,
+    published: std::sync::atomic::AtomicBool,
+  },
+  /// Flat generation loaded from `path`, with inode identity captured from the opened fd.
+  Loaded {
+    path: PathBuf,
+    #[cfg(unix)]
+    identity: Option<FileIdentity>,
+  },
+}
+
+impl HeapOrigin {
+  fn parent_dir(&self) -> Option<&Path> {
+    match self {
+      Self::None => None,
+      Self::Streamed { staged_path, .. } => staged_path.parent(),
+      Self::Loaded { path, .. } => path.parent(),
+    }
+  }
+}
+
 /// A queryable knowledge graph: a node segment (SoA columns) + string heap + compacted graph.
 pub struct Kg {
   /// Node slabs covering the dense id space in order — ONE for a sealed in-RAM graph or a
@@ -621,10 +711,9 @@ pub struct Kg {
   /// mapped zero-copy. `None` for index dirs written before the sidecar existed — lookups
   /// fall back to the parallel scan.
   names: Option<(vorpal_mem::PodColumn<u64>, vorpal_mem::PodColumn<u64>)>,
-  /// Where the (flat) heap bytes already live on disk, when they do (streamed commit or
-  /// flat load) — lets `save` rename or skip instead of rewriting a file readers may have
-  /// mapped. Always `None` for bucketed loads.
-  heap_file: Option<std::path::PathBuf>,
+  /// On-disk provenance of a flat graph's string heap (streamed commit or flat load) —
+  /// lets `save_nodes_flat` rename or skip only when file identity matches.
+  heap_origin: HeapOrigin,
   /// The generation directory this graph was loaded from (`None` for in-RAM seals) — the
   /// anchor for lazy sidecars (communities) under either layout.
   home_dir: Option<std::path::PathBuf>,
@@ -649,27 +738,10 @@ impl Kg {
     graph: Graph,
     directory: SegmentDirectory,
   ) -> Result<Self, SegmentError> {
-    Self::with_heap_column(
-      nodes,
-      vorpal_mem::PodColumn::from_vec(heap),
-      None,
-      graph,
-      directory,
-    )
-  }
-
-  /// Construct over an already-built heap column — the loaded flat path.
-  pub(crate) fn with_heap_column(
-    nodes: Segment,
-    heap: vorpal_mem::PodColumn<u8>,
-    heap_file: Option<std::path::PathBuf>,
-    graph: Graph,
-    directory: SegmentDirectory,
-  ) -> Result<Self, SegmentError> {
     Self::with_slabs(
       vec![nodes],
-      vec![HeapSlab::InMemory(heap)],
-      heap_file,
+      vec![HeapSlab::InMemory(vorpal_mem::PodColumn::from_vec(heap))],
+      HeapOrigin::None,
       None,
       graph,
       directory,
@@ -688,16 +760,20 @@ impl Kg {
     directory: SegmentDirectory,
   ) -> Result<Self, SegmentError> {
     let heap = HeapSlab::Disk { file, len, mapped };
-    Self::with_slabs(vec![nodes], vec![heap], Some(path), None, graph, directory)
+    let origin = HeapOrigin::Streamed {
+      staged_path: path,
+      published: std::sync::atomic::AtomicBool::new(false),
+    };
+    Self::with_slabs(vec![nodes], vec![heap], origin, None, graph, directory)
   }
 
   /// The general constructor: parallel node/heap slabs covering the dense id space in
   /// directory order. Single-slab callers are the sealed/flat paths; the bucketed load
   /// hands one slab per bucket.
-  pub(crate) fn with_slabs(
+  fn with_slabs(
     segments: Vec<Segment>,
     heaps: Vec<HeapSlab>,
-    heap_file: Option<std::path::PathBuf>,
+    heap_origin: HeapOrigin,
     home_dir: Option<std::path::PathBuf>,
     graph: Graph,
     directory: SegmentDirectory,
@@ -718,7 +794,7 @@ impl Kg {
       cols,
       heaps,
       total_rows,
-      heap_file,
+      heap_origin,
       home_dir,
       names: None,
       evidence: std::sync::OnceLock::new(),
@@ -735,7 +811,7 @@ impl Kg {
       let dir = self
         .home_dir
         .as_deref()
-        .or_else(|| self.heap_file.as_ref()?.parent())?;
+        .or_else(|| self.heap_origin.parent_dir())?;
       crate::communities::load(dir, self.node_segment_stamp(), self.node_count())
     });
     table.as_ref()?.get(id.raw() as usize).copied()
@@ -1581,15 +1657,53 @@ impl Kg {
     }
     write_via_tmp(dir, "nodes.vseg", |out| out.write_all(self.segments[0].bytes()))?;
     let heap_final = dir.join("strings.heap");
-    match &self.heap_file {
-      // Streamed commit: publish the existing tmp file when still present; if already renamed
-      // or unlinked (e.g. repeated save), fall through to copy from the open fd.
-      Some(existing) if *existing == dir.join("strings.heap.tmp") && existing.exists() => {
-        replace_file(existing, &heap_final)
+    let copy_heap = || write_via_tmp(dir, "strings.heap", |out| self.heaps[0].copy_to(out));
+    match (&self.heap_origin, &self.heaps[0]) {
+      (
+        HeapOrigin::Streamed {
+          staged_path,
+          published,
+        },
+        HeapSlab::Disk { file, .. },
+      ) => {
+        use std::sync::atomic::Ordering;
+        let heap_tmp = dir.join("strings.heap.tmp");
+        #[cfg(unix)]
+        let can_rename = {
+          let _ = staged_path;
+          !published.load(Ordering::Acquire)
+            && FileIdentity::of_file(file)
+              .is_some_and(|id| FileIdentity::of_path(&heap_tmp) == Some(id))
+        };
+        #[cfg(not(unix))]
+        let can_rename = {
+          let _ = file;
+          !published.load(Ordering::Acquire)
+            && fs::canonicalize(staged_path)
+              .ok()
+              .is_some_and(|s| fs::canonicalize(&heap_tmp).ok().is_some_and(|t| s == t))
+        };
+        if can_rename && !published.swap(true, Ordering::AcqRel) {
+          match replace_file(&heap_tmp, &heap_final) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => copy_heap(),
+            Err(err) => Err(err),
+          }
+        } else {
+          copy_heap()
+        }
       }
-      // Loaded from this very directory: identical bytes are already in place.
-      Some(existing) if *existing == heap_final && existing.exists() => Ok(()),
-      _ => write_via_tmp(dir, "strings.heap", |out| self.heaps[0].copy_to(out)),
+      #[cfg(unix)]
+      (HeapOrigin::Loaded { identity, .. }, _) => {
+        if identity.is_some_and(|id| FileIdentity::of_path(&heap_final) == Some(id)) {
+          Ok(())
+        } else {
+          copy_heap()
+        }
+      }
+      #[cfg(not(unix))]
+      (HeapOrigin::Loaded { .. }, _) => copy_heap(),
+      _ => copy_heap(),
     }?;
     // One truth per directory: a format downgrade must retire the bucketed layout, or the
     // sniff (bucketed first) would resurrect stale nodes.
@@ -2227,7 +2341,7 @@ impl Kg {
     let dir = &resolve_index_dir(dir);
     crate::phase_stamp("kg load: nodes");
     let bucketed = dir.join(NODES_TOC).is_file();
-    let (segments, heaps, heap_file, directory) = if bucketed {
+    let (segments, heaps, heap_origin, directory) = if bucketed {
       Self::open_bucketed_slabs(dir)?
     } else {
       Self::open_flat_slabs(dir)?
@@ -2283,7 +2397,7 @@ impl Kg {
     let mut kg = Self::with_slabs(
       segments,
       heaps,
-      heap_file,
+      heap_origin,
       Some(dir.to_path_buf()),
       graph,
       directory,
@@ -2325,16 +2439,20 @@ impl Kg {
   fn open_flat_slabs(
     dir: &Path,
   ) -> Result<
-    (Vec<Segment>, Vec<HeapSlab>, Option<PathBuf>, SegmentDirectory),
+    (Vec<Segment>, Vec<HeapSlab>, HeapOrigin, SegmentDirectory),
     SegmentError,
   > {
     let nodes_path = dir.join("nodes.vseg");
     let size = fs::metadata(&nodes_path)?.len();
     let policy = ResourcePolicy::probe(CorpusProbe::new(size, 1));
     let nodes = Segment::open_file(&nodes_path, &policy)?;
+    let heap_path = dir.join("strings.heap");
+    let heap_file = fs::File::open(&heap_path)?;
+    #[cfg(unix)]
+    let identity = FileIdentity::of_file(&heap_file);
     let heap_store = std::sync::Arc::new(
-      vorpal_mem::MappedStore::map_file(
-        &dir.join("strings.heap"),
+      vorpal_mem::MappedStore::map_open_file(
+        &heap_file,
         vorpal_mem::StoreKind::VectorsFull,
         vorpal_mem::AccessPattern::Random,
         vorpal_mem::Hotness::Hot,
@@ -2350,7 +2468,11 @@ impl Kg {
     Ok((
       vec![nodes],
       vec![HeapSlab::InMemory(heap)],
-      Some(dir.join("strings.heap")),
+      HeapOrigin::Loaded {
+        path: heap_path,
+        #[cfg(unix)]
+        identity,
+      },
       directory,
     ))
   }
@@ -2364,7 +2486,7 @@ impl Kg {
   fn open_bucketed_slabs(
     dir: &Path,
   ) -> Result<
-    (Vec<Segment>, Vec<HeapSlab>, Option<PathBuf>, SegmentDirectory),
+    (Vec<Segment>, Vec<HeapSlab>, HeapOrigin, SegmentDirectory),
     SegmentError,
   > {
     let toc = NodesToc::load(&dir.join(NODES_TOC))
@@ -2418,7 +2540,7 @@ impl Kg {
       segments.push(segment);
       heaps.push(HeapSlab::InMemory(heap));
     }
-    Ok((segments, heaps, None, directory))
+    Ok((segments, heaps, HeapOrigin::None, directory))
   }
 }
 
@@ -2544,5 +2666,242 @@ mod node_id_map_tests {
     for (id, got) in rows {
       assert_eq!(got, Some((1000 + u64::from(id / ROWS_PER_FILE), id % ROWS_PER_FILE)));
     }
+  }
+}
+
+#[cfg(test)]
+mod flat_save_tests {
+  use std::fs;
+  use std::path::{Path, PathBuf};
+  use std::sync::atomic::{AtomicU64, Ordering};
+
+  use super::{EdgeType, Kg, NodeId, SymbolKind};
+  use crate::{KgWriter, NodeDef};
+
+  struct TestDir(PathBuf);
+
+  impl TestDir {
+    fn new(tag: &str) -> Self {
+      static SEQ: AtomicU64 = AtomicU64::new(0);
+      let dir = std::env::temp_dir().join(format!(
+        "vorpal-kg-flat-save-{}-{tag}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+      ));
+      let _ = fs::remove_dir_all(&dir);
+      fs::create_dir_all(&dir).expect("create test dir");
+      Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+      &self.0
+    }
+  }
+
+  impl Drop for TestDir {
+    fn drop(&mut self) {
+      let _ = fs::remove_dir_all(&self.0);
+    }
+  }
+
+  fn populate_alpha(w: &mut KgWriter) {
+    let mut shard = KgWriter::new();
+    let file_a = shard.define(NodeDef {
+      kind: SymbolKind::File,
+      name: "/repo/a.c",
+      entity_path: "",
+      path: "/repo/a.c",
+      signature: "",
+      exported: true,
+      content_hash: 1,
+      span: (0, 0),
+    });
+    let sym_a = shard.define(NodeDef {
+      kind: SymbolKind::Function,
+      name: "alpha",
+      entity_path: "alpha",
+      path: "/repo/a.c",
+      signature: "int alpha(void)",
+      exported: true,
+      content_hash: 2,
+      span: (1, 20),
+    });
+    shard.add_edge(file_a, sym_a, EdgeType::DEFINES);
+    w.absorb(&mut shard);
+  }
+
+  fn populate_beta(w: &mut KgWriter) {
+    let mut shard = KgWriter::new();
+    let file_b = shard.define(NodeDef {
+      kind: SymbolKind::File,
+      name: "/repo/bbbbbbbb.c",
+      entity_path: "",
+      path: "/repo/bbbbbbbb.c",
+      signature: "",
+      exported: true,
+      content_hash: 10,
+      span: (0, 0),
+    });
+    let sym_b = shard.define(NodeDef {
+      kind: SymbolKind::Function,
+      name: "ZZZZZZZZ_OTHER_GRAPH",
+      entity_path: "ZZZZZZZZ_OTHER_GRAPH",
+      path: "/repo/bbbbbbbb.c",
+      signature: "void ZZZZZZZZ_OTHER_GRAPH(void)",
+      exported: true,
+      content_hash: 20,
+      span: (1, 40),
+    });
+    shard.add_edge(file_b, sym_b, EdgeType::DEFINES);
+    w.absorb(&mut shard);
+  }
+
+  fn build_streamed(heap_tmp: &Path, populate: impl FnOnce(&mut KgWriter)) -> Kg {
+    let mut w = KgWriter::new();
+    w.stream_heap_to(heap_tmp).expect("stream_heap_to");
+    populate(&mut w);
+    w.finalize_streamed_heap().expect("finalize_streamed_heap");
+    w.seal()
+  }
+
+  #[test]
+  fn aliased_path_flat_save_preserves_unmapped_and_mapped_disk_heap() {
+    for pre_map in [false, true] {
+      let root = TestDir::new(if pre_map { "alias-mapped" } else { "alias-unmapped" });
+      let real_dir = root.path().join("real");
+      fs::create_dir_all(&real_dir).expect("create real dir");
+      let canon_dir = fs::canonicalize(&real_dir).expect("canonicalize");
+      #[cfg(unix)]
+      let alias_dir = {
+        let link = root.path().join("alias");
+        std::os::unix::fs::symlink(&real_dir, &link).expect("symlink alias");
+        link
+      };
+      #[cfg(not(unix))]
+      let alias_dir = real_dir.join(".").join("..").join("real");
+      assert_ne!(alias_dir, canon_dir);
+
+      let kg = build_streamed(&alias_dir.join("strings.heap.tmp"), populate_alpha);
+      if pre_map {
+        assert_eq!(kg.node_name(NodeId::new(1)), Some("alpha"));
+        assert!(kg.disk_heap_is_mapped());
+      } else {
+        assert!(!kg.disk_heap_is_mapped());
+      }
+
+      kg.save(&canon_dir).expect("save via canonical alias");
+      assert_eq!(kg.node_name(NodeId::new(1)), Some("alpha"));
+      assert_eq!(kg.node_path(NodeId::new(1)), Some("/repo/a.c"));
+
+      let loaded = Kg::load(&canon_dir).expect("reload");
+      assert_eq!(loaded.node_name(NodeId::new(1)), Some("alpha"));
+      assert_eq!(loaded.node_path(NodeId::new(1)), Some("/repo/a.c"));
+    }
+  }
+
+  #[test]
+  fn repeat_flat_save_ignores_stale_partial_tmp() {
+    let root = TestDir::new("stale-tmp");
+    let dir = root.path();
+    let heap_tmp = dir.join("strings.heap.tmp");
+    let kg = build_streamed(&heap_tmp, populate_alpha);
+    kg.save(dir).expect("first save");
+
+    fs::write(&heap_tmp, b"PARTIAL").expect("plant partial tmp");
+    kg.save(dir).expect("second save");
+
+    let loaded = Kg::load(dir).expect("reload");
+    assert_eq!(loaded.node_name(NodeId::new(1)), Some("alpha"));
+    assert_eq!(loaded.node_path(NodeId::new(1)), Some("/repo/a.c"));
+    assert_eq!(fs::read(&heap_tmp).expect("read partial"), b"PARTIAL");
+  }
+
+  #[test]
+  fn repeat_flat_save_does_not_hijack_foreign_writer_tmp() {
+    let root = TestDir::new("foreign-tmp");
+    let dir = root.path();
+    let heap_tmp = dir.join("strings.heap.tmp");
+    let kg1 = build_streamed(&heap_tmp, populate_alpha);
+    kg1.save(dir).expect("save kg1");
+
+    let mut w2 = KgWriter::new();
+    w2.stream_heap_to(&heap_tmp).expect("foreign stream_heap_to");
+    populate_beta(&mut w2);
+    w2.finalize_streamed_heap().expect("foreign finalize");
+    let foreign_bytes = fs::read(&heap_tmp).expect("read foreign tmp");
+
+    kg1.save(dir).expect("resave kg1");
+    let loaded = Kg::load(dir).expect("reload kg1");
+    assert_eq!(loaded.node_name(NodeId::new(1)), Some("alpha"));
+    assert_eq!(loaded.node_path(NodeId::new(1)), Some("/repo/a.c"));
+    assert_eq!(
+      fs::read(&heap_tmp).expect("foreign tmp untouched"),
+      foreign_bytes
+    );
+  }
+
+  #[test]
+  fn loaded_kg_rewrites_strings_heap_after_dir_overwrite_and_skips_when_unchanged() {
+    let root = TestDir::new("loaded-overwrite");
+    let dir = root.path();
+
+    let mut w1 = KgWriter::new();
+    populate_alpha(&mut w1);
+    w1.seal().save(dir).expect("save alpha");
+    let loaded1 = Kg::load(dir).expect("load alpha");
+
+    #[cfg(unix)]
+    let orig_id = super::FileIdentity::of_path(&dir.join("strings.heap")).expect("orig id");
+    loaded1.save(dir).expect("resave unchanged");
+    #[cfg(unix)]
+    assert_eq!(
+      super::FileIdentity::of_path(&dir.join("strings.heap")),
+      Some(orig_id),
+      "unchanged loaded Kg should keep the same strings.heap inode"
+    );
+
+    let mut w2 = KgWriter::new();
+    populate_beta(&mut w2);
+    w2.seal().save(dir).expect("overwrite with beta");
+
+    loaded1.save(dir).expect("resave alpha after overwrite");
+    let reloaded = Kg::load(dir).expect("reload restored alpha");
+    assert_eq!(reloaded.node_name(NodeId::new(1)), Some("alpha"));
+    assert_eq!(reloaded.node_path(NodeId::new(1)), Some("/repo/a.c"));
+  }
+
+  #[test]
+  fn concurrent_flat_saves_succeed_without_corruption_or_leftover_tmps() {
+    let root = TestDir::new("concurrent");
+    let streamed_dir = root.path().join("streamed");
+    fs::create_dir_all(&streamed_dir).expect("create streamed dir");
+    let streamed_kg = build_streamed(&streamed_dir.join("strings.heap.tmp"), populate_alpha);
+
+    let barrier = std::sync::Barrier::new(4);
+    std::thread::scope(|s| {
+      for _ in 0..4 {
+        s.spawn(|| {
+          barrier.wait();
+          for _ in 0..4 {
+            streamed_kg.save(&streamed_dir).expect("concurrent streamed save");
+          }
+        });
+      }
+    });
+    assert_eq!(streamed_kg.node_name(NodeId::new(1)), Some("alpha"));
+    let loaded = Kg::load(&streamed_dir).expect("reload after concurrent streamed save");
+    assert_eq!(loaded.node_name(NodeId::new(1)), Some("alpha"));
+    assert_eq!(loaded.node_path(NodeId::new(1)), Some("/repo/a.c"));
+
+    let leftover_tmps: Vec<String> = fs::read_dir(&streamed_dir)
+      .expect("read_dir")
+      .flatten()
+      .filter_map(|e| e.file_name().into_string().ok())
+      .filter(|name| name.ends_with(".tmp"))
+      .collect();
+    assert!(
+      leftover_tmps.is_empty(),
+      "concurrent save left temp files behind: {leftover_tmps:?}"
+    );
   }
 }

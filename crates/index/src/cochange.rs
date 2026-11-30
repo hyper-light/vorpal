@@ -17,6 +17,7 @@
 //! docs/INDEX_FORMAT.md states the policy; the switch is the environment variable above.
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -66,17 +67,26 @@ fn commits_from_env() -> usize {
     .unwrap_or(DEFAULT_COMMITS)
 }
 
-fn git_output(src: &Path, args: &[&str]) -> Result<String, String> {
-  let out = Command::new("git")
+fn git_output_with(git_bin: &OsStr, src: &Path, args: &[&str]) -> Result<String, String> {
+  let out = Command::new(git_bin)
     .arg("-C")
     .arg(src)
     .args(args)
     .output()
     .map_err(|err| format!("git unavailable: {err}"))?;
   if !out.status.success() {
-    return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    return Err(if stderr.is_empty() {
+      format!("git exited with {}", out.status)
+    } else {
+      stderr
+    });
   }
   Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn git_output(src: &Path, args: &[&str]) -> Result<String, String> {
+  git_output_with(OsStr::new("git"), src, args)
 }
 
 /// The pass in flight: either a cache hit already holding the edges, an early refusal, or
@@ -506,16 +516,86 @@ fn clean_subject_tokens(subject: &str) -> Vec<String> {
 
 /// Warm-time parallel text from git history (Item 15): pairs commit subject words with
 /// the tokens of definitions modified in that commit (via `-U0` hunk headers verified
-/// against `kg` definitions in the touched file). Returns empty silently on non-git
-/// trees, shallow/empty histories, or `VORPAL_NO_COMMIT_PAIRS=1` — deterministic for a
-/// fixed `HEAD`.
-pub(crate) fn commit_symbol_pairs(src: &Path, kg: &vorpal_kg::Kg) -> Vec<(String, String)> {
+/// against `kg` definitions in the touched file). Returns `Ok(Vec::new())` on non-git
+/// trees, repos with no commits, missing `git`, or `VORPAL_NO_COMMIT_PAIRS=1`, and
+/// `Err(reason)` on real or transient `git` failures so callers never publish a degraded
+/// model as fresh. Deterministic for a fixed `HEAD`.
+pub(crate) fn commit_symbol_pairs_checked(
+  src: &Path,
+  kg: &vorpal_kg::Kg,
+) -> Result<Vec<(String, String)>, String> {
+  commit_symbol_pairs_with_git(OsStr::new("git"), src, kg)
+}
+
+fn commit_symbol_pairs_with_git(
+  git_bin: &OsStr,
+  src: &Path,
+  kg: &vorpal_kg::Kg,
+) -> Result<Vec<(String, String)>, String> {
   if std::env::var_os("VORPAL_NO_COMMIT_PAIRS").is_some_and(|v| v == "1") {
-    return Vec::new();
+    return Ok(Vec::new());
   }
-  let Ok(toplevel) = git_output(src, &["rev-parse", "--show-toplevel"]) else {
-    return Vec::new();
+  if !src.is_dir() {
+    return Ok(Vec::new());
+  }
+  let toplevel_out = match Command::new(git_bin)
+    .arg("-C")
+    .arg(src)
+    .args(["rev-parse", "--show-toplevel"])
+    .output()
+  {
+    Ok(out) => out,
+    Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+    Err(err) => {
+      let reason = format!("spawn git rev-parse: {err}");
+      vorpal_kg::phase_stamp(&format!("cochange: commit_symbol_pairs failed closed ({reason})"));
+      return Err(reason);
+    }
   };
+  if !toplevel_out.status.success() {
+    let stderr = String::from_utf8_lossy(&toplevel_out.stderr);
+    if stderr.to_ascii_lowercase().contains("not a git repository") {
+      return Ok(Vec::new());
+    }
+    let trimmed = stderr.trim();
+    let reason = if trimmed.is_empty() {
+      format!("git rev-parse --show-toplevel exited with {}", toplevel_out.status)
+    } else {
+      format!("git rev-parse --show-toplevel ({}): {trimmed}", toplevel_out.status)
+    };
+    vorpal_kg::phase_stamp(&format!("cochange: commit_symbol_pairs failed closed ({reason})"));
+    return Err(reason);
+  }
+  let toplevel = String::from_utf8_lossy(&toplevel_out.stdout).into_owned();
+  let head_out = match Command::new(git_bin)
+    .arg("-C")
+    .arg(src)
+    .args(["rev-parse", "--verify", "--quiet", "HEAD"])
+    .output()
+  {
+    Ok(out) => out,
+    Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+    Err(err) => {
+      let reason = format!("spawn git rev-parse HEAD: {err}");
+      vorpal_kg::phase_stamp(&format!("cochange: commit_symbol_pairs failed closed ({reason})"));
+      return Err(reason);
+    }
+  };
+  if !head_out.status.success() {
+    let stderr = String::from_utf8_lossy(&head_out.stderr);
+    if head_out.status.code() == Some(1) && stderr.trim().is_empty() {
+      return Ok(Vec::new());
+    }
+    let trimmed = stderr.trim();
+    let reason = if trimmed.is_empty() {
+      format!("git rev-parse --verify HEAD exited with {}", head_out.status)
+    } else {
+      format!("git rev-parse --verify HEAD ({}): {trimmed}", head_out.status)
+    };
+    vorpal_kg::phase_stamp(&format!("cochange: commit_symbol_pairs failed closed ({reason})"));
+    return Err(reason);
+  }
+
   let toplevel_canon = Path::new(toplevel.trim())
     .canonicalize()
     .map(|p| p.to_string_lossy().into_owned())
@@ -532,7 +612,8 @@ pub(crate) fn commit_symbol_pairs(src: &Path, kg: &vorpal_kg::Kg) -> Vec<(String
   // Pass 1: fast tree-only log (`--raw` reads tree objects without generating patches)
   // to collect commit subjects, SHAs, and content-modified paths (`old_oid != new_oid`).
   let limit = COMMIT_TEXT_LIMIT.to_string();
-  let Ok(raw_log) = git_output(
+  let raw_log = match git_output_with(
+    git_bin,
     src,
     &[
       "log",
@@ -544,8 +625,13 @@ pub(crate) fn commit_symbol_pairs(src: &Path, kg: &vorpal_kg::Kg) -> Vec<(String
       "-n",
       &limit,
     ],
-  ) else {
-    return Vec::new();
+  ) {
+    Ok(log) => log,
+    Err(reason) => {
+      let reason = format!("git log --raw: {reason}");
+      vorpal_kg::phase_stamp(&format!("cochange: commit_symbol_pairs failed closed ({reason})"));
+      return Err(reason);
+    }
   };
 
   struct RawCommit<'a> {
@@ -612,7 +698,7 @@ pub(crate) fn commit_symbol_pairs(src: &Path, kg: &vorpal_kg::Kg) -> Vec<(String
   }
   flush_raw(cur_sha, &mut cur_subj, &mut cur_files, &mut raw_commits);
   if raw_commits.is_empty() {
-    return Vec::new();
+    return Ok(Vec::new());
   }
 
   let mut touched_paths: FastSet<&str> = FastSet::default();
@@ -717,7 +803,7 @@ pub(crate) fn commit_symbol_pairs(src: &Path, kg: &vorpal_kg::Kg) -> Vec<(String
       a
     });
   if file_defs.is_empty() {
-    return Vec::new();
+    return Ok(Vec::new());
   }
 
   // Keep every commit touching at least one indexed source file; `MAX_COMMIT_TEXT_FILES`
@@ -728,14 +814,18 @@ pub(crate) fn commit_symbol_pairs(src: &Path, kg: &vorpal_kg::Kg) -> Vec<(String
     .filter(|c| c.files.iter().any(|&p| file_defs.contains_key(p)))
     .collect();
   if candidates.is_empty() {
-    return Vec::new();
+    return Ok(Vec::new());
   }
 
   // Ensures any spawned `git diff-tree` child is killed and reaped on early error return.
   struct ChildReaper(Option<std::process::Child>);
   impl ChildReaper {
     fn wait(mut self) -> std::io::Result<std::process::ExitStatus> {
-      self.0.take().expect("child present").wait()
+      self
+        .0
+        .take()
+        .ok_or_else(|| std::io::Error::other("git diff-tree child already reaped"))?
+        .wait()
     }
   }
   impl Drop for ChildReaper {
@@ -759,7 +849,7 @@ pub(crate) fn commit_symbol_pairs(src: &Path, kg: &vorpal_kg::Kg) -> Vec<(String
         .map(|(i, c)| (c.sha, i))
         .collect();
       let bytes = std::thread::scope(|scope| -> Result<Vec<u8>, String> {
-        let child = Command::new("git")
+        let child = Command::new(git_bin)
           .arg("-C")
           .arg(src)
           .args([
@@ -847,7 +937,8 @@ pub(crate) fn commit_symbol_pairs(src: &Path, kg: &vorpal_kg::Kg) -> Vec<(String
         if cur_idx.is_none() {
           continue;
         }
-        if let Some(path) = line.strip_prefix("+++ b/") {
+        if let Some(raw_path) = line.strip_prefix("+++ b/") {
+          let path = raw_path.strip_suffix('\t').unwrap_or(raw_path);
           commit_files += 1;
           current_defs = if commit_files <= MAX_COMMIT_TEXT_FILES {
             file_defs.get(path)
@@ -878,7 +969,7 @@ pub(crate) fn commit_symbol_pairs(src: &Path, kg: &vorpal_kg::Kg) -> Vec<(String
     Ok(chunks) => chunks,
     Err(reason) => {
       vorpal_kg::phase_stamp(&format!("cochange: commit_symbol_pairs failed closed ({reason})"));
-      return Vec::new();
+      return Err(reason);
     }
   };
 
@@ -888,7 +979,7 @@ pub(crate) fn commit_symbol_pairs(src: &Path, kg: &vorpal_kg::Kg) -> Vec<(String
   for (chunk, chunk_syms) in candidates.chunks(diff_chunk_size).zip(per_chunk_symbols) {
     for (local_idx, syms) in chunk_syms {
       if out.len() >= MAX_COMMIT_TEXT_PAIRS {
-        return out;
+        return Ok(out);
       }
       let subj = &chunk[local_idx].subject_tokens;
       if subj.is_empty() || syms.is_empty() {
@@ -907,14 +998,14 @@ pub(crate) fn commit_symbol_pairs(src: &Path, kg: &vorpal_kg::Kg) -> Vec<(String
           if st != dt {
             out.push((st.clone(), dt.clone()));
             if out.len() >= MAX_COMMIT_TEXT_PAIRS {
-              return out;
+              return Ok(out);
             }
           }
         }
       }
     }
   }
-  out
+  Ok(out)
 }
 
 #[cfg(test)]
@@ -1182,18 +1273,196 @@ mod commit_text_tests {
 
     let expected = serial_git_log_oracle(&repo, &kg);
     assert!(!expected.is_empty(), "fixture should produce non-empty commit-symbol pairs");
-    let got_multi = commit_symbol_pairs(&repo, &kg);
+    let got_multi = commit_symbol_pairs_checked(&repo, &kg).expect("multi-thread commit mining");
     let got_single = rayon::ThreadPoolBuilder::new()
       .num_threads(1)
       .build()
       .unwrap()
-      .install(|| commit_symbol_pairs(&repo, &kg));
+      .install(|| commit_symbol_pairs_checked(&repo, &kg))
+      .expect("single-thread commit mining");
     assert_eq!(got_multi, expected, "parallel diff-tree must match serial git log -U0 identically");
     assert_eq!(got_single, expected, "1-thread diff-tree must match serial git log -U0 identically");
     // Confirm the bulk 6-file commit was skipped while the 5-text+2-binary and 1-text+5-`-diff` commits survived.
     assert!(got_multi.iter().any(|(s, _)| s == "tighten"));
     assert!(got_multi.iter().any(|(s, _)| s == "handshake"));
     assert!(!got_multi.iter().any(|(s, _)| s == "reformat"));
+    let _ = std::fs::remove_dir_all(&base);
+  }
+
+  #[test]
+  fn commit_symbol_pairs_strips_trailing_tab_on_paths_with_spaces() {
+    let base = std::env::temp_dir().join(format!(
+      "vorpal-cochange-spaces-{}",
+      std::process::id()
+    ));
+    let repo = base.join("repo");
+    let out = base.join("index");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&repo).unwrap();
+
+    let git = |args: &[&str]| {
+      let status = Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        .status()
+        .expect("git runs");
+      assert!(status.success(), "git {args:?} failed");
+    };
+    git(&["init", "-q"]);
+    let spaced = repo.join("hand written.rs");
+    std::fs::write(
+      &spaced,
+      "pub fn handshake_recovery(x: u32) -> u32 {\n  let a = x + 1;\n  let b = a + 2;\n  b\n}\n",
+    )
+    .unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "init: seed spaced file"]);
+
+    std::fs::write(
+      &spaced,
+      "pub fn handshake_recovery(x: u32) -> u32 {\n  let a = x + 99;\n  let b = a + 2;\n  b\n}\n",
+    )
+    .unwrap();
+    git(&["commit", "-q", "-am", "tls: repair stalled socket"]);
+
+    unsafe { std::env::set_var("VORPAL_NO_AUTOWARM", "1") };
+    crate::build_index(&repo, &out).unwrap();
+    let gen_dir = vorpal_kg::resolve_index_dir(&out);
+    let kg = vorpal_kg::Kg::load(&gen_dir).unwrap();
+
+    let pairs = commit_symbol_pairs_checked(&repo, &kg).expect("spaced-path mining succeeds");
+    assert!(
+      pairs.contains(&("repair".to_string(), "handshake".to_string())),
+      "expected (repair, handshake) from 'hand written.rs', got: {pairs:?}"
+    );
+    assert!(
+      pairs.contains(&("stalled".to_string(), "recovery".to_string())),
+      "expected (stalled, recovery) from 'hand written.rs', got: {pairs:?}"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+  }
+
+  #[test]
+  fn commit_symbol_pairs_distinguishes_absent_history_from_git_failures() {
+    let base = std::env::temp_dir().join(format!(
+      "vorpal-cochange-errors-{}",
+      std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+
+    // Case 1: non-git directory -> Ok(empty).
+    let nongit = base.join("nongit");
+    let nongit_idx = base.join("nongit-idx");
+    std::fs::create_dir_all(&nongit).unwrap();
+    std::fs::write(
+      nongit.join("lib.rs"),
+      "pub fn orphan_fn(x: u32) -> u32 { x + 1 }\n",
+    )
+    .unwrap();
+    unsafe { std::env::set_var("VORPAL_NO_AUTOWARM", "1") };
+    crate::build_index(&nongit, &nongit_idx).unwrap();
+    let nongit_kg = vorpal_kg::Kg::load(&vorpal_kg::resolve_index_dir(&nongit_idx)).unwrap();
+    assert_eq!(
+      commit_symbol_pairs_checked(&nongit, &nongit_kg),
+      Ok(Vec::new()),
+      "non-git directory must return Ok(empty)"
+    );
+
+    // Case 2: empty git repo with unborn HEAD -> Ok(empty).
+    let empty_git = base.join("empty-git");
+    let empty_idx = base.join("empty-idx");
+    std::fs::create_dir_all(&empty_git).unwrap();
+    let init_status = Command::new("git")
+      .arg("-C")
+      .arg(&empty_git)
+      .args(["init", "-q"])
+      .status()
+      .expect("git init");
+    assert!(init_status.success());
+    std::fs::write(
+      empty_git.join("lib.rs"),
+      "pub fn unborn_fn(x: u32) -> u32 { x + 1 }\n",
+    )
+    .unwrap();
+    crate::build_index(&empty_git, &empty_idx).unwrap();
+    let empty_kg = vorpal_kg::Kg::load(&vorpal_kg::resolve_index_dir(&empty_idx)).unwrap();
+    assert_eq!(
+      commit_symbol_pairs_checked(&empty_git, &empty_kg),
+      Ok(Vec::new()),
+      "git repo with zero commits must return Ok(empty)"
+    );
+
+    // Case 3: real git repo with transient diff-tree / log failure -> Err, healthy -> Ok.
+    #[cfg(unix)]
+    {
+      use std::os::unix::fs::PermissionsExt;
+      let repo = base.join("repo");
+      let repo_idx = base.join("repo-idx");
+      std::fs::create_dir_all(&repo).unwrap();
+      let git = |args: &[&str]| {
+        let status = Command::new("git")
+          .arg("-C")
+          .arg(&repo)
+          .args(args)
+          .env("GIT_AUTHOR_NAME", "test")
+          .env("GIT_AUTHOR_EMAIL", "test@example.com")
+          .env("GIT_COMMITTER_NAME", "test")
+          .env("GIT_COMMITTER_EMAIL", "test@example.com")
+          .status()
+          .expect("git runs");
+        assert!(status.success(), "git {args:?} failed");
+      };
+      git(&["init", "-q"]);
+      std::fs::write(
+        repo.join("mod.rs"),
+        "pub fn retry_probe(x: u32) -> u32 {\n  let a = x + 1;\n  let b = a + 2;\n  b\n}\n",
+      )
+      .unwrap();
+      git(&["add", "."]);
+      git(&["commit", "-q", "-m", "init: seed"]);
+      std::fs::write(
+        repo.join("mod.rs"),
+        "pub fn retry_probe(x: u32) -> u32 {\n  let a = x + 5;\n  let b = a + 2;\n  b\n}\n",
+      )
+      .unwrap();
+      git(&["commit", "-q", "-am", "net: avoid packet drop"]);
+      crate::build_index(&repo, &repo_idx).unwrap();
+      let kg = vorpal_kg::Kg::load(&vorpal_kg::resolve_index_dir(&repo_idx)).unwrap();
+
+      let fail_diff_tree = base.join("git-fail-diff-tree.sh");
+      std::fs::write(
+        &fail_diff_tree,
+        "#!/bin/sh\nif [ \"$3\" = diff-tree ]; then exit 75; fi\nexec git \"$@\"\n",
+      )
+      .unwrap();
+      std::fs::set_permissions(&fail_diff_tree, std::fs::Permissions::from_mode(0o755)).unwrap();
+      assert!(
+        commit_symbol_pairs_with_git(fail_diff_tree.as_os_str(), &repo, &kg).is_err(),
+        "transient git diff-tree failure must return Err"
+      );
+
+      let fail_log = base.join("git-fail-log.sh");
+      std::fs::write(
+        &fail_log,
+        "#!/bin/sh\nif [ \"$3\" = log ]; then exit 75; fi\nexec git \"$@\"\n",
+      )
+      .unwrap();
+      std::fs::set_permissions(&fail_log, std::fs::Permissions::from_mode(0o755)).unwrap();
+      assert!(
+        commit_symbol_pairs_with_git(fail_log.as_os_str(), &repo, &kg).is_err(),
+        "transient git log failure must return Err"
+      );
+
+      let healthy = commit_symbol_pairs_checked(&repo, &kg).expect("healthy retry succeeds");
+      assert!(healthy.contains(&("packet".to_string(), "retry".to_string())));
+    }
+
     let _ = std::fs::remove_dir_all(&base);
   }
 }
