@@ -323,24 +323,7 @@ impl SafeTensors {
   /// mapping against the quantized Int8 model cache when transitioning phases.
   pub fn advise_dontneed(&self) {
     #[cfg(unix)]
-    {
-      let bytes = self.store.as_bytes();
-      if bytes.is_empty() {
-        return;
-      }
-      #[cfg(target_os = "macos")]
-      const MADV_DONTNEED: std::ffi::c_int = 4;
-      #[cfg(not(target_os = "macos"))]
-      const MADV_DONTNEED: std::ffi::c_int = 4;
-      unsafe extern "C" {
-        fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: std::ffi::c_int) -> std::ffi::c_int;
-      }
-      // SAFETY: `bytes` is a valid file-backed mapping owned by `self.store`; `MADV_DONTNEED`
-      // on a read-only file mapping only hints page reclamation without modifying data.
-      unsafe {
-        let _ = madvise(bytes.as_ptr() as *mut std::ffi::c_void, bytes.len(), MADV_DONTNEED);
-      }
-    }
+    let _ = self.store.advise_dontneed();
   }
 
   /// Decode a shape-checked `[rows, cols]` matrix directly from the mmap into a `Vec<f32>`.
