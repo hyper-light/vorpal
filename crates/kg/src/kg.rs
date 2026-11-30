@@ -272,12 +272,14 @@ impl NodeIdMap {
   /// The dense table for bulk conversion (write paths): one O(nodes) fill, then O(1) per
   /// endpoint.
   ///
-  /// The table fills in one contiguous id range per pool thread; each range applies every
-  /// file row in `by_start` order, so a later row wins on any overlap exactly as a serial
-  /// fill would. Panics when a file row runs past the last base, as indexing always did.
+  /// The fill is serial on purpose: the bucketed save paths call this from inside rayon
+  /// tasks, and a rayon dispatch inside `get_or_init` lets the initializing worker steal a
+  /// sibling task that re-enters this same `OnceLock` — a reentrant init, which deadlocks
+  /// (<https://doc.rust-lang.org/std/sync/struct.OnceLock.html#method.get_or_init>).
+  /// File rows apply in `by_start` order, so a later row wins on any overlap. Panics when
+  /// a file row runs past the last base, as indexing always did.
   fn dense_table(&self) -> &[(u64, u32)] {
     self.dense.get_or_init(|| {
-      use rayon::prelude::*;
       let total = self.bases.last().copied().unwrap_or(0) as usize;
       assert!(
         self
@@ -287,19 +289,12 @@ impl NodeIdMap {
         "file row past the last dense base"
       );
       let mut table = vec![(u64::MAX, u32::MAX); total];
-      let ids_per_part = total.div_ceil(rayon::current_num_threads().max(1)).max(1);
-      table
-        .par_chunks_mut(ids_per_part)
-        .enumerate()
-        .for_each(|(part, out)| {
-          let lo = (part * ids_per_part) as u64;
-          let hi = lo + out.len() as u64;
-          for &(key, start, rows) in &self.by_start {
-            for id in start.max(lo)..(start + u64::from(rows)).min(hi) {
-              out[(id - lo) as usize] = (key, (id - start) as u32);
-            }
-          }
-        });
+      for &(key, start, rows) in &self.by_start {
+        let rows_at = &mut table[start as usize..(start + u64::from(rows)) as usize];
+        for (ordinal, slot) in (0u32..).zip(rows_at) {
+          *slot = (key, ordinal);
+        }
+      }
       table
     })
   }
@@ -2227,5 +2222,93 @@ mod node_id_map_tests {
     ];
     let got: Vec<Option<(u64, u32)>> = (0..14).map(|id| map.locate_bulk(id)).collect();
     assert_eq!(got, expected);
+  }
+
+  /// Rayon tasks racing on a fresh map's first `locate_bulk` (the bucketed save shape: a
+  /// `par_iter` over buckets, each converting endpoints) all finish with correct rows: 32
+  /// tasks on a 4-thread pool, over 64 fresh maps. The hang guard turns a deadlock into a
+  /// failure instead of a stuck test run.
+  #[test]
+  fn concurrent_first_use_on_a_bounded_pool_never_deadlocks() {
+    const ROWS_PER_FILE: u32 = 4096;
+    const FILES: u64 = 256;
+    const TASKS: u32 = 32;
+    const ROUNDS: usize = 64;
+    let total = FILES * u64::from(ROWS_PER_FILE);
+    let files: Vec<(u64, u64, u32)> = (0..FILES)
+      .map(|f| (1000 + f, f * u64::from(ROWS_PER_FILE), ROWS_PER_FILE))
+      .collect();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+      let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .expect("build a 4-thread pool");
+      let mut wrong = Vec::new();
+      for _ in 0..ROUNDS {
+        let map = NodeIdMap::from_parts(vec![0, total], files.clone());
+        let results = std::sync::Mutex::new(Vec::new());
+        pool.scope(|s| {
+          for task in 0..TASKS {
+            let (map, results) = (&map, &results);
+            s.spawn(move |_| {
+              let id = task * (total as u32 / TASKS) + task;
+              let got = map.locate_bulk(id);
+              results.lock().expect("results lock").push((id, got));
+            });
+          }
+        });
+        for (id, got) in results.into_inner().expect("results lock") {
+          let expected = (1000 + u64::from(id / ROWS_PER_FILE), id % ROWS_PER_FILE);
+          if got != Some(expected) {
+            wrong.push((id, got, expected));
+          }
+        }
+      }
+      let _ = done_tx.send(wrong);
+    });
+    let wrong = done_rx
+      .recv_timeout(std::time::Duration::from_secs(120))
+      .expect("dense_table deadlocked under concurrent first use");
+    assert!(wrong.is_empty(), "wrong rows: {wrong:?}");
+  }
+
+  /// The table build needs no free pool worker: a first lookup completes while every
+  /// worker of the global pool is blocked until that lookup returns — the state a bucketed
+  /// save reaches when its sibling workers all wait on the cell the initializer is filling.
+  #[test]
+  fn first_lookup_completes_while_every_pool_worker_waits_on_it() {
+    const ROWS_PER_FILE: u32 = 4096;
+    const FILES: u64 = 1024;
+    let total = FILES * u64::from(ROWS_PER_FILE);
+    let files: Vec<(u64, u64, u32)> = (0..FILES)
+      .map(|f| (1000 + f, f * u64::from(ROWS_PER_FILE), ROWS_PER_FILE))
+      .collect();
+    let map = NodeIdMap::from_parts(vec![0, total], files);
+    let workers = rayon::current_num_threads();
+    let parked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let release = std::sync::Arc::new(std::sync::Barrier::new(workers + 1));
+    for _ in 0..workers {
+      let (parked, release) = (parked.clone(), release.clone());
+      rayon::spawn(move || {
+        parked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        release.wait();
+      });
+    }
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+      while parked.load(std::sync::atomic::Ordering::SeqCst) < workers {
+        std::thread::yield_now();
+      }
+      let rows = [0, total as u32 / 2 + 3, total as u32 - 1].map(|id| (id, map.locate_bulk(id)));
+      release.wait();
+      let _ = done_tx.send(rows);
+    });
+    let rows = done_rx
+      .recv_timeout(std::time::Duration::from_secs(120))
+      .expect("first lookup deadlocked while every pool worker waited on it");
+    for (id, got) in rows {
+      assert_eq!(got, Some((1000 + u64::from(id / ROWS_PER_FILE), id % ROWS_PER_FILE)));
+    }
   }
 }
