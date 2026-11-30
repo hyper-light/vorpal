@@ -4811,13 +4811,9 @@ fn retrofit_learned_rows(
   sketch: Option<&sketch::SketchSidecar>,
 ) -> Result<RetrofittedRows, String> {
   let embed_root = embedding_root(kg);
-  retrofit_active_rows(
-    kg,
-    &index_dir.join("retrofit.scratch"),
-    embedder.dim(),
-    stream_budget_bytes(),
-    &|id, row| embed_node_with_sketch(kg, embedder, id, row, &embed_root, sketch),
-  )
+  retrofit_active_rows(kg, &index_dir.join("retrofit.scratch"), embedder.dim(), &|id, row| {
+    embed_node_with_sketch(kg, embedder, id, row, &embed_root, sketch)
+  })
 }
 
 /// The scratch law: a retrofit scratch file is checked against free space before it
@@ -4838,24 +4834,12 @@ fn check_scratch_space(scratch_dir: &Path, name: &str, bytes: usize) -> Result<(
   Ok(())
 }
 
-/// The coherence granule a sweep pays for on every neighbor read: 128 B lines on
-/// aarch64 (Apple Silicon), 64 B on x86-64 (Intel SDM Vol. 3A §12.1) and the rest.
-#[cfg(target_arch = "aarch64")]
-const CACHE_LINE_BYTES: usize = 128;
-#[cfg(not(target_arch = "aarch64"))]
-const CACHE_LINE_BYTES: usize = 64;
-
-/// Component-stripe width for the streamed retrofit over `rows` rows: the widest stripe
-/// whose three solver buffers fit `budget_bytes`, never narrower than one cache line of
-/// components (a narrower stripe still fetches the whole line on every random neighbor
-/// read, multiplying the sweeps' memory traffic), and at most `dim`.
-fn retrofit_stripe_width(rows: usize, dim: usize, budget_bytes: u64) -> usize {
-  let bytes_per_component = (rows as u64)
-    .saturating_mul(3 * std::mem::size_of::<f32>() as u64)
-    .max(1);
-  let fits = usize::try_from(budget_bytes / bytes_per_component).unwrap_or(usize::MAX);
-  fits.max(CACHE_LINE_BYTES / std::mem::size_of::<f32>()).min(dim).max(1)
-}
+/// Components per retrofit stripe: one 128 B cache line of f32 — the largest line among
+/// supported targets (Apple Silicon 128 B, x86-64 64 B), so every random neighbor read
+/// fetches only components the sweep uses, and the same on every host. The width must
+/// not depend on the machine: each stripe converges to its own floor, so a host-derived
+/// width would make the refined rows (and the tier) differ across machines.
+const RETROFIT_STRIPE_COMPONENTS: usize = 128 / std::mem::size_of::<f32>();
 
 /// A `rows × dim` f32 matrix held on disk as component stripes: stripe `s` is the file
 /// `anchors.<s>.f32` holding components `s·width .. min((s+1)·width, dim)` of every row,
@@ -4979,7 +4963,6 @@ fn retrofit_active_rows(
   kg: &Kg,
   scratch_dir: &Path,
   dim: usize,
-  budget_bytes: u64,
   embed: &(dyn Fn(u64, &mut [f32]) + Sync),
 ) -> Result<RetrofittedRows, String> {
   let ids = semantic_row_ids(kg);
@@ -5030,7 +5013,7 @@ fn retrofit_active_rows(
     width: if whole_rows {
       dim
     } else {
-      retrofit_stripe_width(origin.len(), dim, budget_bytes)
+      RETROFIT_STRIPE_COMPONENTS.min(dim)
     },
   };
   check_scratch_space(scratch_dir, "anchor stripes", origin.len().saturating_mul(row_bytes))?;
@@ -11931,19 +11914,17 @@ pub fn report_disk_usage(bytes: u64) -> u64 { bytes / 1024 }
     for threads in [1, 4] {
       let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
       let rows = pool
-        .install(|| super::retrofit_active_rows(&kg, &base.join("scratch"), dim, u64::MAX, &embed))
+        .install(|| super::retrofit_active_rows(&kg, &base.join("scratch"), dim, &embed))
         .unwrap();
       assert_rows_match(&rows, &expected, &anchors, dim, threads);
       rows.delete().unwrap();
     }
 
-    // Streamed in several component stripes (a zero budget leaves one cache line of
-    // components per stripe; the last stripe is narrower). Oracle: the same striped
-    // solve over the FULL row space, its edge weights summed stripe by stripe in memory.
-    let line = super::CACHE_LINE_BYTES / std::mem::size_of::<f32>();
-    let dim = 2 * line + line / 2;
-    let width = super::retrofit_stripe_width(n, dim, 0);
-    assert_eq!(width, line);
+    // Wider than one stripe: streamed in three component stripes, the last narrower.
+    // Oracle: the same striped solve over the FULL row space, its edge weights summed
+    // stripe by stripe in memory.
+    let width = super::RETROFIT_STRIPE_COMPONENTS;
+    let dim = 2 * width + width / 2;
     let mut anchors = vec![0.0f32; n * dim];
     for (row, values) in anchors.chunks_mut(dim).enumerate() {
       embed(ids[row], values);
@@ -11988,7 +11969,7 @@ pub fn report_disk_usage(bytes: u64) -> u64 { bytes / 1024 }
     for threads in [1, 4] {
       let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
       let rows = pool
-        .install(|| super::retrofit_active_rows(&kg, &base.join("scratch"), dim, 0, &embed))
+        .install(|| super::retrofit_active_rows(&kg, &base.join("scratch"), dim, &embed))
         .unwrap();
       assert_rows_match(&rows, &expected, &anchors, dim, threads);
       rows.delete().unwrap();
