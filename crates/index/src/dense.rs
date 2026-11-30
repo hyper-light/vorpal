@@ -146,6 +146,70 @@ pub(crate) fn fit_cap_tokens(
   (surface, ids, true)
 }
 
+/// Token cap for zero-I/O query-time rerank surfaces (`SurfaceBuilder::surface_fast_query`)
+/// and warm-time `exit_probe` calibration.
+pub(crate) const QUERY_RERANK_TOKEN_CAP: usize = 96;
+
+/// Zero-I/O query-time surface and clamped token IDs for node `id`: combines `head`
+/// (`[parent] name signature basename`) with `sketch.sketch(id)` capped at
+/// [`QUERY_RERANK_TOKEN_CAP`]. Shared by [`SurfaceBuilder::surface_fast_query`] and
+/// `exit_probe::ensure_built` so warm-time conformal calibration sees the exact same
+/// token distribution as query-time early exit without touching source files on disk.
+pub(crate) fn fast_query_surface_tokens(
+  kg: &Kg,
+  sketch: Option<&crate::sketch::SketchSidecar>,
+  id: u64,
+  encoder: &CodeEncoder,
+) -> (String, Vec<u32>, bool) {
+  let Some(view) = kg.node(NodeId::new(id)) else {
+    return (String::new(), encoder.clamped_token_ids(""), false);
+  };
+  let mut head = surface_of(&view);
+  if matches!(
+    view.kind,
+    vorpal_kg::SymbolKind::Method
+      | vorpal_kg::SymbolKind::Constructor
+      | vorpal_kg::SymbolKind::Field
+      | vorpal_kg::SymbolKind::Property
+  ) {
+    let containers = crate::postings::enclosing_container_names(kg, NodeId::new(id));
+    if let Some(parent) = containers.first()
+      && !view.name.contains(parent.as_str())
+    {
+      head = format!("{parent} {head}");
+    }
+  }
+  let extra = sketch
+    .map(|s| s.sketch(id).trim())
+    .filter(|s| !s.is_empty())
+    .unwrap_or("");
+  if extra.is_empty() {
+    let ids = encoder.clamped_token_ids(&head);
+    return (head, ids, false);
+  }
+  // Fast char-budget pre-trim before tokenizing (`96 tok ≈ 384 chars` max) so we rarely
+  // iterate in `fit_cap_tokens`.
+  let head_len = head.len();
+  let max_extra_bytes = 480usize.saturating_sub(head_len.min(200));
+  let trimmed_extra = if extra.len() > max_extra_bytes {
+    let mut cut = max_extra_bytes;
+    while cut > 0 && !extra.is_char_boundary(cut) {
+      cut -= 1;
+    }
+    extra[..cut]
+      .rsplit_once(char::is_whitespace)
+      .map_or(&extra[..cut], |(prefix, _)| prefix)
+  } else {
+    extra
+  };
+  if trimmed_extra.is_empty() {
+    let ids = encoder.clamped_token_ids(&head);
+    (head, ids, false)
+  } else {
+    fit_cap_tokens(encoder, head, trimmed_extra.to_string(), QUERY_RERANK_TOKEN_CAP)
+  }
+}
+
 /// Drop guard that trims warm-batch thread-local forward scratch back to query size when
 /// a warm pass exits so long-lived daemon threads never retain multi-batch scratch.
 pub(crate) struct ForwardScratchGuard;
@@ -758,62 +822,15 @@ impl<'a> SurfaceBuilder<'a> {
   /// Fast zero-I/O query-time surface for uncached rerank candidates: combines `head`
   /// (`[parent] name signature basename`) with `sketch.sketch(id)` (which already holds
   /// doc comment / docstring / `.rst` / `.h` doc + module summary + callees + strings)
-  /// capped at `QUERY_RERANK_TOKEN_CAP` (96 tokens). Eliminates on-disk source reads,
+  /// capped at [`QUERY_RERANK_TOKEN_CAP`] (96 tokens). Eliminates on-disk source reads,
   /// `xxh3` file verification, and 398-token $O(T^2)$ attention bursts on uncached queries
   /// while staying far richer than bare `Head` (~15 tok).
   pub(crate) fn surface_fast_query(&mut self, kg: &Kg, id: u64, encoder: &CodeEncoder) -> String {
-    const QUERY_RERANK_TOKEN_CAP: usize = 96;
-    let Some(view) = kg.node(NodeId::new(id)) else {
-      return String::new();
-    };
-    let mut head = surface_of(&view);
-    if matches!(
-      view.kind,
-      vorpal_kg::SymbolKind::Method
-        | vorpal_kg::SymbolKind::Constructor
-        | vorpal_kg::SymbolKind::Field
-        | vorpal_kg::SymbolKind::Property
-    ) {
-      let containers = crate::postings::enclosing_container_names(kg, NodeId::new(id));
-      if let Some(parent) = containers.first()
-        && !view.name.contains(parent.as_str())
-      {
-        head = format!("{parent} {head}");
-      }
+    let (surface, _, truncated) = fast_query_surface_tokens(kg, self.sketch, id, encoder);
+    if truncated {
+      self.truncations += 1;
     }
-    let extra = self
-      .sketch
-      .map(|s| s.sketch(id).trim())
-      .filter(|s| !s.is_empty())
-      .unwrap_or("");
-    if extra.is_empty() {
-      return head;
-    }
-    // Fast char-budget pre-trim before tokenizing (`96 tok ≈ 384 chars` max) so we rarely
-    // iterate in `fit_cap`.
-    let head_len = head.len();
-    let max_extra_bytes = 480usize.saturating_sub(head_len.min(200));
-    let trimmed_extra = if extra.len() > max_extra_bytes {
-      let mut cut = max_extra_bytes;
-      while cut > 0 && !extra.is_char_boundary(cut) {
-        cut -= 1;
-      }
-      extra[..cut]
-        .rsplit_once(char::is_whitespace)
-        .map_or(&extra[..cut], |(prefix, _)| prefix)
-    } else {
-      extra
-    };
-    if trimmed_extra.is_empty() {
-      head
-    } else {
-      self.fit_cap(
-        encoder,
-        head,
-        trimmed_extra.to_string(),
-        QUERY_RERANK_TOKEN_CAP,
-      )
-    }
+    surface
   }
 
   /// Decompose definition `id` into distinct structural code facets for MUVERA Fixed-Dimensional
@@ -875,20 +892,6 @@ impl<'a> SurfaceBuilder<'a> {
       }
     }
     out
-  }
-
-  fn fit_cap(
-    &mut self,
-    encoder: &CodeEncoder,
-    head: String,
-    extra: String,
-    token_cap: usize,
-  ) -> String {
-    let (surface, _, truncated) = fit_cap_tokens(encoder, head, extra, token_cap);
-    if truncated {
-      self.truncations += 1;
-    }
-    surface
   }
 }
 
@@ -1471,39 +1474,6 @@ pub(crate) fn fill(
   let mut cursor = rows.len();
   let batch_token_budget = target_batch_tokens(dim);
 
-  // Zero-extra-FLOP exit_probe checkpoint capture: when this fresh fill runs on the exact
-  // same GEMM path as query-time rerank (`rung.path() == encoder.query_gemm_path()`), capture
-  // the <= 512 sampled exit_probe anchors' intermediate & final CLS embeddings in-flight so
-  // `exit_probe::ensure_built` pays zero extra transformer forward FLOPs.
-  let exit_checkpoints = crate::exit_probe::candidate_exit_layers(encoder.layers());
-  let mut exit_capture_slots: std::collections::HashMap<usize, usize> =
-    std::collections::HashMap::new();
-  let mut exit_sampled_ids: Vec<u64> = Vec::new();
-  let mut exit_cp_rows: Vec<Vec<Vec<f32>>> = Vec::new();
-  let mut exit_full_rows: Vec<Vec<f32>> = Vec::new();
-  let mut exit_captured_count = 0usize;
-  let capture_exit_in_flight = cursor == 0
-    && referenced >= crate::exit_probe::MIN_EXIT_ANCHORS
-    && !exit_checkpoints.is_empty()
-    && rung.path() == encoder.query_gemm_path();
-  if capture_exit_in_flight {
-    let step = (referenced / crate::exit_probe::MAX_PROBE_ANCHORS).max(1);
-    for (global_idx, &id) in order.iter().enumerate().step_by(step) {
-      if exit_sampled_ids.len() >= crate::exit_probe::MAX_PROBE_ANCHORS {
-        break;
-      }
-      let slot = exit_sampled_ids.len();
-      exit_capture_slots.insert(global_idx, slot);
-      exit_sampled_ids.push(id);
-    }
-    let n_cap = exit_sampled_ids.len();
-    exit_cp_rows = exit_checkpoints
-      .iter()
-      .map(|_| vec![Vec::new(); n_cap])
-      .collect();
-    exit_full_rows = vec![Vec::new(); n_cap];
-  }
-
   // Windowed cross-generation carry + parallel single-pass tokenization + token-budgeted
   // length-bucketed streaming micro-batches:
   // Each window reads raw surfaces once via the cached file map, fits & tokenizes them ONCE
@@ -1603,37 +1573,8 @@ pub(crate) fn fill(
         .map(|&(_, slot)| win_tokens_vec[slot].as_slice())
         .collect();
       let chunk_tokens: u64 = chunk.iter().map(|&(t, _)| t as u64).sum();
-      let capture_hits: Vec<(usize, usize)> = if capture_exit_in_flight {
-        chunk
-          .iter()
-          .enumerate()
-          .filter_map(|(local, &(_, slot))| {
-            exit_capture_slots
-              .get(&(cursor + slot))
-              .map(|&cap_slot| (local, cap_slot))
-          })
-          .collect()
-      } else {
-        Vec::new()
-      };
       let batch_started = std::time::Instant::now();
-      let embedded = if capture_hits.is_empty() {
-        encoder.embed_token_batch_with(&seq_slices, rung.path())?
-      } else {
-        let (snaps, full) = encoder.embed_token_batch_checkpoints_and_full(
-          &seq_slices,
-          &exit_checkpoints,
-          rung.path(),
-        )?;
-        for (local, cap_slot) in capture_hits {
-          for (cp_idx, snap) in snaps.iter().enumerate() {
-            exit_cp_rows[cp_idx][cap_slot] = snap[local].clone();
-          }
-          exit_full_rows[cap_slot] = full[local].clone();
-          exit_captured_count += 1;
-        }
-        full
-      };
+      let embedded = encoder.embed_token_batch_with(&seq_slices, rung.path())?;
       let elapsed = batch_started.elapsed().as_secs_f64();
       if embedded.len() != chunk.len() {
         return Err("dense sidecar: encoder returned a short batch (invariant)".to_string());
@@ -1707,22 +1648,6 @@ pub(crate) fn fill(
         break;
       }
     }
-  }
-  if capture_exit_in_flight
-    && record.complete
-    && exit_captured_count == exit_sampled_ids.len()
-    && exit_sampled_ids.len() >= crate::exit_probe::MIN_EXIT_ANCHORS
-  {
-    crate::exit_probe::stash_captured(
-      dir,
-      stamp,
-      encoder.model_identity(),
-      rung.path().label(),
-      exit_checkpoints,
-      exit_sampled_ids,
-      exit_cp_rows,
-      exit_full_rows,
-    );
   }
   Ok(record)
 }
