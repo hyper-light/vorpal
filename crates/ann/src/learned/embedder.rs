@@ -19,7 +19,10 @@ use crate::learned::persist::ModelView;
 /// folding, scale-matched OOV gram averaging, and Block Lanczos SVD.
 /// v3: node surfaces incorporate enclosing container + meaningful tree-relative parent directory.
 /// v4: field-weighted uSIF pooling + non-demoted primary training + 1-hop call-graph pairs.
-pub const LEARNED_EMBED_VERSION: u32 = 4;
+/// v5: primary-definition PPMI-SVD training + `AMBIGUOUS` call-graph & doc-sentence
+/// co-occurrence pairs + balanced quarter-dyadic field weights (`name 2.0`, `doc 1.5`,
+/// `container 1.0`, `parent/basename/tail 0.75`, `signature 0.50`).
+pub const LEARNED_EMBED_VERSION: u32 = 5;
 
 /// The two backings of one embedder: the owned in-RAM model (the BUILD side — training
 /// just produced it and still has to persist it) and the zero-copy mapped view (the

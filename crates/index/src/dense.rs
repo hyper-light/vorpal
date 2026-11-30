@@ -1152,11 +1152,12 @@ pub(crate) fn coverage_order(
       continue;
     }
     if let Some(view) = kg.node(node)
-      && view.exported
-      && view.kind == SymbolKind::Function
+      && (view.kind == SymbolKind::Function || crate::is_callable_macro(&view))
     {
       let rel_path = view.path.strip_prefix(root.as_str()).unwrap_or(view.path);
-      if !crate::is_demoted_code_path(rel_path) {
+      if (view.exported || crate::is_c_header_path(rel_path))
+        && !crate::is_demoted_code_path(rel_path)
+      {
         let entry = max_exported_fn_deg.entry(view.name).or_insert(0);
         if degree > *entry {
           *entry = degree;
@@ -1178,7 +1179,10 @@ pub(crate) fn coverage_order(
     };
     let rel_path = view.path.strip_prefix(root.as_str()).unwrap_or(view.path);
     let is_noise = crate::is_demoted_code_path(rel_path);
-    let degree = if !is_noise && view.exported && view.kind == SymbolKind::Function {
+    let degree = if !is_noise
+      && (view.exported || crate::is_c_header_path(rel_path))
+      && (view.kind == SymbolKind::Function || crate::is_callable_macro(&view))
+    {
       raw_degree.max(max_exported_fn_deg.get(view.name).copied().unwrap_or(0))
     } else {
       raw_degree
@@ -1208,15 +1212,22 @@ pub(crate) fn coverage_order(
         | SymbolKind::Constructor
     ) || crate::is_callable_macro(&view);
     if !is_noise && is_primary_kind {
-      // Prioritize documented public APIs ahead of undocumented internal leaf helpers within
-      // time-capped fills (`5m` kernel budget) without altering the eligible population.
+      // Prioritize documented, cross-module public APIs ahead of single-directory or
+      // undocumented internal leaf helpers within time-capped fills without altering the
+      // eligible population.
       let is_public_api = !view.name.starts_with('_')
         && (view.exported || crate::is_c_header_path(rel_path));
       let has_doc = sketch.is_some_and(|s| s.doc_sentence(id).split_whitespace().count() >= 4);
-      let mut prio = if is_public_api {
+      let base_prio = if is_public_api {
         degree.saturating_mul(2)
       } else {
         degree
+      };
+      let mut prio = if base_prio > 0 {
+        let xmod = crate::effective_cross_module_centrality(kg, id, &view);
+        ((base_prio as f64) * (1.0 + xmod as f64)).round() as usize
+      } else {
+        0
       };
       if has_doc && is_public_api {
         prio = prio.saturating_add(16);

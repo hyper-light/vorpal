@@ -19,7 +19,10 @@ pub trait Embedder {
 // v3 (2026-11-29): field-weighted lexical hashing (`embed_weighted_parts_into`) adds
 // enclosing container, meaningful tree-relative parent directory, behaviour-sketch doc
 // summary + callees, and English grammatical glue-stopword suppression on prose/queries.
-pub const LEXICAL_EMBED_VERSION: u32 = 3;
+// v4 (2026-11-30): standalone slash-compound tokenization (`I/O`→`io`, `R/W`→`rw`) and
+// balanced quarter-dyadic field weights (`name 2.0`, `doc 1.5`, `container 1.0`,
+// `parent/basename/tail 0.75`, `signature 0.50`).
+pub const LEXICAL_EMBED_VERSION: u32 = 4;
 
 /// The complete provenance of an embedding model — the public configuration contract
 /// (IMPROVEMENTS #9): everything a consumer needs to decide whether two vector sets are
@@ -362,6 +365,7 @@ fn for_each_token_hash_filtered(
   let mut hash = FNV_OFFSET;
   let mut empty = true;
   let mut prev_lower = false;
+  let mut prev_was_slash = false;
   let mut utf8 = [0u8; 4];
   let mut tok_buf = [0u8; 8];
   let mut tok_len = 0usize;
@@ -382,7 +386,8 @@ fn for_each_token_hash_filtered(
     };
   }
 
-  for c in text.chars() {
+  let mut iter = text.chars().peekable();
+  while let Some(c) = iter.next() {
     if c.is_alphanumeric() {
       if c.is_uppercase() && prev_lower && !empty {
         flush_tok!();
@@ -399,12 +404,47 @@ fn for_each_token_hash_filtered(
       }
       empty = false;
       prev_lower = c.is_lowercase() || c.is_numeric();
+    } else if c == '/'
+      && !prev_was_slash
+      && tok_len == 1
+      && tok_buf[0].is_ascii_alphabetic()
+    {
+      // Mirror `tokenize`: join standalone `X/Y` pairs (`I/O`, `R/W`) without merging file paths.
+      let mut probe = iter.clone();
+      let pair_match = match probe.next() {
+        Some(y) if y.is_ascii_alphabetic() => match probe.next() {
+          None => Some(y),
+          Some('/') => None,
+          Some(after) if after.is_alphanumeric() => None,
+          Some('.') if probe.peek().is_some_and(|n| n.is_alphanumeric()) => None,
+          Some(_) => Some(y),
+        },
+        _ => None,
+      };
+      if let Some(y) = pair_match {
+        iter.next();
+        let b = y.to_ascii_lowercase() as u8;
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
+        tok_buf[1] = b;
+        tok_len = 2;
+        flush_tok!();
+        empty = true;
+        prev_lower = false;
+        prev_was_slash = false;
+      } else {
+        flush_tok!();
+        empty = true;
+        prev_lower = false;
+        prev_was_slash = true;
+      }
     } else {
       if !empty {
         flush_tok!();
         empty = true;
       }
       prev_lower = false;
+      prev_was_slash = c == '/';
     }
   }
   if !empty {
@@ -418,22 +458,55 @@ fn for_each_token_hash_filtered(
 /// Split on non-alphanumeric boundaries and lower→Upper camel humps; lowercase every token —
 /// the shared token model for embedding and for name matching (so `resolveImportPath`,
 /// `resolve_import_path`, and `resolve import path` all meet on the same tokens).
+/// Standalone single-letter slash pairs (`I/O`, `R/W`) emit their joined 2-letter token
+/// (`"io"`, `"rw"`) while path segments (`a/b.rs`, `x/a/b`) remain split normally.
 pub fn tokenize(text: &str) -> Vec<String> {
   let mut tokens = Vec::new();
   let mut current = String::new();
   let mut prev_lower = false;
-  for c in text.chars() {
+  let mut prev_was_slash = false;
+  let mut iter = text.chars().peekable();
+  while let Some(c) = iter.next() {
     if c.is_alphanumeric() {
       if c.is_uppercase() && prev_lower && !current.is_empty() {
         tokens.push(std::mem::take(&mut current));
       }
       current.extend(c.to_lowercase());
       prev_lower = c.is_lowercase() || c.is_numeric();
+    } else if c == '/'
+      && !prev_was_slash
+      && current.len() == 1
+      && current.as_bytes()[0].is_ascii_alphabetic()
+    {
+      // Check for standalone `X/Y` pair (e.g. `I/O`, `R/W`) without merging file paths.
+      let mut probe = iter.clone();
+      let pair_match = match probe.next() {
+        Some(y) if y.is_ascii_alphabetic() => match probe.next() {
+          None => Some(y),
+          Some('/') => None,
+          Some(after) if after.is_alphanumeric() => None,
+          Some('.') if probe.peek().is_some_and(|n| n.is_alphanumeric()) => None,
+          Some(_) => Some(y),
+        },
+        _ => None,
+      };
+      if let Some(y) = pair_match {
+        iter.next();
+        current.push(y.to_ascii_lowercase());
+        tokens.push(std::mem::take(&mut current));
+        prev_lower = false;
+        prev_was_slash = false;
+      } else {
+        tokens.push(std::mem::take(&mut current));
+        prev_lower = false;
+        prev_was_slash = true;
+      }
     } else {
       if !current.is_empty() {
         tokens.push(std::mem::take(&mut current));
       }
       prev_lower = false;
+      prev_was_slash = c == '/';
     }
   }
   if !current.is_empty() {
@@ -578,5 +651,23 @@ mod tests {
       l2_sq(&mq, &rich) < l2_sq(&mq, &stub),
       "pivoted normalization must let multi-term documented symbol beat 1-token stub"
     );
+  }
+
+  #[test]
+  fn slash_pair_abbreviations_emit_compact_tokens_and_keep_paths_split() {
+    assert_eq!(tokenize("block I/O scheduler"), vec!["block", "io", "scheduler"]);
+    assert_eq!(tokenize("R/W lock"), vec!["rw", "lock"]);
+    assert_eq!(tokenize("i/o."), vec!["io"]);
+    // File paths and 3-segment chains stay split normally.
+    assert_eq!(tokenize("a/b.rs"), vec!["a", "b", "rs"]);
+    assert_eq!(tokenize("x/a/b"), vec!["x", "a", "b"]);
+    assert_eq!(tokenize("src/io/mod.rs"), vec!["src", "io", "mod", "rs"]);
+    // Streaming hash visitor agrees with `tokenize` bit-for-bit on slash pairs.
+    for text in ["block I/O scheduler", "R/W lock", "a/b.rs", "x/a/b", "i/o)"] {
+      let mut streamed = Vec::new();
+      for_each_token_hash(text, |h| streamed.push(h));
+      let materialized: Vec<u64> = tokenize(text).iter().map(|t| fnv1a64(t.as_bytes())).collect();
+      assert_eq!(streamed, materialized, "streaming/materialized mismatch on {text:?}");
+    }
   }
 }

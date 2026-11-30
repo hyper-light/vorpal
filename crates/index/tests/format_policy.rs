@@ -122,6 +122,13 @@ fn generated_table() -> String {
       "scan fallback → the daemon heals it when it pins the generation; a warm rebuilds it",
     ),
     (
+      "BM25F self-calibration (`ann.bm25.calib`), a warm sidecar outside generation identity",
+      "BM25_CALIB_VERSION",
+      "crates/index/src/postings.rs",
+      version_of("crates/index/src/postings.rs", "BM25_CALIB_VERSION"),
+      "sidecar treated as absent → BM25F serves neutral defaults (`w_anchor = 1.00, lambda = 1.00`) → warm recalibrates",
+    ),
+    (
       "embedding semantics (`ann.model.json`)",
       "LEXICAL_EMBED_VERSION",
       "crates/ann/src/embed.rs",
@@ -141,6 +148,13 @@ fn generated_table() -> String {
       "crates/index/src/lib.rs",
       version_of("crates/index/src/lib.rs", "ANN_CALIB_VERSION"),
       "calibration treated as absent → structural routing floor (full-population fetches scan; the beam keeps everything below) → next warm re-measures",
+    ),
+    (
+      "primary definition bitset (`primary.bits`), a warm sidecar outside generation identity",
+      "PRIMARY_BITS_VERSION",
+      "crates/index/src/lib.rs",
+      version_of("crates/index/src/lib.rs", "PRIMARY_BITS_VERSION"),
+      "sidecar treated as absent → strided in-memory profile fallback → warm rebuilds",
     ),
     (
       "learned embedding model (`ann.model.bin`)",

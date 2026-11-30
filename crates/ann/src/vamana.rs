@@ -263,6 +263,146 @@ pub(crate) fn greedy_search(
   greedy_search_inner(graph, medoid, l, None, stamps, dist, dist4, prefetch)
 }
 
+/// Filtered Vamana beam search (Gollapudi et al., WWW 2023): traverses the full graph so
+/// small-world connectivity is untouched (zero extra hops or distance evaluations), while
+/// retaining the `collect_k` nearest scored candidates satisfying `admit(row_idx)`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn greedy_search_filtered(
+  graph: &Adjacency<'_>,
+  medoid: u32,
+  l: usize,
+  collect_k: usize,
+  stop_k: Option<usize>,
+  stamps: &mut VisitStamps,
+  dist: impl Fn(u32) -> f32,
+  dist4: impl Fn([u32; 4]) -> [f32; 4],
+  prefetch: impl Fn(u32),
+  admit: impl Fn(u32) -> bool,
+) -> Vec<Scored> {
+  if graph.is_empty() || collect_k == 0 {
+    return Vec::new();
+  }
+  stamps.begin();
+  stamps.seen(medoid);
+  let medoid_d = dist(medoid);
+  let mut beam: Vec<(f32, u32, bool)> = Vec::with_capacity(l + 1);
+  beam.push((medoid_d, medoid, false));
+  // Sorted ascending `(distance, id)` top-`collect_k` admitted candidates across ALL scored
+  // neighbors (not merely expanded nodes) — zero extra distance calls!
+  let mut accepted: Vec<(f32, u32)> = Vec::with_capacity(collect_k + 1);
+  if admit(medoid) {
+    accepted.push((medoid_d, medoid));
+  }
+  let mut cand: Vec<(f32, u32)> = Vec::with_capacity(64);
+  let mut fresh: Vec<u32> = Vec::with_capacity(64);
+  let patience = (l.max(2).ilog2() as usize) + 1;
+  let mut stale = 0usize;
+  let mut frontier = 0usize;
+  while frontier < beam.len() {
+    if beam[frontier].2 {
+      frontier += 1;
+      continue;
+    }
+    beam[frontier].2 = true;
+    let (_, next, _) = beam[frontier];
+    frontier += 1;
+    let row = graph.row(next);
+    cand.clear();
+    fresh.clear();
+    for (i, &nb) in row.iter().enumerate() {
+      if let Some(&ahead) = row.get(i + 1) {
+        stamps.prefetch(ahead);
+      }
+      if stamps.seen(nb) {
+        continue;
+      }
+      prefetch(nb);
+      fresh.push(nb);
+    }
+    let mut quads = fresh.chunks_exact(4);
+    for quad in &mut quads {
+      let ds = dist4([quad[0], quad[1], quad[2], quad[3]]);
+      for k in 0..4 {
+        cand.push((ds[k], quad[k]));
+      }
+    }
+    for &nb in quads.remainder() {
+      cand.push((dist(nb), nb));
+    }
+    if cand.is_empty() {
+      if let Some(sk) = stop_k
+        && frontier >= sk
+        && accepted.len() >= collect_k
+      {
+        stale += 1;
+        if stale >= patience {
+          break;
+        }
+      }
+      continue;
+    }
+    cand.sort_unstable_by(|a, b| (a.0, a.1).partial_cmp(&(b.0, b.1)).unwrap());
+    // Harvest admitted candidates into top-`collect_k` `accepted` before truncating to `beam`.
+    let mut improved_accepted = false;
+    for &(cd, cv) in &cand {
+      if !admit(cv) {
+        continue;
+      }
+      if accepted.len() < collect_k || (cd, cv) < *accepted.last().unwrap() {
+        let pos = accepted.partition_point(|&(ad, av)| (ad, av) < (cd, cv));
+        if accepted.get(pos) != Some(&(cd, cv)) {
+          accepted.insert(pos, (cd, cv));
+          if accepted.len() > collect_k {
+            accepted.pop();
+          }
+          if stop_k.is_some_and(|sk| pos < sk) {
+            improved_accepted = true;
+          }
+        }
+      }
+    }
+    let old = std::mem::replace(&mut beam, Vec::with_capacity(l + 1));
+    let mut oi = 0usize;
+    let mut ci = 0usize;
+    let mut first_new: Option<usize> = None;
+    while beam.len() < l && (oi < old.len() || ci < cand.len()) {
+      let take_new = match (old.get(oi), cand.get(ci)) {
+        (Some(&(od, ov, _)), Some(&(cd, cv))) => (cd, cv) < (od, ov),
+        (None, Some(_)) => true,
+        (Some(_), None) => false,
+        (None, None) => unreachable!(),
+      };
+      if take_new {
+        if first_new.is_none() {
+          first_new = Some(beam.len());
+        }
+        let (cd, cv) = cand[ci];
+        beam.push((cd, cv, false));
+        ci += 1;
+      } else {
+        beam.push(old[oi]);
+        oi += 1;
+      }
+    }
+    if let Some(at) = first_new
+      && at < frontier
+    {
+      frontier = at;
+    }
+    if let Some(sk) = stop_k {
+      if improved_accepted || first_new.is_some_and(|at| at < sk) {
+        stale = 0;
+      } else if frontier >= sk && accepted.len() >= collect_k {
+        stale += 1;
+        if stale >= patience {
+          break;
+        }
+      }
+    }
+  }
+  accepted.into_iter().map(|(d, i)| (i, d)).collect()
+}
+
 /// Adaptive patience early-stopping Vamana beam search (Wave C2): once the entire top-`stop_k`
 /// prefix of the beam has been expanded (`frontier >= stop_k`), terminates early after
 /// `floor(log2(l)) + 1` consecutive tail expansions that make zero improvement to the

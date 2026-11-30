@@ -22,15 +22,15 @@
 //! Layout (`postings.bin` v5, little-endian, deterministic, atomic tmp+rename):
 //!   `[VPST][version u32 = 5][stamp u64][node_count u64][doc_count u64]`
 //!   `[avgdl_0 f64][avgdl_1 f64][avgdl_2 f64][token_count u64]`
-//!   `doc_lengths_bp: node_count × [u8; 3]` (lengths indexed by `bp_id`)
+//!   `doc_lengths_bp: node_count × [u8; 4]` (lengths indexed by `bp_id`)
 //!   `bp_run_count: u64`, `bp_runs: bp_run_count × { orig_start u32, len u32 }` (RLE bijection `bp_id → orig_node_id`)
 //!   `token_table: token_count × { token_len u16, token bytes, df u32, max_tf_score f32, block_start u32, block_count u32 }`
 //!   `blocks_count u64`
 //!   `blocks: blocks_count × { max_doc_id u32, max_block_tf f32, payload_offset u64, count_flags u32 }`
-//!   `payload: adaptive SIMD-BP16 mini-frame bitpacked / LEB128 varint doc_ids + packed [tf0, tf1, tf2] column`.
+//!   `payload: adaptive SIMD-BP16 mini-frame bitpacked / LEB128 varint doc_ids + packed [tf0, tf1, tf2, tf3] column`.
 
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::Path;
@@ -42,14 +42,14 @@ use vorpal_kg::{EdgeType, Kg, NodeId, SymbolKind};
 use crate::sketch::{SketchSidecar, is_test_path};
 
 const MAGIC: &[u8; 4] = b"VPST";
-const VERSION: u32 = 8;
+const VERSION: u32 = 9;
 /// Leading control byte prefixing index-time canonical English stems in `postings.bin`
 /// (`"\x01allocat"`, `"\x01interrupt"`, `"\x01pag"`, `"\x01request"`). Guarantees zero
 /// collision with raw identifier/prose tokens (`candidates()`, `doc_freq()`, holdout probes).
 const STEM_PREFIX: char = '\x01';
 /// Maximum distinct concept groups tracked in stack arrays during Block-Max WAND.
 const MAX_CONCEPT_GROUPS: usize = 16;
-const HEADER_BYTES: usize = 64;
+const HEADER_BYTES: usize = 72;
 /// Byte width of one little-endian serialized [`BlockMeta`] record in `postings.bin`.
 const BLOCK_META_BYTES: usize = 20;
 /// Files at or below this size validate every block's `payload_offset` on `load`; larger
@@ -69,21 +69,157 @@ const BLOCK_COUNT_MASK: u32 = 0xFFFF;
 /// summation order can never falsely prune a borderline or tied top-k candidate.
 const BMW_EPS: f32 = 1e-4;
 
-/// Okapi BM25F parameters — Robertson & Zaragoza (FnTIR 2009) per-field length
-/// normalization `b_f` and weights `w_f`:
-/// - Field 0 (`name`, `w = 2.0`, `b = 0.75`): crisp exact/short identifier preference;
-/// - Field 1 (`context`: container + path + signature, `w = 1.0`, `b = 0.35`): multi-param
-///   signatures stay unpenalized;
-/// - Field 2 (`sketch`: doc summary + callees + callers + strings, `w = 1.35`, `b = 0.20`):
-///   thoroughly documented core APIs (80–120 tokens) are not crushed by a 4× length penalty
-///   against 3-token undocumented stubs.
+/// Okapi BM25F 4-field parameters — Robertson, Zaragoza & Taylor (CIKM 2004) / Robertson &
+/// Zaragoza (FnTIR 2009) / Craswell et al. (SIGIR 2001) exact half-dyadic field hierarchy:
+/// - Field 0 (`name`, `w = 2.0`, `b = 0.75`): crisp exact/short identifier matches;
+/// - Field 1 (`context`: container + path + signature, `w = 1.0`, `b = 0.35`): structural context;
+/// - Field 2 (`sketch`: symbol doc + module/file header + callees + anchors + strings + test
+///   callers, `w = 1.5`, `b = 0.35`): unified definition & module documentation/behavior;
+/// - Field 3 (`anchor`: support-weighted consensus incoming-caller anchor text,
+///   `w_anchor ∈ [0.0, 1.5]` self-learned per corpus in `ann.bm25.calib`, `b = 0.25`): short
+///   anchor-text vocabulary harvested from non-test incoming `CALLS` callers (Brin & Page 1998;
+///   Craswell et al. SIGIR 2001) with base-2 log calling-file support (`tf ∈ 1..=3`).
+///
+/// BMW block upper bounds (`max_block_tf`, `max_tf_score`) are computed at [`FIELD_WEIGHTS_MAX`]
+/// (`w_anchor = 1.5`), guaranteeing 100% mathematically sound Block-Max WAND pruning for ANY
+/// corpus-learned `w_anchor ∈ [0.0, 1.5]` without rebuilding `postings.bin`.
 const BM25_K1: f32 = 1.2;
-const FIELD_B: [f32; 3] = [0.75, 0.35, 0.20];
-const FIELD_WEIGHTS: [f32; 3] = [2.0, 1.0, 1.35];
+const FIELD_B: [f32; 4] = [0.75, 0.35, 0.35, 0.25];
+const FIELD_WEIGHTS_MAX: [f32; 4] = [2.0, 1.0, 1.5, 1.5];
+/// Neutral uncalibrated BM25F parameters: unit incoming-caller anchor weight (`1.00`,
+/// subordinate to `name = 2.0` and `sketch = 1.5`) and unit Craswell-SIGIR-2005 proportional
+/// centrality prior (`1.00`).
+pub const DEFAULT_W_ANCHOR: f32 = 1.00;
+pub const DEFAULT_CENTRALITY_LAMBDA: f32 = 1.00;
 /// Maximum specific test callers included per definition in Field 2.
 const MAX_TEST_CALLERS: usize = 4;
 /// Maximum out-degree for a test caller to be considered specific (not a mega-runner).
 const MAX_TEST_CALLER_OUT_DEGREE: usize = 32;
+/// Maximum consensus incoming-caller anchor tokens retained per primary definition in Field 3.
+const MAX_CALLER_ANCHOR_TOKENS: usize = 6;
+/// Maximum incoming non-test callers inspected when computing consensus caller anchor text.
+const MAX_CALLER_ANCHOR_SCAN: usize = 64;
+
+/// Warm-time per-corpus BM25F self-calibration sidecar (`ann.bm25.calib`, Wave 12):
+/// learns `(w_anchor, centrality_lambda)` strictly from corpus-intrinsic zero-leakage probes
+/// (masked doc-holdout + name-subset) with a held-out validation gate.
+pub(crate) const BM25_CALIB_VERSION: u32 = 1;
+const BM25_CALIB_MAGIC: &[u8; 4] = b"VBM2";
+pub(crate) const BM25_CALIB_FILE: &str = "ann.bm25.calib";
+const BM25_CALIB_BYTES: usize = 52;
+
+/// Pre-centrality post-SDM BM25F row `(orig_id, base_score, deg, centrality, pfkf)`.
+pub(crate) type PreCentralityRow = (u32, f32, usize, f32, f32);
+
+/// Query-time BM25F field-3 anchor weight and query-local dispersion centrality weight.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Bm25Params {
+  pub w_anchor: f32,
+  pub centrality_lambda: f32,
+}
+
+impl Default for Bm25Params {
+  fn default() -> Self {
+    Self {
+      w_anchor: DEFAULT_W_ANCHOR,
+      centrality_lambda: DEFAULT_CENTRALITY_LAMBDA,
+    }
+  }
+}
+
+/// Persisted warm-time BM25F calibration record (`ann.bm25.calib`, 52 bytes checksummed).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Bm25Calib {
+  pub stamp: u64,
+  pub w_anchor: f32,
+  pub centrality_lambda: f32,
+  pub fit_probes: u32,
+  pub val_probes: u32,
+  pub val_mrr: f32,
+  pub neutral_mrr: f32,
+  pub accepted: bool,
+}
+
+impl Bm25Calib {
+  /// Effective query-time parameters: returns the learned parameters iff the held-out
+  /// validation gate accepted them, else the neutral [`Bm25Params::default`].
+  #[inline]
+  pub fn effective_params(&self) -> Bm25Params {
+    if self.accepted {
+      Bm25Params {
+        w_anchor: self.w_anchor.clamp(0.0, FIELD_WEIGHTS_MAX[3]),
+        centrality_lambda: self.centrality_lambda.clamp(0.0, 1.25),
+      }
+    } else {
+      Bm25Params::default()
+    }
+  }
+
+  /// Load and checksum-verify `ann.bm25.calib` for `stamp`. Absent, torn, stale, or
+  /// version-mismatched files return `None` (serving [`Bm25Params::default`]).
+  pub fn load(dir: &Path, stamp: u64) -> Option<Self> {
+    let bytes = fs::read(dir.join(BM25_CALIB_FILE)).ok()?;
+    if bytes.len() != BM25_CALIB_BYTES || bytes.get(0..4)? != BM25_CALIB_MAGIC {
+      return None;
+    }
+    let version = u32::from_le_bytes(bytes.get(4..8)?.try_into().ok()?);
+    let stored_stamp = u64::from_le_bytes(bytes.get(8..16)?.try_into().ok()?);
+    let stored_cksum = u64::from_le_bytes(bytes.get(44..52)?.try_into().ok()?);
+    if version != BM25_CALIB_VERSION
+      || stored_stamp != stamp
+      || stored_cksum != xxhash_rust::xxh3::xxh3_64(bytes.get(0..44)?)
+    {
+      return None;
+    }
+    let w_anchor = f32::from_le_bytes(bytes.get(16..20)?.try_into().ok()?);
+    let centrality_lambda = f32::from_le_bytes(bytes.get(20..24)?.try_into().ok()?);
+    let fit_probes = u32::from_le_bytes(bytes.get(24..28)?.try_into().ok()?);
+    let val_probes = u32::from_le_bytes(bytes.get(28..32)?.try_into().ok()?);
+    let val_mrr = f32::from_le_bytes(bytes.get(32..36)?.try_into().ok()?);
+    let neutral_mrr = f32::from_le_bytes(bytes.get(36..40)?.try_into().ok()?);
+    let flags = u32::from_le_bytes(bytes.get(40..44)?.try_into().ok()?);
+    if !w_anchor.is_finite()
+      || !centrality_lambda.is_finite()
+      || !val_mrr.is_finite()
+      || !neutral_mrr.is_finite()
+    {
+      return None;
+    }
+    Some(Self {
+      stamp: stored_stamp,
+      w_anchor: w_anchor.clamp(0.0, FIELD_WEIGHTS_MAX[3]),
+      centrality_lambda: centrality_lambda.clamp(0.0, 1.25),
+      fit_probes,
+      val_probes,
+      val_mrr,
+      neutral_mrr,
+      accepted: (flags & 1) != 0,
+    })
+  }
+
+  /// Atomically persist `ann.bm25.calib` (`tmp + rename`).
+  pub fn save(&self, dir: &Path) -> std::io::Result<()> {
+    let mut bytes = Vec::with_capacity(BM25_CALIB_BYTES);
+    bytes.extend_from_slice(BM25_CALIB_MAGIC);
+    bytes.extend_from_slice(&BM25_CALIB_VERSION.to_le_bytes());
+    bytes.extend_from_slice(&self.stamp.to_le_bytes());
+    bytes.extend_from_slice(&self.w_anchor.clamp(0.0, FIELD_WEIGHTS_MAX[3]).to_le_bytes());
+    bytes.extend_from_slice(&self.centrality_lambda.clamp(0.0, 1.25).to_le_bytes());
+    bytes.extend_from_slice(&self.fit_probes.to_le_bytes());
+    bytes.extend_from_slice(&self.val_probes.to_le_bytes());
+    bytes.extend_from_slice(&self.val_mrr.to_le_bytes());
+    bytes.extend_from_slice(&self.neutral_mrr.to_le_bytes());
+    let flags: u32 = u32::from(self.accepted);
+    bytes.extend_from_slice(&flags.to_le_bytes());
+    let checksum = xxhash_rust::xxh3::xxh3_64(&bytes);
+    bytes.extend_from_slice(&checksum.to_le_bytes());
+    debug_assert_eq!(bytes.len(), BM25_CALIB_BYTES);
+    let tmp = dir.join("ann.bm25.calib.tmp");
+    fs::write(&tmp, &bytes)?;
+    fs::rename(&tmp, dir.join(BM25_CALIB_FILE))?;
+    Ok(())
+  }
+}
 
 /// Lucene's nonnegative IDF: `ln(1 + (N − df + 0.5)/(df + 0.5))`.
 fn bm25_idf(doc_count: u64, df: u64) -> f32 {
@@ -228,25 +364,38 @@ pub(crate) fn light_stem_opt(tok: &str) -> Option<String> {
 }
 
 #[inline]
-fn stem_posting_key(stem: &str) -> String {
+pub(crate) fn stem_posting_key(stem: &str) -> String {
   let mut k = String::with_capacity(stem.len() + 1);
   k.push(STEM_PREFIX);
   k.push_str(stem);
   k
 }
 
-/// Robertson–Zaragoza BM25F per-field normalized pseudo-TF across fields 0, 1, 2.
+/// Robertson–Zaragoza BM25F per-field normalized pseudo-TF across fields 0..4 with explicit
+/// Field-3 incoming-caller anchor weight `w_anchor ∈ [0.0, FIELD_WEIGHTS_MAX[3]]`.
 #[inline]
-fn bm25f_pseudo_tf(tf: [u8; 3], dl: [u8; 3], avgdl: [f32; 3]) -> f32 {
+fn bm25f_pseudo_tf_with_anchor(tf: [u8; 4], dl: [u8; 4], avgdl: [f32; 4], w_anchor: f32) -> f32 {
+  let weights = [
+    FIELD_WEIGHTS_MAX[0],
+    FIELD_WEIGHTS_MAX[1],
+    FIELD_WEIGHTS_MAX[2],
+    w_anchor.clamp(0.0, FIELD_WEIGHTS_MAX[3]),
+  ];
   let mut sum = 0.0f32;
-  for f in 0..3 {
-    if tf[f] > 0 && dl[f] > 0 && avgdl[f] > 0.0 {
+  for f in 0..4 {
+    if tf[f] > 0 && dl[f] > 0 && avgdl[f] > 0.0 && weights[f] > 0.0 {
       let b = FIELD_B[f];
       let norm = 1.0 - b + b * (dl[f] as f32 / avgdl[f]);
-      sum += FIELD_WEIGHTS[f] * (tf[f] as f32 / norm);
+      sum += weights[f] * (tf[f] as f32 / norm);
     }
   }
   sum
+}
+
+/// Robertson–Zaragoza BM25F per-field normalized pseudo-TF using [`DEFAULT_W_ANCHOR`].
+#[inline]
+fn bm25f_pseudo_tf(tf: [u8; 4], dl: [u8; 4], avgdl: [f32; 4]) -> f32 {
+  bm25f_pseudo_tf_with_anchor(tf, dl, avgdl, DEFAULT_W_ANCHOR)
 }
 
 /// Robertson BM25F single cross-field TF saturation.
@@ -385,7 +534,7 @@ fn read_varint(buf: &[u8], pos: &mut usize) -> Option<u32> {
 /// cross-subsystem outlier jumps) vs **LEB128 delta-varint** (zero padding on short blocks),
 /// followed by compact 1-byte packed TFs (`0/1/2` inline, `3` escapes to trailing raw `u8`).
 fn encode_block(
-  postings: &[(u32, [u8; 3])],
+  postings: &[(u32, [u8; 4])],
   scores: &[f32],
   payload: &mut Vec<u8>,
 ) -> BlockMeta {
@@ -474,14 +623,15 @@ fn encode_block(
     }
   }
 
-  // Columnar TF section right after doc_id deltas.
+  // Columnar TF section right after doc_id deltas (4 fields × 2 bits = exact 1-byte header).
   let mut max_block_tf = 0.0f32;
   let mut has_name = false;
   for (&(_, tf), &score) in postings.iter().zip(scores) {
     let c0 = tf[0].min(3);
     let c1 = tf[1].min(3);
     let c2 = tf[2].min(3);
-    payload.push(c0 | (c1 << 2) | (c2 << 4));
+    let c3 = tf[3].min(3);
+    payload.push(c0 | (c1 << 2) | (c2 << 4) | (c3 << 6));
     if c0 == 3 {
       payload.push(tf[0]);
     }
@@ -490,6 +640,9 @@ fn encode_block(
     }
     if c2 == 3 {
       payload.push(tf[2]);
+    }
+    if c3 == 3 {
+      payload.push(tf[3]);
     }
     if tf[0] > 0 {
       has_name = true;
@@ -511,7 +664,7 @@ fn encode_block(
 
 /// Decode one adaptive SIMD-BP16 / delta-varint skip block's postings into `out`.
 #[inline]
-fn decode_block(payload: &[u8], meta: BlockMeta, out: &mut Vec<(u32, [u8; 3])>) {
+fn decode_block(payload: &[u8], meta: BlockMeta, out: &mut Vec<(u32, [u8; 4])>) {
   out.clear();
   let count = (meta.count_flags & BLOCK_COUNT_MASK) as usize;
   if count == 0 {
@@ -584,7 +737,7 @@ fn decode_block(payload: &[u8], meta: BlockMeta, out: &mut Vec<(u32, [u8; 3])>) 
       break;
     };
     pos += 1;
-    let mut tf = [flags & 3, (flags >> 2) & 3, (flags >> 4) & 3];
+    let mut tf = [flags & 3, (flags >> 2) & 3, (flags >> 4) & 3, (flags >> 6) & 3];
     for slot in &mut tf {
       if *slot == 3 {
         let Some(&raw) = payload.get(pos) else {
@@ -604,7 +757,7 @@ fn decode_block(payload: &[u8], meta: BlockMeta, out: &mut Vec<(u32, [u8; 3])>) 
 /// `W(B) = |B|·max(B) − Σ(B)` by at least 50% (down to `MIN_VBMW_DOCS = 32`).
 /// Scale-invariant, zero magic score threshold, bit-identical BM25F.
 fn emit_vbmw_blocks(
-  postings: &[(u32, [u8; 3])],
+  postings: &[(u32, [u8; 4])],
   scores: &[f32],
   blocks: &mut Vec<BlockMeta>,
   payload: &mut Vec<u8>,
@@ -828,7 +981,7 @@ fn bp_bisect_iterative(groups: &mut [usize], terms_of: &[Vec<u32>], num_terms: u
 fn compute_bp_order(
   node_count: usize,
   groups: &[Vec<u32>],
-  lists: &HashMap<String, Vec<(u32, [u8; 3])>>,
+  lists: &HashMap<String, Vec<(u32, [u8; 4])>>,
 ) -> (Vec<u32>, Vec<u32>) {
   let num_groups = groups.len();
   if num_groups <= 64 || lists.is_empty() {
@@ -969,7 +1122,197 @@ fn specific_test_callers(kg: &Kg, node: NodeId) -> Vec<String> {
   out
 }
 
-/// Extract the three BM25F token lists `[name, context, sketch]` for node `id` — ONE
+/// Brin & Page (1998) / Craswell et al. (SIGIR 2001) Anchor Text for Code Knowledge Graphs:
+/// harvests up to [`MAX_CALLER_ANCHOR_TOKENS`] consensus identifier tokens from non-demoted,
+/// non-test, non-hub incoming `CALLS` callers of a primary definition (`1 <= in_deg <= hub_cutoff`,
+/// where `hub_cutoff = ⌈√N⌉` excludes ubiquitous utilities so they never absorb caller noise),
+/// returning `(token, support_tf)` where `support_tf = 1 + (files >= 2) + (files >= 4) ∈ 1..=3`
+/// encodes base-2 log cross-file corroboration directly in Field 3's 2-bit packed TF width.
+///
+/// - Mirrors [`crate::effective_in_degree`]: when an exported / C-header function or callable
+///   macro has zero direct `CALLS` due to conditional-compilation sibling tie-breaking
+///   (`2 <= siblings <= 8`), harvests anchor text from its highest-degree sibling.
+/// - For indirect-dispatch `Function`s with zero direct `CALLS` (thread entrypoints / vtable
+///   callbacks like `kthread_run(kswapd)` or `tp_hash = unicode_hash`), falls back cleanly to
+///   incoming `REFERENCES` registrants without polluting structs/types or directly-called APIs.
+pub(crate) fn consensus_caller_tokens_weighted(
+  kg: &Kg,
+  id: u64,
+  view: &vorpal_kg::NodeView<'_>,
+  name_toks: &[String],
+  hub_cutoff: usize,
+) -> Vec<(String, u8)> {
+  if kg.edge_count() == 0 || crate::kind_demotion_factor_view(view) < 0.85 {
+    return Vec::new();
+  }
+  let direct = consensus_caller_tokens_for_node(kg, id, name_toks, hub_cutoff, EdgeType::CALLS);
+  if !direct.is_empty() {
+    return direct;
+  }
+  let is_api_kind = view.kind == SymbolKind::Function || crate::is_callable_macro(view);
+  let is_public = view.exported || crate::is_c_header_path(view.path);
+  if is_api_kind && is_public && !view.name.is_empty() {
+    let siblings = kg.nodes_named(view.name);
+    if siblings.len() >= 2 && siblings.len() <= 8 {
+      let mut best_sib: Option<(usize, u64)> = None;
+      for sib in siblings {
+        if sib.raw() == id {
+          continue;
+        }
+        if let Some(sv) = kg.node(sib)
+          && (sv.kind == SymbolKind::Function || crate::is_callable_macro(&sv))
+        {
+          let d = kg.in_degree_referential(sib);
+          if d > 0 && d <= hub_cutoff && best_sib.is_none_or(|(bd, _)| d > bd) {
+            best_sib = Some((d, sib.raw()));
+          }
+        }
+      }
+      if let Some((_, sib_id)) = best_sib {
+        let sib_toks =
+          consensus_caller_tokens_for_node(kg, sib_id, name_toks, hub_cutoff, EdgeType::CALLS);
+        if !sib_toks.is_empty() {
+          return sib_toks;
+        }
+      }
+    }
+  }
+  if view.kind == SymbolKind::Function {
+    return consensus_caller_tokens_for_node(kg, id, name_toks, hub_cutoff, EdgeType::REFERENCES);
+  }
+  Vec::new()
+}
+
+fn consensus_caller_tokens_for_node(
+  kg: &Kg,
+  id: u64,
+  name_toks: &[String],
+  hub_cutoff: usize,
+  edge_kind: EdgeType,
+) -> Vec<(String, u8)> {
+  let graph = kg.graph();
+  let node_u32 = id as u32;
+  let in_targets = graph.in_targets(node_u32);
+  let in_edges = graph.in_edge_types(node_u32);
+  if in_targets.is_empty() {
+    return Vec::new();
+  }
+  let mut call_deg = 0usize;
+  for &raw in in_edges {
+    if EdgeType(raw).base() == edge_kind {
+      call_deg += 1;
+      if call_deg > hub_cutoff {
+        return Vec::new();
+      }
+    }
+  }
+  if call_deg == 0 {
+    return Vec::new();
+  }
+  let mut valid_callers = 0usize;
+  let mut tight_callers = 0usize;
+  // `tok -> (total_callers, tight_callers, distinct_files_vec)`
+  let mut counts: HashMap<String, (u32, u32, Vec<u64>)> = HashMap::new();
+  let mut seen_caller_ids: HashSet<u32> = HashSet::new();
+  let mut seen_toks: HashSet<String> = HashSet::new();
+  for (&caller_u32, &raw_edge) in in_targets.iter().zip(in_edges) {
+    if EdgeType(raw_edge).base() != edge_kind
+      || caller_u32 == node_u32
+      || !seen_caller_ids.insert(caller_u32)
+    {
+      continue;
+    }
+    let caller = NodeId::new(caller_u32 as u64);
+    let out_deg = kg.out_degree(caller);
+    if out_deg > MAX_TEST_CALLER_OUT_DEGREE {
+      continue;
+    }
+    let Some(cv) = kg.node(caller) else {
+      continue;
+    };
+    if matches!(cv.kind, SymbolKind::File | SymbolKind::Import)
+      || cv.name.is_empty()
+      || is_test_path(cv.path)
+      || crate::is_demoted_code_path(cv.path)
+    {
+      continue;
+    }
+    valid_callers += 1;
+    let is_tight = out_deg <= 16;
+    if is_tight {
+      tight_callers += 1;
+    }
+    let file_h = xxhash_rust::xxh3::xxh3_64(cv.path.as_bytes());
+    seen_toks.clear();
+    for tok in tokenize(cv.name) {
+      if tok.len() < 3
+        || !tok.bytes().all(|b| b.is_ascii_lowercase())
+        || vorpal_ann::is_prose_stopword(&tok)
+        || vorpal_ann::is_query_function_word(&tok)
+        || name_toks.iter().any(|n| n == &tok)
+        || !seen_toks.insert(tok.clone())
+      {
+        continue;
+      }
+      let entry = counts.entry(tok).or_insert_with(|| (0, 0, Vec::new()));
+      entry.0 += 1;
+      if is_tight {
+        entry.1 += 1;
+      }
+      if entry.2.len() < 64 && !entry.2.contains(&file_h) {
+        entry.2.push(file_h);
+      }
+    }
+    if valid_callers >= MAX_CALLER_ANCHOR_SCAN {
+      break;
+    }
+  }
+  if counts.is_empty() {
+    return Vec::new();
+  }
+  let mut ranked: Vec<(usize, u32, String)> = counts
+    .into_iter()
+    .filter_map(|(tok, (cnt, tight_cnt, files))| {
+      let ok = if valid_callers >= 4 {
+        cnt >= 2
+      } else if tight_callers > 0 {
+        tight_cnt >= 1
+      } else {
+        false
+      };
+      ok.then_some((files.len(), cnt, tok))
+    })
+    .collect();
+  if ranked.is_empty() {
+    return Vec::new();
+  }
+  ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2)));
+  ranked.truncate(MAX_CALLER_ANCHOR_TOKENS);
+  ranked
+    .into_iter()
+    .map(|(file_cnt, _, tok)| {
+      let tf = 1u8 + u8::from(file_cnt >= 2) + u8::from(file_cnt >= 4);
+      (tok, tf)
+    })
+    .collect()
+}
+
+/// Token-only view of [`consensus_caller_tokens_weighted`] for semantic/learned embedding and
+/// co-occurrence pair extraction.
+pub(crate) fn consensus_caller_tokens(
+  kg: &Kg,
+  id: u64,
+  view: &vorpal_kg::NodeView<'_>,
+  name_toks: &[String],
+  hub_cutoff: usize,
+) -> Vec<String> {
+  consensus_caller_tokens_weighted(kg, id, view, name_toks, hub_cutoff)
+    .into_iter()
+    .map(|(tok, _)| tok)
+    .collect()
+}
+
+/// Extract the four BM25F token lists `[name, context, sketch, anchor]` for node `id` — ONE
 /// source of truth shared by [`build_postings`] and [`bm25_exhaustive`], guaranteeing
 /// bit-identical parity between the persisted tier and exhaustive fallback.
 fn node_field_tokens(
@@ -977,23 +1320,36 @@ fn node_field_tokens(
   id: u64,
   sketch: Option<&SketchSidecar>,
   embed_root: &str,
-) -> Option<[Vec<String>; 3]> {
+) -> Option<[Vec<String>; 4]> {
   let node = NodeId::new(id);
   let view = kg.node(node)?;
   let f0 = tokenize(view.name);
   if matches!(view.kind, SymbolKind::File | SymbolKind::Import) {
-    return Some([f0, Vec::new(), Vec::new()]);
+    return Some([f0, Vec::new(), Vec::new(), Vec::new()]);
   }
   let rel_path = view.path.strip_prefix(embed_root).unwrap_or(view.path);
   let basename = rel_path.rsplit('/').next().unwrap_or(rel_path);
   let parent_dir = crate::meaningful_parent_dir(rel_path);
+  let hub_cutoff = crate::sketch::callee_hub_cutoff(kg.node_count());
+  let expand_weighted = |weighted: Vec<(String, u8)>| -> Vec<String> {
+    let mut out = Vec::with_capacity(weighted.len() * 2);
+    for (tok, tf) in weighted {
+      for _ in 0..tf {
+        out.push(tok.clone());
+      }
+    }
+    out
+  };
   if view.kind == SymbolKind::Macro {
     // Undocumented / unreferenced `#define`s (6M+ at kernel scale) stay name-only;
     // documented or referenced callable API macros (`kzalloc`, `alloc_workqueue`,
-    // `list_for_each_entry`) participate in Field 1 + Field 2!
+    // `list_for_each_entry`) participate in Fields 1..4!
     let sk = sketch.map(|s| s.sketch(id)).unwrap_or("");
-    if sk.is_empty() {
-      return Some([f0, Vec::new(), Vec::new()]);
+    let f3 = expand_weighted(consensus_caller_tokens_weighted(
+      kg, id, &view, &f0, hub_cutoff,
+    ));
+    if sk.is_empty() && f3.is_empty() {
+      return Some([f0, Vec::new(), Vec::new(), Vec::new()]);
     }
     let mut f1 = Vec::new();
     f1.extend(tokenize(basename));
@@ -1001,8 +1357,8 @@ fn node_field_tokens(
       f1.extend(tokenize(dir));
     }
     f1.extend(tokenize(view.signature));
-    let f2 = tokenize(sk);
-    return Some([f0, f1, f2]);
+    let f2 = if sk.is_empty() { Vec::new() } else { tokenize(sk) };
+    return Some([f0, f1, f2, f3]);
   }
   // Field 1: enclosing type/container + basename + meaningful parent dir + signature.
   let mut f1 = Vec::new();
@@ -1015,18 +1371,23 @@ fn node_field_tokens(
   }
   f1.extend(tokenize(view.signature));
 
-  // Field 2: behaviour sketch (doc summary + callees + callers + strings) + specific test callers.
-  let mut f2 = Vec::new();
-  if let Some(sidecar) = sketch {
-    let text = sidecar.sketch(id);
-    if !text.is_empty() {
-      f2.extend(tokenize(text));
+  // Field 2: unified definition & module documentation/behavior sketch + specific test callers.
+  let mut f2 = match sketch {
+    Some(s) => {
+      let sk = s.sketch(id);
+      if sk.is_empty() { Vec::new() } else { tokenize(sk) }
     }
-  }
+    None => Vec::new(),
+  };
   for caller_name in specific_test_callers(kg, node) {
     f2.extend(tokenize(&caller_name));
   }
-  Some([f0, f1, f2])
+  // Field 3: support-weighted consensus incoming-caller anchor text (Brin & Page 1998;
+  // Craswell et al. 2001).
+  let f3 = expand_weighted(consensus_caller_tokens_weighted(
+    kg, id, &view, &f0, hub_cutoff,
+  ));
+  Some([f0, f1, f2, f3])
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1063,18 +1424,18 @@ pub fn build_postings(
   vorpal_kg::phase_stamp("postings: build start");
   let node_count = kg.node_count();
   let embed_root = crate::embedding_root(kg);
-  let mut lists: HashMap<String, Vec<(u32, [u8; 3])>> = HashMap::new();
-  let mut lengths = vec![[0u8; 3]; node_count];
+  let mut lists: HashMap<String, Vec<(u32, [u8; 4])>> = HashMap::new();
+  let mut lengths = vec![[0u8; 4]; node_count];
   let mut doc_count = 0u64;
-  let mut field_docs = [0u64; 3];
-  let mut field_len_sums = [0u64; 3];
+  let mut field_docs = [0u64; 4];
+  let mut field_len_sums = [0u64; 4];
 
   // Group participating nodes by source file path (preserving ascending orig_id within each
   // file) for O(F log F) deterministic BP bipartite graph bisection.
   let mut file_map: HashMap<&str, usize> = HashMap::new();
   let mut file_groups: Vec<Vec<u32>> = Vec::new();
-  let mut per_doc: HashMap<String, [u8; 3]> = HashMap::new();
-  let mut per_doc_stem: HashMap<String, [u8; 3]> = HashMap::new();
+  let mut per_doc: HashMap<String, [u8; 4]> = HashMap::new();
+  let mut per_doc_stem: HashMap<String, [u8; 4]> = HashMap::new();
   // Tracks whether a stem was produced by ≥ 2 distinct raw surface forms across the corpus
   // (`Some(first_raw)` = single form so far; `None` = multiple distinct forms). Single-form
   // stems are pruned before persistence so `postings.bin` carries zero redundant lists.
@@ -1087,8 +1448,9 @@ pub fn build_postings(
       fields[0].len().min(u8::MAX as usize) as u8,
       fields[1].len().min(u8::MAX as usize) as u8,
       fields[2].len().min(u8::MAX as usize) as u8,
+      fields[3].len().min(u8::MAX as usize) as u8,
     ];
-    if lens == [0, 0, 0] {
+    if lens == [0, 0, 0, 0] {
       continue;
     }
     doc_count += 1;
@@ -1105,7 +1467,7 @@ pub fn build_postings(
       };
       file_groups[gi].push(id as u32);
     }
-    for f in 0..3 {
+    for f in 0..4 {
       if lens[f] > 0 {
         field_docs[f] += 1;
         field_len_sums[f] += lens[f] as u64;
@@ -1114,11 +1476,11 @@ pub fn build_postings(
     per_doc.clear();
     for (f, tokens) in fields.into_iter().enumerate() {
       for tok in tokens {
-        let entry = per_doc.entry(tok).or_insert([0; 3]);
+        let entry = per_doc.entry(tok).or_insert([0; 4]);
         entry[f] = entry[f].saturating_add(1);
       }
     }
-    let emit_stems = lens[1] > 0 || lens[2] > 0;
+    let emit_stems = lens[1] > 0 || lens[2] > 0 || lens[3] > 0;
     if emit_stems {
       per_doc_stem.clear();
     }
@@ -1136,8 +1498,8 @@ pub fn build_postings(
             stem_raw.insert(st.clone(), Some(tok.clone()));
           }
         }
-        let s_entry = per_doc_stem.entry(st).or_insert([0; 3]);
-        for f in 0..3 {
+        let s_entry = per_doc_stem.entry(st).or_insert([0; 4]);
+        for f in 0..4 {
           s_entry[f] = s_entry[f].saturating_add(tfs[f]);
         }
       }
@@ -1164,8 +1526,14 @@ pub fn build_postings(
     if field_docs[0] > 0 { field_len_sums[0] as f64 / field_docs[0] as f64 } else { 0.0 },
     if field_docs[1] > 0 { field_len_sums[1] as f64 / field_docs[1] as f64 } else { 0.0 },
     if field_docs[2] > 0 { field_len_sums[2] as f64 / field_docs[2] as f64 } else { 0.0 },
+    if field_docs[3] > 0 { field_len_sums[3] as f64 / field_docs[3] as f64 } else { 0.0 },
   ];
-  let avgdl_f32 = [avgdl_f64[0] as f32, avgdl_f64[1] as f32, avgdl_f64[2] as f32];
+  let avgdl_f32 = [
+    avgdl_f64[0] as f32,
+    avgdl_f64[1] as f32,
+    avgdl_f64[2] as f32,
+    avgdl_f64[3] as f32,
+  ];
 
   write_v5_postings(
     dir,
@@ -1188,19 +1556,19 @@ fn write_v5_postings(
   base_stamp: u64,
   node_count: usize,
   doc_count: u64,
-  avgdl_f64: [f64; 3],
-  avgdl_f32: [f32; 3],
-  lengths: &[[u8; 3]],
+  avgdl_f64: [f64; 4],
+  avgdl_f32: [f32; 4],
+  lengths: &[[u8; 4]],
   groups: &[Vec<u32>],
-  lists: HashMap<String, Vec<(u32, [u8; 3])>>,
+  lists: HashMap<String, Vec<(u32, [u8; 4])>>,
 ) -> std::io::Result<()> {
   let (bp_to_orig, orig_to_bp) = compute_bp_order(node_count, groups, &lists);
-  let mut lengths_bp = vec![[0u8; 3]; node_count];
+  let mut lengths_bp = vec![[0u8; 4]; node_count];
   for (bp, &orig) in bp_to_orig.iter().enumerate() {
     lengths_bp[bp] = lengths[orig as usize];
   }
 
-  type TokenPostings = (String, Vec<(u32, [u8; 3])>);
+  type TokenPostings = (String, Vec<(u32, [u8; 4])>);
   let mut tokens: Vec<TokenPostings> = lists.into_iter().filter(|(_, p)| !p.is_empty()).collect();
   tokens.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
@@ -1235,7 +1603,14 @@ fn write_v5_postings(
         score_buf.clear();
         for &(bp_id, tf) in chunk {
           let dl = lengths_bp[bp_id as usize];
-          score_buf.push(bm25_term(bm25f_pseudo_tf(tf, dl, avgdl_f32)));
+          // Compute BMW block upper bounds at `FIELD_WEIGHTS_MAX` (`w_anchor = 1.5`) so
+          // Block-Max WAND pruning remains 100% sound for any calibrated `w_anchor ∈ [0.0, 1.5]`.
+          score_buf.push(bm25_term(bm25f_pseudo_tf_with_anchor(
+            tf,
+            dl,
+            avgdl_f32,
+            FIELD_WEIGHTS_MAX[3],
+          )));
         }
         emit_vbmw_blocks(chunk, &score_buf, &mut local_blocks, &mut local_payload);
       }
@@ -1436,13 +1811,13 @@ struct BmwCursor<'a> {
   /// Index into `blocks` of the currently decoded block (or `blocks.len()` when exhausted).
   block_idx: usize,
   /// Decoded postings for `blocks[block_idx]`.
-  decoded: Vec<(u32, [u8; 3])>,
+  decoded: Vec<(u32, [u8; 4])>,
   /// Current position inside `decoded`.
   pos: usize,
   /// Current doc_id (`u32::MAX` when exhausted).
   cur_doc: u32,
-  /// Current TF triple at `cur_doc`.
-  cur_tf: [u8; 3],
+  /// Current TF quad at `cur_doc`.
+  cur_tf: [u8; 4],
 }
 
 impl<'a> BmwCursor<'a> {
@@ -1481,7 +1856,7 @@ impl<'a> BmwCursor<'a> {
       decoded: Vec::with_capacity(BLOCK_DOCS),
       pos: 0,
       cur_doc: u32::MAX,
-      cur_tf: [0; 3],
+      cur_tf: [0; 4],
     };
     cursor.load_block(0);
     Some(cursor)
@@ -1504,7 +1879,7 @@ impl<'a> BmwCursor<'a> {
     self.decoded.clear();
     self.pos = 0;
     self.cur_doc = u32::MAX;
-    self.cur_tf = [0; 3];
+    self.cur_tf = [0; 4];
   }
 
   /// Advance by exactly one posting.
@@ -1590,8 +1965,8 @@ pub struct Postings {
   /// `lengths_bp` at load time so corpus-relative Zipf stop-zones stay scale-invariant across
   /// macro-heavy and non-macro repositories alike.
   eff_doc_count: u64,
-  /// Mean non-empty field lengths `[avgdl_0, avgdl_1, avgdl_2]`, cast once from f64.
-  avgdl: [f32; 3],
+  /// Mean non-empty field lengths `[avgdl_0, avgdl_1, avgdl_2, avgdl_3]`, cast once from f64.
+  avgdl: [f32; 4],
 }
 
 impl Postings {
@@ -1606,13 +1981,13 @@ impl Postings {
   }
 
   #[inline]
-  fn doc_lengths(&self, bp_id: u32) -> [u8; 3] {
+  fn doc_lengths(&self, bp_id: u32) -> [u8; 4] {
     let mmap = self.store.as_bytes();
-    let off = HEADER_BYTES + (bp_id as usize) * 3;
-    if off + 3 <= self.lengths_end {
-      [mmap[off], mmap[off + 1], mmap[off + 2]]
+    let off = HEADER_BYTES + (bp_id as usize) * 4;
+    if off + 4 <= self.lengths_end {
+      [mmap[off], mmap[off + 1], mmap[off + 2], mmap[off + 3]]
     } else {
-      [0; 3]
+      [0; 4]
     }
   }
 
@@ -1624,6 +1999,29 @@ impl Postings {
     }
     let r = idx - 1;
     self.orig_starts[r].wrapping_add(bp.wrapping_sub(self.bp_starts[r]))
+  }
+
+  /// Inverse lookup `orig_id → bp_id` over RLE `bp_runs` (used only by warm-time masked
+  /// holdout calibration probes so BMW pruning remains 100% sound on every unmasked block).
+  fn orig_to_bp_id(&self, orig: u32) -> Option<u32> {
+    if self.bp_starts.is_empty() {
+      return Some(orig);
+    }
+    let total_nodes = (self.lengths_end.saturating_sub(HEADER_BYTES) / 4) as u32;
+    for r in 0..self.bp_starts.len() {
+      let start = self.orig_starts[r];
+      let bp_s = self.bp_starts[r];
+      let bp_e = self
+        .bp_starts
+        .get(r + 1)
+        .copied()
+        .unwrap_or(total_nodes);
+      let len = bp_e.saturating_sub(bp_s);
+      if orig >= start && orig < start.saturating_add(len) {
+        return Some(bp_s + (orig - start));
+      }
+    }
+    None
   }
 
   /// Zero-copy mmap load of `dir`'s posting index if present, v6, and structurally sound.
@@ -1652,12 +2050,13 @@ impl Postings {
       f64::from_le_bytes(mmap[32..40].try_into().ok()?) as f32,
       f64::from_le_bytes(mmap[40..48].try_into().ok()?) as f32,
       f64::from_le_bytes(mmap[48..56].try_into().ok()?) as f32,
+      f64::from_le_bytes(mmap[56..64].try_into().ok()?) as f32,
     ];
-    let token_count = u64::from_le_bytes(mmap[56..64].try_into().ok()?) as usize;
+    let token_count = u64::from_le_bytes(mmap[64..72].try_into().ok()?) as usize;
     if token_count > mmap.len() / 18 {
       return None;
     }
-    let lengths_bytes = node_count.checked_mul(3)?;
+    let lengths_bytes = node_count.checked_mul(4)?;
     let lengths_end = HEADER_BYTES.checked_add(lengths_bytes)?;
     if lengths_end > mmap.len() {
       return None;
@@ -1745,8 +2144,8 @@ impl Postings {
       let mut rich = 0u64;
       let mut idx = 0usize;
       while idx < node_count {
-        let off = HEADER_BYTES + idx * 3;
-        if mmap[off + 1] > 0 || mmap[off + 2] > 0 {
+        let off = HEADER_BYTES + idx * 4;
+        if mmap[off + 1] > 0 || mmap[off + 2] > 0 || mmap[off + 3] > 0 {
           rich += 1;
         }
         sampled += 1;
@@ -1775,6 +2174,53 @@ impl Postings {
 
   pub fn stamp(&self) -> u64 {
     self.stamp
+  }
+
+  /// Corpus-derived rare-compound splitter (Koehn & Knight, EACL 2003): splits an ASCII
+  /// token `tok` (`len >= 6`, not an inflected `-ing`/`-ed` word with an existing stem) ONLY
+  /// when `tok` and its stem are rare (`effective_df < ⌈√N_eff⌉`) and there exists a split
+  /// `(left, right)` (`len >= 3` each, non-suffix right half) whose geometric mean frequency
+  /// clears `√N_eff` (`df(left) · df(right) > N_eff`, both strictly more common than `tok`).
+  /// Zero arbitrary constants; prevents shredding common words into rare 3-letter noise.
+  pub(crate) fn split_rare_compound<'a>(&self, tok: &'a str) -> Option<(&'a str, &'a str)> {
+    if tok.len() < 6 || !tok.is_ascii() || self.eff_doc_count == 0 {
+      return None;
+    }
+    let raw_df = self.doc_freq(tok);
+    let stem_df = light_stem_opt(tok)
+      .and_then(|st| self.tokens.get(&stem_posting_key(&st)).map(|m| m.df as u64))
+      .unwrap_or(0);
+    let effective_df = raw_df.max(stem_df);
+    let rare_df_cutoff = (self.eff_doc_count as f64).sqrt().ceil() as u64;
+    if effective_df >= rare_df_cutoff
+      || (stem_df > raw_df && (tok.ends_with("ing") || tok.ends_with("ed")))
+    {
+      return None;
+    }
+    let min_prod = self.eff_doc_count as u128;
+    let mut best_prod = min_prod;
+    let mut best_split: Option<(&'a str, &'a str)> = None;
+    for cut in 3..=tok.len() - 3 {
+      let left = &tok[..cut];
+      let right = &tok[cut..];
+      if matches!(
+        right,
+        "ing" | "ion" | "tion" | "ment" | "ness" | "able" | "ible" | "ity" | "ive" | "ous"
+          | "ful" | "est" | "ers" | "ies" | "ied"
+      ) {
+        continue;
+      }
+      let df_l = self.doc_freq(left);
+      let df_r = self.doc_freq(right);
+      if df_l > effective_df && df_r > effective_df {
+        let prod = (df_l as u128) * (df_r as u128);
+        if prod > best_prod {
+          best_prod = prod;
+          best_split = Some((left, right));
+        }
+      }
+    }
+    best_split
   }
 
   /// Total participating documents (BM25F's `N`).
@@ -1962,7 +2408,8 @@ impl Postings {
   }
 
   /// Like [`Postings::bm25_ranked_with_bridge`], returning `(node_id, bm25f_sdm_score)`
-  /// pairs for Empirical Null-CDF Fisher Log-Odds Fusion + Continuous NQC (`ann.fusion.calib`).
+  /// pairs for Empirical Null-CDF Fisher Log-Odds Fusion + Continuous NQC (`ann.fusion.calib`),
+  /// using [`Bm25Params::default`].
   #[allow(clippy::too_many_arguments)]
   pub fn bm25_ranked_with_bridge_scored(
     &self,
@@ -1974,9 +2421,73 @@ impl Postings {
     mask_doc: Option<(u32, &[String])>,
     sdm_ctx: Option<(&Kg, Option<&SketchSidecar>, bool)>,
   ) -> Option<Vec<(u64, f32)>> {
+    self.bm25_ranked_with_bridge_scored_params(
+      query_tokens,
+      extra_terms,
+      bridge_terms,
+      pool,
+      admit,
+      mask_doc,
+      sdm_ctx,
+      Bm25Params::default(),
+    )
+  }
+
+  /// [`Postings::bm25_ranked_with_bridge_scored`] with corpus-calibrated [`Bm25Params`]
+  /// (`w_anchor` and query-local dispersion `centrality_lambda`, from `ann.bm25.calib`).
+  #[allow(clippy::too_many_arguments)]
+  pub fn bm25_ranked_with_bridge_scored_params(
+    &self,
+    query_tokens: &[String],
+    extra_terms: &[(String, f32)],
+    bridge_terms: &[(String, f32)],
+    pool: usize,
+    admit: impl Fn(u32) -> bool,
+    mask_doc: Option<(u32, &[String])>,
+    sdm_ctx: Option<(&Kg, Option<&SketchSidecar>, bool)>,
+    params: Bm25Params,
+  ) -> Option<Vec<(u64, f32)>> {
+    let mut rows = self.bm25_scored_pre_centrality(
+      query_tokens,
+      extra_terms,
+      bridge_terms,
+      pool,
+      admit,
+      mask_doc,
+      sdm_ctx,
+      params.w_anchor,
+    )?;
+    if let Some((kg, _, _)) = sdm_ctx
+      && kg.edge_count() > 0
+      && rows.len() > 1
+    {
+      apply_bm25_dispersion_centrality(&mut rows, pool, params.centrality_lambda);
+    }
+    rows.truncate(pool);
+    Some(rows.into_iter().map(|(id, score, _, _, _)| (id as u64, score)).collect())
+  }
+
+  /// Exact Block-Max WAND + post-WAND SDM (`coord`, `dice`, `doc_cov`, `bigrams`, `pf * kf`)
+  /// BEFORE adding query-local dispersion centrality, returning `(orig_id, base_score, deg,
+  /// centrality, pfkf)` sorted by `(base_score desc, orig_id asc)`. Shared verbatim between
+  /// query-time scoring and warm-time `ann.bm25.calib` grid search (one WAND pass per `w_anchor`,
+  /// evaluating all `centrality_lambda` values in memory with zero divergence).
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn bm25_scored_pre_centrality(
+    &self,
+    query_tokens: &[String],
+    extra_terms: &[(String, f32)],
+    bridge_terms: &[(String, f32)],
+    pool: usize,
+    admit: impl Fn(u32) -> bool,
+    mask_doc: Option<(u32, &[String])>,
+    sdm_ctx: Option<(&Kg, Option<&SketchSidecar>, bool)>,
+    w_anchor: f32,
+  ) -> Option<Vec<PreCentralityRow>> {
     if query_tokens.is_empty() || self.doc_count == 0 || pool == 0 {
       return None;
     }
+    let w_anchor = w_anchor.clamp(0.0, FIELD_WEIGHTS_MAX[3]);
     let mut sorted: Vec<&String> = query_tokens.iter().collect();
     sorted.sort_unstable();
     sorted.dedup();
@@ -1988,11 +2499,9 @@ impl Postings {
     let concept_count = if damp_fn { non_fn_count } else { sorted.len() };
     let required = concept_count.min(2);
     // `(token, weight, counts_as_concept, is_literal, is_bridge, group_id)`
-    // Dual raw (`1.0`) + subordinate `\x01stem` (`0.70`, or `0.80` for rare/OOV literals)
-    // sharing one `concept_group` (`max(raw, stem)` — preserves exact raw IDF while recovering
-    // inflected matches with zero double-counting). Skips redundant secondary stem lists on
-    // ultra-high-DF words (`raw_df >= 100_000 && smeta.df < 2 * raw_df`) to keep mega-corpus
-    // Block-Max WAND latency blazing fast!
+    // Dual raw (`1.0`) + subordinate `\x01stem` (`0.75`) and Koehn & Knight (EACL 2003)
+    // rare-compound splits (`0.50`) share one `concept_group` (`max` — preserves exact raw IDF
+    // while recovering inflected and compound-split matches with zero double-counting).
     let enable_stems = sdm_ctx.is_some() && mask_doc.is_none();
     let mut terms: Vec<(String, f32, bool, bool, bool, Option<u8>)> = Vec::with_capacity(
       sorted.len() * 2 + extra_terms.len() + bridge_terms.len(),
@@ -2004,14 +2513,15 @@ impl Postings {
         terms.push(((*t).clone(), 0.25f32, false, false, false, None));
       } else {
         raw_content_tokens.push(t.as_str());
+        let raw_df = self.doc_freq(t);
         let mut opened_stem = None;
+        let mut group_id: Option<u8> = None;
         if enable_stems
           && (next_group as usize) < MAX_CONCEPT_GROUPS
           && let Some(st) = light_stem_opt(t)
         {
           let skey = stem_posting_key(&st);
           if let Some(&smeta) = self.tokens.get(&skey) {
-            let raw_df = self.doc_freq(t);
             let stem_df = smeta.df as u64;
             // Scale-invariant Lavrenko & Croft (2001) 5% corpus stop-zone over effective
             // definitions: skip a secondary stem list only when the stem spans > 5% of real
@@ -2023,17 +2533,39 @@ impl Postings {
               // to exact raw surface matches (`1.0`) while recovering inflected forms.
               let g = next_group;
               next_group += 1;
+              group_id = Some(g);
               opened_stem = Some((skey, 0.75f32, g));
             }
           }
         }
-        match opened_stem {
-          Some((skey, stem_w, g)) => {
-            terms.push(((*t).clone(), 1.0f32, true, true, false, Some(g)));
-            terms.push((skey, stem_w, true, true, false, Some(g)));
+        // Corpus-derived rare-compound splitting (Koehn & Knight, EACL 2003): admits non-function
+        // halves of rare/OOV compounds inside `t`'s `concept_group` at weight `0.50` (zero
+        // double-counting against `t`, zero arbitrary constants).
+        let mut compound_parts: Vec<&str> = Vec::new();
+        if enable_stems
+          && (group_id.is_some() || (next_group as usize) < MAX_CONCEPT_GROUPS)
+          && let Some((left, right)) = self.split_rare_compound(t)
+        {
+          for part in [left, right] {
+            if !vorpal_ann::is_query_function_word(part)
+              && !sorted.iter().any(|s| s.as_str() == part)
+              && !terms.iter().any(|(q, _, _, _, _, _)| q == part)
+            {
+              compound_parts.push(part);
+            }
           }
-          None => {
-            terms.push(((*t).clone(), 1.0f32, true, true, false, None));
+          if !compound_parts.is_empty() && group_id.is_none() {
+            group_id = Some(next_group);
+            next_group += 1;
+          }
+        }
+        terms.push(((*t).clone(), 1.0f32, true, true, false, group_id));
+        if let Some((skey, stem_w, g)) = opened_stem {
+          terms.push((skey, stem_w, true, true, false, Some(g)));
+        }
+        if let Some(g) = group_id {
+          for part in compound_parts {
+            terms.push((part.to_string(), 0.5f32, true, true, false, Some(g)));
           }
         }
       }
@@ -2101,7 +2633,10 @@ impl Postings {
         continue;
       }
       let is_stem = token.starts_with(STEM_PREFIX);
-      let is_rare_literal = *is_literal && !is_stem && idf >= rare_idf_floor;
+      // Only actual raw query content tokens (never synthetic expansions like bigram joins or
+      // mined abbreviations) may satisfy single-term rare-literal admissibility on their own.
+      let is_raw_literal = *is_literal && !is_stem && raw_content_tokens.contains(&token.as_str());
+      let is_rare_literal = is_raw_literal && idf >= rare_idf_floor;
       if let Some(c) = BmwCursor::new(
         orig_idx,
         meta,
@@ -2143,8 +2678,17 @@ impl Postings {
     } else {
       pool
     };
-    // Disable score-based block skipping only when holdout masking mutates Field-2 dl/tf.
-    let bmw_prune = mask_doc.is_none();
+    // Exact BMW pruning even under holdout masking: map `masked_id` to its single `mid_bp`
+    // and never score-prune or skip past `mid_bp`, while pruning all other blocks at full
+    // WAND speed (100% bit-identical to unpruned!).
+    let mid_bp: Option<u32> = mask_doc.and_then(|(mid, _)| self.orig_to_bp_id(mid));
+    let bmw_prune = mask_doc.is_none() || mid_bp.is_some();
+    let clamp_target = |cur: u32, target: u32| -> u32 {
+      match mid_bp {
+        Some(mbp) if cur < mbp && mbp < target => mbp,
+        _ => target,
+      }
+    };
 
     let mut top: BinaryHeap<TopHeapDoc> = BinaryHeap::with_capacity(heap_k + 1);
     let mut eval_order: Vec<usize> = Vec::with_capacity(cursors.len());
@@ -2189,7 +2733,8 @@ impl Postings {
       }
       cursors.sort_unstable_by(|a, b| a.cur_doc.cmp(&b.cur_doc).then(a.orig_idx.cmp(&b.orig_idx)));
 
-      let theta = if bmw_prune && top.len() >= heap_k {
+      let at_masked = mid_bp.is_some_and(|mbp| cursors.iter().any(|c| c.cur_doc == mbp));
+      let theta = if bmw_prune && !at_masked && top.len() >= heap_k {
         top.peek().map_or(0.0, |w| w.score)
       } else {
         0.0
@@ -2323,7 +2868,8 @@ impl Postings {
               pick = i;
             }
           }
-          cursors[pick].advance_to(next_doc);
+          let target = clamp_target(cursors[pick].cur_doc, next_doc);
+          cursors[pick].advance_to(target);
           continue;
         }
       }
@@ -2333,7 +2879,7 @@ impl Postings {
         // only for evaluated pivot survivors (zero translation cost on skipped blocks!).
         let dl_base = self.doc_lengths(pivot_doc);
         let orig_id = self.bp_to_orig_id(pivot_doc);
-        if dl_base != [0, 0, 0] && admit(orig_id) {
+        if dl_base != [0, 0, 0, 0] && admit(orig_id) {
           // Sort `0..=p` by canonical `orig_idx` so f32 additions run in IDENTICAL order
           // to non-BMW / exhaustive BM25F (bit-identical scores and tie-breaking).
           eval_order.clear();
@@ -2358,10 +2904,10 @@ impl Postings {
               tf[2] = tf[2].saturating_sub(sub_tf);
               dl[2] = dl[2].saturating_sub(sub_dl);
             }
-            if tf == [0, 0, 0] {
+            if tf == [0, 0, 0, 0] {
               continue;
             }
-            let pseudo_tf = bm25f_pseudo_tf(tf, dl, self.avgdl);
+            let pseudo_tf = bm25f_pseudo_tf_with_anchor(tf, dl, self.avgdl, w_anchor);
             if pseudo_tf <= 0.0 {
               continue;
             }
@@ -2430,7 +2976,8 @@ impl Postings {
             pick = i;
           }
         }
-        cursors[pick].advance_to(pivot_doc);
+        let target = clamp_target(cursors[pick].cur_doc, pivot_doc);
+        cursors[pick].advance_to(target);
       }
     }
 
@@ -2448,13 +2995,12 @@ impl Postings {
     //    + corpus-scale-normalized call-graph authority (`1.0 + 0.36 * auth(deg)`) so widely
     //    referenced core APIs (`kzalloc`, `request_irq`, `find_vma`, `iget_locked`, `submit_bio`,
     //    `PyErr_Format`, `PyDict_SetItemString`) are never evicted by uncalled driver/leaf stubs.
-    if let Some((kg, sketch, wants_tests)) = sdm_ctx
+    let rows: Vec<PreCentralityRow> = if let Some((kg, sketch, wants_tests)) = sdm_ctx
       && ranked.len() > 1
     {
       let sdm_window = ranked.len();
       let apply_coord = concept_count >= 2;
       let total_q = concept_count.max(1) as f32;
-      let node_count = kg.node_count();
       let has_edges = kg.edge_count() > 0;
       let bigrams: Vec<(&str, &str)> = if query_tokens.len() >= 2 {
         let content_q: Vec<&str> = {
@@ -2484,7 +3030,7 @@ impl Postings {
       };
       // Precompute `(raw, stem)` specs for content query terms plus high-confidence mined
       // abbreviations (`w >= 0.50`, matching `is_concept` in WAND) for closed-form Dice/F1
-      // name-identity overlap.
+      // name-identity and doc-sentence concept coverage.
       let q_specs: Vec<(&str, Option<String>)> = raw_content_tokens
         .iter()
         .map(|&qt| (qt, light_stem_opt(qt)))
@@ -2494,24 +3040,27 @@ impl Postings {
         .filter(|(_, w)| *w >= 0.50)
         .map(|(t, _)| t.as_str())
         .collect();
-      for (id, score, matched_c) in &mut ranked[..sdm_window] {
+      let mut out = Vec::with_capacity(sdm_window);
+      for &(id, mut score, matched_c) in &ranked[..sdm_window] {
         if apply_coord {
-          let cov = (*matched_c as f32 / total_q).min(1.0);
-          *score *= 0.76 + 0.48 * cov;
+          let cov = (matched_c as f32 / total_q).min(1.0);
+          score *= 0.76 + 0.48 * cov;
         }
-        let id_u64 = *id as u64;
+        let id_u64 = id as u64;
         let Some(view) = kg.node(NodeId::new(id_u64)) else {
+          out.push((id, score, 0, 0.0, 0.0));
           continue;
         };
         let name_toks = tokenize(view.name);
-        let doc_toks = if !bigrams.is_empty() {
+        let is_masked = mask_doc.is_some_and(|(mid, _)| mid == id);
+        let doc_toks = if is_masked {
+          Vec::new()
+        } else {
           sketch
             .map(|s| s.doc_sentence(id_u64))
             .filter(|d| !d.is_empty())
             .map(tokenize)
             .unwrap_or_default()
-        } else {
-          Vec::new()
         };
         // Closed-form Dice / F1 overlap `2·m / (|Q| + |Name|)` between query concepts and
         // symbol-name tokens (compensating for BM25F `k1 = 1.2` saturation where repeated
@@ -2524,7 +3073,7 @@ impl Postings {
             for (qt, qst) in &q_specs {
               let credit = if nt == qt || (nt_stem.is_some() && nt_stem == *qst) {
                 1.0f32
-              } else if is_code_prefix_abbrev(nt, qt) {
+              } else if is_code_prefix_abbrev(nt, qt) || is_code_prefix_abbrev(qt, nt) {
                 0.75f32
               } else {
                 0.0f32
@@ -2540,7 +3089,40 @@ impl Postings {
           }
           if matched_mass > 0.0 {
             let dice = (2.0 * matched_mass / (total_q + name_toks.len() as f32)).min(1.0);
-            *score *= 1.0 + 0.25 * dice;
+            score *= 1.0 + 0.25 * dice;
+          }
+        }
+        // Symmetric closed-form query-concept coverage inside the symbol's own `doc_sentence`
+        // (`1.0 + 0.25 * doc_cov`): distinguishes definitions whose own documentation states the
+        // query concept from undocumented helpers matching via diluted Field-2 callees/anchors.
+        if !doc_toks.is_empty() && !q_specs.is_empty() {
+          let doc_stems: Vec<(&str, Option<String>)> = doc_toks
+            .iter()
+            .map(|dt| (dt.as_str(), light_stem_opt(dt)))
+            .collect();
+          let mut doc_matched = 0.0f32;
+          for (qt, qst) in &q_specs {
+            let mut best = 0.0f32;
+            for (dt, dst) in &doc_stems {
+              let credit = if dt == qt || (qst.is_some() && dst == qst) {
+                1.0f32
+              } else if is_code_prefix_abbrev(dt, qt) || is_code_prefix_abbrev(qt, dt) {
+                0.75f32
+              } else {
+                0.0f32
+              };
+              if credit > best {
+                best = credit;
+                if best >= 1.0 {
+                  break;
+                }
+              }
+            }
+            doc_matched += best;
+          }
+          if doc_matched > 0.0 {
+            let doc_cov = (doc_matched / total_q).min(1.0);
+            score *= 1.0 + 0.25 * doc_cov;
           }
         }
         if !bigrams.is_empty() {
@@ -2551,96 +3133,61 @@ impl Postings {
             hits += in_name.max(in_doc);
           }
           if hits > 0.0 {
-            *score *= 1.0 + 0.18 * (hits * inv_n);
+            score *= 1.0 + 0.18 * (hits * inv_n);
           }
         }
         let pf = crate::path_demotion_factor(wants_tests, view.path);
-        let kf = crate::kind_demotion_factor_view(&view);
-        // Craswell et al. (SIGIR 2005) log-normalized static quality prior: arithmetic mean
-        // of scale-normalized call-graph authority and sampled cross-module caller breadth
-        // (`centrality ∈ [0, 1]`, zero hand-tuned per-signal weights).
-        let af = if !has_edges {
-          1.0f32
+        let base_kf = crate::kind_demotion_factor_view(&view);
+        let kf = if crate::is_shadowed_header_stub(kg, &view) {
+          base_kf * 0.78
         } else {
-          let deg = crate::effective_in_degree(kg, id_u64, &view);
-          if deg == 0 {
-            0.90f32
-          } else {
-            let auth = crate::call_graph_authority(deg, node_count) as f32;
-            let xmod = cross_module_centrality(kg, id_u64, view.path);
-            1.0 + 0.50 * (0.5 * (auth + xmod))
-          }
+          base_kf
         };
-        *score *= pf * kf * af;
+        let pfkf = pf * kf;
+        score *= pfkf;
+        let (deg, centrality) = if has_edges {
+          crate::effective_centrality(kg, id_u64, &view)
+        } else {
+          (0, 0.0f32)
+        };
+        out.push((id, score, deg, centrality, pfkf));
       }
-      ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-    }
+      out.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+      out
+    } else {
+      ranked
+        .into_iter()
+        .map(|(id, score, _)| (id, score, 0usize, 0.0f32, 1.0f32))
+        .collect()
+    };
 
-    ranked.truncate(pool);
-    Some(ranked.into_iter().map(|(id, score, _)| (id as u64, score)).collect())
+    Some(rows)
   }
 }
 
-/// Sampled cross-directory / cross-file caller diversity in `[0.0, 1.0]` (`< 0.5 µs`, zero
-/// heap allocation, 100% repo-independent graph topology): distinguishes subsystem-wide core
-/// APIs called from many distinct directories (`kzalloc`, `submit_bio`, `handle_mm_fault`,
-/// `iget_locked`, `PyErr_Format`, `PyDict_SetItemString`) from local driver/subsystem helpers
-/// called many times solely inside their own file or directory (`vdo_allocate_memory`,
-/// `btrfs_iget`, `csio_ln_mgmt_submit_wr`, `complexstr_hash`).
-fn cross_module_centrality(kg: &Kg, id: u64, self_path: &str) -> f32 {
-  const MAX_SAMPLES: usize = 16;
-  let graph = kg.graph();
-  let in_targets = graph.in_targets(id as u32);
-  let in_types = graph.in_edge_types(id as u32);
-  if in_targets.is_empty() {
-    return 0.0;
+/// Craswell et al. (SIGIR 2005) proportional static quality prior with corpus-learned
+/// strength `centrality_lambda ∈ [0.0, 1.25]` (`ann.bm25.calib`): scales each candidate's
+/// post-SDM BM25F relevance score by `1.0 + λ · centrality` (or `1.0 - 0.10 · λ` when
+/// `deg == 0`). Strictly proportional to lexical evidence (weak tail hubs can never
+/// leapfrog crisp lexical leaders) and 100% `pool`- and `k`-invariant.
+pub(crate) fn apply_bm25_dispersion_centrality(
+  rows: &mut [PreCentralityRow],
+  _pool: usize,
+  centrality_lambda: f32,
+) {
+  if rows.len() <= 1 || centrality_lambda <= 0.0 || !centrality_lambda.is_finite() {
+    return;
   }
-  fn dir_of(p: &str) -> &str {
-    p.rsplit_once('/').map_or("", |(d, _)| d)
+  let lam = centrality_lambda.clamp(0.0, 1.25);
+  for row in rows.iter_mut() {
+    let af = if row.2 == 0 {
+      (1.0 - 0.10 * lam).max(0.5)
+    } else {
+      1.0 + lam * row.3
+    };
+    row.1 *= af;
   }
-  let self_dir = dir_of(self_path);
-  let mut seen_dirs = [0u64; MAX_SAMPLES];
-  let mut n_dirs = 0usize;
-  let mut seen_files = [0u64; MAX_SAMPLES];
-  let mut n_files = 0usize;
-  let len = in_targets.len();
-  let stride = (len / MAX_SAMPLES).max(1);
-  let mut pos = 0usize;
-  let mut sampled = 0usize;
-  while pos < len && sampled < MAX_SAMPLES {
-    let raw_edge = in_types[pos];
-    let base = EdgeType(raw_edge).base();
-    if matches!(base, EdgeType::CALLS | EdgeType::OF_TYPE | EdgeType::IMPLEMENTS) {
-      let caller = NodeId::new(in_targets[pos] as u64);
-      if let Some(cpath) = kg.node_path(caller)
-        && cpath != self_path
-        && !crate::is_demoted_code_path(cpath)
-      {
-        sampled += 1;
-        let cdir = dir_of(cpath);
-        if cdir != self_dir {
-          let dh = xxhash_rust::xxh3::xxh3_64(cdir.as_bytes());
-          if !seen_dirs[..n_dirs].contains(&dh) && n_dirs < MAX_SAMPLES {
-            seen_dirs[n_dirs] = dh;
-            n_dirs += 1;
-          }
-        } else {
-          let fh = xxhash_rust::xxh3::xxh3_64(cpath.as_bytes());
-          if !seen_files[..n_files].contains(&fh) && n_files < MAX_SAMPLES {
-            seen_files[n_files] = fh;
-            n_files += 1;
-          }
-        }
-      }
-    }
-    pos += stride;
-  }
-  let effective = n_dirs as f32 + 0.5 * n_files as f32;
-  if effective <= 0.0 {
-    0.0
-  } else {
-    (effective.ln_1p() / (MAX_SAMPLES as f32 + 1.0).ln()).min(1.0)
-  }
+  rows.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
 }
 
 /// Whether `name_tok` is a clean code prefix-abbreviation of `query_tok` (pure structural
@@ -2648,7 +3195,7 @@ fn cross_module_centrality(kg: &Kg, id: u64, self_path: &str) -> f32 {
 /// `attr` ← `attribute`, `alloc` ← `allocate`, `dict` ← `dictionary`, `str` ← `string`,
 /// `err` ← `error`, `mem` ← `memory`, `buf` ← `buffer`, `dev` ← `device`, `req` ← `request`).
 #[inline]
-fn is_code_prefix_abbrev(name_tok: &str, query_tok: &str) -> bool {
+pub(crate) fn is_code_prefix_abbrev(name_tok: &str, query_tok: &str) -> bool {
   if name_tok.len() < 3 || query_tok.len() < name_tok.len() + 2 || !query_tok.starts_with(name_tok)
   {
     return false;
@@ -2726,14 +3273,14 @@ pub fn bm25_exhaustive_masked(
   let embed_root = crate::embedding_root(kg);
   const CHUNK: usize = 4096;
   let chunk_count = node_count.div_ceil(CHUNK).max(1);
-  type ExhaustiveStats = (Vec<u64>, u64, [u64; 3], [u64; 3]);
+  type ExhaustiveStats = (Vec<u64>, u64, [u64; 4], [u64; 4]);
   let partials: Vec<ExhaustiveStats> = (0..chunk_count)
     .into_par_iter()
     .map(|chunk| {
       let mut df = vec![0u64; sorted.len()];
       let mut docs = 0u64;
-      let mut f_docs = [0u64; 3];
-      let mut f_sums = [0u64; 3];
+      let mut f_docs = [0u64; 4];
+      let mut f_sums = [0u64; 4];
       for id in (chunk * CHUNK)..((chunk + 1) * CHUNK).min(node_count) {
         let Some(fields) = node_field_tokens(kg, id as u64, sketch, &embed_root) else {
           continue;
@@ -2742,12 +3289,13 @@ pub fn bm25_exhaustive_masked(
           fields[0].len().min(u8::MAX as usize) as u8,
           fields[1].len().min(u8::MAX as usize) as u8,
           fields[2].len().min(u8::MAX as usize) as u8,
+          fields[3].len().min(u8::MAX as usize) as u8,
         ];
-        if lens == [0, 0, 0] {
+        if lens == [0, 0, 0, 0] {
           continue;
         }
         docs += 1;
-        for f in 0..3 {
+        for f in 0..4 {
           if lens[f] > 0 {
             f_docs[f] += 1;
             f_sums[f] += lens[f] as u64;
@@ -2765,14 +3313,14 @@ pub fn bm25_exhaustive_masked(
 
   let mut df = vec![0u64; sorted.len()];
   let mut doc_count = 0u64;
-  let mut f_docs = [0u64; 3];
-  let mut f_sums = [0u64; 3];
+  let mut f_docs = [0u64; 4];
+  let mut f_sums = [0u64; 4];
   for (chunk_df, docs, fd, fs) in &partials {
     for (total, part) in df.iter_mut().zip(chunk_df) {
       *total += part;
     }
     doc_count += docs;
-    for f in 0..3 {
+    for f in 0..4 {
       f_docs[f] += fd[f];
       f_sums[f] += fs[f];
     }
@@ -2784,6 +3332,7 @@ pub fn bm25_exhaustive_masked(
     if f_docs[0] > 0 { (f_sums[0] as f64 / f_docs[0] as f64) as f32 } else { 0.0 },
     if f_docs[1] > 0 { (f_sums[1] as f64 / f_docs[1] as f64) as f32 } else { 0.0 },
     if f_docs[2] > 0 { (f_sums[2] as f64 / f_docs[2] as f64) as f32 } else { 0.0 },
+    if f_docs[3] > 0 { (f_sums[3] as f64 / f_docs[3] as f64) as f32 } else { 0.0 },
   ];
   let idf: Vec<f32> = df.iter().map(|&d| bm25_idf(doc_count, d)).collect();
   let total_lit_idf: f32 = idf.iter().copied().sum();
@@ -2800,8 +3349,9 @@ pub fn bm25_exhaustive_masked(
         fields[0].len().min(u8::MAX as usize) as u8,
         fields[1].len().min(u8::MAX as usize) as u8,
         fields[2].len().min(u8::MAX as usize) as u8,
+        fields[3].len().min(u8::MAX as usize) as u8,
       ];
-      if dl == [0, 0, 0] {
+      if dl == [0, 0, 0, 0] {
         return None;
       }
       if let Some((mid, toks)) = mask_doc
@@ -2817,6 +3367,7 @@ pub fn bm25_exhaustive_masked(
           fields[0].iter().filter(|t| *t == *token).count().min(u8::MAX as usize) as u8,
           fields[1].iter().filter(|t| *t == *token).count().min(u8::MAX as usize) as u8,
           fields[2].iter().filter(|t| *t == *token).count().min(u8::MAX as usize) as u8,
+          fields[3].iter().filter(|t| *t == *token).count().min(u8::MAX as usize) as u8,
         ];
         if let Some((mid, toks)) = mask_doc
           && id as u32 == mid
@@ -2824,7 +3375,7 @@ pub fn bm25_exhaustive_masked(
           let sub = toks.iter().filter(|t| *t == *token).count().min(u8::MAX as usize) as u8;
           tf[2] = tf[2].saturating_sub(sub);
         }
-        if tf == [0, 0, 0] {
+        if tf == [0, 0, 0, 0] {
           continue;
         }
         let pseudo_tf = bm25f_pseudo_tf(tf, dl, avgdl);
@@ -2868,18 +3419,18 @@ mod tests {
   fn write_fixture(dir: &std::path::Path, stamp: u64) {
     let _ = fs::remove_dir_all(dir);
     fs::create_dir_all(dir).unwrap();
-    let lengths = vec![[0u8, 0, 0], [2, 0, 1], [0, 0, 0], [2, 0, 0]];
-    let mut lists: HashMap<String, Vec<(u32, [u8; 3])>> = HashMap::new();
-    lists.insert("docword".into(), vec![(1, [0, 0, 1])]);
-    lists.insert("kg".into(), vec![(3, [1, 0, 0])]);
-    lists.insert("load".into(), vec![(1, [1, 0, 0]), (3, [1, 0, 0])]);
+    let lengths = vec![[0u8, 0, 0, 0], [2, 0, 1, 0], [0, 0, 0, 0], [2, 0, 0, 0]];
+    let mut lists: HashMap<String, Vec<(u32, [u8; 4])>> = HashMap::new();
+    lists.insert("docword".into(), vec![(1, [0, 0, 1, 0])]);
+    lists.insert("kg".into(), vec![(3, [1, 0, 0, 0])]);
+    lists.insert("load".into(), vec![(1, [1, 0, 0, 0]), (3, [1, 0, 0, 0])]);
     write_v5_postings(
       dir,
       stamp,
       4,
       2,
-      [2.0, 0.0, 1.0],
-      [2.0, 0.0, 1.0],
+      [2.0, 0.0, 1.0, 0.0],
+      [2.0, 0.0, 1.0, 0.0],
       &lengths,
       &[vec![1], vec![3]],
       lists,
@@ -2942,7 +3493,10 @@ mod tests {
     assert!((bm25_idf(2, 2) as f64 - 0.182_321_556_8).abs() < 1e-6);
     assert!((bm25_idf(2, 1) as f64 - std::f64::consts::LN_2).abs() < 1e-6);
     // Name weight 2.0 at dl==avgdl → pseudo_tf = 2.0 → 2.0*2.2/(2.0+1.2) = 1.375.
-    assert!((bm25_term(bm25f_pseudo_tf([1, 0, 0], [2, 0, 0], [2.0, 0.0, 0.0])) - 1.375).abs() < 1e-6);
+    assert!(
+      (bm25_term(bm25f_pseudo_tf([1, 0, 0, 0], [2, 0, 0, 0], [2.0, 0.0, 0.0, 0.0])) - 1.375).abs()
+        < 1e-6
+    );
     let _ = fs::remove_dir_all(&dir);
   }
 
@@ -2961,18 +3515,19 @@ mod tests {
       (state >> 32) as u32
     };
     let vocab = ["alpha", "beta", "gamma", "delta", "eps", "zeta"];
-    let mut lists: HashMap<String, Vec<(u32, [u8; 3])>> = HashMap::new();
-    let mut lengths = vec![[0u8; 3]; n];
-    let mut field_sums = [0u64; 3];
-    let mut field_docs = [0u64; 3];
+    let mut lists: HashMap<String, Vec<(u32, [u8; 4])>> = HashMap::new();
+    let mut lengths = vec![[0u8; 4]; n];
+    let mut field_sums = [0u64; 4];
+    let mut field_docs = [0u64; 4];
     for (id, len_slot) in lengths.iter_mut().enumerate().take(n) {
       let dl = [
         (next_u32() % 6 + 1) as u8,
         (next_u32() % 20 + 1) as u8,
+        (next_u32() % 24) as u8,
         (next_u32() % 40) as u8,
       ];
       *len_slot = dl;
-      for f in 0..3 {
+      for f in 0..4 {
         if dl[f] > 0 {
           field_docs[f] += 1;
           field_sums[f] += dl[f] as u64;
@@ -2989,13 +3544,14 @@ mod tests {
           _ => 23, // rare concept contraction
         };
         if (next_u32() as usize) % mod_v == 0 {
-          // Exercise both inline (0..=2) and escaped (>=3) TF encoding!
+          // Exercise both inline (0..=2) and escaped (>=3) TF encoding across all 4 fields!
           let tf = [
             if next_u32() % 4 == 0 { (next_u32() % 5) as u8 } else { 0 },
             if next_u32() % 2 == 0 { (next_u32() % 6) as u8 } else { 0 },
             if dl[2] > 0 && next_u32() % 2 == 0 { (next_u32() % 4 + 1) as u8 } else { 0 },
+            if dl[3] > 0 && next_u32() % 3 == 0 { (next_u32() % 4 + 1) as u8 } else { 0 },
           ];
-          if tf != [0, 0, 0] {
+          if tf != [0, 0, 0, 0] {
             lists.entry(tok.into()).or_default().push((id as u32, tf));
           }
         }
@@ -3005,8 +3561,14 @@ mod tests {
       field_sums[0] as f64 / field_docs[0] as f64,
       field_sums[1] as f64 / field_docs[1] as f64,
       field_sums[2] as f64 / field_docs[2] as f64,
+      field_sums[3] as f64 / field_docs[3] as f64,
     ];
-    let avgdl_f32 = [avgdl_f64[0] as f32, avgdl_f64[1] as f32, avgdl_f64[2] as f32];
+    let avgdl_f32 = [
+      avgdl_f64[0] as f32,
+      avgdl_f64[1] as f32,
+      avgdl_f64[2] as f32,
+      avgdl_f64[3] as f32,
+    ];
     // Exercise non-trivial BP reordering (1 group per doc so BP actively permutes ids!) +
     // VBMW + SIMD-BP128 end-to-end against brute-force exhaustive reference!
     let groups: Vec<Vec<u32>> = (0..n as u32).map(|id| vec![id]).collect();
@@ -3220,5 +3782,320 @@ mod tests {
         pair.1
       );
     }
+  }
+
+  #[test]
+  fn bm25_calib_round_trips_clamps_and_rejects_corruption() {
+    let dir = std::env::temp_dir().join(format!("vorpal-bm25-calib-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let accepted = Bm25Calib {
+      stamp: 4242,
+      w_anchor: 0.25,
+      centrality_lambda: 0.75,
+      fit_probes: 128,
+      val_probes: 128,
+      val_mrr: 0.231,
+      neutral_mrr: 0.219,
+      accepted: true,
+    };
+    accepted.save(&dir).unwrap();
+    let loaded = Bm25Calib::load(&dir, 4242).expect("valid calib loads");
+    assert_eq!(loaded, accepted);
+    assert_eq!(
+      loaded.effective_params(),
+      Bm25Params {
+        w_anchor: 0.25,
+        centrality_lambda: 0.75
+      }
+    );
+    // Stamp mismatch rejects cleanly.
+    assert!(Bm25Calib::load(&dir, 4243).is_none());
+
+    // Unaccepted record falls back to neutral defaults.
+    let rejected = Bm25Calib {
+      accepted: false,
+      w_anchor: 0.0,
+      centrality_lambda: 0.5,
+      ..accepted
+    };
+    rejected.save(&dir).unwrap();
+    let loaded_rej = Bm25Calib::load(&dir, 4242).expect("rejected calib still loads");
+    assert_eq!(loaded_rej.effective_params(), Bm25Params::default());
+
+    // Tampered payload rejected by xxh3-64 checksum.
+    let path = dir.join(BM25_CALIB_FILE);
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[20] ^= 0xFF;
+    fs::write(&path, &bytes).unwrap();
+    assert!(Bm25Calib::load(&dir, 4242).is_none());
+
+    let _ = fs::remove_dir_all(&dir);
+  }
+
+  #[test]
+  fn bmw_params_varied_w_anchor_and_masked_doc_match_exhaustive_bit_identically() {
+    // Verify two critical Wave 12/13 BMW invariants on a 1,000-doc multi-block BP-permuted index:
+    // 1. FIELD_WEIGHTS_MAX = [2.0, 1.0, 1.5, 1.5] upper bounds remain 100% sound across every
+    //    self-calibrated `w_anchor ∈ [0.0, 0.25, 0.50, 0.75, 1.0, 1.5]`.
+    // 2. The fast `mid_bp` BMW guard under `mask_doc = Some((mid, toks))` produces bit-identical
+    //    rankings and scores to an unpruned exhaustive reference on both masked and unmasked docs.
+    let dir = std::env::temp_dir().join(format!("vorpal-bmw-wanchor-mask-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let n = 1_000usize;
+    let mut state = 0x1234_5678_9ABC_DEF0u64;
+    let mut next_u32 = || -> u32 {
+      state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+      (state >> 32) as u32
+    };
+    let vocab = ["alpha", "beta", "gamma", "delta"];
+    let mut lists: HashMap<String, Vec<(u32, [u8; 4])>> = HashMap::new();
+    let mut lengths = vec![[0u8; 4]; n];
+    let mut field_sums = [0u64; 4];
+    let mut field_docs = [0u64; 4];
+    for (id, len_slot) in lengths.iter_mut().enumerate().take(n) {
+      let dl = [
+        (next_u32() % 5 + 1) as u8,
+        (next_u32() % 12 + 1) as u8,
+        (next_u32() % 16 + 1) as u8,
+        (next_u32() % 10 + 1) as u8,
+      ];
+      *len_slot = dl;
+      for f in 0..4 {
+        field_docs[f] += 1;
+        field_sums[f] += dl[f] as u64;
+      }
+      for (ti, &tok) in vocab.iter().enumerate() {
+        let mod_v = [2usize, 3, 5, 7][ti];
+        if (next_u32() as usize) % mod_v == 0 || id == 333 {
+          let tf = [
+            if next_u32() % 3 == 0 { (next_u32() % 3 + 1) as u8 } else { 0 },
+            if next_u32() % 3 == 0 { (next_u32() % 4 + 1) as u8 } else { 0 },
+            if id == 333 || next_u32() % 2 == 0 { (next_u32() % 3 + 1) as u8 } else { 0 },
+            if next_u32() % 2 == 0 { (next_u32() % 3 + 1) as u8 } else { 0 },
+          ];
+          if tf != [0, 0, 0, 0] {
+            lists.entry(tok.into()).or_default().push((id as u32, tf));
+          }
+        }
+      }
+    }
+    let avgdl_f64 = [
+      field_sums[0] as f64 / field_docs[0] as f64,
+      field_sums[1] as f64 / field_docs[1] as f64,
+      field_sums[2] as f64 / field_docs[2] as f64,
+      field_sums[3] as f64 / field_docs[3] as f64,
+    ];
+    let avgdl_f32 = [
+      avgdl_f64[0] as f32,
+      avgdl_f64[1] as f32,
+      avgdl_f64[2] as f32,
+      avgdl_f64[3] as f32,
+    ];
+    let groups: Vec<Vec<u32>> = (0..n as u32).map(|id| vec![id]).collect();
+    write_v5_postings(&dir, 99, n, n as u64, avgdl_f64, avgdl_f32, &lengths, &groups, lists.clone())
+      .unwrap();
+    let postings = Postings::load(&dir).expect("loads");
+
+    let q = vec!["alpha".to_string(), "beta".to_string(), "gamma".to_string()];
+    let mask_toks = vec!["alpha".to_string(), "beta".to_string()];
+    let reference = |w_anchor: f32, mask: Option<(u32, &[String])>, pool: usize| -> Vec<(u64, u32)> {
+      let mut sorted: Vec<&str> = q.iter().map(String::as_str).collect();
+      sorted.sort_unstable();
+      sorted.dedup();
+      let mut scores: HashMap<u32, (f32, usize)> = HashMap::new();
+      for tok in sorted {
+        let Some(list) = lists.get(tok) else { continue };
+        let idf = bm25_idf(n as u64, list.len() as u64);
+        for &(id, mut tf) in list {
+          let mut dl = lengths[id as usize];
+          if let Some((mid, toks)) = mask
+            && id == mid
+          {
+            let sub = toks.iter().filter(|t| t.as_str() == tok).count() as u8;
+            tf[2] = tf[2].saturating_sub(sub);
+            dl[2] = dl[2].saturating_sub(toks.len() as u8);
+          }
+          if tf == [0, 0, 0, 0] {
+            continue;
+          }
+          let ptf = bm25f_pseudo_tf_with_anchor(tf, dl, avgdl_f32, w_anchor);
+          if ptf <= 0.0 {
+            continue;
+          }
+          let e = scores.entry(id).or_insert((0.0, 0));
+          e.0 += idf * bm25_term(ptf);
+          e.1 += 1;
+        }
+      }
+      let mut ranked: Vec<(u32, f32)> = scores
+        .into_iter()
+        .filter(|&(_, (_, m))| m >= 2)
+        .map(|(id, (s, _))| (id, s))
+        .collect();
+      ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+      ranked.truncate(pool);
+      ranked.into_iter().map(|(id, s)| (id as u64, s.to_bits())).collect()
+    };
+
+    for w_anchor in [0.0f32, 0.25, 0.50, 0.75, 1.0, 1.5] {
+      let params = Bm25Params {
+        w_anchor,
+        centrality_lambda: 1.0,
+      };
+      let got = postings
+        .bm25_ranked_with_bridge_scored_params(&q, &[], &[], 20, |_| true, None, None, params)
+        .unwrap()
+        .into_iter()
+        .map(|(id, s)| (id, s.to_bits()))
+        .collect::<Vec<_>>();
+      assert_eq!(got, reference(w_anchor, None, 20), "BMW w_anchor={w_anchor} parity");
+
+      let got_masked = postings
+        .bm25_ranked_with_bridge_scored_params(
+          &q,
+          &[],
+          &[],
+          20,
+          |_| true,
+          Some((333, &mask_toks)),
+          None,
+          params,
+        )
+        .unwrap()
+        .into_iter()
+        .map(|(id, s)| (id, s.to_bits()))
+        .collect::<Vec<_>>();
+      assert_eq!(
+        got_masked,
+        reference(w_anchor, Some((333, &mask_toks)), 20),
+        "BMW masked w_anchor={w_anchor} parity"
+      );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+  }
+
+  #[test]
+  fn split_rare_compound_obeys_koehn_knight_geometric_mean_gate() {
+    let dir = std::env::temp_dir().join(format!("vorpal-split-compound-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    // N = 100 docs (`sqrt(N) = 10`). `"deep"` df=20, `"copy"` df=20 => 20*20 = 400 > 100,
+    // `"deepcopy"` df=1 (< 10) => splits into ("deep", "copy").
+    // `"commonword"` df=12 (>= 10) => NOT split.
+    // `"running"` / `"action"` suffix-like tail => NOT split.
+    let n = 100usize;
+    let lengths = vec![[2u8, 0, 0, 0]; n];
+    let mut lists: HashMap<String, Vec<(u32, [u8; 4])>> = HashMap::new();
+    lists.insert("deep".into(), (0..20u32).map(|i| (i, [1, 0, 0, 0])).collect());
+    lists.insert("copy".into(), (10..30u32).map(|i| (i, [1, 0, 0, 0])).collect());
+    lists.insert("deepcopy".into(), vec![(5, [1, 0, 0, 0])]);
+    lists.insert("commonword".into(), (0..12u32).map(|i| (i, [1, 0, 0, 0])).collect());
+    lists.insert("common".into(), (0..30u32).map(|i| (i, [1, 0, 0, 0])).collect());
+    lists.insert("word".into(), (0..30u32).map(|i| (i, [1, 0, 0, 0])).collect());
+    lists.insert("ing".into(), (0..40u32).map(|i| (i, [1, 0, 0, 0])).collect());
+    lists.insert("tion".into(), (0..40u32).map(|i| (i, [1, 0, 0, 0])).collect());
+    let groups: Vec<Vec<u32>> = (0..n as u32).map(|id| vec![id]).collect();
+    write_v5_postings(
+      &dir,
+      11,
+      n,
+      n as u64,
+      [2.0, 0.0, 0.0, 0.0],
+      [2.0, 0.0, 0.0, 0.0],
+      &lengths,
+      &groups,
+      lists,
+    )
+    .unwrap();
+    let postings = Postings::load(&dir).expect("loads");
+
+    assert_eq!(postings.split_rare_compound("deepcopy"), Some(("deep", "copy")));
+    assert_eq!(postings.split_rare_compound("commonword"), None);
+    assert_eq!(postings.split_rare_compound("deep"), None); // < 6 bytes
+    assert_eq!(postings.split_rare_compound("deeping"), None); // suffix right half blocked
+    assert_eq!(postings.split_rare_compound("deeption"), None); // suffix right half blocked
+
+    let _ = fs::remove_dir_all(&dir);
+  }
+
+  #[test]
+  fn consensus_caller_tokens_weights_file_support_and_gates_references_to_indirect_functions() {
+    use vorpal_kg::{KgWriter, NodeDef};
+    let mut w = KgWriter::new();
+    let def_fn = |w: &mut KgWriter, kind: SymbolKind, name: &str, path: &str, exported: bool| {
+      w.define(NodeDef {
+        kind,
+        name,
+        entity_path: name,
+        path,
+        signature: name,
+        exported,
+        content_hash: 1,
+        span: (0, 10),
+      })
+    };
+    let target = def_fn(&mut w, SymbolKind::Function, "target_helper", "src/core.rs", true);
+    let sibling_called = def_fn(&mut w, SymbolKind::Function, "arch_fence", "include/fence.h", true);
+    let sibling_impl = def_fn(&mut w, SymbolKind::Function, "arch_fence", "arch/fence.c", true);
+    let reaper = def_fn(&mut w, SymbolKind::Function, "bg_reaper", "src/core.rs", true);
+    let state = def_fn(&mut w, SymbolKind::Struct, "ReaperState", "src/core.rs", true);
+
+    for i in 0..4usize {
+      let path = format!("src/caller_{i}.rs");
+      let c_reclaim = def_fn(&mut w, SymbolKind::Function, &format!("reclaim_slab_{i}"), &path, true);
+      w.add_edge(c_reclaim, target, EdgeType::CALLS);
+
+      let c_ref = def_fn(&mut w, SymbolKind::Function, &format!("daemon_register_{i}"), &path, true);
+      w.add_edge(c_ref, reaper, EdgeType::REFERENCES);
+      w.add_edge(c_ref, state, EdgeType::REFERENCES);
+
+      if i < 2 {
+        let c_sib = def_fn(&mut w, SymbolKind::Function, &format!("barrier_sync_{i}"), &path, true);
+        w.add_edge(c_sib, sibling_called, EdgeType::CALLS);
+      }
+    }
+    let kg = w.seal();
+
+    // 4 calling files -> support tf = 3 (`1 + (files>=2) + (files>=4)`).
+    let tv = kg.node(target).unwrap();
+    let helper_toks = consensus_caller_tokens_weighted(&kg, target.raw(), &tv, &tokenize(tv.name), 100);
+    assert_eq!(
+      helper_toks.iter().find(|(t, _)| t == "reclaim").map(|&(_, tf)| tf),
+      Some(3),
+      "4 calling files must yield support tf=3: {helper_toks:?}"
+    );
+
+    // Exported sibling `arch_fence` in `arch/fence.c` with 0 direct CALLS inherits from its
+    // 2-file-called header sibling (`tf = 2`).
+    let sv = kg.node(sibling_impl).unwrap();
+    let sib_toks = consensus_caller_tokens_weighted(&kg, sibling_impl.raw(), &sv, &tokenize(sv.name), 100);
+    assert_eq!(
+      sib_toks.iter().find(|(t, _)| t == "barrier").map(|&(_, tf)| tf),
+      Some(2),
+      "conditional-compilation sibling must inherit 2-file support tf=2: {sib_toks:?}"
+    );
+
+    // Indirect-dispatch Function (`call_deg == 0`) recovers incoming REFERENCES registrant tokens.
+    let rv = kg.node(reaper).unwrap();
+    let reaper_toks = consensus_caller_tokens_weighted(&kg, reaper.raw(), &rv, &tokenize(rv.name), 100);
+    assert_eq!(
+      reaper_toks.iter().find(|(t, _)| t == "daemon").map(|&(_, tf)| tf),
+      Some(3),
+      "indirect-dispatch Function should inherit REFERENCES registrant tokens: {reaper_toks:?}"
+    );
+
+    // Struct with incoming REFERENCES must NOT inherit foreign reference tokens.
+    let stv = kg.node(state).unwrap();
+    let state_toks = consensus_caller_tokens_weighted(&kg, state.raw(), &stv, &tokenize(stv.name), 100);
+    assert!(
+      state_toks.is_empty(),
+      "Struct must NOT inherit REFERENCES tokens: {state_toks:?}"
+    );
   }
 }

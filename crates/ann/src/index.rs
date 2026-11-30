@@ -10,7 +10,7 @@ use crate::qmatrix::{QuantMatrix, QuantMatrixQ4, QuantMatrixRBQ2, QuantSpace, St
 use crate::quant::SignQuantizer;
 use crate::vamana::{
   Adjacency, BuildParams, Vamana, VisitStamps, VisitStampsPool, greedy_search,
-  greedy_search_converged,
+  greedy_search_converged, greedy_search_filtered,
 };
 use crate::{l2_sq, normalize};
 
@@ -1291,6 +1291,134 @@ impl AnnIndex {
     ranked
   }
 
+  /// Filtered top-`k` nearest rows satisfying `admit(stable_id)` (Gollapudi et al., WWW 2023):
+  /// traverses the full Vamana graph for connectivity while harvesting the `k` nearest admitted
+  /// nodes across ALL scored neighbors — zero extra distance evaluations or graph hops.
+  pub fn search_filtered(
+    &self,
+    query: &[f32],
+    k: usize,
+    admit: impl Fn(u64) -> bool,
+  ) -> Vec<(u64, f32)> {
+    let n = self.len();
+    if n == 0 || k == 0 {
+      return Vec::new();
+    }
+    let mut q = query.to_vec();
+    q.resize(self.dim, 0.0);
+    normalize(&mut q);
+
+    let candidates: Vec<u32> = match self.config {
+      AnnConfig::FlatExact => (0..n as u32)
+        .filter(|&i| admit(self.ids[i as usize]))
+        .collect(),
+      AnnConfig::FlatQuantized => {
+        let quantizer = SignQuantizer::new(self.dim);
+        let qcode = quantizer.encode(&q);
+        let pool = (k * 16).clamp(256, n);
+        let mut by_hamming: Vec<(u32, u32)> = (0..n as u32)
+          .filter(|&i| admit(self.ids[i as usize]))
+          .map(|i| {
+            let code =
+              &self.codes[i as usize * self.code_words..(i as usize + 1) * self.code_words];
+            (i, SignQuantizer::hamming(&qcode, code))
+          })
+          .collect();
+        by_hamming.sort_by_key(|&(i, h)| (h, i));
+        by_hamming.truncate(pool);
+        by_hamming.into_iter().map(|(i, _)| i).collect()
+      }
+      AnnConfig::Vamana => {
+        let quant = self.quant.as_ref().expect("vamana tier carries codes");
+        let query = quant.quantize_query(&q);
+        let l = (k * ann_beam_mult()).clamp(64, n);
+        let mut stamps = self.visit_stamps.checkout(n);
+        let adjacency = self.graph.adjacency();
+        let pool = greedy_search_filtered(
+          &adjacency,
+          self.medoid,
+          l,
+          k,
+          None,
+          &mut stamps,
+          |i| quant.dist_to_query(i, &query),
+          |xs| quant.dist_to_query_x4(xs, &query),
+          |i| quant.prefetch_row(i),
+          |i| admit(self.ids[i as usize]),
+        );
+        return pool
+          .into_iter()
+          .map(|(i, d)| (self.ids[i as usize], d))
+          .collect();
+      }
+      AnnConfig::VamanaQ4 => {
+        let quant = self.quant_q4.as_ref().expect("vamana-q4 tier carries 4-bit codes");
+        let query = quant.quantize_query(&q);
+        let l = (k * ann_beam_mult()).clamp(64, n);
+        let mut stamps = self.visit_stamps.checkout(n);
+        let adjacency = self.graph.adjacency();
+        let pool = greedy_search_filtered(
+          &adjacency,
+          self.medoid,
+          l,
+          k,
+          None,
+          &mut stamps,
+          |i| quant.dist_to_query(i, &query),
+          |xs| quant.dist_to_query_x4(xs, &query),
+          |i| quant.prefetch_row(i),
+          |i| admit(self.ids[i as usize]),
+        );
+        return pool
+          .into_iter()
+          .map(|(i, d)| (self.ids[i as usize], d))
+          .collect();
+      }
+      AnnConfig::VamanaRBQ2 => {
+        let starling = self
+          .starling
+          .as_ref()
+          .expect("vamana-rbq2 tier carries co-located starling records");
+        let query = starling.quantize_query(&q);
+        let l = (k * ann_beam_mult()).clamp(64, n);
+        let mut stamps = self.visit_stamps.checkout(n);
+        let adjacency = Adjacency::Starling {
+          offsets: &starling.offsets,
+          blob: &starling.blob,
+          code_words: starling.code_words,
+        };
+        let stop_k = self.early_stop_ok.then_some(k.min(l));
+        let pool = greedy_search_filtered(
+          &adjacency,
+          self.medoid,
+          l,
+          k,
+          stop_k,
+          &mut stamps,
+          |i| starling.dist_to_query(i, &query),
+          |xs| starling.dist_to_query_x4(xs, &query),
+          |i| starling.prefetch_node(i),
+          |i| admit(starling.row_id(i)),
+        );
+        return pool
+          .into_iter()
+          .map(|(i, d)| (starling.row_id(i), d))
+          .collect();
+      }
+    };
+
+    let mut ranked: Vec<(u64, f32)> = candidates
+      .into_iter()
+      .map(|i| {
+        let v = &self.vectors[i as usize * self.dim..(i as usize + 1) * self.dim];
+        (self.ids[i as usize], l2_sq(v, &q))
+      })
+      .collect();
+    ranked.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+    ranked.truncate(k);
+    ranked
+  }
+
   /// Persist, little-endian throughout. The Vamana tier writes **aligned sections** in
   /// alignment order (header, u64 ids, u64 CSR offsets, f32 scale algebra, u32 CSR targets,
   /// i8 codes) so `load` maps the file zero-copy; flat tiers write their small owned
@@ -2000,5 +2128,68 @@ mod range_scan_tests {
     let serial: Vec<Vec<(u64, f32)>> = queries.iter().map(|q| index.search(q, 15)).collect();
     let parallel: Vec<Vec<(u64, f32)>> = queries.par_iter().map(|q| index.search(q, 15)).collect();
     assert_eq!(serial, parallel, "concurrent pooled VisitStamps search must match serial bit-for-bit");
+  }
+
+  #[test]
+  fn search_filtered_respects_predicate_across_flat_vamana_q4_and_rbq2() {
+    let dim = 128;
+    let n = 400usize;
+    let rows_vec: Vec<Vec<f32>> = (0..n).map(|i| vector_for(i as u64 + 50, dim)).collect();
+    let ids: Vec<u64> = (0..n as u64).map(|i| i * 3 + 2).collect();
+    let pairs: Vec<(u64, Vec<f32>)> = ids.iter().copied().zip(rows_vec.iter().cloned()).collect();
+    let admit = |id: u64| id % 5 == 0;
+
+    // FlatExact filtered search matches brute-force exact filtered top-k bit-for-bit.
+    let flat = AnnIndex::build(dim, pairs.clone(), Some(AnnConfig::FlatExact));
+    let q = vector_for(12_345, dim);
+    let got_flat = flat.search_filtered(&q, 10, admit);
+    assert_eq!(got_flat.len(), 10);
+    assert!(got_flat.iter().all(|&(id, _)| admit(id)));
+    let mut exact: Vec<(u64, f32)> = pairs
+      .iter()
+      .filter(|&&(id, _)| admit(id))
+      .map(|(id, v)| (*id, l2_sq(v, &q)))
+      .collect();
+    exact.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+    exact.truncate(10);
+    assert_eq!(
+      got_flat.iter().map(|&(id, _)| id).collect::<Vec<_>>(),
+      exact.iter().map(|&(id, _)| id).collect::<Vec<_>>()
+    );
+    for (&(_, g), &(_, e)) in got_flat.iter().zip(&exact) {
+      assert!((g - e).abs() < 1e-5, "flat filtered distance mismatch: {g} vs {e}");
+    }
+    assert!(flat.search_filtered(&q, 10, |_| false).is_empty());
+
+    // Vamana (i8), VamanaQ4, and Starling VamanaRBQ2 filtered search: only admitted ids returned,
+    // and self-queries for admitted rows recover themselves at top-5 even under 80% filtering.
+    let vamana = AnnIndex::build(dim, pairs, Some(AnnConfig::Vamana));
+    let q4 = AnnIndex::build_rows_q4_ordered(dim, ids.clone(), None, |i, dst| {
+      dst.copy_from_slice(&rows_vec[i]);
+    });
+    let rbq2 = AnnIndex::build_rows_rbq2_starling(dim, ids.clone(), None, |i, dst| {
+      dst.copy_from_slice(&rows_vec[i]);
+    });
+    for (label, idx) in [("vamana", &vamana), ("q4", &q4), ("rbq2", &rbq2)] {
+      assert!(idx.search_filtered(&q, 10, |_| false).is_empty(), "{label}: empty predicate");
+      let res = idx.search_filtered(&q, 12, admit);
+      assert!(!res.is_empty(), "{label}: non-empty filtered results");
+      assert!(res.len() <= 12);
+      assert!(res.iter().all(|&(id, _)| admit(id)), "{label}: predicate violated");
+
+      let mut self_hits = 0usize;
+      let mut tested = 0usize;
+      for (row_idx, &id) in ids.iter().enumerate() {
+        if admit(id) && tested < 10 {
+          tested += 1;
+          let got = idx.search_filtered(&rows_vec[row_idx], 10, admit);
+          assert!(got.iter().all(|&(rid, _)| admit(rid)), "{label}: self-query filter leak");
+          if got.iter().take(5).any(|&(rid, _)| rid == id) {
+            self_hits += 1;
+          }
+        }
+      }
+      assert_eq!(self_hits, tested, "{label}: filtered self-query top-5 recall must be 100%");
+    }
   }
 }

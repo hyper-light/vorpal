@@ -342,6 +342,7 @@ impl FusionCalib {
     semantic_cos: &[f32],
     bm25_scores: &[f32],
     dense_scores: &[f32],
+    dense_fraction: f32,
     k: usize,
   ) -> Vec<(u64, f32, Vec<Option<usize>>)> {
     const SHARP_RRF_K: f64 = RRF_K / 3.0;
@@ -350,6 +351,7 @@ impl FusionCalib {
     let w_sem = self.semantic.nqc_weight(semantic_cos);
     let w_bm25 = self.bm25.nqc_weight(bm25_scores);
     let w_dense = self.dense.nqc_weight(dense_scores);
+    let dense_base_w = 0.75 * (1.0 + dense_fraction.clamp(0.0, 1.0) as f64);
 
     let mut scores: HashMap<u64, (f64, Vec<Option<usize>>)> = HashMap::new();
     for (channel, list) in lists.iter().enumerate() {
@@ -359,7 +361,8 @@ impl FusionCalib {
       for (rank, &id) in list.iter().enumerate() {
         let base_rrf = 1.0 / (SHARP_RRF_K + rank as f64);
         let evidence = match channel {
-          0 | 2 if no_named => 0.5 * base_rrf,
+          0 if no_named => 0.5 * base_rrf,
+          2 if no_named => base_rrf,
           0 | 2 => 0.75 * base_rrf,
           1 => {
             if self.semantic.n_samples > 0
@@ -383,9 +386,9 @@ impl FusionCalib {
             if self.dense.n_samples > 0
               && let Some(&s) = dense_scores.get(rank)
             {
-              1.5 * w_dense * (0.5 + 0.5 * self.dense.empirical_cdf(s)) * base_rrf
+              dense_base_w * w_dense * (0.5 + 0.5 * self.dense.empirical_cdf(s)) * base_rrf
             } else {
-              1.5 * base_rrf
+              dense_base_w * base_rrf
             }
           }
           _ => base_rrf,
@@ -468,7 +471,7 @@ mod tests {
     ];
     let sem_cos = [0.35f32, 0.34, 0.33];
     let dense_cos = [0.90f32, 0.42, 0.41];
-    let fused = calib.fuse_lists_scored(&lists, &sem_cos, &[], &dense_cos, 3);
+    let fused = calib.fuse_lists_scored(&lists, &sem_cos, &[], &dense_cos, 1.0, 3);
     assert_eq!(fused[0].0, 200, "outlier non-null CDF + high NQC must rank Doc 200 first");
     // Scale-invariance check: dense channel stays strictly bounded on the sharp RRF
     // `1/(SHARP_RRF_K + r)` scale (`[1.5 * 0.25 / 20, 1.5 * 1.5 / 20]`).
