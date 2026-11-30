@@ -6,10 +6,11 @@ use std::path::Path;
 
 use vorpal_mem::PodColumn;
 
+use crate::ivf::{IvfI8, MAGIC_V9};
 use crate::qmatrix::{QuantMatrix, QuantMatrixQ4, QuantMatrixRBQ2, QuantSpace, StarlingStore};
 use crate::quant::SignQuantizer;
 use crate::vamana::{
-  Adjacency, BuildParams, Vamana, VisitStamps, VisitStampsPool, greedy_search,
+  Adjacency, BeamParams, BuildParams, Vamana, VisitSet, VisitSetPool, greedy_search,
   greedy_search_converged,
 };
 use crate::{l2_sq, normalize};
@@ -31,6 +32,9 @@ pub enum AnnConfig {
   /// BFS + Louvain community order (192 B codes at dim=768, single-page node expansion,
   /// oracle-verified adaptive patience early beam termination).
   VamanaRBQ2,
+  /// Large streaming 2-level hierarchical IVF over contiguous per-row i8 posting lists
+  /// (`ANN9`, bounded-memory 3-pass build, build-calibrated `default_nprobe`).
+  IvfI8,
 }
 
 impl AnnConfig {
@@ -97,7 +101,7 @@ fn pool_recall<M: QuantSpace>(
   probes: &[u32],
   oracle: &[Vec<u32>],
 ) -> f64 {
-  let mut stamps = VisitStamps::new(quant.len());
+  let mut visited_set = VisitSet::new(quant.len());
   let adjacency = Adjacency::FlatCap {
     flat: &vamana.flat,
     lens: &vamana.lens,
@@ -109,7 +113,7 @@ fn pool_recall<M: QuantSpace>(
       &adjacency,
       vamana.medoid,
       CALIBRATION_SEARCH_L.min(quant.len()),
-      &mut stamps,
+      &mut visited_set,
       |x| quant.dist_sq(x, *probe),
       |xs| quant.dist_sq_x4(xs, *probe),
       |x| quant.prefetch_row(x),
@@ -129,7 +133,7 @@ fn pool_recall_converged<M: QuantSpace>(
   probes: &[u32],
   oracle: &[Vec<u32>],
 ) -> f64 {
-  let mut stamps = VisitStamps::new(quant.len());
+  let mut visited_set = VisitSet::new(quant.len());
   let adjacency = Adjacency::FlatCap {
     flat: &vamana.flat,
     lens: &vamana.lens,
@@ -141,10 +145,12 @@ fn pool_recall_converged<M: QuantSpace>(
   for (probe, truth) in probes.iter().zip(oracle) {
     let visited = greedy_search_converged(
       &adjacency,
-      vamana.medoid,
-      l,
-      stop_k,
-      &mut stamps,
+      BeamParams {
+        medoid: vamana.medoid,
+        l,
+        stop_k: Some(stop_k),
+      },
+      &mut visited_set,
       |x| quant.dist_sq(x, *probe),
       |xs| quant.dist_sq_x4(xs, *probe),
       |x| quant.prefetch_row(x),
@@ -191,6 +197,8 @@ pub struct AnnIndex {
   /// Co-Located Starling 2-bit RaBitQ+ node records — the `VamanaRBQ2` tier's unified
   /// storage (id + RaBitQ+ factors + 2-bit code + adjacency on one contiguous record).
   pub(crate) starling: Option<StarlingStore>,
+  /// Streaming 2-level hierarchical IVF-i8 storage (`ANN9`).
+  pub(crate) ivf: Option<IvfI8>,
   /// Whether build-time oracle probes verified `greedy_search_converged` preserves full
   /// recall (`FLAG_EARLY_STOP` in `ANN8` header).
   early_stop_ok: bool,
@@ -206,9 +214,8 @@ pub struct AnnIndex {
   calibration: Option<(u32, f32)>,
   /// Lazily verified: `ids` ascend (see [`AnnIndex::ids_ascending`]).
   ids_sorted: std::sync::OnceLock<bool>,
-  /// Generation-bumped pool of `VisitStamps` so `search(&self, ...)` reuses stamp
-  /// buffers across queries (zero alloc & zero 17.8 MB clear per warm query).
-  visit_stamps: VisitStampsPool,
+  /// Bounded pool of L1d-resident `VisitSet` tables reused across concurrent searches.
+  visit_sets: VisitSetPool,
 }
 
 /// The Vamana graph's storage form. Both expose identical rows via [`Adjacency`].
@@ -359,6 +366,13 @@ impl AnnIndex {
       drop(vectors);
       return Self::build_vamana_rbq2(dim, ids, quant, None);
     }
+    if config == AnnConfig::IvfI8 {
+      let index = Self::build_rows_ivf(dim, ids, false, |i, row: &mut [f32]| {
+        row.copy_from_slice(&vectors[i * dim..(i + 1) * dim])
+      });
+      drop(vectors);
+      return index;
+    }
 
     AnnIndex {
       base_stamp: 0,
@@ -371,6 +385,7 @@ impl AnnIndex {
       quant: None,
       quant_q4: None,
       starling: None,
+      ivf: None,
       early_stop_ok: false,
       hubness: None,
       graph: AnnGraphStore::Flat {
@@ -381,7 +396,7 @@ impl AnnIndex {
       medoid: 0,
       calibration: None,
       ids_sorted: std::sync::OnceLock::new(),
-      visit_stamps: VisitStampsPool::new(),
+      visit_sets: VisitSetPool::new(),
     }
   }
 
@@ -489,6 +504,7 @@ impl AnnIndex {
       quant: None,
       quant_q4: None,
       starling: Some(starling),
+      ivf: None,
       early_stop_ok,
       hubness: Some(PodColumn::from_vec(vamana.hubness)),
       graph: AnnGraphStore::Flat {
@@ -499,7 +515,7 @@ impl AnnIndex {
       medoid: vamana.medoid,
       calibration,
       ids_sorted: std::sync::OnceLock::new(),
-      visit_stamps: VisitStampsPool::new(),
+      visit_sets: VisitSetPool::new(),
     }
   }
 
@@ -596,6 +612,7 @@ impl AnnIndex {
       quant: None,
       quant_q4: Some(ordered_quant),
       starling: None,
+      ivf: None,
       early_stop_ok: false,
       hubness: Some(PodColumn::from_vec(vamana.hubness)),
       graph: AnnGraphStore::Flat {
@@ -606,20 +623,63 @@ impl AnnIndex {
       medoid: vamana.medoid,
       calibration,
       ids_sorted: std::sync::OnceLock::new(),
-      visit_stamps: VisitStampsPool::new(),
+      visit_sets: VisitSetPool::new(),
+    }
+  }
+
+  /// Build a streaming 2-level hierarchical IVF-i8 index (`AnnConfig::IvfI8`, `ANN9`).
+  /// Streams rows through bounded-memory coarse spill buckets and fine K-means directly
+  /// into a sealed `ANN9` temp backing file so Peak RSS stays bounded regardless of `n`.
+  pub fn build_rows_ivf<F: Fn(usize, &mut [f32]) + Sync>(
+    dim: usize,
+    ids: Vec<u64>,
+    soar: bool,
+    fill: F,
+  ) -> AnnIndex {
+    let (ivf, calibration) = IvfI8::build_streaming(dim, &ids, fill, soar)
+      .expect("streaming IVF-i8 build scratch I/O");
+    AnnIndex {
+      base_stamp: 0,
+      dim,
+      vectors: Vec::new(),
+      ids: PodColumn::from_vec(ids),
+      config: AnnConfig::IvfI8,
+      codes: Vec::new(),
+      code_words: 0,
+      quant: None,
+      quant_q4: None,
+      starling: None,
+      ivf: Some(ivf),
+      early_stop_ok: false,
+      hubness: None,
+      graph: AnnGraphStore::Flat {
+        flat: Vec::new(),
+        lens: Vec::new(),
+        cap: 0,
+      },
+      medoid: 0,
+      calibration: Some(calibration),
+      ids_sorted: std::sync::OnceLock::new(),
+      visit_sets: VisitSetPool::new(),
     }
   }
 
   /// Build the large tier by embedding rows straight into i8 codes — the full-precision
   /// matrix never materializes (2.9 GB of pure transient at kernel scale). `fill` writes row
   /// `i`'s (pre-normalized) embedding into its scratch slice.
+  ///
+  /// Defaults to `Vamana` (with L1d `VisitSet` and zero-alloc quantization): live CPython
+  /// `xtask searcheval` + MCP latency A/B showed `IvfI8` (both plain and SOAR) regressed
+  /// `recall5` on sparse lexical `default` (`0.3929` vs `0.4018`) and OOD query `ndcg10` +
+  /// latency on `learned` (`0.4032` vs `0.4098`, `1.63 ms` vs `1.21 ms`). `IvfI8` remains
+  /// directly selectable via [`AnnConfig::IvfI8`] and [`AnnIndex::build_rows_ivf`].
   pub fn build_rows<F: Fn(usize, &mut [f32]) + Sync>(
     dim: usize,
     ids: Vec<u64>,
     fill: F,
   ) -> AnnIndex {
     let n = ids.len();
-    if AnnConfig::for_n(n) != AnnConfig::Vamana {
+    if AnnConfig::for_n(n) == AnnConfig::FlatExact {
       // Small corpus: materializing f32 rows is cheap and keeps the exact flat scan.
       let mut vectors = vec![0.0f32; n * dim];
       vectors
@@ -712,6 +772,7 @@ impl AnnIndex {
       quant: Some(quant),
       quant_q4: None,
       starling: None,
+      ivf: None,
       early_stop_ok: false,
       hubness: Some(PodColumn::from_vec(vamana.hubness)),
       graph: AnnGraphStore::Flat {
@@ -722,7 +783,7 @@ impl AnnIndex {
       medoid: vamana.medoid,
       calibration,
       ids_sorted: std::sync::OnceLock::new(),
-      visit_stamps: VisitStampsPool::new(),
+      visit_sets: VisitSetPool::new(),
     }
   }
 
@@ -742,7 +803,7 @@ impl AnnIndex {
   /// live tier declines them by design and search serves through the committed flat
   /// scan, which is already exact at those sizes.
   pub fn has_quantized_graph(&self) -> bool {
-    self.quant.is_some()
+    self.quant.is_some() || self.ivf.is_some()
   }
 
   pub fn len(&self) -> usize {
@@ -792,6 +853,9 @@ impl AnnIndex {
     use rayon::prelude::*;
 
     use crate::scan::HeapEntry;
+    if self.config == AnnConfig::IvfI8 {
+      return self.scan_codes(query, take, admit);
+    }
     if self.config != AnnConfig::Vamana {
       return None;
     }
@@ -923,6 +987,103 @@ impl AnnIndex {
     use rayon::prelude::*;
 
     use crate::scan::HeapEntry;
+    if self.config == AnnConfig::IvfI8 {
+      let ivf = self.ivf.as_ref()?;
+      let n = self.len();
+      if n == 0 || take == 0 {
+        return Some(Vec::new());
+      }
+      let mut q = query.to_vec();
+      q.resize(self.dim, 0.0);
+      normalize(&mut q);
+      let quantized = ivf.quantize_query(&q);
+      let use_prefix = ivf.prefix > 0 && quantized.prefix_energy_dominant;
+      let evict_push = |heap: &mut std::collections::BinaryHeap<HeapEntry>, entry: HeapEntry| {
+        if heap.len() == take {
+          if let Some(worst) = heap.peek()
+            && entry.cmp(worst) != std::cmp::Ordering::Less
+          {
+            return;
+          }
+          heap.pop();
+        }
+        heap.push(entry);
+      };
+      let total_postings = ivf.total_postings as u32;
+      let chunk = scan_chunk_rows();
+      let top = (0..total_postings)
+        .into_par_iter()
+        .step_by(chunk as usize)
+        .fold(std::collections::BinaryHeap::<HeapEntry>::new, |mut heap, start| {
+          let end = start.saturating_add(chunk).min(total_postings);
+          let mut batch = [0u32; 4];
+          let mut batch_ids = [0u64; 4];
+          let mut batch_len = 0usize;
+          for pos in start..end {
+            let orig = ivf.posting_rows[pos as usize];
+            if ivf.orig_to_posting[orig as usize] != pos {
+              continue;
+            }
+            let id = self.ids[orig as usize];
+            if !admit(id) {
+              continue;
+            }
+            batch[batch_len] = pos;
+            batch_ids[batch_len] = id;
+            batch_len += 1;
+            if batch_len == 4 {
+              if use_prefix {
+                let (dots, lbs) = ivf.dist_posting_prefix_lb_x4(batch, &quantized);
+                for k in 0..4 {
+                  if heap.len() == take
+                    && let Some(worst) = heap.peek()
+                    && lbs[k] > worst.0
+                  {
+                    continue;
+                  }
+                  let d = ivf.finish_posting_dist_from_prefix(batch[k], dots[k], &quantized);
+                  evict_push(&mut heap, HeapEntry(d, batch_ids[k]));
+                }
+              } else {
+                let dists = ivf.dist_posting_to_query_x4(batch, &quantized);
+                for k in 0..4 {
+                  evict_push(&mut heap, HeapEntry(dists[k], batch_ids[k]));
+                }
+              }
+              batch_len = 0;
+            }
+          }
+          for k in 0..batch_len {
+            let pos = batch[k];
+            let d = if use_prefix {
+              let (dot_pre, lb) = ivf.dist_posting_prefix_lb(pos, &quantized);
+              if heap.len() == take
+                && let Some(worst) = heap.peek()
+                && lb > worst.0
+              {
+                continue;
+              }
+              ivf.finish_posting_dist_from_prefix(pos, dot_pre, &quantized)
+            } else {
+              ivf.dist_posting_to_query(pos, &quantized)
+            };
+            evict_push(&mut heap, HeapEntry(d, batch_ids[k]));
+          }
+          heap
+        })
+        .reduce(std::collections::BinaryHeap::new, |mut a, mut b| {
+          if b.len() > a.len() {
+            std::mem::swap(&mut a, &mut b);
+          }
+          for entry in b {
+            evict_push(&mut a, entry);
+          }
+          a
+        });
+      let mut merged: Vec<(f32, u64)> = top.into_iter().map(|HeapEntry(d, id)| (d, id)).collect();
+      merged.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+      return Some(merged.into_iter().map(|(dist, id)| (id, dist)).collect());
+    }
     if self.config != AnnConfig::Vamana {
       return None;
     }
@@ -1042,6 +1203,109 @@ impl AnnIndex {
   ) -> Option<Vec<(u64, f32)>> {
     use crate::scan::HeapEntry;
     use rayon::prelude::*;
+    if let Some(ivf) = &self.ivf {
+      if !self.ids_ascending() {
+        return None;
+      }
+      let n = self.len();
+      if n == 0 || take == 0 || ranges.is_empty() {
+        return Some(Vec::new());
+      }
+      let mut q = query.to_vec();
+      q.resize(self.dim, 0.0);
+      normalize(&mut q);
+      let quantized = ivf.quantize_query(&q);
+      let rows: Vec<std::ops::Range<u32>> = ranges
+        .iter()
+        .map(|r| {
+          let lo = self.ids.partition_point(|&id| id < r.start) as u32;
+          let hi = self.ids.partition_point(|&id| id < r.end) as u32;
+          lo..hi
+        })
+        .filter(|r| r.end > r.start)
+        .collect();
+      let evict_push = |heap: &mut std::collections::BinaryHeap<HeapEntry>, entry: HeapEntry| {
+        if heap.len() == take {
+          if let Some(worst) = heap.peek()
+            && entry.cmp(worst) != std::cmp::Ordering::Less
+          {
+            return;
+          }
+          heap.pop();
+        }
+        heap.push(entry);
+      };
+      let use_prefix = ivf.prefix > 0 && quantized.prefix_energy_dominant;
+      let chunk = scan_chunk_rows();
+      let top = rows
+        .par_iter()
+        .flat_map(|r| {
+          (r.start..r.end)
+            .into_par_iter()
+            .step_by(chunk as usize)
+            .map(move |i| (i, r.end))
+        })
+        .fold(std::collections::BinaryHeap::<HeapEntry>::new, |mut heap, (start, end)| {
+          let end = end.min(start.saturating_add(chunk));
+          let mut i = start;
+          while i + 4 <= end {
+            let group = [
+              ivf.orig_to_posting[i as usize],
+              ivf.orig_to_posting[(i + 1) as usize],
+              ivf.orig_to_posting[(i + 2) as usize],
+              ivf.orig_to_posting[(i + 3) as usize],
+            ];
+            if use_prefix {
+              let (dots, lbs) = ivf.dist_posting_prefix_lb_x4(group, &quantized);
+              for k in 0..4 {
+                if heap.len() == take
+                  && let Some(worst) = heap.peek()
+                  && lbs[k] > worst.0
+                {
+                  continue;
+                }
+                let d = ivf.finish_posting_dist_from_prefix(group[k], dots[k], &quantized);
+                evict_push(&mut heap, HeapEntry(d, self.ids[(i + k as u32) as usize]));
+              }
+            } else {
+              let dists = ivf.dist_posting_to_query_x4(group, &quantized);
+              for (k, &dist) in dists.iter().enumerate() {
+                evict_push(&mut heap, HeapEntry(dist, self.ids[(i + k as u32) as usize]));
+              }
+            }
+            i += 4;
+          }
+          for j in i..end {
+            let pos = ivf.orig_to_posting[j as usize];
+            let d = if use_prefix {
+              let (dot_pre, lb) = ivf.dist_posting_prefix_lb(pos, &quantized);
+              if heap.len() == take
+                && let Some(worst) = heap.peek()
+                && lb > worst.0
+              {
+                continue;
+              }
+              ivf.finish_posting_dist_from_prefix(pos, dot_pre, &quantized)
+            } else {
+              ivf.dist_posting_to_query(pos, &quantized)
+            };
+            evict_push(&mut heap, HeapEntry(d, self.ids[j as usize]));
+          }
+          heap
+        })
+        .reduce(std::collections::BinaryHeap::new, |mut a, mut b| {
+          if b.len() > a.len() {
+            std::mem::swap(&mut a, &mut b);
+          }
+          for entry in b {
+            evict_push(&mut a, entry);
+          }
+          a
+        });
+      let mut merged: Vec<(f32, u64)> = top.into_iter().map(|HeapEntry(d, id)| (d, id)).collect();
+      merged.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+      return Some(merged.into_iter().map(|(dist, id)| (id, dist)).collect());
+    }
     let quant = self.quant.as_ref()?;
     if !self.ids_ascending() {
       return None;
@@ -1182,7 +1446,7 @@ impl AnnIndex {
         // labelled gate at ~8× fewer hops. The multiplier is read once (env override for
         // tuning) — never per query, which would put an env syscall on the hot path.
         let l = (k * ann_beam_mult()).clamp(64, n);
-        let mut stamps = self.visit_stamps.checkout(n);
+        let mut stamps = self.visit_sets.checkout(n);
         let adjacency = self.graph.adjacency();
         let mut pool = greedy_search(
           &adjacency,
@@ -1208,7 +1472,7 @@ impl AnnIndex {
         let quant = self.quant_q4.as_ref().expect("vamana-q4 tier carries 4-bit codes");
         let query = quant.quantize_query(&q);
         let l = (k * ann_beam_mult()).clamp(64, n);
-        let mut stamps = self.visit_stamps.checkout(n);
+        let mut stamps = self.visit_sets.checkout(n);
         let adjacency = self.graph.adjacency();
         let mut pool = greedy_search(
           &adjacency,
@@ -1237,7 +1501,7 @@ impl AnnIndex {
           .expect("vamana-rbq2 tier carries co-located starling records");
         let query = starling.quantize_query(&q);
         let l = (k * ann_beam_mult()).clamp(64, n);
-        let mut stamps = self.visit_stamps.checkout(n);
+        let mut stamps = self.visit_sets.checkout(n);
         let adjacency = Adjacency::Starling {
           offsets: &starling.offsets,
           blob: &starling.blob,
@@ -1246,9 +1510,11 @@ impl AnnIndex {
         let mut pool = if self.early_stop_ok {
           greedy_search_converged(
             &adjacency,
-            self.medoid,
-            l,
-            k.min(l),
+            BeamParams {
+              medoid: self.medoid,
+              l,
+              stop_k: Some(k.min(l)),
+            },
             &mut stamps,
             |i| starling.dist_to_query(i, &query),
             |xs| starling.dist_to_query_x4(xs, &query),
@@ -1274,6 +1540,16 @@ impl AnnIndex {
         return pool
           .into_iter()
           .map(|(i, d)| (starling.row_id(i), d))
+          .collect();
+      }
+      AnnConfig::IvfI8 => {
+        let ivf = self.ivf.as_ref().expect("ivf-i8 tier carries postings");
+        let query = ivf.quantize_query(&q);
+        let nprobe = ivf.nprobe_for_take(k);
+        let rows = ivf.search_rows(&query, k, nprobe, ivf.default_probe_coarse);
+        return rows
+          .into_iter()
+          .map(|(orig_row, d)| (self.ids[orig_row as usize], d))
           .collect();
       }
     };
@@ -1306,6 +1582,7 @@ impl AnnIndex {
     let file = fs::File::create(&tmp)?;
     let mut out = std::io::BufWriter::with_capacity(1 << 20, file);
     let magic = match self.config {
+      AnnConfig::IvfI8 => MAGIC_V9,
       AnnConfig::VamanaRBQ2 => MAGIC_V8,
       AnnConfig::VamanaQ4 => MAGIC_V7,
       _ => MAGIC,
@@ -1319,8 +1596,22 @@ impl AnnIndex {
       AnnConfig::Vamana => 2,
       AnnConfig::VamanaQ4 => 3,
       AnnConfig::VamanaRBQ2 => 4,
+      AnnConfig::IvfI8 => 5,
     };
     out.write_all(&config_tag.to_le_bytes())?;
+    if let Some(ivf) = &self.ivf {
+      out.write_all(&(ivf.k_coarse as u32).to_le_bytes())?;
+      out.write_all(&(ivf.k_fine_total as u32).to_le_bytes())?;
+      out.write_all(&ivf.flags.to_le_bytes())?;
+      out.write_all(&(ivf.total_postings as u64).to_le_bytes())?;
+      out.write_all(&self.base_stamp.to_le_bytes())?;
+      ivf.write_body(&self.ids, &mut out)?;
+      out.flush()?;
+      drop(out);
+      #[cfg(windows)]
+      let _ = fs::remove_file(path);
+      return fs::rename(&tmp, path);
+    }
     out.write_all(&(self.code_words as u32).to_le_bytes())?;
     out.write_all(&self.medoid.to_le_bytes())?;
     let flags: u32 = if self.early_stop_ok { FLAG_EARLY_STOP } else { 0 };
@@ -1497,7 +1788,11 @@ impl AnnIndex {
       })
       .ok()?;
     let file_magic = u32::from_le_bytes(header[0..4].try_into().expect("4 bytes"));
-    if file_magic != MAGIC && file_magic != MAGIC_V7 && file_magic != MAGIC_V8 {
+    if file_magic != MAGIC
+      && file_magic != MAGIC_V7
+      && file_magic != MAGIC_V8
+      && file_magic != MAGIC_V9
+    {
       return None;
     }
     Some((
@@ -1530,7 +1825,11 @@ impl AnnIndex {
         .ok_or_else(|| io::Error::other("truncated ann index"))
     };
     let file_magic = take32(0)?;
-    if file_magic != MAGIC && file_magic != MAGIC_V7 && file_magic != MAGIC_V8 {
+    if file_magic != MAGIC
+      && file_magic != MAGIC_V7
+      && file_magic != MAGIC_V8
+      && file_magic != MAGIC_V9
+    {
       return Err(io::Error::other("bad ann index magic"));
     }
     let dim = take32(4)? as usize;
@@ -1541,6 +1840,7 @@ impl AnnIndex {
       2 => AnnConfig::Vamana,
       3 if file_magic == MAGIC_V7 => AnnConfig::VamanaQ4,
       4 if file_magic == MAGIC_V8 => AnnConfig::VamanaRBQ2,
+      5 if file_magic == MAGIC_V9 => AnnConfig::IvfI8,
       other => return Err(io::Error::other(format!("bad ann config tag {other}"))),
     };
     let code_words = take32(20)? as usize;
@@ -1548,6 +1848,34 @@ impl AnnIndex {
     let flags = take32(28)?;
     let edges = take64(32)? as usize;
     let base_stamp = take64(40)?;
+
+    if config == AnnConfig::IvfI8 {
+      let (ivf, ids) = IvfI8::from_mapped_store(&store, dim, n, edges, None)?;
+      return Ok(AnnIndex {
+        base_stamp,
+        calibration: None,
+        ids_sorted: std::sync::OnceLock::new(),
+        visit_sets: VisitSetPool::new(),
+        dim,
+        vectors: Vec::new(),
+        ids,
+        config,
+        codes: Vec::new(),
+        code_words: 0,
+        quant: None,
+        quant_q4: None,
+        starling: None,
+        ivf: Some(ivf),
+        early_stop_ok: false,
+        hubness: None,
+        graph: AnnGraphStore::Flat {
+          flat: Vec::new(),
+          lens: Vec::new(),
+          cap: 0,
+        },
+        medoid: 0,
+      });
+    }
 
     let mut at = 48usize;
     let mut take = |len: usize| {
@@ -1592,7 +1920,7 @@ impl AnnIndex {
         base_stamp,
         calibration: None,
         ids_sorted: std::sync::OnceLock::new(),
-        visit_stamps: VisitStampsPool::new(),
+        visit_sets: VisitSetPool::new(),
         dim,
         vectors: Vec::new(),
         ids: PodColumn::from_vec(Vec::new()),
@@ -1602,6 +1930,7 @@ impl AnnIndex {
         quant: None,
         quant_q4: None,
         starling: Some(starling),
+      ivf: None,
         early_stop_ok: (flags & FLAG_EARLY_STOP) != 0,
         hubness: Some(hubness),
         graph: AnnGraphStore::Flat {
@@ -1631,7 +1960,7 @@ impl AnnIndex {
         base_stamp,
         calibration: None,
         ids_sorted: std::sync::OnceLock::new(),
-        visit_stamps: VisitStampsPool::new(),
+        visit_sets: VisitSetPool::new(),
         dim,
         vectors: Vec::new(),
         ids,
@@ -1641,6 +1970,7 @@ impl AnnIndex {
         quant: Some(QuantMatrix::from_columns(dim, scales, snorm, suffix_norm, codes)),
         quant_q4: None,
         starling: None,
+        ivf: None,
         early_stop_ok: false,
         hubness: Some(hubness),
         graph: AnnGraphStore::Csr { offsets, targets },
@@ -1664,7 +1994,7 @@ impl AnnIndex {
         base_stamp,
         calibration: None,
         ids_sorted: std::sync::OnceLock::new(),
-        visit_stamps: VisitStampsPool::new(),
+        visit_sets: VisitSetPool::new(),
         dim,
         vectors: Vec::new(),
         ids,
@@ -1674,6 +2004,7 @@ impl AnnIndex {
         quant: None,
         quant_q4: Some(QuantMatrixQ4::from_columns(dim, scales, snorm, codes)),
         starling: None,
+        ivf: None,
         early_stop_ok: false,
         hubness: Some(hubness),
         graph: AnnGraphStore::Csr { offsets, targets },
@@ -1696,7 +2027,7 @@ impl AnnIndex {
       base_stamp,
       calibration: None,
       ids_sorted: std::sync::OnceLock::new(),
-      visit_stamps: VisitStampsPool::new(),
+      visit_sets: VisitSetPool::new(),
       dim,
       vectors,
       ids,
@@ -1706,6 +2037,7 @@ impl AnnIndex {
       quant: None,
       quant_q4: None,
       starling: None,
+      ivf: None,
       early_stop_ok: false,
       hubness: None,
       graph: AnnGraphStore::Flat {
@@ -2022,5 +2354,102 @@ mod range_scan_tests {
     let serial: Vec<Vec<(u64, f32)>> = queries.iter().map(|q| index.search(q, 15)).collect();
     let parallel: Vec<Vec<(u64, f32)>> = queries.par_iter().map(|q| index.search(q, 15)).collect();
     assert_eq!(serial, parallel, "concurrent pooled VisitStamps search must match serial bit-for-bit");
+  }
+
+  #[test]
+  fn ivf_i8_streaming_round_trips_recalls_scans_and_is_thread_deterministic() {
+    let dim = 192;
+    let n = 2_400usize;
+    // Decaying-spectrum clustered vectors so prefix early-abandon is exercised too.
+    let shaped = |seed: u64| -> Vec<f32> {
+      let cluster = seed % 24;
+      let mut base = vector_for(cluster + 1, dim);
+      let noise = vector_for(seed + 10_000, dim);
+      for (c, (b, e)) in base.iter_mut().zip(&noise).enumerate() {
+        *b = (*b + 0.15 * *e) / (1.0 + c as f32).sqrt();
+      }
+      normalize(&mut base);
+      base
+    };
+    let rows: Vec<Vec<f32>> = (0..n).map(|i| shaped(i as u64)).collect();
+    let ids: Vec<u64> = (0..n as u64).map(|i| i * 3 + 5).collect();
+
+    for soar in [false, true] {
+      let build_with = |threads: usize, tag: &str| -> (AnnIndex, Vec<u8>) {
+        let built = rayon::ThreadPoolBuilder::new()
+          .num_threads(threads)
+          .build()
+          .unwrap()
+          .install(|| {
+            AnnIndex::build_rows_ivf(dim, ids.clone(), soar, |i, dst| {
+              dst.copy_from_slice(&rows[i]);
+            })
+            .with_base_stamp(777)
+          });
+        let path = std::env::temp_dir().join(format!(
+          "vorpal-ivf-ann9-{soar}-{tag}-{}.bin",
+          std::process::id()
+        ));
+        built.save(&path).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        let loaded = AnnIndex::load(&path).unwrap();
+        assert_eq!(AnnIndex::peek_header(&path), Some((dim, 777)));
+        let _ = fs::remove_file(&path);
+        (loaded, bytes)
+      };
+
+      let (loaded_1, bytes_1) = build_with(1, "t1");
+      let (loaded_n, bytes_n) = build_with(6, "t6");
+      assert_eq!(bytes_1, bytes_n, "ANN9 bytes must be thread-count invariant (soar={soar})");
+      assert_eq!(loaded_1.config(), AnnConfig::IvfI8);
+      assert!(loaded_1.has_quantized_graph() && loaded_1.ids_ascending());
+      assert_eq!(loaded_1.len(), n);
+
+      // Search recall & scan_codes/scan_codes_ranges parity against brute-force code oracle.
+      let q = shaped(123_456);
+      let scan_all = loaded_1.scan_codes(&q, n * 2, |_| true).unwrap();
+      assert_eq!(scan_all.len(), n, "scan_codes must emit each logical row once (soar={soar})");
+      let by_id: std::collections::HashMap<u64, f32> = scan_all.iter().copied().collect();
+      let got = loaded_1.search(&q, 50);
+      let top10_truth: std::collections::HashSet<u64> =
+        scan_all.iter().take(10).map(|&(id, _)| id).collect();
+      let hits = got.iter().filter(|(id, _)| top10_truth.contains(id)).count();
+      assert!(hits >= 9, "IVF-i8 (soar={soar}) pool recall@10 too low: {hits}/10");
+      for &(id, dist) in &got {
+        assert_eq!(
+          by_id[&id].to_bits(),
+          dist.to_bits(),
+          "IVF-i8 search distance must match scan_codes bit-for-bit"
+        );
+      }
+
+      // Range scan parity against filtered scan_codes.
+      let ranges = [100u64..1500, 3000..4500];
+      let admit = |id: u64| ranges.iter().any(|r| r.contains(&id));
+      let got_ranges = loaded_1.scan_codes_ranges(&q, 20, &ranges).unwrap();
+      let want_ranges = loaded_1.scan_codes(&q, 20, admit).unwrap();
+      assert_eq!(got_ranges, want_ranges, "IVF-i8 scan_codes_ranges must match scan_codes");
+
+      // Re-saving a loaded ANN9 file reproduces identical bytes.
+      let resaved_path = std::env::temp_dir().join(format!(
+        "vorpal-ivf-resave-{soar}-{}.bin",
+        std::process::id()
+      ));
+      loaded_n.save(&resaved_path).unwrap();
+      assert_eq!(fs::read(&resaved_path).unwrap(), bytes_1, "loaded ANN9 resave drifted");
+      let _ = fs::remove_file(&resaved_path);
+    }
+
+    // Edge cases: empty, single-row, and all-identical duplicate rows.
+    let empty = AnnIndex::build_rows_ivf(32, Vec::new(), false, |_, _| {});
+    assert_eq!(empty.len(), 0);
+    assert!(empty.search(&[1.0; 32], 5).is_empty());
+    assert_eq!(empty.scan_codes(&[1.0; 32], 5, |_| true), Some(Vec::new()));
+
+    let dup_vec = vector_for(42, 32);
+    let dups = AnnIndex::build_rows_ivf(32, (0..100u64).collect(), true, |_, dst| {
+      dst.copy_from_slice(&dup_vec);
+    });
+    assert_eq!(dups.search(&dup_vec, 10).len(), 10);
   }
 }
