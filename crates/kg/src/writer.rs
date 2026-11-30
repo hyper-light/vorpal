@@ -549,10 +549,30 @@ impl KgWriter {
   pub fn seal(mut self) -> Kg {
     crate::phase_stamp("seal: scc");
     let n = self.kind.len() as u32;
+    let edges = std::mem::take(&mut self.edges);
     // Strongly-connected-component sizes over calls edges (B6 v1.5): computed here from
     // the finished edge log — a DERIVED column, so shard absorption has nothing to merge
-    // and the absorb/shrink column discipline does not apply to it.
-    let scc = crate::scc::scc_sizes(n as usize, &self.edges);
+    // and the absorb/shrink column discipline does not apply to it. Both it and the edge
+    // compaction only read the log, so they run side by side and the log frees before
+    // the columns materialize.
+    //
+    // The one CSC law (P4.3): the in-coming CSC is scattered over the SRC-MAJOR enumeration,
+    // never the raw interleaved log. Every other producer of a graph — the bucketed edge
+    // slabs rebuilt on load (`edgestore::load_graph`), the compose lanes' `Graph::from_parts`
+    // over slab order, the retained seal below — enumerates src-major, so a sealed graph and
+    // any graph rebuilt from its slabs are bit-identical, per-destination adjacency order
+    // included. The writer once carried an opt-in flag for this that nothing set: cold
+    // builds sealed in log order while every incremental lane sealed src-major, and the
+    // derived `graph.bin` caches of a cold and an incremental generation for the same tree
+    // differed in 718 incoming rows (ast-grep, 2026-09-05) — same edges, different order,
+    // which bounded traversals and tie-breaks can observe.
+    let (scc, graph) = std::thread::scope(|scope| {
+      let compact = scope.spawn(|| Graph::compact_src_major(n, &edges));
+      let scc = crate::scc::scc_sizes(n as usize, &edges);
+      let graph = compact.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+      (scc, graph)
+    });
+    drop(edges);
     crate::phase_stamp("seal: columns");
     self.canonical.seal();
     drop(std::mem::take(&mut self.canonical));
@@ -594,21 +614,6 @@ impl KgWriter {
     drop(std::mem::take(&mut self.span_start));
     drop(std::mem::take(&mut self.span_end));
     drop(scc);
-
-    crate::phase_stamp("seal: compact");
-    let edges = std::mem::take(&mut self.edges);
-    // The one CSC law (P4.3): the in-coming CSC is scattered over the SRC-MAJOR enumeration,
-    // never the raw interleaved log. Every other producer of a graph — the bucketed edge
-    // slabs rebuilt on load (`edgestore::load_graph`), the compose lanes' `Graph::from_parts`
-    // over slab order, the retained seal below — enumerates src-major, so a sealed graph and
-    // any graph rebuilt from its slabs are bit-identical, per-destination adjacency order
-    // included. The writer once carried an opt-in flag for this that nothing set: cold
-    // builds sealed in log order while every incremental lane sealed src-major, and the
-    // derived `graph.bin` caches of a cold and an incremental generation for the same tree
-    // differed in 718 incoming rows (ast-grep, 2026-09-05) — same edges, different order,
-    // which bounded traversals and tie-breaks can observe.
-    let graph = Graph::compact_src_major(n, &edges);
-    drop(edges);
     crate::phase_stamp("seal: kg assemble");
 
     let mut directory = SegmentDirectory::new();
