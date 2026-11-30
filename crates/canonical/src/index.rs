@@ -1,10 +1,39 @@
 //! The LSM-shaped canonical index: hot overlay + sorted sealed segments (§9.6).
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 
 use vorpal_segment::NodeId;
 
 use crate::key::CanonicalKey;
+
+/// Identity hasher for 32-byte BLAKE3 digests: the first 8 bytes are already
+/// uniformly distributed cryptographic output, so SipHash adds zero collision
+/// resistance on top of `[u8; 32]` keys.
+#[derive(Default)]
+struct Blake3IdHasher(u64);
+
+impl Hasher for Blake3IdHasher {
+  #[inline]
+  fn finish(&self) -> u64 {
+    self.0
+  }
+
+  #[inline]
+  fn write(&mut self, bytes: &[u8]) {
+    if bytes.len() >= 8 {
+      self.0 = u64::from_le_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+      ]);
+    } else {
+      let mut buf = [0u8; 8];
+      buf[..bytes.len()].copy_from_slice(bytes);
+      self.0 = u64::from_le_bytes(buf);
+    }
+  }
+}
+
+type Blake3Map<V> = HashMap<[u8; 32], V, BuildHasherDefault<Blake3IdHasher>>;
 
 /// Result of interning a key: whether a fresh id was assigned or an existing one returned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,7 +84,7 @@ impl SealedSegment {
 pub struct CanonicalIndex {
   base: u64,
   next_id: u64,
-  hot: HashMap<[u8; 32], Entry>,
+  hot: Blake3Map<Entry>,
   /// Newest last; reads scan in reverse so a newer entry shadows an older sealed one.
   sealed: Vec<SealedSegment>,
 }
@@ -66,7 +95,7 @@ impl CanonicalIndex {
     Self {
       base: next_id_base,
       next_id: next_id_base,
-      hot: HashMap::new(),
+      hot: Blake3Map::default(),
       sealed: Vec::new(),
     }
   }
@@ -188,5 +217,20 @@ impl Default for CanonicalIndex {
   /// An index assigning ids from 0.
   fn default() -> Self {
     Self::new(0)
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use std::hash::BuildHasher;
+
+  #[test]
+  fn identity_hasher_uses_first_eight_bytes_le() {
+    let key = CanonicalKey::of("drivers/net/e1000e.c", "e1000_open");
+    let raw = *key.as_bytes();
+    let expected = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+    let hashed = BuildHasherDefault::<Blake3IdHasher>::default().hash_one(raw);
+    assert_eq!(hashed, expected);
   }
 }
