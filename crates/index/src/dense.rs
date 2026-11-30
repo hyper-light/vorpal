@@ -150,10 +150,8 @@ pub(crate) fn fit_cap_tokens(
 
 /// Zero-I/O query-time surface and clamped token IDs for node `id`: combines `head`
 /// (`[parent] name signature [parent_dir/]basename`, relative to `embed_root`) with
-/// `sketch.sketch(id)` capped at [`SURFACE_TOKEN_CAP`]. Shared by
-/// [`SurfaceBuilder::surface_fast_query`] and
-/// `exit_probe::ensure_built` so warm-time conformal calibration sees the exact same
-/// token distribution as query-time early exit without touching source files on disk.
+/// `sketch.sketch(id)` capped at [`SURFACE_TOKEN_CAP`]. Used by
+/// [`SurfaceBuilder::surface_fast_query`] without touching source files on disk.
 pub(crate) fn fast_query_surface_tokens(
   kg: &Kg,
   sketch: Option<&crate::sketch::SketchSidecar>,
@@ -217,6 +215,7 @@ pub(crate) struct ForwardScratchGuard;
 impl Drop for ForwardScratchGuard {
   fn drop(&mut self) {
     vorpal_ann::encoder::release_thread_scratch();
+    rayon::broadcast(|_| vorpal_ann::encoder::release_thread_scratch());
   }
 }
 
@@ -1711,7 +1710,12 @@ pub(crate) fn fill(
   let mut round_tokens = 0u64;
   let mut round_embed_secs = 0.0f64;
   let mut round_wall_secs = 0.0f64;
-  let mut fastest_per_token = f64::INFINITY;
+  let prior_s_per_token = prior_fill_s_per_token(&record);
+  let mut fastest_per_token = if record.measured_s_per_token.is_finite() && record.measured_s_per_token > 0.0 {
+    record.measured_s_per_token
+  } else {
+    f64::INFINITY
+  };
   let mut cursor = rows.len();
   let batch_token_budget = target_batch_tokens(dim);
 
@@ -1727,11 +1731,15 @@ pub(crate) fn fill(
     |started: &std::time::Instant| cap_secs.is_some_and(|cap| started.elapsed().as_secs_f64() >= cap);
   while cursor < referenced {
     let win_started = std::time::Instant::now();
-    let win_limit = if committed == 0 && round_batches < 2 {
-      BATCH_SEQUENCES
-    } else {
-      BUCKET_WINDOW
-    };
+    let win_limit = next_window_limit(
+      committed,
+      round_batches,
+      round_tokens,
+      cap_secs,
+      round_started.elapsed().as_secs_f64(),
+      &record,
+      donor.is_some(),
+    );
     let raw_pairs: Vec<(String, String)> = order[cursor..(cursor + win_limit).min(referenced)]
       .iter()
       .map(|&id| builder.prepare_raw_surface(kg, id))
@@ -1762,12 +1770,20 @@ pub(crate) fn fill(
         .collect()
     };
 
-    // Fit the window to the time left at this round's measured wall-clock rate (prepare +
-    // embed + scatter) so a capped fill never starts rows it cannot finish before the cap.
-    let fitted = match cap_secs {
-      Some(cap) if round_tokens > 0 => {
-        let tokens_left = (cap - round_started.elapsed().as_secs_f64()) * round_tokens as f64
-          / round_wall_secs.max(1e-9);
+    // Fit the window to the time left at this round's measured wall-clock rate (or the
+    // prior round's recorded rate on a resumed fill's first window) so a capped fill never
+    // starts rows it cannot finish before the cap.
+    let rate_s_per_token = if round_tokens > 0 {
+      Some(round_wall_secs.max(1e-9) / round_tokens as f64)
+    } else if committed > 0 && prior_s_per_token > 0.0 {
+      Some(prior_s_per_token)
+    } else {
+      None
+    };
+    let fitted = match (cap_secs, rate_s_per_token) {
+      (Some(cap), Some(spt)) => {
+        let rem_secs = (cap - round_started.elapsed().as_secs_f64()).max(0.0);
+        let tokens_left = rem_secs / spt.max(1e-9);
         let keep = prefix_within_tokens(&prepared, tokens_left);
         let fitted = keep < prepared.len();
         prepared.truncate(keep);
@@ -1871,7 +1887,13 @@ pub(crate) fn fill(
       record.complete = exhausted;
       record.cap_secs = if capped { cap_secs } else { None };
       record.gemm_path = rung.label();
-      let bytes = checkpoint(dir, stamp, dim, &rows, &mut record)?;
+      let bytes = if win_len == 0 && rows.len() == committed && committed > 0 {
+        record.coverage = rows.len();
+        write_record(dir, &record).map_err(|e| format!("dense sidecar record: {e}"))?;
+        fs::metadata(dir.join(SIDECAR_FILE)).map_or(0, |m| m.len() as usize)
+      } else {
+        checkpoint(dir, stamp, dim, &rows, &mut record)?
+      };
       committed = rows.len();
       vorpal_kg::phase_stamp(&format!(
         "dense: checkpoint {} — {committed} of {referenced} rows ({:.1}%, {} carried), {bytes} bytes, {:.0} tok/s this round, {:.1} tok/def{}",
@@ -1888,6 +1910,64 @@ pub(crate) fn fill(
     }
   }
   Ok(record)
+}
+
+/// Initial window size when resuming a budget-capped fill without any recorded token rate.
+const RESUME_PROBE_ROWS: usize = 32;
+
+/// Conservative prior seconds-per-token estimate from a resumed [`DenseRecord`], taking the
+/// slower of average `fill_secs / covered_tokens` and `measured_s_per_token`.
+fn prior_fill_s_per_token(record: &DenseRecord) -> f64 {
+  let avg = if record.covered_tokens > 0 && record.fill_secs.is_finite() && record.fill_secs > 0.0 {
+    record.fill_secs / record.covered_tokens as f64
+  } else {
+    0.0
+  };
+  let measured = if record.measured_s_per_token.is_finite() && record.measured_s_per_token > 0.0 {
+    record.measured_s_per_token
+  } else {
+    0.0
+  };
+  avg.max(measured)
+}
+
+/// Choose the next preparation window size: keeps fresh fills' 2-batch rate probe, bounds a
+/// resumed budget-capped fill's first window using the recorded rate (or a small probe batch
+/// when no prior rate exists), and otherwise uses [`BUCKET_WINDOW`].
+fn next_window_limit(
+  committed: usize,
+  round_batches: usize,
+  round_tokens: u64,
+  cap_secs: Option<f64>,
+  elapsed_secs: f64,
+  record: &DenseRecord,
+  has_donor: bool,
+) -> usize {
+  if committed == 0 && round_batches < 2 {
+    return BATCH_SEQUENCES;
+  }
+  if committed > 0
+    && round_tokens == 0
+    && let Some(cap) = cap_secs
+  {
+    let prior_spt = prior_fill_s_per_token(record);
+    if prior_spt <= 0.0 {
+      return RESUME_PROBE_ROWS;
+    }
+    if !has_donor {
+      let rem = (cap - elapsed_secs).max(0.0);
+      let embedded_prev = committed.saturating_sub(record.carried_rows as usize).max(1) as f64;
+      let avg_toks = (record.covered_tokens as f64 / embedded_prev).max(16.0);
+      let est_rows = (rem / (prior_spt * avg_toks)).ceil();
+      let bounded = if est_rows.is_finite() && est_rows > 0.0 {
+        (est_rows as usize).saturating_mul(2)
+      } else {
+        0
+      };
+      return bounded.clamp(RESUME_PROBE_ROWS, BUCKET_WINDOW);
+    }
+  }
+  BUCKET_WINDOW
 }
 
 /// Longest prefix of prepared window rows whose embedded tokens fit `token_budget`
@@ -2659,5 +2739,55 @@ mod surface_tests {
     // Carried rows cost nothing, so a carried-only window always fits.
     let carried = vec![row(None), row(None)];
     assert_eq!(prefix_within_tokens(&carried, 0.0), 2);
+  }
+
+  #[test]
+  fn resumed_capped_window_seeds_rate_and_bounds_initial_window() {
+    use super::{
+      BATCH_SEQUENCES, BUCKET_WINDOW, DenseRecord, RESUME_PROBE_ROWS, SurfaceRecipe,
+      next_window_limit, prior_fill_s_per_token,
+    };
+    let mut rec = DenseRecord {
+      stamp: 7,
+      model_identity: 1,
+      weights_digest: 2,
+      surface: SurfaceRecipe::HeadDocBody.label().to_string(),
+      rerank_surface: SurfaceRecipe::Head.label().to_string(),
+      gemm_path: "fixed-order".to_string(),
+      coverage: 256,
+      eligible: 1000,
+      referenced: 1000,
+      exported_only: 0,
+      coverage_rule: "referenced".to_string(),
+      population: 2000,
+      complete: false,
+      cap_secs: None,
+      measured_s_per_token: 0.0002,
+      covered_tokens: 20_000,
+      surface_fallbacks: 0,
+      surface_truncations: 0,
+      fill_secs: 5.0, // avg = 0.00025 s/tok
+      checkpoints: 1,
+      carried_rows: 0,
+      rerank_p95_rank: None,
+    };
+    assert!((prior_fill_s_per_token(&rec) - 0.00025).abs() < 1e-12);
+
+    // Resumed 1s cap with recorded rate must bound window far below BUCKET_WINDOW (1024).
+    let win = next_window_limit(256, 0, 0, Some(1.0), 0.0, &rec, false);
+    assert!(
+      (RESUME_PROBE_ROWS..256).contains(&win),
+      "expected bounded resumed window, got {win}"
+    );
+
+    // Resumed capped fill with NO recorded prior rate falls back to a small probe window.
+    rec.measured_s_per_token = 0.0;
+    rec.fill_secs = 0.0;
+    assert_eq!(prior_fill_s_per_token(&rec), 0.0);
+    assert_eq!(next_window_limit(256, 0, 0, Some(1.0), 0.0, &rec, false), RESUME_PROBE_ROWS);
+
+    // Uncapped resumed fill keeps full BUCKET_WINDOW; fresh fill keeps BATCH_SEQUENCES.
+    assert_eq!(next_window_limit(256, 0, 0, None, 0.0, &rec, false), BUCKET_WINDOW);
+    assert_eq!(next_window_limit(0, 0, 0, Some(1.0), 0.0, &rec, false), BATCH_SEQUENCES);
   }
 }

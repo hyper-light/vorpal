@@ -26,12 +26,12 @@ use std::io::Write;
 use std::path::Path;
 
 use rayon::prelude::*;
-use vorpal_ann::encoder::{CodeEncoder, GemmPath};
+use vorpal_ann::encoder::CodeEncoder;
 use vorpal_kg::{Kg, NodeId};
 
 use crate::dense::{
-  DenseSidecar, ForwardScratchGuard, fast_query_surface_tokens, slice_token_batches,
-  target_batch_tokens,
+  DenseSidecar, ForwardScratchGuard, SURFACE_TOKEN_CAP, SurfaceBuilder, active_surface_pair,
+  fit_cap_tokens, slice_token_batches, target_batch_tokens,
 };
 use crate::distill::FULL_RANK_LAMBDA_GRID;
 use crate::sketch::SketchSidecar;
@@ -104,6 +104,24 @@ impl ExitProbe {
   #[inline]
   pub(crate) fn q_hat(&self) -> f64 {
     self.q_hat as f64
+  }
+
+  /// Content fingerprint of this probe's exact exit layer, calibration bound, and affine
+  /// projection weights, mixed into the persisted `ann.exit.cache` key so replacing or
+  /// healing `ann.exit.bin` invalidates stale cached projections.
+  pub(crate) fn fingerprint(&self) -> u64 {
+    let mut h = xxhash_rust::xxh3::Xxh3::new();
+    h.update(b"VEXT-FP-V1");
+    h.update(&(self.dim as u64).to_le_bytes());
+    h.update(&(self.exit_layer as u64).to_le_bytes());
+    h.update(&[u8::from(self.accepted)]);
+    h.update(&self.q_hat.to_bits().to_le_bytes());
+    h.update(&self.mean_cos.to_bits().to_le_bytes());
+    h.update(&self.cal_pairs.to_le_bytes());
+    h.update(bytemuck::cast_slice(&self.mean_u));
+    h.update(bytemuck::cast_slice(&self.bias));
+    h.update(bytemuck::cast_slice(&self.w_t));
+    h.digest()
   }
 
   /// Project an L2-normalized intermediate-layer CLS vector into unit final-layer space.
@@ -1038,33 +1056,37 @@ pub(crate) fn ensure_built(
     return Ok(());
   }
   let gemm_path = encoder.query_gemm_path();
+  let surfaces = active_surface_pair();
+  let mut builder = SurfaceBuilder::new(dir, surfaces.sidecar, sketch);
+  let reads_source = builder.recipe().reads_source();
   let step = (n_total / MAX_PROBE_ANCHORS).max(1);
   let mut sampled_ids: Vec<u64> = Vec::with_capacity(MAX_PROBE_ANCHORS.min(n_total));
+  let mut raw_pairs: Vec<(String, String)> = Vec::with_capacity(MAX_PROBE_ANCHORS.min(n_total));
   for &id in ids.iter().step_by(step) {
     if sampled_ids.len() >= MAX_PROBE_ANCHORS {
       break;
     }
     if kg.node(NodeId::new(id)).is_some() {
       sampled_ids.push(id);
+      raw_pairs.push(builder.prepare_raw_surface(kg, id));
     }
   }
   if sampled_ids.len() < MIN_EXIT_ANCHORS {
     return Ok(());
   }
 
-  // Calibrate on the exact zero-I/O `surface_fast_query` distribution that query-time
-  // conformal early exit encodes (matching `Searcher` cold-miss rerank), prepared and
-  // tokenized in parallel across Rayon threads and sliced into length-sorted token batches.
-  //
-  // Split-conformal validity requires ONLY that the held-out calibration split (`idx % 4 == 3`)
-  // and calibration queries come from the exact query-time `query_gemm_path()` (`Int8`); the
-  // 384-anchor Ridge training split (`idx % 4 != 3`) encodes through the fast `Throughput`
-  // path, then evicts clean safetensors pages before `Int8` runs so the two weight sets never
-  // stack in RSS.
-  let embed_root = crate::embedding_root(kg);
-  let tokenized: Vec<Vec<u32>> = sampled_ids
-    .par_iter()
-    .map(|&id| fast_query_surface_tokens(kg, sketch, &embed_root, id, encoder).1)
+  // Fit and tokenize the exact `SurfaceBuilder` sidecar surfaces in parallel, then encode
+  // all sampled anchors on `gemm_path` (`query_gemm_path()`, matching query-time early exit)
+  // in length-sorted token-budgeted batches so train and calibration distributions match.
+  let tokenized: Vec<Vec<u32>> = raw_pairs
+    .into_par_iter()
+    .map(|(head, extra)| {
+      if !reads_source || extra.is_empty() {
+        encoder.clamped_token_ids(&head)
+      } else {
+        fit_cap_tokens(encoder, head, extra, SURFACE_TOKEN_CAP).1
+      }
+    })
     .collect();
   let mut cp_rows: Vec<Vec<Vec<f32>>> = checkpoints
     .iter()
@@ -1072,56 +1094,30 @@ pub(crate) fn ensure_built(
     .collect();
   let mut full_rows: Vec<Vec<f32>> = vec![Vec::new(); sampled_ids.len()];
 
+  let mut order_by_len: Vec<(usize, usize)> = tokenized
+    .iter()
+    .enumerate()
+    .map(|(idx, seq)| (seq.len(), idx))
+    .collect();
+  order_by_len.sort_unstable();
   const PROBE_BATCH_MAX_SEQS: usize = 256;
-  let encode_split = |order_by_len: &mut Vec<(usize, usize)>,
-                      path: GemmPath<'_>,
-                      cp_rows: &mut [Vec<Vec<f32>>],
-                      full_rows: &mut [Vec<f32>]|
-   -> Result<(), String> {
-    order_by_len.sort_unstable();
-    let batch_ranges =
-      slice_token_batches(order_by_len, target_batch_tokens(dim), PROBE_BATCH_MAX_SEQS);
-    for range in batch_ranges {
-      let chunk = &order_by_len[range];
-      let seq_slices: Vec<&[u32]> = chunk
-        .iter()
-        .map(|&(_, orig)| tokenized[orig].as_slice())
-        .collect();
-      let (snaps, full) =
-        encoder.embed_token_batch_checkpoints_and_full(&seq_slices, &checkpoints, path)?;
-      for (local, &(_, orig)) in chunk.iter().enumerate() {
-        for (cp_idx, snap) in snaps.iter().enumerate() {
-          cp_rows[cp_idx][orig] = snap[local].clone();
-        }
-        full_rows[orig] = full[local].clone();
+  let batch_ranges =
+    slice_token_batches(&order_by_len, target_batch_tokens(dim), PROBE_BATCH_MAX_SEQS);
+  for range in batch_ranges {
+    let chunk = &order_by_len[range];
+    let seq_slices: Vec<&[u32]> = chunk
+      .iter()
+      .map(|&(_, orig)| tokenized[orig].as_slice())
+      .collect();
+    let (snaps, full) =
+      encoder.embed_token_batch_checkpoints_and_full(&seq_slices, &checkpoints, gemm_path)?;
+    for (local, &(_, orig)) in chunk.iter().enumerate() {
+      for (cp_idx, snap) in snaps.iter().enumerate() {
+        cp_rows[cp_idx][orig] = snap[local].clone();
       }
+      full_rows[orig] = full[local].clone();
     }
-    Ok(())
-  };
-
-  let mut train_order: Vec<(usize, usize)> = tokenized
-    .iter()
-    .enumerate()
-    .filter(|(idx, _)| idx % 4 != 3)
-    .map(|(idx, seq)| (seq.len(), idx))
-    .collect();
-  let mut cal_order: Vec<(usize, usize)> = tokenized
-    .iter()
-    .enumerate()
-    .filter(|(idx, _)| idx % 4 == 3)
-    .map(|(idx, seq)| (seq.len(), idx))
-    .collect();
-
-  let train_path = if GemmPath::throughput_is_native() {
-    GemmPath::Throughput
-  } else {
-    gemm_path
-  };
-  encode_split(&mut train_order, train_path, &mut cp_rows, &mut full_rows)?;
-  if train_path != gemm_path {
-    encoder.release_weight_pages();
   }
-  encode_split(&mut cal_order, gemm_path, &mut cp_rows, &mut full_rows)?;
 
   // Synthesize real prefixed calibration queries from held-out calibration anchors (`i % 4 == 3`)
   // recording each query's owner index so the self-pair is strictly excluded during calibration.
@@ -1185,6 +1181,7 @@ pub(crate) fn ensure_built(
     return Ok(());
   };
   probe.save(dir, stamp, encoder.model_identity(), recipe_hash)?;
+  let _ = fs::remove_file(dir.join(crate::EXIT_CACHE_FILE));
   vorpal_kg::phase_stamp(&format!(
     "exit_probe: picked L{}->{} [{}] prune={:.1}% cost={:.3} accepted={} ({:.2}s)",
     probe.exit_layer,
@@ -1409,6 +1406,13 @@ mod tests {
     assert!(loaded.is_accepted());
     assert_eq!(loaded.q_hat.to_bits(), probe.q_hat.to_bits());
     assert_eq!(loaded.w_t.len(), probe.w_t.len());
+    assert_eq!(loaded.fingerprint(), probe.fingerprint());
+    let mut alt_layer = loaded.clone();
+    alt_layer.exit_layer += 2;
+    assert_ne!(alt_layer.fingerprint(), loaded.fingerprint(), "exit_layer change must change fingerprint");
+    let mut alt_weight = loaded.clone();
+    alt_weight.w_t[0] += 1e-3;
+    assert_ne!(alt_weight.fingerprint(), loaded.fingerprint(), "weight change must change fingerprint");
     assert!(ExitProbe::load(&tmp, 43, 99, 777, dim).is_none(), "stamp mismatch must reject");
     assert!(ExitProbe::load(&tmp, 42, 99, 778, dim).is_none(), "recipe mismatch must reject");
     // Corrupt one byte and confirm checksum catches it.

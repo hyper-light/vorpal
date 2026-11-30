@@ -802,7 +802,6 @@ impl<'a> MatView<'a> {
 
 #[cfg(target_os = "macos")]
 mod blas_lapack {
-  use std::cell::Cell;
   use std::ffi::{c_char, c_int, c_void};
   use std::sync::OnceLock;
 
@@ -816,6 +815,7 @@ mod blas_lapack {
   /// `BLAS_THREADING_SINGLE_THREADED` from `vecLib/thread_api.h` (`= 1`).
   const BLAS_THREADING_SINGLE_THREADED: u32 = 1;
 
+  type BlasGetThreadingFn = unsafe extern "C" fn() -> u32;
   type BlasSetThreadingFn = unsafe extern "C" fn(u32) -> c_int;
 
   unsafe extern "C" {
@@ -867,41 +867,62 @@ mod blas_lapack {
       iwork: *mut i32,
       liwork: *const i32,
       info: *mut i32,
-    );
+    ) -> i32;
   }
 
-  fn resolve_set_threading() -> Option<BlasSetThreadingFn> {
-    static RESOLVED: OnceLock<Option<BlasSetThreadingFn>> = OnceLock::new();
+  fn resolve_threading() -> Option<(BlasGetThreadingFn, BlasSetThreadingFn)> {
+    static RESOLVED: OnceLock<Option<(BlasGetThreadingFn, BlasSetThreadingFn)>> = OnceLock::new();
     *RESOLVED.get_or_init(|| {
-      // SAFETY: `RTLD_DEFAULT` and NUL-terminated symbol name are valid `dlsym` arguments;
-      // on macOS 15+, `BLASSetThreading` has C ABI `int (unsigned int)`.
-      let ptr = unsafe { dlsym(RTLD_DEFAULT, c"BLASSetThreading".as_ptr()) };
-      if ptr.is_null() {
+      // SAFETY: `RTLD_DEFAULT` and NUL-terminated symbol names are valid `dlsym` arguments;
+      // on macOS 15+, `vecLib/thread_api.h` defines `BLASGetThreading` as `unsigned int (void)`
+      // and `BLASSetThreading` as `int (unsigned int)`.
+      let get_ptr = unsafe { dlsym(RTLD_DEFAULT, c"BLASGetThreading".as_ptr()) };
+      let set_ptr = unsafe { dlsym(RTLD_DEFAULT, c"BLASSetThreading".as_ptr()) };
+      if get_ptr.is_null() || set_ptr.is_null() {
         None
       } else {
-        Some(unsafe { std::mem::transmute::<*mut c_void, BlasSetThreadingFn>(ptr) })
+        Some(unsafe {
+          (
+            std::mem::transmute::<*mut c_void, BlasGetThreadingFn>(get_ptr),
+            std::mem::transmute::<*mut c_void, BlasSetThreadingFn>(set_ptr),
+          )
+        })
       }
     })
   }
 
-  /// Put the calling Rayon thread into `BLAS_THREADING_SINGLE_THREADED` once (per-thread TLS
-  /// per `vecLib/thread_api.h`) so Accelerate never spawns nested GCD pools inside Rayon loops.
-  #[inline]
-  pub fn ensure_thread_single_threaded() {
-    thread_local! {
-      static DONE: Cell<bool> = const { Cell::new(false) };
+  /// RAII guard switching the calling thread's Accelerate TLS mode to
+  /// `BLAS_THREADING_SINGLE_THREADED` and restoring the prior `BLASGetThreading()` mode on drop.
+  pub struct SingleThreadedBlasGuard {
+    restore: Option<(BlasSetThreadingFn, u32)>,
+  }
+
+  impl SingleThreadedBlasGuard {
+    #[inline]
+    pub fn enter() -> Self {
+      let restore = resolve_threading().and_then(|(get_fn, set_fn)| {
+        // SAFETY: `BLASGetThreading` and `BLASSetThreading` access only the calling thread's TLS.
+        let prev = unsafe { get_fn() };
+        if prev != BLAS_THREADING_SINGLE_THREADED {
+          let rc = unsafe { set_fn(BLAS_THREADING_SINGLE_THREADED) };
+          (rc == 0).then_some((set_fn, prev))
+        } else {
+          None
+        }
+      });
+      Self { restore }
     }
-    DONE.with(|done| {
-      if !done.get() {
-        done.set(true);
-        if let Some(set_fn) = resolve_set_threading() {
-          // SAFETY: `BLASSetThreading(1)` updates the calling thread's TLS Accelerate mode.
-          unsafe {
-            let _ = set_fn(BLAS_THREADING_SINGLE_THREADED);
-          }
+  }
+
+  impl Drop for SingleThreadedBlasGuard {
+    fn drop(&mut self) {
+      if let Some((set_fn, prev)) = self.restore {
+        // SAFETY: restores the exact `BLAS_THREADING` mode captured by `BLASGetThreading()`.
+        unsafe {
+          let _ = set_fn(prev);
         }
       }
-    });
+    }
   }
 }
 
@@ -926,7 +947,7 @@ fn dgemm_nn(a: MatView<'_>, b: MatView<'_>, out: &mut [f64]) {
       let tm = c_tile.len() / n;
       #[cfg(target_os = "macos")]
       {
-        blas_lapack::ensure_thread_single_threaded();
+        let _blas_guard = blas_lapack::SingleThreadedBlasGuard::enter();
         // SAFETY: dimensions match row-major tile slices.
         unsafe {
           blas_lapack::cblas_dgemm(
@@ -980,7 +1001,7 @@ fn dgemm_nt(a: MatView<'_>, b: MatView<'_>, out: &mut [f64]) {
       let tm = c_tile.len() / n;
       #[cfg(target_os = "macos")]
       {
-        blas_lapack::ensure_thread_single_threaded();
+        let _blas_guard = blas_lapack::SingleThreadedBlasGuard::enter();
         // SAFETY: dimensions match row-major tile slices.
         unsafe {
           blas_lapack::cblas_dgemm(
@@ -1038,7 +1059,7 @@ fn dgemm_tn(a: MatView<'_>, b: MatView<'_>, out: &mut [f64]) {
       let mut acc = vec![0.0f64; ka * kb];
       #[cfg(target_os = "macos")]
       {
-        blas_lapack::ensure_thread_single_threaded();
+        let _blas_guard = blas_lapack::SingleThreadedBlasGuard::enter();
         // SAFETY: dimensions match row-major chunk slices.
         unsafe {
           blas_lapack::cblas_dgemm(
@@ -1098,7 +1119,7 @@ fn dsyrk_tn(a: MatView<'_>, out: &mut [f64]) {
       let mut acc = vec![0.0f64; cols * cols];
       #[cfg(target_os = "macos")]
       {
-        blas_lapack::ensure_thread_single_threaded();
+        let _blas_guard = blas_lapack::SingleThreadedBlasGuard::enter();
         // SAFETY: dimensions match row-major chunk slice and `cols × cols` output.
         unsafe {
           blas_lapack::cblas_dsyrk(
@@ -1164,19 +1185,26 @@ fn sym_eig_symmetric(mut a: Vec<f64>, n: usize) -> Option<(Vec<f64>, Vec<f64>)> 
     return Some((vec![a[0]], vec![1.0]));
   }
   #[cfg(target_os = "macos")]
+  if let Ok(n_i32) = i32::try_from(n)
+    && let Some(min_lwork) = n
+      .checked_mul(n)
+      .and_then(|nn| nn.checked_mul(2))
+      .and_then(|v| n.checked_mul(6).and_then(|s| v.checked_add(s)))
+      .and_then(|v| v.checked_add(1))
+    && let Some(min_liwork) = n.checked_mul(5).and_then(|v| v.checked_add(3))
   {
+    let _blas_guard = blas_lapack::SingleThreadedBlasGuard::enter();
     let mut mat = a.clone();
     let mut evals = vec![0.0f64; n];
     let jobz = b'V' as i8;
     let uplo = b'U' as i8;
-    let n_i32 = n as i32;
     let mut info = 0i32;
     let mut work_query = 0.0f64;
     let mut iwork_query = 0i32;
     let lwork_query = -1i32;
     let liwork_query = -1i32;
     // SAFETY: workspace query with `lwork = -1, liwork = -1` writes required sizes only.
-    unsafe {
+    let q_ret = unsafe {
       blas_lapack::dsyevd_(
         &jobz,
         &uplo,
@@ -1189,16 +1217,23 @@ fn sym_eig_symmetric(mut a: Vec<f64>, n: usize) -> Option<(Vec<f64>, Vec<f64>)> 
         &mut iwork_query,
         &liwork_query,
         &mut info,
-      );
-    }
-    if info == 0 {
-      let lwork = (work_query as usize).max(1 + 6 * n + 2 * n * n) as i32;
-      let liwork = (iwork_query as usize).max(3 + 5 * n) as i32;
+      )
+    };
+    let work_ceil = work_query.ceil();
+    if q_ret == 0
+      && info == 0
+      && work_ceil.is_finite()
+      && work_ceil >= 0.0
+      && work_ceil <= i32::MAX as f64
+      && iwork_query >= 0
+      && let Ok(lwork) = i32::try_from((work_ceil as usize).max(min_lwork))
+      && let Ok(liwork) = i32::try_from((iwork_query as usize).max(min_liwork))
+    {
       let mut work = vec![0.0f64; lwork as usize];
       let mut iwork = vec![0i32; liwork as usize];
       // SAFETY: `mat` is `n × n` symmetric (col-major == row-major); `evals`, `work`, and
       // `iwork` meet LAPACK workspace sizes; on exit col-major column `k` == row-major row `k`.
-      unsafe {
+      let ret = unsafe {
         blas_lapack::dsyevd_(
           &jobz,
           &uplo,
@@ -1211,9 +1246,9 @@ fn sym_eig_symmetric(mut a: Vec<f64>, n: usize) -> Option<(Vec<f64>, Vec<f64>)> 
           iwork.as_mut_ptr(),
           &liwork,
           &mut info,
-        );
-      }
-      if info == 0 && evals.iter().all(|v| v.is_finite()) {
+        )
+      };
+      if ret == 0 && info == 0 && evals.iter().all(|v| v.is_finite()) {
         return Some((evals, mat));
       }
     }
@@ -1849,7 +1884,7 @@ impl FullRankRidge {
           }
           #[cfg(target_os = "macos")]
           {
-            blas_lapack::ensure_thread_single_threaded();
+            let _blas_guard = blas_lapack::SingleThreadedBlasGuard::enter();
             // SAFETY: tile bounds match `tr × dim` and `dim × dim` row-major buffers.
             unsafe {
               blas_lapack::cblas_dgemm(
@@ -2334,7 +2369,7 @@ impl KernelRidgeStudent {
           }
           #[cfg(target_os = "macos")]
           {
-            blas_lapack::ensure_thread_single_threaded();
+            let _blas_guard = blas_lapack::SingleThreadedBlasGuard::enter();
             // SAFETY: tile bounds match `tr × dim`, `r × dim`, and `tr × r` buffers.
             unsafe {
               blas_lapack::cblas_dgemm(
@@ -2389,7 +2424,7 @@ impl KernelRidgeStudent {
           }
           #[cfg(target_os = "macos")]
           {
-            blas_lapack::ensure_thread_single_threaded();
+            let _blas_guard = blas_lapack::SingleThreadedBlasGuard::enter();
             // SAFETY: tile bounds match `tr × feat_dim`, `dim × feat_dim`, and `tr × dim`.
             unsafe {
               blas_lapack::cblas_dgemm(
@@ -3217,82 +3252,33 @@ fn count_corpus_tokens(
   (token_counts, total_events)
 }
 
-/// Encode `vocab_entries` into row-major `token_vecs` (`vocab_entries.len() * dim`) using:
-/// 1. Deterministic donor carry from any validated `(model_identity, gemm_path, dim)`
-///    matching `ann.vocab.dense` (re-normalized to unit L2 norm).
-/// 2. Parallel WordPiece tokenization (`encoder.clamped_token_ids`) of remaining misses.
-/// 3. Length-sorted giant token-budgeted batches (`2 * target_batch_tokens(dim)`, up to
-///    `VOCAB_BATCH_MAX_SEQS` sequences per batch) through `encoder.embed_token_batch_with`
-///    under `ForwardScratchGuard` so encoder GEMM stays saturated (2–4 batches vs 18+).
+/// Encode `vocab_entries` into original-precision row-major `token_vecs`
+/// (`vocab_entries.len() * dim`) using parallel WordPiece tokenization and length-sorted
+/// giant token-budgeted batches (`2 * target_batch_tokens(dim)`, up to `VOCAB_BATCH_MAX_SEQS`
+/// sequences per batch) through `encoder.embed_token_batch_with` under `ForwardScratchGuard`.
 ///
-/// Returns `(carried_tokens, batch_count)`.
+/// Returns the batch count. Never reuses quantized `i8` vectors from `ann.vocab.dense`, so
+/// Ridge/KernelRidge training receives bit-identical full-precision encoder outputs on rebuild.
 fn encode_vocab_tokens_batched(
-  dir: &Path,
   encoder: &CodeEncoder,
   vocab_entries: &[(String, u64)],
   token_vecs: &mut [f32],
-) -> Result<(usize, usize), String> {
+) -> Result<usize, String> {
   let _scratch_guard = ForwardScratchGuard;
   let dim = encoder.dim();
   let vocab_len = vocab_entries.len();
   if vocab_len == 0 {
-    return Ok((0, 0));
+    return Ok(0);
   }
   let rung = encoder.doc_side_rung();
-  let gemm_label = rung.label();
-  let mut miss_slots: Vec<usize> = Vec::with_capacity(vocab_len);
-  let mut carried = 0usize;
-  let donor = find_donor_vocab(dir, encoder.model_identity(), &gemm_label, dim);
-  if let Some(donor_sidecar) = donor.as_ref()
-    && let Some((offsets, strings, scales, codes)) = donor_sidecar.sections()
-  {
-    let mut lookup: FxMap<&str, usize> = FxMap::default();
-    lookup.reserve(donor_sidecar.n);
-    for row in 0..donor_sidecar.n {
-      let s = offsets[row] as usize;
-      let e = offsets[row + 1] as usize;
-      if let Ok(tok) = std::str::from_utf8(&strings[s..e]) {
-        lookup.entry(tok).or_insert(row);
-      }
-    }
-    for (idx, (tok, _)) in vocab_entries.iter().enumerate() {
-      if let Some(&donor_row) = lookup.get(tok.as_str()) {
-        let scale = scales[donor_row];
-        let src = &codes[donor_row * dim..(donor_row + 1) * dim];
-        let dst = &mut token_vecs[idx * dim..(idx + 1) * dim];
-        let mut norm2 = 0.0f64;
-        for (slot, &c) in dst.iter_mut().zip(src) {
-          let v = c as f32 * scale;
-          *slot = v;
-          norm2 += (v as f64) * (v as f64);
-        }
-        if norm2 > 0.0 && norm2.is_finite() {
-          let inv = 1.0 / norm2.sqrt();
-          for slot in dst.iter_mut() {
-            *slot = (*slot as f64 * inv) as f32;
-          }
-        }
-        carried += 1;
-      } else {
-        miss_slots.push(idx);
-      }
-    }
-  } else {
-    miss_slots.extend(0..vocab_len);
-  }
-  drop(donor);
-  if miss_slots.is_empty() {
-    return Ok((carried, 0));
-  }
-
-  let miss_ids: Vec<Vec<u32>> = miss_slots
+  let token_ids: Vec<Vec<u32>> = vocab_entries
     .par_iter()
-    .map(|&slot| encoder.clamped_token_ids(&vocab_entries[slot].0))
+    .map(|(tok, _)| encoder.clamped_token_ids(tok))
     .collect();
-  let mut len_order: Vec<(usize, usize)> = miss_ids
+  let mut len_order: Vec<(usize, usize)> = token_ids
     .iter()
     .enumerate()
-    .map(|(miss_idx, ids)| (ids.len(), miss_idx))
+    .map(|(idx, ids)| (ids.len(), idx))
     .collect();
   len_order.sort_unstable();
 
@@ -3303,21 +3289,21 @@ fn encode_vocab_tokens_batched(
     let chunk = &len_order[range];
     let seq_slices: Vec<&[u32]> = chunk
       .iter()
-      .map(|&(_, miss_idx)| miss_ids[miss_idx].as_slice())
+      .map(|&(_, idx)| token_ids[idx].as_slice())
       .collect();
     let embedded = encoder.embed_token_batch_with(&seq_slices, rung.path())?;
     if embedded.len() != chunk.len() {
       return Err("distill: encoder returned short token batch".to_string());
     }
-    for (&(_, miss_idx), row) in chunk.iter().zip(embedded) {
+    for (&(_, idx), row) in chunk.iter().zip(embedded) {
       if row.len() != dim {
         return Err("distill: encoder token width mismatch".to_string());
       }
-      let dst = miss_slots[miss_idx] * dim;
+      let dst = idx * dim;
       token_vecs[dst..dst + dim].copy_from_slice(&row);
     }
   }
-  Ok((carried, num_batches))
+  Ok(num_batches)
 }
 
 /// Fill uncovered student rows: Stage-2a zero-alloc 4-field pooling + prediction,
@@ -3414,16 +3400,14 @@ pub(crate) fn build_for_partial_dense(
     return Ok(None);
   }
 
-  // Step 2: Carry unchanged vocab vectors from any valid sibling `ann.vocab.dense` and
-  // batch-encode remaining distinct vocabulary tokens in giant token-budgeted batches.
+  // Step 2: Batch-encode distinct vocabulary tokens in giant token-budgeted batches at full
+  // precision so Ridge/KernelRidge training is bit-identical on fresh build and rebuild.
   let vocab_started = std::time::Instant::now();
   let vocab_len = vocab_entries.len();
   let mut token_vecs = vec![0.0f32; vocab_len * dim];
-  let (carried_vocab, vocab_batches) =
-    encode_vocab_tokens_batched(dir, encoder, &vocab_entries, &mut token_vecs)?;
+  let vocab_batches = encode_vocab_tokens_batched(encoder, &vocab_entries, &mut token_vecs)?;
   vorpal_kg::phase_stamp(&format!(
-    "distill: encoded {} vocab tokens in {vocab_batches} batches ({carried_vocab} carried, {:.2}s)",
-    vocab_len - carried_vocab,
+    "distill: encoded {vocab_len} vocab tokens in {vocab_batches} batches (0 carried, {:.2}s)",
     vocab_started.elapsed().as_secs_f64(),
   ));
   // Step 2b: Persist the already-encoded vocabulary embeddings (`ann.vocab.dense`, VVOC v1)
@@ -3560,6 +3544,7 @@ pub(crate) fn build_for_partial_dense(
     let _ = fs::remove_dir_all(&scratch_dir);
     fs::create_dir_all(&scratch_dir)
       .map_err(|e| format!("distill: creating scratch dir: {e}"))?;
+    let _scratch_guard = crate::ScratchDirGuard(scratch_dir.clone());
     let mut p_map = vorpal_mem::ScratchMmap::create(
       &scratch_dir.join("priors.f32"),
       region_bytes,
@@ -3658,7 +3643,6 @@ pub(crate) fn build_for_partial_dense(
       drop(x_map);
       b
     };
-    let _ = fs::remove_dir_all(&scratch_dir);
     (sweeps, bytes)
   } else {
     let mut priors = vec![0.0f32; total * dim];
@@ -3935,6 +3919,73 @@ fn vocab_layout(n: usize, dim: usize, str_bytes: usize) -> Option<VocabLayout> {
   })
 }
 
+fn write_vocab_sidecar_quantized(
+  dir: &Path,
+  stamp: u64,
+  model_identity: u128,
+  dim: usize,
+  tokens: &[&str],
+  scales: &[f32],
+  codes: &[i8],
+) -> Result<usize, String> {
+  let n = tokens.len();
+  if n == 0 {
+    return Ok(0);
+  }
+  let mut offsets = Vec::with_capacity(n + 1);
+  let mut strings = Vec::new();
+  offsets.push(0u32);
+  for &tok in tokens {
+    strings.extend_from_slice(tok.as_bytes());
+    let end = u32::try_from(strings.len())
+      .map_err(|_| "vocab bridge: string table overflows u32".to_string())?;
+    offsets.push(end);
+  }
+  let l = vocab_layout(n, dim, strings.len())
+    .ok_or_else(|| "vocab bridge: layout overflow".to_string())?;
+
+  let mut header = [0u8; VOCAB_HEADER_BYTES];
+  header[0..4].copy_from_slice(VOCAB_MAGIC);
+  header[4..8].copy_from_slice(&VOCAB_VERSION.to_le_bytes());
+  header[8..16].copy_from_slice(&stamp.to_le_bytes());
+  header[16..32].copy_from_slice(&model_identity.to_le_bytes());
+  header[32..36].copy_from_slice(&(n as u32).to_le_bytes());
+  header[36..40].copy_from_slice(&(dim as u32).to_le_bytes());
+  header[40..48].copy_from_slice(&(strings.len() as u64).to_le_bytes());
+
+  let tmp = dir.join(format!("{VOCAB_FILE}.tmp"));
+  {
+    let file = fs::File::create(&tmp).map_err(|e| format!("vocab bridge: {e}"))?;
+    let mut hw = HashingWriter::new(BufWriter::with_capacity(1 << 20, file));
+    hw.write_bytes(&header)?;
+    hw.pad_to(l.offsets)?;
+    hw.write_bytes(bytemuck::cast_slice(&offsets))?;
+    hw.pad_to(l.strings)?;
+    hw.write_bytes(&strings)?;
+    hw.pad_to(l.scales)?;
+    hw.write_bytes(bytemuck::cast_slice(scales))?;
+    hw.pad_to(l.codes)?;
+    hw.write_bytes(bytemuck::cast_slice(codes))?;
+    hw.pad_to(l.checksum)?;
+    let checksum = hw.hasher.digest128();
+    hw.inner
+      .write_all(&checksum.to_le_bytes())
+      .map_err(|e| format!("vocab bridge: {e}"))?;
+    hw.inner.flush().map_err(|e| format!("vocab bridge: {e}"))?;
+    hw.inner
+      .into_inner()
+      .map_err(|e| format!("vocab bridge: {e}"))?
+      .sync_all()
+      .map_err(|e| format!("vocab bridge: {e}"))?;
+  }
+  fs::rename(&tmp, dir.join(VOCAB_FILE)).map_err(|e| format!("vocab bridge: {e}"))?;
+  vorpal_kg::phase_stamp(&format!(
+    "distill: wrote neural vocab bridge ({n} tokens, {} bytes)",
+    l.end
+  ));
+  Ok(l.end)
+}
+
 /// Persist the top `VOCAB_BRIDGE_CAP` alphabetic corpus vocabulary tokens' quantized
 /// `CodeRankEmbed` embeddings as `ann.vocab.dense` (`VVOC` v1, `xxh3_128` checksum).
 fn write_vocab_sidecar(
@@ -3958,19 +4009,7 @@ fn write_vocab_sidecar(
   if n == 0 {
     return Ok(0);
   }
-  let mut offsets = Vec::with_capacity(n + 1);
-  let mut strings = Vec::new();
-  offsets.push(0u32);
-  for &idx in &selected {
-    let b = vocab_entries[idx].0.as_bytes();
-    strings.extend_from_slice(b);
-    let end = u32::try_from(strings.len())
-      .map_err(|_| "vocab bridge: string table overflows u32".to_string())?;
-    offsets.push(end);
-  }
-  let l = vocab_layout(n, dim, strings.len())
-    .ok_or_else(|| "vocab bridge: layout overflow".to_string())?;
-
+  let tokens: Vec<&str> = selected.iter().map(|&idx| vocab_entries[idx].0.as_str()).collect();
   let mut scales = vec![0.0f32; n];
   let mut codes = vec![0i8; n * dim];
   scales
@@ -3981,47 +4020,7 @@ fn write_vocab_sidecar(
       let src = &token_vecs[src_idx * dim..(src_idx + 1) * dim];
       *scale = quantize_row(src, row_codes);
     });
-
-  let mut header = [0u8; VOCAB_HEADER_BYTES];
-  header[0..4].copy_from_slice(VOCAB_MAGIC);
-  header[4..8].copy_from_slice(&VOCAB_VERSION.to_le_bytes());
-  header[8..16].copy_from_slice(&stamp.to_le_bytes());
-  header[16..32].copy_from_slice(&model_identity.to_le_bytes());
-  header[32..36].copy_from_slice(&(n as u32).to_le_bytes());
-  header[36..40].copy_from_slice(&(dim as u32).to_le_bytes());
-  header[40..48].copy_from_slice(&(strings.len() as u64).to_le_bytes());
-
-  let tmp = dir.join(format!("{VOCAB_FILE}.tmp"));
-  {
-    let file = fs::File::create(&tmp).map_err(|e| format!("vocab bridge: {e}"))?;
-    let mut hw = HashingWriter::new(BufWriter::with_capacity(1 << 20, file));
-    hw.write_bytes(&header)?;
-    hw.pad_to(l.offsets)?;
-    hw.write_bytes(bytemuck::cast_slice(&offsets))?;
-    hw.pad_to(l.strings)?;
-    hw.write_bytes(&strings)?;
-    hw.pad_to(l.scales)?;
-    hw.write_bytes(bytemuck::cast_slice(&scales))?;
-    hw.pad_to(l.codes)?;
-    hw.write_bytes(bytemuck::cast_slice(&codes))?;
-    hw.pad_to(l.checksum)?;
-    let checksum = hw.hasher.digest128();
-    hw.inner
-      .write_all(&checksum.to_le_bytes())
-      .map_err(|e| format!("vocab bridge: {e}"))?;
-    hw.inner.flush().map_err(|e| format!("vocab bridge: {e}"))?;
-    hw.inner
-      .into_inner()
-      .map_err(|e| format!("vocab bridge: {e}"))?
-      .sync_all()
-      .map_err(|e| format!("vocab bridge: {e}"))?;
-  }
-  fs::rename(&tmp, dir.join(VOCAB_FILE)).map_err(|e| format!("vocab bridge: {e}"))?;
-  vorpal_kg::phase_stamp(&format!(
-    "distill: wrote neural vocab bridge ({n} tokens, {} bytes)",
-    l.end
-  ));
-  Ok(l.end)
+  write_vocab_sidecar_quantized(dir, stamp, model_identity, dim, &tokens, &scales, &codes)
 }
 
 /// Ensure `ann.vocab.dense` exists and is fresh for `(stamp, encoder)` — no-op when
@@ -4064,16 +4063,74 @@ pub(crate) fn ensure_vocab_dense(
     return Ok(());
   }
   let vocab_len = vocab_entries.len();
-  let mut token_vecs = vec![0.0f32; vocab_len * dim];
-  let (carried, batches) =
-    encode_vocab_tokens_batched(dir, encoder, &vocab_entries, &mut token_vecs)?;
-  let bytes = write_vocab_sidecar(
+  let mut scales = vec![0.0f32; vocab_len];
+  let mut codes = vec![0i8; vocab_len * dim];
+  let mut miss_slots: Vec<usize> = Vec::new();
+  let mut carried = 0usize;
+  let gemm_label = encoder.doc_side_rung().label();
+  let donor = find_donor_vocab(dir, encoder.model_identity(), &gemm_label, dim);
+  if let Some(donor_sidecar) = donor.as_ref()
+    && let Some((d_offsets, d_strings, d_scales, d_codes)) = donor_sidecar.sections()
+  {
+    let mut lookup: FxMap<&str, usize> = FxMap::default();
+    lookup.reserve(donor_sidecar.n);
+    for row in 0..donor_sidecar.n {
+      let s = d_offsets[row] as usize;
+      let e = d_offsets[row + 1] as usize;
+      if let Ok(tok) = std::str::from_utf8(&d_strings[s..e]) {
+        lookup.entry(tok).or_insert(row);
+      }
+    }
+    for (idx, (tok, _)) in vocab_entries.iter().enumerate() {
+      if let Some(&donor_row) = lookup.get(tok.as_str()) {
+        // Standalone vocab bridge only stores quantized `(scale, i8 codes)`: copy verbatim
+        // with zero dequantize/requantize drift.
+        scales[idx] = d_scales[donor_row];
+        codes[idx * dim..(idx + 1) * dim]
+          .copy_from_slice(&d_codes[donor_row * dim..(donor_row + 1) * dim]);
+        carried += 1;
+      } else {
+        miss_slots.push(idx);
+      }
+    }
+  } else {
+    miss_slots.extend(0..vocab_len);
+  }
+  drop(donor);
+  let batches = if miss_slots.is_empty() {
+    0
+  } else {
+    let miss_entries: Vec<(String, u64)> = miss_slots
+      .iter()
+      .map(|&idx| vocab_entries[idx].clone())
+      .collect();
+    let mut miss_vecs = vec![0.0f32; miss_entries.len() * dim];
+    let batches = encode_vocab_tokens_batched(encoder, &miss_entries, &mut miss_vecs)?;
+    let mut miss_scales = vec![0.0f32; miss_entries.len()];
+    let mut miss_codes = vec![0i8; miss_entries.len() * dim];
+    miss_scales
+      .par_iter_mut()
+      .zip(miss_codes.par_chunks_exact_mut(dim))
+      .zip(miss_vecs.par_chunks_exact(dim))
+      .for_each(|((scale, row_codes), vec_row)| {
+        *scale = quantize_row(vec_row, row_codes);
+      });
+    for (local, &idx) in miss_slots.iter().enumerate() {
+      scales[idx] = miss_scales[local];
+      codes[idx * dim..(idx + 1) * dim]
+        .copy_from_slice(&miss_codes[local * dim..(local + 1) * dim]);
+    }
+    batches
+  };
+  let tokens: Vec<&str> = vocab_entries.iter().map(|(t, _)| t.as_str()).collect();
+  let bytes = write_vocab_sidecar_quantized(
     dir,
     stamp,
     encoder.model_identity(),
     dim,
-    &vocab_entries,
-    &token_vecs,
+    &tokens,
+    &scales,
+    &codes,
   )?;
   vorpal_kg::phase_stamp(&format!(
     "distill: standalone vocab bridge built ({vocab_len} tokens, {carried} carried, {batches} batches, {bytes} bytes, {:.2}s)",

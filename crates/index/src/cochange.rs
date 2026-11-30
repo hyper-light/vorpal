@@ -720,35 +720,46 @@ pub(crate) fn commit_symbol_pairs(src: &Path, kg: &vorpal_kg::Kg) -> Vec<(String
     return Vec::new();
   }
 
-  // Keep only commits touching `1..=MAX_COMMIT_TEXT_FILES` indexed source files.
-  // Commits touching `> MAX_COMMIT_TEXT_FILES` indexed text files are guaranteed to exceed
-  // `MAX_COMMIT_TEXT_FILES` `+++ b/` headers; commits with `1..=MAX_COMMIT_TEXT_FILES`
-  // indexed files plus extra non-indexed files (e.g. binaries) are checked exactly by
-  // `diff-tree`'s `+++ b/` counter below.
+  // Keep every commit touching at least one indexed source file; `MAX_COMMIT_TEXT_FILES`
+  // is enforced against actual emitted `+++ b/` text headers in `diff-tree` below because
+  // indexed files with `-diff` attributes appear in `--raw` without emitting text patches.
   let candidates: Vec<RawCommit<'_>> = raw_commits
     .into_iter()
-    .filter(|c| {
-      let in_kg = c.files.iter().filter(|&&p| file_defs.contains_key(p)).count();
-      (1..=MAX_COMMIT_TEXT_FILES).contains(&in_kg)
-    })
+    .filter(|c| c.files.iter().any(|&p| file_defs.contains_key(p)))
     .collect();
   if candidates.is_empty() {
     return Vec::new();
   }
 
+  // Ensures any spawned `git diff-tree` child is killed and reaped on early error return.
+  struct ChildReaper(Option<std::process::Child>);
+  impl ChildReaper {
+    fn wait(mut self) -> std::io::Result<std::process::ExitStatus> {
+      self.0.take().expect("child present").wait()
+    }
+  }
+  impl Drop for ChildReaper {
+    fn drop(&mut self) {
+      if let Some(mut child) = self.0.take() {
+        let _ = child.kill();
+        let _ = child.wait();
+      }
+    }
+  }
+
   // Pass 3: fan out `git diff-tree -U0 -p --stdin` across parallel chunks while preserving
   // exact commit log order and avoiding pipe deadlocks via scoped stdin writer threads.
   let diff_chunk_size = candidates.len().div_ceil(nthreads).max(1);
-  let per_chunk_symbols: Vec<Vec<(usize, Vec<String>)>> = candidates
+  let per_chunk_symbols: Vec<Vec<(usize, Vec<String>)>> = match candidates
     .par_chunks(diff_chunk_size)
-    .map(|chunk| {
+    .map(|chunk| -> Result<Vec<(usize, Vec<String>)>, String> {
       let sha_to_idx: FastMap<&str, usize> = chunk
         .iter()
         .enumerate()
         .map(|(i, c)| (c.sha, i))
         .collect();
-      let stdout_bytes = std::thread::scope(|scope| -> Option<Vec<u8>> {
-        let mut child = Command::new("git")
+      let bytes = std::thread::scope(|scope| -> Result<Vec<u8>, String> {
+        let child = Command::new("git")
           .arg("-C")
           .arg(src)
           .args([
@@ -768,27 +779,42 @@ pub(crate) fn commit_symbol_pairs(src: &Path, kg: &vorpal_kg::Kg) -> Vec<(String
           .stdout(Stdio::piped())
           .stderr(Stdio::null())
           .spawn()
-          .ok()?;
-        let mut stdin = child.stdin.take()?;
-        let mut stdout = child.stdout.take()?;
+          .map_err(|e| format!("spawn git diff-tree: {e}"))?;
+        let mut reaper = ChildReaper(Some(child));
+        let mut stdin = reaper
+          .0
+          .as_mut()
+          .and_then(|c| c.stdin.take())
+          .ok_or_else(|| "git diff-tree missing stdin pipe".to_string())?;
+        let mut stdout = reaper
+          .0
+          .as_mut()
+          .and_then(|c| c.stdout.take())
+          .ok_or_else(|| "git diff-tree missing stdout pipe".to_string())?;
         scope.spawn(move || {
           use std::io::Write;
           let mut bw = std::io::BufWriter::new(&mut stdin);
           for c in chunk {
-            let _ = bw.write_all(c.sha.as_bytes());
-            let _ = bw.write_all(b"\n");
+            if bw.write_all(c.sha.as_bytes()).is_err() || bw.write_all(b"\n").is_err() {
+              break;
+            }
           }
           let _ = bw.flush();
         });
         let mut bytes = Vec::new();
         use std::io::Read;
-        stdout.read_to_end(&mut bytes).ok()?;
-        let status = child.wait().ok()?;
-        status.success().then_some(bytes)
-      });
-      let Some(bytes) = stdout_bytes else {
-        return Vec::new();
-      };
+        stdout
+          .read_to_end(&mut bytes)
+          .map_err(|e| format!("read git diff-tree stdout: {e}"))?;
+        drop(stdout);
+        let status = reaper
+          .wait()
+          .map_err(|e| format!("wait git diff-tree: {e}"))?;
+        if !status.success() {
+          return Err(format!("git diff-tree exited with {status}"));
+        }
+        Ok(bytes)
+      })?;
       let stdout = String::from_utf8_lossy(&bytes);
       let mut results: Vec<(usize, Vec<String>)> = Vec::new();
       let mut cur_idx: Option<usize> = None;
@@ -845,9 +871,16 @@ pub(crate) fn commit_symbol_pairs(src: &Path, kg: &vorpal_kg::Kg) -> Vec<(String
         }
       }
       finish_one(cur_idx, commit_files, &mut commit_symbols, &mut results);
-      results
+      Ok(results)
     })
-    .collect();
+    .collect::<Result<Vec<_>, _>>()
+  {
+    Ok(chunks) => chunks,
+    Err(reason) => {
+      vorpal_kg::phase_stamp(&format!("cochange: commit_symbol_pairs failed closed ({reason})"));
+      return Vec::new();
+    }
+  };
 
   // Pass 4: emit pairs in exact original commit-log order up to `MAX_COMMIT_TEXT_PAIRS`.
   let mut out: Vec<(String, String)> = Vec::new();
@@ -1052,7 +1085,7 @@ mod commit_text_tests {
     };
     git(&["init", "-q"]);
 
-    // Initial commit with 6 Rust source files + 2 binary blobs.
+    // Initial commit with 6 Rust source files + 5 `-diff` generated Rust files + 2 binary blobs.
     for i in 0..6 {
       std::fs::write(
         repo.join(format!("m{i}.rs")),
@@ -1062,6 +1095,16 @@ mod commit_text_tests {
       )
       .unwrap();
     }
+    for i in 0..5 {
+      std::fs::write(
+        repo.join(format!("gen{i}.rs")),
+        format!(
+          "pub fn generated_stub_{i}(x: u32) -> u32 {{\n  let a = x + 1;\n  let b = a + 2;\n  b\n}}\n"
+        ),
+      )
+      .unwrap();
+    }
+    std::fs::write(repo.join(".gitattributes"), "gen*.rs -diff\n").unwrap();
     std::fs::write(repo.join("img1.bin"), [0u8, 1, 2, 3, 0, 255]).unwrap();
     std::fs::write(repo.join("img2.bin"), [9u8, 0, 8, 7, 0, 254]).unwrap();
     git(&["add", "."]);
@@ -1114,6 +1157,24 @@ mod commit_text_tests {
     .unwrap();
     git(&["commit", "-q", "-am", "sched: avoid deadlock stall"]);
 
+    // Commit 5: 1 text Rust file + 5 `-diff` indexed Rust files (6 raw indexed files,
+    // 1 emitted `+++ b/` header -> MUST KEEP!).
+    std::fs::write(
+      repo.join("m3.rs"),
+      "pub fn alpha_handler_3(x: u32) -> u32 {\n  let a = x + 50;\n  let b = a + 2;\n  b\n}\n",
+    )
+    .unwrap();
+    for i in 0..5 {
+      std::fs::write(
+        repo.join(format!("gen{i}.rs")),
+        format!(
+          "pub fn generated_stub_{i}(x: u32) -> u32 {{\n  let a = x + 50;\n  let b = a + 2;\n  b\n}}\n"
+        ),
+      )
+      .unwrap();
+    }
+    git(&["commit", "-q", "-am", "tls: prevent handshake stall"]);
+
     unsafe { std::env::set_var("VORPAL_NO_AUTOWARM", "1") };
     crate::build_index(&repo, &out).unwrap();
     let gen_dir = vorpal_kg::resolve_index_dir(&out);
@@ -1129,8 +1190,9 @@ mod commit_text_tests {
       .install(|| commit_symbol_pairs(&repo, &kg));
     assert_eq!(got_multi, expected, "parallel diff-tree must match serial git log -U0 identically");
     assert_eq!(got_single, expected, "1-thread diff-tree must match serial git log -U0 identically");
-    // Confirm the bulk 6-file commit was skipped while the 5-text+2-binary commit survived.
+    // Confirm the bulk 6-file commit was skipped while the 5-text+2-binary and 1-text+5-`-diff` commits survived.
     assert!(got_multi.iter().any(|(s, _)| s == "tighten"));
+    assert!(got_multi.iter().any(|(s, _)| s == "handshake"));
     assert!(!got_multi.iter().any(|(s, _)| s == "reformat"));
     let _ = std::fs::remove_dir_all(&base);
   }
