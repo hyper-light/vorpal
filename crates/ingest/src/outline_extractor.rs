@@ -493,6 +493,45 @@ impl OutlineExtractor {
     })
   }
 
+  /// [`OutlineExtractor::extract_product_encoded`] over a reusable owned `String` buffer:
+  /// moves `source` into [`vorpal_core::Vorpal::from_owned_incremental`] without cloning its
+  /// bytes, encodes `.vpb` bytes into `buf`, and restores the owned buffer back to `*source`
+  /// before returning so the caller keeps recycling its capacity. Giant files eligible for
+  /// the incremental tree cache continue to route through `tree_cache::grep_cached`.
+  pub fn extract_product_encoded_owned(
+    &self,
+    path: &str,
+    source: &mut String,
+    source_size: u64,
+    source_mtime_ns: u64,
+    buf: &mut Vec<u8>,
+  ) -> Option<product::ProductStats> {
+    let lang = SgLang::from_path(path)?;
+    if !self.extracts(lang) {
+      return None;
+    }
+    let finish = |parts: product::ExtractedParts<'_>| {
+      let stats = product::ProductStats {
+        error_nodes: parts.error_nodes,
+        error_bytes: parts.error_bytes,
+      };
+      product::encode_parts_into(&parts, source_size, source_mtime_ns, buf);
+      stats
+    };
+    #[cfg(not(test))]
+    if crate::tree_cache::retainable(source.len()) {
+      let grep = crate::tree_cache::grep_cached(lang, path, source.as_str());
+      return self.extract_from_grep(lang, path, source.as_str(), &grep, finish);
+    }
+    let owned = std::mem::take(source);
+    let Ok(grep) = vorpal_core::Vorpal::from_owned_incremental(owned, lang, None) else {
+      return None;
+    };
+    let result = self.extract_from_grep(lang, path, grep.source(), &grep, finish);
+    *source = grep.into_doc().src;
+    result
+  }
+
   /// The single extraction body: parse, outline, references, typefacts — everything
   /// BORROWED — then hand the assembled [`product::ExtractedParts`] to `finish` while the
   /// parse tree is still alive. The two product finishes above are the only callers, so
@@ -1353,5 +1392,56 @@ mod identity_tests {
     assert_eq!(ab, deduped);
     let conflict = OutlineExtractor::with_sources(&[src("a.yml", rule_a), src("a.yml", rule_b)]);
     assert!(conflict.is_err(), "conflicting same-origin sources must be rejected");
+  }
+
+  #[test]
+  fn extract_product_encoded_owned_matches_borrowed_bytes_and_restores_buffer() {
+    let extractor = OutlineExtractor::new().unwrap();
+    let cases: &[(&str, &str)] = &[
+      (
+        "src/lib.rs",
+        "pub struct Counter { val: u64 }\nimpl Counter {\n  pub fn inc(&mut self) -> u64 { self.val += 1; self.val }\n}\npub fn run() -> u64 { let mut c = Counter { val: 0 }; c.inc() }\n",
+      ),
+      (
+        "src/broken.rs",
+        "pub fn broken( { let x = ; }\npub fn ok() -> i32 { 42 }\n",
+      ),
+      ("src/mod.py", "def add(a, b):\n    return a + b\n\ndef main():\n    return add(1, 2)\n"),
+      ("src/plain.txt", "unsupported extension returns None without touching buffer"),
+    ];
+    for &(path, text) in cases {
+      let mut expected_bytes = Vec::new();
+      let expected_stats = extractor.extract_product_encoded(
+        path,
+        text,
+        text.len() as u64,
+        123_456,
+        &mut expected_bytes,
+      );
+
+      let mut owned_buf = String::with_capacity(text.len() + 256);
+      owned_buf.push_str(text);
+      let orig_ptr = owned_buf.as_ptr();
+      let orig_cap = owned_buf.capacity();
+
+      let mut actual_bytes = Vec::new();
+      let actual_stats = extractor.extract_product_encoded_owned(
+        path,
+        &mut owned_buf,
+        text.len() as u64,
+        123_456,
+        &mut actual_bytes,
+      );
+
+      assert_eq!(actual_stats.is_some(), expected_stats.is_some(), "path={path}");
+      if let (Some(a), Some(e)) = (actual_stats, expected_stats) {
+        assert_eq!(a.error_nodes, e.error_nodes, "error_nodes mismatch for {path}");
+        assert_eq!(a.error_bytes, e.error_bytes, "error_bytes mismatch for {path}");
+      }
+      assert_eq!(actual_bytes, expected_bytes, ".vpb bytes must be bit-identical for {path}");
+      assert_eq!(owned_buf, text, "source text must be restored verbatim for {path}");
+      assert_eq!(owned_buf.as_ptr(), orig_ptr, "owned buffer must move without reallocating for {path}");
+      assert_eq!(owned_buf.capacity(), orig_cap, "owned buffer capacity must be preserved for {path}");
+    }
   }
 }

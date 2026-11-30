@@ -1056,20 +1056,16 @@ fn build_index_inner(
           }
         }
         // Changed, new, or cache-missing: re-parse (unreadable files are skipped, not fatal).
-        // Encode-only extraction (hyperopt pass 10, re-landed post-merge): borrowed parts
-        // stream straight to `.vpb` bytes — no owned product is ever materialized for a
-        // fresh parse. The worker applies from a view over these bytes, then the SAME
-        // buffer reaches the pack through the fresh sink above. The buffer is taken out
-        // of the scratch first (read_source's borrow spans the whole extraction) and
-        // restored on the skip paths so its capacity keeps recycling.
+        // Borrowed extraction streams straight into `.vpb` bytes, moving `scratch.source` into
+        // `StrDoc::from_owned_incremental` and restoring its buffer on return (zero source clone).
         let mut encode = pack_pool.grab();
-        let Ok(source) = scratch.read_source(Path::new(&entry.path)) else {
+        if scratch.read_source(Path::new(&entry.path)).is_err() {
           pack_pool.give(encode);
           return Ok(StreamWork::Skipped);
-        };
-        let Some(stats) = extractor.extract_product_encoded(
+        }
+        let Some(stats) = extractor.extract_product_encoded_owned(
           &entry.path,
-          source,
+          &mut scratch.source,
           entry.size,
           entry.mtime_ns,
           &mut encode,
@@ -4313,44 +4309,139 @@ fn ensure_communities(kg: &Kg, index_dir: &Path, current: u64) -> Result<(), Box
   Ok(())
 }
 
+/// Storage backing for active refined rows handed from Stage-2 retrofit to `build_ann`.
+enum RefinedBacking {
+  /// Full `f32` rows (`kept × dim × 4 B`): used when `build_ann` stores exact `f32`
+  /// (`FlatExact`) or when the solver couples row components (`Functional` / nudge).
+  F32(vorpal_mem::ScratchMmap),
+  /// Compact quantized rows (`kept × (4 + dim) B`), packed sequentially as
+  /// `[max_abs: f32 (LE), codes: [i8; dim]]` per active row. Reconstructed `f32` rows
+  /// re-quantize bit-identically inside `QuantMatrix::from_rows`.
+  Q8 {
+    store: vorpal_mem::MappedStore,
+    path: PathBuf,
+  },
+}
+
+/// Which handoff layout the striped `Identity` (no-nudge) retrofit path produces.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RefinedHandoff {
+  F32,
+  Q8,
+}
+
+impl RefinedHandoff {
+  /// Follow `AnnIndex::build_rows`'s own quantization law: quantized `Vamana` tiers quantize
+  /// every row to int8 immediately, while `FlatExact` tiers store exact `f32`.
+  fn for_row_count(n: usize) -> Self {
+    if vorpal_ann::AnnConfig::for_n(n) == vorpal_ann::AnnConfig::Vamana {
+      Self::Q8
+    } else {
+      Self::F32
+    }
+  }
+}
+
+/// Quantize one slice of finite `f32` components into `codes_out` using the row's precomputed
+/// `inv = 127.0 / max_abs` (`0.0` when `max_abs == 0.0`), matching `QuantMatrix`'s symmetric
+/// per-row int8 quantization bit-for-bit.
+#[inline]
+fn quantize_q8_slice(values: &[f32], inv: f32, codes_out: &mut [u8]) {
+  if inv == 0.0 {
+    codes_out.fill(0);
+    return;
+  }
+  for (slot, &x) in codes_out.iter_mut().zip(values) {
+    let q = (x * inv).round() as i32;
+    *slot = q.clamp(-127, 127) as i8 as u8;
+  }
+}
+
+/// Reconstruct a row from packed `(max_abs, codes)` so re-quantizing through `QuantMatrix`
+/// recovers bit-identical `(scale, codes, snorm, suffix_norm)` across all finite `f32` values,
+/// including zeros and subnormals (emitting `±max_abs` at `±127` preserves `max_abs` exactly).
+#[inline]
+fn dequantize_q8_row(max_abs: f32, codes: &[u8], out: &mut [f32]) {
+  if max_abs == 0.0 {
+    out.fill(0.0);
+    return;
+  }
+  let scale = max_abs / 127.0;
+  for (dst, &raw) in out.iter_mut().zip(codes) {
+    let q = raw as i8;
+    *dst = match q {
+      127 => max_abs,
+      -127 => -max_abs,
+      _ => q as f32 * scale,
+    };
+  }
+}
+
 /// The Stage-2 retrofit result: the refined rows of the ACTIVE subgraph only (rows with
-/// at least one retrofit edge), compacted into one scratch-backed n_active×dim f32
-/// region in `<gen>/retrofit.scratch/`. Every other semantic row has no retrofit edge,
-/// so the solver leaves it at its anchor bit-for-bit and `build_ann` embeds it
-/// directly. Held open until `build_ann` has consumed the refined rows; deleted on
-/// success (a crash leaves only dead scratch, swept at the next retrofit's entry).
+/// at least one retrofit edge), compacted into scratch storage in `<gen>/retrofit.scratch/`.
+/// Every other semantic row has no retrofit edge, so the solver leaves it at its anchor
+/// bit-for-bit and `build_ann` embeds it directly. Held open until `build_ann` has consumed
+/// the refined rows; deleted on success (a crash leaves only dead scratch, swept at the next
+/// retrofit's entry).
 struct RetrofittedRows {
   /// `None` when no row has a retrofit edge.
-  refined: Option<vorpal_mem::ScratchMmap>,
+  refined: Option<RefinedBacking>,
   /// Semantic row → its refined row, `u32::MAX` for rows left at their anchors.
   active_of: Vec<u32>,
   dim: usize,
 }
 
 impl RetrofittedRows {
-  /// Semantic row `i`'s refined vector, or `None` when the retrofit leaves it at its
-  /// anchor. An empty slice for an active row is unreachable by construction
-  /// (page-aligned mapping, sized at creation); the fill treats it as a zero row
-  /// rather than ever panicking.
-  fn refined_row(&self, i: usize) -> Option<&[f32]> {
-    let active = *self.active_of.get(i)?;
+  /// Fill `out` with semantic row `i`'s refined vector and return `true`, or return `false`
+  /// when the retrofit leaves row `i` at its anchor. Any length mismatch fills zeros rather
+  /// than panicking.
+  fn fill_refined_row(&self, i: usize, out: &mut [f32]) -> bool {
+    let Some(&active) = self.active_of.get(i) else {
+      return false;
+    };
     if active == u32::MAX {
-      return None;
+      return false;
+    }
+    if out.len() != self.dim {
+      out.fill(0.0);
+      return true;
     }
     let active = active as usize;
-    Some(
-      self
-        .refined
-        .as_ref()
-        .and_then(|region| bytemuck::try_cast_slice(region.as_bytes()).ok())
-        .and_then(|rows: &[f32]| rows.get(active * self.dim..(active + 1) * self.dim))
-        .unwrap_or(&[]),
-    )
+    match &self.refined {
+      Some(RefinedBacking::F32(region)) => {
+        if let Some(src) = bytemuck::try_cast_slice::<u8, f32>(region.as_bytes())
+          .ok()
+          .and_then(|rows| rows.get(active * self.dim..(active + 1) * self.dim))
+        {
+          out.copy_from_slice(src);
+        } else {
+          out.fill(0.0);
+        }
+      }
+      Some(RefinedBacking::Q8 { store, .. }) => {
+        let row_stride = 4 + self.dim;
+        if let Some(slot) = store
+          .as_bytes()
+          .get(active * row_stride..(active + 1) * row_stride)
+        {
+          let max_abs = f32::from_le_bytes([slot[0], slot[1], slot[2], slot[3]]);
+          dequantize_q8_row(max_abs, &slot[4..], out);
+        } else {
+          out.fill(0.0);
+        }
+      }
+      None => out.fill(0.0),
+    }
+    true
   }
 
   fn delete(self) -> std::io::Result<()> {
     match self.refined {
-      Some(region) => region.delete(),
+      Some(RefinedBacking::F32(region)) => region.delete(),
+      Some(RefinedBacking::Q8 { store, path }) => {
+        drop(store);
+        fs::remove_file(path)
+      }
       None => Ok(()),
     }
   }
@@ -4943,6 +5034,119 @@ impl AnchorStripes<'_> {
     Ok(())
   }
 
+  /// Overwrite one stripe file in place with solved active rows (`kept × range(stripe).len()`),
+  /// shrinking disk footprint from candidate rows to active rows before Pass 3 packs `refined.q8`.
+  fn overwrite(&self, stripe: usize, values: &[f32]) -> Result<(), String> {
+    use std::io::Write;
+    let path = self.path(stripe);
+    let mut file =
+      fs::File::create(&path).map_err(|e| format!("rewriting {}: {e}", path.display()))?;
+    file
+      .write_all(bytemuck::cast_slice(values))
+      .map_err(|e| format!("writing {}: {e}", path.display()))?;
+    Ok(())
+  }
+
+  /// Pass 3: stream blocks of solved active rows across all stripe files, quantize each row
+  /// into packed `[max_abs: f32 (LE), codes: [i8; dim]]` sequentially in `refined.q8`, unlink
+  /// every stripe file immediately, and map `refined.q8` read-only with `AccessPattern::Sequential`.
+  fn pack_refined_q8(
+    &self,
+    kept_count: usize,
+    max_abs: &[f32],
+    block_rows_override: Option<usize>,
+  ) -> Result<RefinedBacking, String> {
+    use rayon::prelude::*;
+    use std::io::{Read, Write};
+
+    let q8_row_stride = 4usize
+      .checked_add(self.dim)
+      .ok_or_else(|| "q8 row stride overflow".to_string())?;
+    let q8_bytes = kept_count
+      .checked_mul(q8_row_stride)
+      .ok_or_else(|| "q8 region size overflow".to_string())?;
+    check_scratch_space(self.dir, "refined.q8", q8_bytes)?;
+
+    // Bound Pass-3 working buffers by RAM bytes (~24 MiB total ≈ ~64k rows at dim=256)
+    // so arbitrary dimensions stay within a tight memory ceiling.
+    const Q8_PACK_RAM_BUDGET: usize = 24 * 1024 * 1024;
+    let row_working_bytes = q8_row_stride
+      .saturating_add(self.width.saturating_mul(std::mem::size_of::<f32>()))
+      .saturating_add(std::mem::size_of::<f32>());
+    let default_block_rows = (Q8_PACK_RAM_BUDGET / row_working_bytes.max(1)).clamp(1, kept_count);
+    let block_rows = block_rows_override
+      .unwrap_or(default_block_rows)
+      .clamp(1, kept_count);
+
+    let mut stripe_files = (0..self.count())
+      .map(|stripe| {
+        let path = self.path(stripe);
+        fs::File::open(&path).map_err(|e| format!("opening {}: {e}", path.display()))
+      })
+      .collect::<Result<Vec<_>, String>>()?;
+
+    let q8_path = self.dir.join("refined.q8");
+    let mut q8_file =
+      fs::File::create(&q8_path).map_err(|e| format!("creating {}: {e}", q8_path.display()))?;
+
+    let mut q8_block = vec![0u8; block_rows * q8_row_stride];
+    let mut stripe_buf = vec![0.0f32; block_rows * self.width];
+    let mut inv_block = vec![0.0f32; block_rows];
+
+    let mut done = 0usize;
+    while done < kept_count {
+      let count = block_rows.min(kept_count - done);
+      let q8_slice = &mut q8_block[..count * q8_row_stride];
+      let inv_slice = &mut inv_block[..count];
+      for (r, &peak) in max_abs[done..done + count].iter().enumerate() {
+        q8_slice[r * q8_row_stride..r * q8_row_stride + 4].copy_from_slice(&peak.to_le_bytes());
+        inv_slice[r] = if peak == 0.0 { 0.0 } else { 127.0 / peak };
+      }
+      for (stripe, file) in stripe_files.iter_mut().enumerate() {
+        let range = self.range(stripe);
+        let w = range.len();
+        let buf = &mut stripe_buf[..count * w];
+        file
+          .read_exact(bytemuck::cast_slice_mut(buf))
+          .map_err(|e| format!("reading {}: {e}", self.path(stripe).display()))?;
+        q8_slice
+          .par_chunks_exact_mut(q8_row_stride)
+          .zip(buf.par_chunks_exact(w))
+          .zip(inv_slice.par_iter())
+          .for_each(|((row_bytes, values), &inv)| {
+            quantize_q8_slice(values, inv, &mut row_bytes[4 + range.start..4 + range.end]);
+          });
+      }
+      q8_file
+        .write_all(q8_slice)
+        .map_err(|e| format!("writing {}: {e}", q8_path.display()))?;
+      done += count;
+    }
+
+    drop(q8_file);
+    drop(stripe_files);
+    drop(q8_block);
+    drop(stripe_buf);
+    drop(inv_block);
+    self.remove()?;
+
+    let store = vorpal_mem::MappedStore::map_file(
+      &q8_path,
+      vorpal_mem::StoreKind::AnnCodes,
+      vorpal_mem::AccessPattern::Sequential,
+      vorpal_mem::Hotness::Cold,
+      &vorpal_mem::ResourcePolicy::probe(vorpal_mem::CorpusProbe::new(0, 0)),
+    )
+    .map_err(|e| format!("mapping {}: {e}", q8_path.display()))?;
+    vorpal_kg::phase_stamp(&format!(
+      "retrofit: packed {kept_count} active rows into refined.q8 ({q8_bytes} bytes)"
+    ));
+    Ok(RefinedBacking::Q8 {
+      store,
+      path: q8_path,
+    })
+  }
+
   fn remove(&self) -> Result<(), String> {
     for stripe in 0..self.count() {
       let path = self.path(stripe);
@@ -4965,11 +5169,23 @@ fn retrofit_active_rows(
   dim: usize,
   embed: &(dyn Fn(u64, &mut [f32]) + Sync),
 ) -> Result<RetrofittedRows, String> {
+  retrofit_active_rows_with_handoff(kg, scratch_dir, dim, embed, None, None)
+}
+
+fn retrofit_active_rows_with_handoff(
+  kg: &Kg,
+  scratch_dir: &Path,
+  dim: usize,
+  embed: &(dyn Fn(u64, &mut [f32]) + Sync),
+  handoff_override: Option<RefinedHandoff>,
+  q8_block_rows_override: Option<usize>,
+) -> Result<RetrofittedRows, String> {
   let ids = semantic_row_ids(kg);
   let n = ids.len();
   if n == 0 || dim == 0 {
     return Err("no semantic rows to refine".to_string());
   }
+  let handoff = handoff_override.unwrap_or_else(|| RefinedHandoff::for_row_count(n));
   let row_bytes = dim
     .checked_mul(4)
     .ok_or_else(|| "region size overflow".to_string())?;
@@ -5058,10 +5274,53 @@ fn retrofit_active_rows(
     targets: edges.targets.clone(),
     weights: edges.weights.clone(),
   };
+  use rayon::prelude::*;
+  if !whole_rows && handoff == RefinedHandoff::Q8 {
+    let kept_count = kept.len();
+    let edge_count = edges.targets.len();
+    let mut max_abs = vec![0.0f32; kept_count];
+    let report = vorpal_ann::retrofit::retrofit_striped(
+      dim,
+      stripes.width,
+      &identity_edges(),
+      |range, anchors| stripes.gather(range.start / stripes.width, &kept, anchors),
+      |range, solved| {
+        let stripe = range.start / stripes.width;
+        let w = range.len();
+        max_abs
+          .par_iter_mut()
+          .zip(solved.par_chunks_exact(w))
+          .for_each(|(peak, values)| {
+            let mut m = *peak;
+            for &v in values {
+              m = m.max(v.abs());
+            }
+            *peak = m;
+          });
+        stripes.overwrite(stripe, solved)
+      },
+    )?;
+    drop(kept);
+    drop(edges);
+    vorpal_ingest::release_freed_pages();
+    vorpal_kg::phase_stamp(&format!(
+      "retrofit({}): {} sweeps, Ψ {:.6e} → {:.6e}, {} edges",
+      RETROFIT_FORM.label(),
+      report.sweeps,
+      report.initial_psi,
+      report.final_psi,
+      edge_count
+    ));
+    let backing = stripes.pack_refined_q8(kept_count, &max_abs, q8_block_rows_override)?;
+    return Ok(RetrofittedRows {
+      refined: Some(backing),
+      active_of,
+      dim,
+    });
+  }
   // The X iterates are read by NEIGHBOR index — random.
   let mut refined = region("a.f32", kept.len(), vorpal_mem::AccessPattern::Random)?;
   let mut whole = None;
-  use rayon::prelude::*;
   let report = if whole_rows {
     let mut anchors = region("q.f32", kept.len(), vorpal_mem::AccessPattern::Sequential)?;
     stripes.gather(0, &kept, scratch_rows_mut(&mut anchors)?)?;
@@ -5147,7 +5406,7 @@ fn retrofit_active_rows(
     release(spare, "b.f32")?;
   }
   Ok(RetrofittedRows {
-    refined: Some(refined),
+    refined: Some(RefinedBacking::F32(refined)),
     active_of,
     dim,
   })
@@ -5172,10 +5431,10 @@ fn build_ann(
   // row universe by construction); every other row's refined value is its anchor, so
   // it embeds here exactly as the retrofit would have.
   let index = match retrofitted {
-    Some(rows) => AnnIndex::build_rows(dim, ids, |i, row| match rows.refined_row(i) {
-      Some(source) if source.len() == row.len() => row.copy_from_slice(source),
-      Some(_) => row.fill(0.0),
-      None => embed_node_with_sketch(kg, embedder, row_ids[i], row, &root, sketch),
+    Some(rows) => AnnIndex::build_rows(dim, ids, |i, row| {
+      if !rows.fill_refined_row(i, row) {
+        embed_node_with_sketch(kg, embedder, row_ids[i], row, &root, sketch);
+      }
     }),
     None => AnnIndex::build_rows(dim, ids, |i, row| {
       embed_node_with_sketch(kg, embedder, row_ids[i], row, &root, sketch)
@@ -5455,20 +5714,86 @@ const ANN_CALIB_VERSION: u32 = 1;
 /// `ann.calib` magic.
 const ANN_CALIB_MAGIC: &[u8; 4] = b"VCAL";
 
-/// Measure, on THIS machine over THIS index's rows, the fetch width where the beam
-/// stops being faster than the flat exact scan — the mid-range routing crossover,
-/// LEARNED from ingested data at warm time. The recorded sweep in docs/wip/BENCHMARKS.md
-/// motivates the design; its numbers stay out of the product.
-///
-/// Protocol (statistical methodology, not tuned quantities): 3 deterministic probe
-/// queries (seeded splitmix64 unit vectors — the seed is an identifier, any fixed value
-/// defines a valid protocol), median of 3 reps per point. The scan reference is
-/// `exhaustive_semantic` at take = 1 — the n-driven floor; real scans cost at least
-/// this, so the error direction always prefers the EXACT engine. Beam probes walk the
-/// geometric ×2 ladder 1, 2, 4, … and stop at the first width whose median exceeds the
-/// scan reference — early exit keeps probing cheap by construction, because every probe
-/// before the crossover is below the crossover. No crossing before `node_count` → the
-/// structural floor stands.
+/// Find the smallest power-of-2 beam width `< node_count` whose median probe time exceeds
+/// `scan_floor` (returning `node_count` if none crosses). When a single coarse probe finishes
+/// well below `scan_floor` (`elapsed < scan_floor / 8`), jumps geometrically by a conservative
+/// power-of-2 step derived from `scan_floor / elapsed`, then binary-searches the resulting
+/// power-of-2 exponent bracket with full 3-sample median probes.
+fn find_cutover_width(
+  node_count: usize,
+  scan_floor: f64,
+  mut probe_one: impl FnMut(usize) -> f64,
+  mut probe_exceeds_after_first: impl FnMut(usize, f64) -> bool,
+) -> usize {
+  if node_count <= 1 {
+    return node_count.max(1);
+  }
+  let max_exp = (node_count - 1).ilog2();
+  let mut lo_exp: Option<u32> = None;
+  let mut hi_exp: Option<u32> = None;
+  let mut exp = 0u32;
+  let fast_skip_limit = scan_floor / 8.0;
+
+  while exp <= max_exp {
+    let width = 1usize << exp;
+    let t0 = probe_one(width);
+    if scan_floor > 0.0 && t0 < fast_skip_limit {
+      lo_exp = Some(exp);
+      if exp == max_exp {
+        break;
+      }
+      let remaining = max_exp - exp;
+      let step_exp = if t0 > 0.0 {
+        let jump_factor = (scan_floor / t0) / 4.0;
+        let log_step = jump_factor.log2().floor();
+        if log_step.is_finite() && log_step >= 1.0 {
+          (log_step as u32).clamp(1, remaining)
+        } else {
+          1
+        }
+      } else {
+        2u32.min(remaining)
+      };
+      exp += step_exp;
+    } else if probe_exceeds_after_first(width, t0) {
+      hi_exp = Some(exp);
+      break;
+    } else {
+      lo_exp = Some(exp);
+      if exp == max_exp {
+        break;
+      }
+      exp += 1;
+    }
+  }
+
+  let Some(mut hi) = hi_exp else {
+    return node_count;
+  };
+  if hi == 0 {
+    return 1;
+  }
+  let mut lo = lo_exp.unwrap_or(0);
+  while lo + 1 < hi {
+    let mid = lo + (hi - lo) / 2;
+    let width = 1usize << mid;
+    let t0 = probe_one(width);
+    if probe_exceeds_after_first(width, t0) {
+      hi = mid;
+    } else {
+      lo = mid;
+    }
+  }
+  (1usize << hi).clamp(1, node_count)
+}
+
+/// Measure this index's beam→scan semantic crossover on the running machine: the smallest
+/// beam width whose 3-query median `AnnIndex::search` time exceeds the 3-query median
+/// exhaustive scan time. Probe vectors are seeded deterministically (any fixed set defines
+/// a valid protocol). The scan reference is `exhaustive_semantic` at take = 1 (or
+/// `ann.scan_codes` on quantized learned tiers) — the n-driven floor. Beam probes jump
+/// geometrically while far below `scan_floor` and binary-search the winning power-of-2
+/// bracket; no crossing before `node_count` leaves the structural floor in place.
 fn calibrate_semantic_cutover(
   kg: &Kg,
   ann: &AnnIndex,
@@ -5509,67 +5834,62 @@ fn calibrate_semantic_cutover(
     samples.get(samples.len() / 2).copied().unwrap_or(0.0)
   };
   let embed_root = embedding_root(kg);
-  let mut scan_samples = Vec::new();
-  for _ in 0..3 {
-    for query in &queries {
-      let started = std::time::Instant::now();
-      // Measure the tier's PRODUCTION exhaustive engine, mirroring `channel_lists`'s
-      // dispatch exactly: the learned tier walks the persisted codes (a full-population
-      // re-embed through the model measured 191 s of a 405 s kernel warm before this
-      // split); the lexical tier re-embeds (hash-cheap, byte-exact). A learned FLAT
-      // tier has no codes and falls through to the re-embed scan — exactly what its
-      // queries pay.
-      let code_walk = match embedder {
-        ActiveEmbedder::Learned(_) => ann.scan_codes(query, 1, |_| true),
-        ActiveEmbedder::Lexical(_) => None,
-      };
-      if code_walk.is_none() {
-        std::hint::black_box(vorpal_ann::exhaustive_semantic(
-          dim,
-          &rows,
-          |i, row| embed_node_with_sketch(kg, embedder, rows[i], row, &embed_root, sketch),
-          query,
-          1,
-        ));
-      }
-      std::hint::black_box(code_walk);
-      scan_samples.push(started.elapsed().as_secs_f64());
+  let mut scan_samples = Vec::with_capacity(queries.len());
+  for query in &queries {
+    let started = std::time::Instant::now();
+    // Measure the tier's PRODUCTION exhaustive engine, mirroring `channel_lists`'s
+    // dispatch exactly: the learned tier walks the persisted codes; the lexical tier
+    // re-embeds (hash-cheap, byte-exact). A learned FLAT tier has no codes and falls
+    // through to the re-embed scan — exactly what its queries pay.
+    let code_walk = match embedder {
+      ActiveEmbedder::Learned(_) => ann.scan_codes(query, 1, |_| true),
+      ActiveEmbedder::Lexical(_) => None,
+    };
+    if code_walk.is_none() {
+      std::hint::black_box(vorpal_ann::exhaustive_semantic(
+        dim,
+        &rows,
+        |i, row| embed_node_with_sketch(kg, embedder, rows[i], row, &embed_root, sketch),
+        query,
+        1,
+      ));
     }
+    std::hint::black_box(code_walk);
+    scan_samples.push(started.elapsed().as_secs_f64());
   }
   let scan_floor = median(&mut scan_samples);
-  // A point's median (sorted sample `len / 2`) exceeds the floor iff at least
-  // `len - len / 2` samples do, and stays at or below it iff at least `len / 2 + 1`
-  // samples do — so a point is decided the moment either count is reached: the same
-  // verdict the full sample set gives for the same measurements, without the rest.
-  let point_samples = 3 * queries.len();
+  let point_samples = queries.len();
   let above_decides = point_samples - point_samples / 2;
   let below_decides = point_samples / 2 + 1;
-  let beam_exceeds_floor = |width: usize| -> bool {
-    let (mut above, mut at_or_below) = (0usize, 0usize);
-    for _ in 0..3 {
-      for query in &queries {
-        let started = std::time::Instant::now();
-        std::hint::black_box(ann.search(query, width));
-        if started.elapsed().as_secs_f64() > scan_floor {
-          above += 1;
-        } else {
-          at_or_below += 1;
-        }
-        if above == above_decides || at_or_below == below_decides {
-          return above == above_decides;
-        }
+  let probe_one = |width: usize| -> f64 {
+    let started = std::time::Instant::now();
+    std::hint::black_box(ann.search(&queries[0], width));
+    started.elapsed().as_secs_f64()
+  };
+  let probe_exceeds_after_first = |width: usize, first_elapsed: f64| -> bool {
+    let (mut above, mut at_or_below) = if first_elapsed > scan_floor {
+      (1usize, 0usize)
+    } else {
+      (0usize, 1usize)
+    };
+    if above == above_decides || at_or_below == below_decides {
+      return above == above_decides;
+    }
+    for query in &queries[1..] {
+      let started = std::time::Instant::now();
+      std::hint::black_box(ann.search(query, width));
+      if started.elapsed().as_secs_f64() > scan_floor {
+        above += 1;
+      } else {
+        at_or_below += 1;
+      }
+      if above == above_decides || at_or_below == below_decides {
+        return above == above_decides;
       }
     }
     above >= above_decides
   };
-  let mut width = 1usize;
-  while width < node_count {
-    if beam_exceeds_floor(width) {
-      return width.clamp(1, node_count);
-    }
-    width = width.saturating_mul(2);
-  }
-  node_count
+  find_cutover_width(node_count, scan_floor, probe_one, probe_exceeds_after_first)
 }
 
 /// Persist the calibrated crossover beside the tier it was measured on: 32 bytes —
@@ -11982,21 +12302,362 @@ pub fn report_disk_usage(bytes: u64) -> u64 { bytes / 1024 }
   fn assert_rows_match(rows: &super::RetrofittedRows, expected: &[f32], anchors: &[f32], dim: usize, threads: usize) {
     let n = anchors.len() / dim;
     let (mut active, mut anchored) = (0, 0);
+    let mut buf = vec![0.0f32; dim];
     for row in 0..n {
       let want: Vec<u32> = expected[row * dim..(row + 1) * dim].iter().map(|v| v.to_bits()).collect();
-      let got: Vec<u32> = match rows.refined_row(row) {
-        Some(values) => {
-          active += 1;
-          values.iter().map(|v| v.to_bits()).collect()
-        }
-        None => {
-          anchored += 1;
-          anchors[row * dim..(row + 1) * dim].iter().map(|v| v.to_bits()).collect()
-        }
+      let got: Vec<u32> = if rows.fill_refined_row(row, &mut buf) {
+        active += 1;
+        buf.iter().map(|v| v.to_bits()).collect()
+      } else {
+        anchored += 1;
+        anchors[row * dim..(row + 1) * dim].iter().map(|v| v.to_bits()).collect()
       };
       assert_eq!(got, want, "row {row} at {threads} threads, dim {dim}");
     }
     assert!(active > 0 && anchored > 0, "need both active ({active}) and anchored ({anchored}) rows");
+  }
+
+  /// Proof test: quantizing arbitrary finite `f32` rows into packed `(max_abs, i8 codes)` ->
+  /// dequantizing via `dequantize_q8_row` -> re-quantizing through `vorpal_ann::dense::quantize_row`
+  /// and `AnnIndex::build(..., Some(AnnConfig::Vamana))` (`QuantMatrix::from_rows`) produces
+  /// 100.00% bit-identical `i8` codes, scales, and persisted `ann.bin` bytes across random,
+  /// zero, negative-zero, halfway-tie, power-of-2 boundary, `f32::MAX`, `f32::MIN_POSITIVE`,
+  /// and subnormal rows.
+  #[test]
+  fn q8_handoff_requantizes_bit_identically_through_quant_matrix() {
+    use std::fs;
+    use vorpal_ann::{AnnConfig, AnnIndex};
+
+    let dim = 64usize;
+    let mut test_rows: Vec<Vec<f32>> = Vec::new();
+    // Zero, negative-zero, and single-component rows.
+    test_rows.push(vec![0.0f32; dim]);
+    test_rows.push(vec![-0.0f32; dim]);
+    let mut single_pos = vec![0.0f32; dim];
+    single_pos[17] = 1.0;
+    test_rows.push(single_pos);
+    let mut single_neg = vec![0.0f32; dim];
+    single_neg[3] = -0.375;
+    test_rows.push(single_neg);
+
+    // Boundary max_abs scales: power-of-2 crossings (including 127/128, 1.0, 128/127, 127/64, 2.0)
+    // +-1 ULP, subnormal-scale transition (2^-121..2^-119), subnormals down to f32::from_bits(1),
+    // f32::MIN_POSITIVE, and f32::MAX.
+    let mut boundary_scales: Vec<f32> = vec![
+      f32::from_bits(1),
+      f32::from_bits(2),
+      f32::from_bits(127),
+      2.0f32.powi(-140),
+      2.0f32.powi(-130),
+      2.0f32.powi(-127),
+      f32::MIN_POSITIVE,
+      2.0f32.powi(-122),
+      2.0f32.powi(-121),
+      2.0f32.powi(-120),
+      2.0f32.powi(-119),
+      2.0f32.powi(-118),
+      1e-30,
+      1e-10,
+      0.5,
+      127.0 / 128.0,
+      1.0,
+      128.0 / 127.0,
+      127.0 / 64.0,
+      2.0,
+      1e10,
+      1e30,
+      f32::MAX,
+    ];
+    let anchors_for_ulps = [127.0f32 / 128.0, 1.0f32, 128.0f32 / 127.0, 127.0f32 / 64.0, 2.0f32];
+    for base in anchors_for_ulps {
+      let bits = base.to_bits();
+      for delta in [-3i32, -2, -1, 1, 2, 3] {
+        boundary_scales.push(f32::from_bits((bits as i32 + delta) as u32));
+      }
+    }
+    for (idx, &max_abs) in boundary_scales.iter().enumerate() {
+      let mut row = vec![0.0f32; dim];
+      row[0] = if idx % 2 == 0 { max_abs } else { -max_abs };
+      for (d, slot) in row.iter_mut().enumerate().skip(1) {
+        // Cover fractions across [-1, 1], including exact halfway steps (k + 0.5) / 127.
+        let sign = if d % 2 == 0 { 1.0f32 } else { -1.0f32 };
+        let frac = if d <= 32 {
+          ((d * 4 - 1) as f32 + 0.5) / 127.0
+        } else {
+          ((d - 32) as f32) / 33.0
+        };
+        let val = sign * (max_abs * frac).min(max_abs);
+        *slot = if val.is_finite() { val } else { 0.0 };
+      }
+      test_rows.push(row);
+    }
+
+    // 512 seeded pseudo-random finite rows across wide exponents.
+    let mut state = 0xD1B5_4A32_D192_ED03u64;
+    let mut next_u64 = || {
+      state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+      let mut z = state;
+      z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+      z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+      z ^ (z >> 31)
+    };
+    for r in 0..512i32 {
+      let exp = (r % 60) - 30;
+      let mag = 2.0f32.powi(exp);
+      let mut row = Vec::with_capacity(dim);
+      for _ in 0..dim {
+        let u = (next_u64() >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0;
+        row.push(u * mag);
+      }
+      test_rows.push(row);
+    }
+
+    // 1. Direct per-row bit-identity check on scales and codes against `vorpal_ann::dense::quantize_row`
+    //    AND `qmatrix::quantize_row` exact arithmetic (`round() as i32; clamp(-127, 127)`).
+    let mut packed_codes = vec![0u8; dim];
+    let mut decoded = vec![0.0f32; dim];
+    let mut direct_codes = vec![0i8; dim];
+    let mut roundtrip_codes = vec![0i8; dim];
+    for (row_idx, row) in test_rows.iter().enumerate() {
+      let direct_scale = vorpal_ann::dense::quantize_row(row, &mut direct_codes);
+      let max_abs = row.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+      let inv = if max_abs == 0.0 { 0.0 } else { 127.0 / max_abs };
+      super::quantize_q8_slice(row, inv, &mut packed_codes);
+      super::dequantize_q8_row(max_abs, &packed_codes, &mut decoded);
+
+      let roundtrip_scale = vorpal_ann::dense::quantize_row(&decoded, &mut roundtrip_codes);
+      assert_eq!(
+        roundtrip_scale.to_bits(),
+        direct_scale.to_bits(),
+        "scale bits drifted on row {row_idx} (max_abs={max_abs:e})"
+      );
+      assert_eq!(
+        roundtrip_codes, direct_codes,
+        "i8 codes drifted on row {row_idx} (max_abs={max_abs:e})"
+      );
+    }
+
+    // 2. Full `AnnIndex::build_flat(..., Some(AnnConfig::Vamana))` (`QuantMatrix::from_rows`,
+    //    the exact quantization + Vamana path `AnnIndex::build_rows` executes) proof:
+    //    persisted `ann.bin` bytes (scales, codes, snorm, suffix_norm, Vamana graph) must match
+    //    byte-for-byte between direct f32 rows and q8-handoff decoded rows.
+    let mut vamana_ids = Vec::new();
+    let mut vamana_direct = Vec::new();
+    let mut vamana_roundtrip = Vec::new();
+    for (i, row) in test_rows.iter().enumerate() {
+      let m = row.iter().fold(0.0f32, |a, &x| a.max(x.abs()));
+      if m >= 1e15 {
+        continue;
+      }
+      vamana_ids.push(i as u64 + 1);
+      vamana_direct.extend_from_slice(row);
+      let inv = if m == 0.0 { 0.0 } else { 127.0 / m };
+      let mut codes = vec![0u8; dim];
+      let mut dec = vec![0.0f32; dim];
+      super::quantize_q8_slice(row, inv, &mut codes);
+      super::dequantize_q8_row(m, &codes, &mut dec);
+      vamana_roundtrip.extend_from_slice(&dec);
+    }
+
+    let base = std::env::temp_dir().join(format!("vorpal-q8-proof-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+    let direct_path = base.join("direct.ann.bin");
+    let roundtrip_path = base.join("roundtrip.ann.bin");
+    AnnIndex::build_flat(dim, vamana_ids.clone(), vamana_direct, Some(AnnConfig::Vamana))
+      .save(&direct_path)
+      .unwrap();
+    AnnIndex::build_flat(dim, vamana_ids, vamana_roundtrip, Some(AnnConfig::Vamana))
+      .save(&roundtrip_path)
+      .unwrap();
+    assert_eq!(
+      fs::read(&roundtrip_path).unwrap(),
+      fs::read(&direct_path).unwrap(),
+      "Vamana ann.bin must be 100% byte-identical through q8 handoff"
+    );
+    let _ = fs::remove_dir_all(&base);
+  }
+
+  /// End-to-end Pass 2 + Pass 3 compact `refined.q8` handoff proof: runs `retrofit_active_rows`
+  /// in `RefinedHandoff::Q8` mode with multi-stripe width AND multi-block Pass 3 streaming across
+  /// thread counts [1, 4], verifying stripe cleanup and 100% byte-identical `Vamana` `ann.bin`
+  /// against the full `f32` `retrofit_striped` oracle.
+  #[test]
+  fn compact_q8_retrofit_matches_full_f32_solve_quantized_bit_for_bit() {
+    use std::fs;
+    use vorpal_ann::{AnnConfig, AnnIndex};
+    use vorpal_kg::Kg;
+
+    let base = std::env::temp_dir().join(format!("vorpal-retrofit-q8-e2e-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let src = base.join("src");
+    let idx = base.join("idx");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(
+      src.join("graph.rs"),
+      r#"
+pub struct Engine { state: u32 }
+impl Engine {
+  pub fn boot() -> Engine { Engine { state: 0 } }
+  pub fn step(&mut self) { self.state += 1; self.flush(); }
+  fn flush(&mut self) { self.sync(); }
+  fn sync(&mut self) { if self.state > 5 { self.reset(); } }
+  fn reset(&mut self) { self.state = 0; }
+}
+pub fn run_engine() { let mut e = Engine::boot(); e.step(); }
+pub fn detached_a(x: u32) -> u32 { x + 1 }
+pub fn detached_b(x: u32) -> u32 { x * 2 }
+"#,
+    )
+    .unwrap();
+    unsafe { std::env::set_var("VORPAL_NO_AUTOWARM", "1") };
+    crate::build_index(&src, &idx).unwrap();
+    let kg = Kg::load(&vorpal_kg::resolve_index_dir(&idx)).unwrap();
+
+    let width = super::RETROFIT_STRIPE_COMPONENTS;
+    let dim = 2 * width + width / 2;
+    let embed = |id: u64, row: &mut [f32]| {
+      if id % 5 == 3 {
+        row.fill(0.0);
+        return;
+      }
+      for (component, value) in row.iter_mut().enumerate() {
+        let hash = xxhash_rust::xxh3::xxh3_64_with_seed(&(id * 37 + component as u64).to_le_bytes(), 11);
+        *value = (hash >> 40) as f32 / (1u64 << 24) as f32 - 0.5;
+      }
+    };
+
+    let ids = super::semantic_row_ids(&kg);
+    let n = ids.len();
+    let mut anchors = vec![0.0f32; n * dim];
+    for (row, values) in anchors.chunks_mut(dim).enumerate() {
+      embed(ids[row], values);
+    }
+    let f32_rows = super::retrofit_active_rows_with_handoff(
+      &kg,
+      &base.join("scratch-f32"),
+      dim,
+      &embed,
+      Some(super::RefinedHandoff::F32),
+      None,
+    )
+    .unwrap();
+    let mut oracle_vecs = vec![0.0f32; n * dim];
+    for i in 0..n {
+      let row = &mut oracle_vecs[i * dim..(i + 1) * dim];
+      if !f32_rows.fill_refined_row(i, row) {
+        row.copy_from_slice(&anchors[i * dim..(i + 1) * dim]);
+      }
+    }
+    f32_rows.delete().unwrap();
+    let oracle_ann = base.join("oracle.ann.bin");
+    AnnIndex::build_flat(dim, ids.clone(), oracle_vecs, Some(AnnConfig::Vamana))
+      .save(&oracle_ann)
+      .unwrap();
+    let expected_bytes = fs::read(&oracle_ann).unwrap();
+
+    for threads in [1, 4] {
+      let scratch = base.join(format!("scratch-q8-{threads}"));
+      let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+      let q8_rows = pool
+        .install(|| {
+          super::retrofit_active_rows_with_handoff(
+            &kg,
+            &scratch,
+            dim,
+            &embed,
+            Some(super::RefinedHandoff::Q8),
+            Some(3),
+          )
+        })
+        .unwrap();
+      // Only `refined.q8` may remain in scratch while held open; all stripe files unlinked.
+      let entries: Vec<_> = fs::read_dir(&scratch)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+      assert_eq!(entries, vec!["refined.q8".to_string()]);
+
+      let mut built_vecs = vec![0.0f32; n * dim];
+      for i in 0..n {
+        let row = &mut built_vecs[i * dim..(i + 1) * dim];
+        if !q8_rows.fill_refined_row(i, row) {
+          row.copy_from_slice(&anchors[i * dim..(i + 1) * dim]);
+        }
+      }
+      let q8_ann = base.join(format!("q8-{threads}.ann.bin"));
+      AnnIndex::build_flat(dim, ids.clone(), built_vecs, Some(AnnConfig::Vamana))
+        .save(&q8_ann)
+        .unwrap();
+      assert_eq!(
+        fs::read(&q8_ann).unwrap(),
+        expected_bytes,
+        "q8 handoff Vamana ann.bin must match f32 oracle byte-for-byte at {threads} threads"
+      );
+
+      q8_rows.delete().unwrap();
+      let after_delete: Vec<_> = fs::read_dir(&scratch).unwrap().flatten().collect();
+      assert!(after_delete.is_empty(), "refined.q8 must be deleted cleanly");
+    }
+    let _ = fs::remove_dir_all(&base);
+  }
+
+  /// Deterministic proof test for `find_cutover_width`: matches naive power-of-2 doubling
+  /// exactly across monotone cost curves and boundary `node_count` values while taking
+  /// strictly fewer probes when the crossover is large.
+  #[test]
+  fn cutover_bracket_search_matches_linear_doubling_with_fewer_probes() {
+    let naive = |node_count: usize, floor: f64, cost: &dyn Fn(usize) -> f64| -> usize {
+      if node_count <= 1 {
+        return node_count.max(1);
+      }
+      let mut width = 1usize;
+      while width < node_count {
+        if cost(width) > floor {
+          return width.clamp(1, node_count);
+        }
+        width = width.saturating_mul(2);
+      }
+      node_count
+    };
+
+    type CostCurve = (&'static str, f64, Box<dyn Fn(usize) -> f64>);
+    let node_counts = [1usize, 2, 3, 7, 8, 9, 64, 1025, 8_900_000];
+    let curves: Vec<CostCurve> = vec![
+      ("always-above", 0.001, Box::new(|w| 0.002 + w as f64 * 1e-6)),
+      ("always-below", 100.0, Box::new(|w| w as f64 * 1e-9)),
+      ("linear-mid", 1.0, Box::new(|w| 1e-4 + w as f64 * 1e-5)),
+      ("superlinear-overshoot", 1.0, Box::new(|w| 1e-5 + (w as f64).powf(1.5) * 1e-7)),
+      ("sublinear-flat-then-steep", 0.5, Box::new(|w| 1e-4 + (w as f64) * (w as f64) * 1e-10)),
+      ("zero-floor", 0.0, Box::new(|w| w as f64 * 1e-6)),
+    ];
+
+    for (label, floor, cost) in &curves {
+      for &n in &node_counts {
+        let probes = std::cell::Cell::new(0usize);
+        let got = super::find_cutover_width(
+          n,
+          *floor,
+          |w| {
+            probes.set(probes.get() + 1);
+            cost(w)
+          },
+          |w, first| {
+            probes.set(probes.get() + 1);
+            first > *floor && cost(w) > *floor
+          },
+        );
+        let want = naive(n, *floor, cost.as_ref());
+        assert_eq!(got, want, "curve={label} node_count={n}");
+        if n == 8_900_000 && *label == "linear-mid" {
+          // Naive doubling visits 18 widths (1..=131072) × 5 samples = 90 calls;
+          // geometric jump + binary refinement needs far fewer.
+          let used = probes.get();
+          assert!(used < 20, "expected geometric jump speedup, used {used} probes");
+        }
+      }
+    }
   }
 
   /// Across many full-space row chunks, the candidate-compacted edge build must

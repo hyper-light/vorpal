@@ -784,10 +784,25 @@ impl<'a> MatView<'a> {
 
 #[cfg(target_os = "macos")]
 mod blas_lapack {
+  use std::cell::Cell;
+  use std::ffi::{c_char, c_int, c_void};
+  use std::sync::OnceLock;
+
   pub const CBLAS_ROW_MAJOR: i32 = 101;
   pub const CBLAS_NO_TRANS: i32 = 111;
   pub const CBLAS_TRANS: i32 = 112;
   pub const CBLAS_UPPER: i32 = 121;
+
+  /// `RTLD_DEFAULT` from `/usr/include/dlfcn.h` (`((void *) -2)` on macOS).
+  const RTLD_DEFAULT: *mut c_void = (-2isize) as *mut c_void;
+  /// `BLAS_THREADING_SINGLE_THREADED` from `vecLib/thread_api.h` (`= 1`).
+  const BLAS_THREADING_SINGLE_THREADED: u32 = 1;
+
+  type BlasSetThreadingFn = unsafe extern "C" fn(u32) -> c_int;
+
+  unsafe extern "C" {
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+  }
 
   #[link(name = "Accelerate", kind = "framework")]
   unsafe extern "C" {
@@ -836,6 +851,40 @@ mod blas_lapack {
       info: *mut i32,
     );
   }
+
+  fn resolve_set_threading() -> Option<BlasSetThreadingFn> {
+    static RESOLVED: OnceLock<Option<BlasSetThreadingFn>> = OnceLock::new();
+    *RESOLVED.get_or_init(|| {
+      // SAFETY: `RTLD_DEFAULT` and NUL-terminated symbol name are valid `dlsym` arguments;
+      // on macOS 15+, `BLASSetThreading` has C ABI `int (unsigned int)`.
+      let ptr = unsafe { dlsym(RTLD_DEFAULT, c"BLASSetThreading".as_ptr()) };
+      if ptr.is_null() {
+        None
+      } else {
+        Some(unsafe { std::mem::transmute::<*mut c_void, BlasSetThreadingFn>(ptr) })
+      }
+    })
+  }
+
+  /// Put the calling Rayon thread into `BLAS_THREADING_SINGLE_THREADED` once (per-thread TLS
+  /// per `vecLib/thread_api.h`) so Accelerate never spawns nested GCD pools inside Rayon loops.
+  #[inline]
+  pub fn ensure_thread_single_threaded() {
+    thread_local! {
+      static DONE: Cell<bool> = const { Cell::new(false) };
+    }
+    DONE.with(|done| {
+      if !done.get() {
+        done.set(true);
+        if let Some(set_fn) = resolve_set_threading() {
+          // SAFETY: `BLASSetThreading(1)` updates the calling thread's TLS Accelerate mode.
+          unsafe {
+            let _ = set_fn(BLAS_THREADING_SINGLE_THREADED);
+          }
+        }
+      }
+    });
+  }
 }
 
 /// Fixed row-tile height for thread-count-deterministic parallel BLAS/GEMM dispatch.
@@ -858,24 +907,27 @@ fn dgemm_nn(a: MatView<'_>, b: MatView<'_>, out: &mut [f64]) {
     .for_each(|(c_tile, a_tile)| {
       let tm = c_tile.len() / n;
       #[cfg(target_os = "macos")]
-      // SAFETY: dimensions match row-major tile slices.
-      unsafe {
-        blas_lapack::cblas_dgemm(
-          blas_lapack::CBLAS_ROW_MAJOR,
-          blas_lapack::CBLAS_NO_TRANS,
-          blas_lapack::CBLAS_NO_TRANS,
-          tm as i32,
-          n as i32,
-          k as i32,
-          1.0,
-          a_tile.as_ptr(),
-          k as i32,
-          b.data.as_ptr(),
-          n as i32,
-          0.0,
-          c_tile.as_mut_ptr(),
-          n as i32,
-        );
+      {
+        blas_lapack::ensure_thread_single_threaded();
+        // SAFETY: dimensions match row-major tile slices.
+        unsafe {
+          blas_lapack::cblas_dgemm(
+            blas_lapack::CBLAS_ROW_MAJOR,
+            blas_lapack::CBLAS_NO_TRANS,
+            blas_lapack::CBLAS_NO_TRANS,
+            tm as i32,
+            n as i32,
+            k as i32,
+            1.0,
+            a_tile.as_ptr(),
+            k as i32,
+            b.data.as_ptr(),
+            n as i32,
+            0.0,
+            c_tile.as_mut_ptr(),
+            n as i32,
+          );
+        }
       }
       #[cfg(not(target_os = "macos"))]
       {
@@ -909,24 +961,27 @@ fn dgemm_nt(a: MatView<'_>, b: MatView<'_>, out: &mut [f64]) {
     .for_each(|(c_tile, a_tile)| {
       let tm = c_tile.len() / n;
       #[cfg(target_os = "macos")]
-      // SAFETY: dimensions match row-major tile slices.
-      unsafe {
-        blas_lapack::cblas_dgemm(
-          blas_lapack::CBLAS_ROW_MAJOR,
-          blas_lapack::CBLAS_NO_TRANS,
-          blas_lapack::CBLAS_TRANS,
-          tm as i32,
-          n as i32,
-          k as i32,
-          1.0,
-          a_tile.as_ptr(),
-          k as i32,
-          b.data.as_ptr(),
-          k as i32,
-          0.0,
-          c_tile.as_mut_ptr(),
-          n as i32,
-        );
+      {
+        blas_lapack::ensure_thread_single_threaded();
+        // SAFETY: dimensions match row-major tile slices.
+        unsafe {
+          blas_lapack::cblas_dgemm(
+            blas_lapack::CBLAS_ROW_MAJOR,
+            blas_lapack::CBLAS_NO_TRANS,
+            blas_lapack::CBLAS_TRANS,
+            tm as i32,
+            n as i32,
+            k as i32,
+            1.0,
+            a_tile.as_ptr(),
+            k as i32,
+            b.data.as_ptr(),
+            k as i32,
+            0.0,
+            c_tile.as_mut_ptr(),
+            n as i32,
+          );
+        }
       }
       #[cfg(not(target_os = "macos"))]
       {
@@ -964,24 +1019,27 @@ fn dgemm_tn(a: MatView<'_>, b: MatView<'_>, out: &mut [f64]) {
       let tr = a_chunk.len() / ka;
       let mut acc = vec![0.0f64; ka * kb];
       #[cfg(target_os = "macos")]
-      // SAFETY: dimensions match row-major chunk slices.
-      unsafe {
-        blas_lapack::cblas_dgemm(
-          blas_lapack::CBLAS_ROW_MAJOR,
-          blas_lapack::CBLAS_TRANS,
-          blas_lapack::CBLAS_NO_TRANS,
-          ka as i32,
-          kb as i32,
-          tr as i32,
-          1.0,
-          a_chunk.as_ptr(),
-          ka as i32,
-          b_chunk.as_ptr(),
-          kb as i32,
-          0.0,
-          acc.as_mut_ptr(),
-          kb as i32,
-        );
+      {
+        blas_lapack::ensure_thread_single_threaded();
+        // SAFETY: dimensions match row-major chunk slices.
+        unsafe {
+          blas_lapack::cblas_dgemm(
+            blas_lapack::CBLAS_ROW_MAJOR,
+            blas_lapack::CBLAS_TRANS,
+            blas_lapack::CBLAS_NO_TRANS,
+            ka as i32,
+            kb as i32,
+            tr as i32,
+            1.0,
+            a_chunk.as_ptr(),
+            ka as i32,
+            b_chunk.as_ptr(),
+            kb as i32,
+            0.0,
+            acc.as_mut_ptr(),
+            kb as i32,
+          );
+        }
       }
       #[cfg(not(target_os = "macos"))]
       {
@@ -1021,21 +1079,24 @@ fn dsyrk_tn(a: MatView<'_>, out: &mut [f64]) {
       let tr = chunk.len() / cols;
       let mut acc = vec![0.0f64; cols * cols];
       #[cfg(target_os = "macos")]
-      // SAFETY: dimensions match row-major chunk slice and `cols × cols` output.
-      unsafe {
-        blas_lapack::cblas_dsyrk(
-          blas_lapack::CBLAS_ROW_MAJOR,
-          blas_lapack::CBLAS_UPPER,
-          blas_lapack::CBLAS_TRANS,
-          cols as i32,
-          tr as i32,
-          1.0,
-          chunk.as_ptr(),
-          cols as i32,
-          0.0,
-          acc.as_mut_ptr(),
-          cols as i32,
-        );
+      {
+        blas_lapack::ensure_thread_single_threaded();
+        // SAFETY: dimensions match row-major chunk slice and `cols × cols` output.
+        unsafe {
+          blas_lapack::cblas_dsyrk(
+            blas_lapack::CBLAS_ROW_MAJOR,
+            blas_lapack::CBLAS_UPPER,
+            blas_lapack::CBLAS_TRANS,
+            cols as i32,
+            tr as i32,
+            1.0,
+            chunk.as_ptr(),
+            cols as i32,
+            0.0,
+            acc.as_mut_ptr(),
+            cols as i32,
+          );
+        }
       }
       #[cfg(not(target_os = "macos"))]
       {
@@ -1769,24 +1830,27 @@ impl FullRankRidge {
             }
           }
           #[cfg(target_os = "macos")]
-          // SAFETY: tile bounds match `tr × dim` and `dim × dim` row-major buffers.
-          unsafe {
-            blas_lapack::cblas_dgemm(
-              blas_lapack::CBLAS_ROW_MAJOR,
-              blas_lapack::CBLAS_NO_TRANS,
-              blas_lapack::CBLAS_TRANS,
-              tr as i32,
-              dim as i32,
-              dim as i32,
-              1.0,
-              c_slice.as_ptr(),
-              dim as i32,
-              w_t_f64.as_ptr(),
-              dim as i32,
-              0.0,
-              o_slice.as_mut_ptr(),
-              dim as i32,
-            );
+          {
+            blas_lapack::ensure_thread_single_threaded();
+            // SAFETY: tile bounds match `tr × dim` and `dim × dim` row-major buffers.
+            unsafe {
+              blas_lapack::cblas_dgemm(
+                blas_lapack::CBLAS_ROW_MAJOR,
+                blas_lapack::CBLAS_NO_TRANS,
+                blas_lapack::CBLAS_TRANS,
+                tr as i32,
+                dim as i32,
+                dim as i32,
+                1.0,
+                c_slice.as_ptr(),
+                dim as i32,
+                w_t_f64.as_ptr(),
+                dim as i32,
+                0.0,
+                o_slice.as_mut_ptr(),
+                dim as i32,
+              );
+            }
           }
           #[cfg(not(target_os = "macos"))]
           {
@@ -2251,24 +2315,27 @@ impl KernelRidgeStudent {
             }
           }
           #[cfg(target_os = "macos")]
-          // SAFETY: tile bounds match `tr × dim`, `r × dim`, and `tr × r` buffers.
-          unsafe {
-            blas_lapack::cblas_dgemm(
-              blas_lapack::CBLAS_ROW_MAJOR,
-              blas_lapack::CBLAS_NO_TRANS,
-              blas_lapack::CBLAS_TRANS,
-              tr as i32,
-              r as i32,
-              dim as i32,
-              1.0,
-              u_slice.as_ptr(),
-              dim as i32,
-              land_f64.as_ptr(),
-              dim as i32,
-              0.0,
-              d_slice.as_mut_ptr(),
-              r as i32,
-            );
+          {
+            blas_lapack::ensure_thread_single_threaded();
+            // SAFETY: tile bounds match `tr × dim`, `r × dim`, and `tr × r` buffers.
+            unsafe {
+              blas_lapack::cblas_dgemm(
+                blas_lapack::CBLAS_ROW_MAJOR,
+                blas_lapack::CBLAS_NO_TRANS,
+                blas_lapack::CBLAS_TRANS,
+                tr as i32,
+                r as i32,
+                dim as i32,
+                1.0,
+                u_slice.as_ptr(),
+                dim as i32,
+                land_f64.as_ptr(),
+                dim as i32,
+                0.0,
+                d_slice.as_mut_ptr(),
+                r as i32,
+              );
+            }
           }
           #[cfg(not(target_os = "macos"))]
           {
@@ -2303,24 +2370,27 @@ impl KernelRidgeStudent {
             }
           }
           #[cfg(target_os = "macos")]
-          // SAFETY: tile bounds match `tr × feat_dim`, `dim × feat_dim`, and `tr × dim`.
-          unsafe {
-            blas_lapack::cblas_dgemm(
-              blas_lapack::CBLAS_ROW_MAJOR,
-              blas_lapack::CBLAS_NO_TRANS,
-              blas_lapack::CBLAS_TRANS,
-              tr as i32,
-              dim as i32,
-              feat_dim as i32,
-              1.0,
-              f_slice.as_ptr(),
-              feat_dim as i32,
-              w_t_f64.as_ptr(),
-              feat_dim as i32,
-              0.0,
-              o_slice.as_mut_ptr(),
-              dim as i32,
-            );
+          {
+            blas_lapack::ensure_thread_single_threaded();
+            // SAFETY: tile bounds match `tr × feat_dim`, `dim × feat_dim`, and `tr × dim`.
+            unsafe {
+              blas_lapack::cblas_dgemm(
+                blas_lapack::CBLAS_ROW_MAJOR,
+                blas_lapack::CBLAS_NO_TRANS,
+                blas_lapack::CBLAS_TRANS,
+                tr as i32,
+                dim as i32,
+                feat_dim as i32,
+                1.0,
+                f_slice.as_ptr(),
+                feat_dim as i32,
+                w_t_f64.as_ptr(),
+                feat_dim as i32,
+                0.0,
+                o_slice.as_mut_ptr(),
+                dim as i32,
+              );
+            }
           }
           #[cfg(not(target_os = "macos"))]
           {
