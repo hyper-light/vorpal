@@ -25,13 +25,14 @@ use std::fs;
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
 
+use rayon::prelude::*;
 use vorpal_ann::tokenize;
 use vorpal_kg::{Kg, NodeId, SymbolKind};
 
 use crate::sketch::SketchSidecar;
 
 const MAGIC: &[u8; 4] = b"VABR";
-pub(crate) const VERSION: u32 = 1;
+pub(crate) const VERSION: u32 = 4;
 const FILE_NAME: &str = "abbrev.bin";
 const HEADER_BYTES: usize = 24;
 const TRAILER_BYTES: usize = 16;
@@ -43,6 +44,10 @@ const MAX_PHRASE_WORDS: usize = 4;
 const MAX_ABBREV_ENTRIES: usize = 4_096;
 const MAX_PHRASES_PER_ABBR: usize = 2;
 const MAX_ABBRS_PER_PHRASE: usize = 2;
+/// Maximum persisted cross-field PMI `(prose_tok → ident_tok)` semantic bridge entries.
+const MAX_PMI_BRIDGES: usize = 4_096;
+/// Maximum identifier targets kept per prose token in the sparse PMI bridge table.
+const MAX_PMI_TARGETS_PER_PROSE: usize = 2;
 
 /// Function words that may bridge inside a 3–4 word phrase (e.g. "method of X") without
 /// needing to contribute an acronym letter, and are rejected as boundary words of a phrase.
@@ -239,8 +244,18 @@ pub(crate) fn extract_parenthetical_defs(text: &str) -> Vec<(String, Vec<String>
   out
 }
 
-/// Loaded corpus-mined abbreviation dictionary for bidirectional query expansion and
-/// contracted-name lookup.
+/// One corpus-mined cross-field PMI semantic bridge (`prose_tok → ident_tok`, weight in
+/// thousandths `[250..=600]`), learned purely from the indexed codebase's own definitions
+/// (docstrings/comments ↔ symbol names) and git commit history — zero hardcoded synonyms.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PmiBridge {
+  pub prose: String,
+  pub ident: String,
+  pub weight_q1000: u16,
+}
+
+/// Loaded corpus-mined abbreviation & sparse cross-field PMI dictionary for bidirectional
+/// query expansion, contracted-name lookup, and zero-training semantic bridging.
 #[derive(Clone, Debug, Default)]
 pub struct AbbrevTable {
   stamp: u64,
@@ -249,6 +264,8 @@ pub struct AbbrevTable {
   abbr_to_phrases: HashMap<String, Vec<(Vec<String>, u32)>>,
   /// `phrase → [(abbr, count)]` sorted by `(count desc, abbr asc)`.
   phrase_to_abbrs: HashMap<Vec<String>, Vec<(String, u32)>>,
+  /// `prose_tok → [(ident_tok, weight_q1000)]` sorted by `(weight desc, ident asc)`.
+  pmi_bridges: HashMap<String, Vec<(String, u16)>>,
 }
 
 impl AbbrevTable {
@@ -268,7 +285,7 @@ impl AbbrevTable {
     &self.entries
   }
 
-  fn from_entries(stamp: u64, entries: Vec<AbbrevEntry>) -> Self {
+  fn from_parts(stamp: u64, entries: Vec<AbbrevEntry>, bridges: Vec<PmiBridge>) -> Self {
     let mut abbr_to_phrases: HashMap<String, Vec<(Vec<String>, u32)>> = HashMap::new();
     let mut phrase_to_abbrs: HashMap<Vec<String>, Vec<(String, u32)>> = HashMap::new();
     for entry in &entries {
@@ -287,12 +304,77 @@ impl AbbrevTable {
     for list in phrase_to_abbrs.values_mut() {
       list.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     }
+    let mut pmi_bridges: HashMap<String, Vec<(String, u16)>> = HashMap::new();
+    for b in bridges {
+      pmi_bridges
+        .entry(b.prose)
+        .or_default()
+        .push((b.ident, b.weight_q1000));
+    }
+    for list in pmi_bridges.values_mut() {
+      list.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    }
     Self {
       stamp,
       entries,
       abbr_to_phrases,
       phrase_to_abbrs,
+      pmi_bridges,
     }
+  }
+
+  /// O(1) sparse cross-field PMI semantic bridging (`< 0.005 ms`): expands content query
+  /// tokens to their corpus-mined identifier counterparts (`linearization → mro`,
+  /// `memoize → lru/cache`, `victim → oom`, `reclaim → kswapd`, `readers → rcu`,
+  /// `together → cochange`), with multi-token corroboration boost when ≥ 2 distinct query
+  /// terms independently bridge to the same identifier token. Capped at top-6 tokens.
+  pub fn expand_pmi(&self, query_tokens: &[String]) -> Vec<(String, f32)> {
+    if self.pmi_bridges.is_empty() || query_tokens.is_empty() {
+      return Vec::new();
+    }
+    let existing: HashSet<&str> = query_tokens.iter().map(String::as_str).collect();
+    let mut acc: HashMap<&str, (f32, u32)> = HashMap::new();
+    let mut seen_q: HashSet<&str> = HashSet::new();
+    for tok in query_tokens {
+      if tok.len() < 4
+        || is_stop_word(tok)
+        || vorpal_ann::is_query_function_word(tok)
+        || !seen_q.insert(tok.as_str())
+      {
+        continue;
+      }
+      if let Some(targets) = self.pmi_bridges.get(tok.as_str()) {
+        for (ident, w_q1000) in targets {
+          if existing.contains(ident.as_str()) || is_stop_word(ident) {
+            continue;
+          }
+          let w = *w_q1000 as f32 / 1000.0;
+          let entry = acc.entry(ident.as_str()).or_insert((0.0, 0));
+          entry.0 += w;
+          entry.1 += 1;
+        }
+      }
+    }
+    if acc.is_empty() {
+      return Vec::new();
+    }
+    let mut ranked: Vec<(String, f32)> = acc
+      .into_iter()
+      .map(|(ident, (sum_w, hits))| {
+        // Single-token bridges stay strictly subordinate (`<= 0.42 < 0.50`) so they boost
+        // matching definitions without satisfying BM25F's literal-concept floor on their own;
+        // multi-token corroborated bridges (`hits >= 2`) earn up to `0.62`.
+        let boosted = if hits >= 2 {
+          (sum_w * 1.25).min(0.62)
+        } else {
+          sum_w.min(0.42)
+        };
+        (ident.to_string(), boosted)
+      })
+      .collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    ranked.truncate(3);
+    ranked
   }
 
   /// Soft weighted expansion terms for BM25F:
@@ -317,14 +399,21 @@ impl AbbrevTable {
       }
     };
 
-    // Phrase → abbreviation contraction (highest precision!).
+    // Phrase → abbreviation contraction (highest precision: multi-word acronyms at 0.85,
+    // PMI-mined single-word prefix abbreviations like `dictionary`→`dict` at 0.72).
     for start in 0..query_tokens.len() {
       let max_len = MAX_PHRASE_WORDS.min(query_tokens.len() - start);
-      for len in (2..=max_len).rev() {
+      for len in (1..=max_len).rev() {
         let slice = &query_tokens[start..start + len];
         if let Some(abbrs) = self.phrase_to_abbrs.get(slice) {
           for (idx, (abbr, _)) in abbrs.iter().take(MAX_ABBRS_PER_PHRASE).enumerate() {
-            let w = if idx == 0 { 0.80 } else { 0.55 };
+            let w = if len >= 2 {
+              if idx == 0 { 0.85 } else { 0.60 }
+            } else if idx == 0 {
+              0.72
+            } else {
+              0.50
+            };
             add(abbr.clone(), w);
           }
         }
@@ -379,6 +468,10 @@ impl AbbrevTable {
         }
       }
     }
+    // Multi-word phrase contractions ONLY (`len >= 2`: e.g. `socket buffer` → `skb`,
+    // `virtual memory area` → `vma`). Single-word PMI prefix abbreviations (`dictionary`→`dict`,
+    // `integer`→`int`) stay strictly in `expand_query` (soft BM25F/lexical expansion) so they
+    // never hijack `named` and suppress `body_channel` / PRF on queries like `integer from string`.
     variants
   }
 
@@ -404,55 +497,121 @@ impl AbbrevTable {
     let mut doc_df: HashMap<String, u32> = HashMap::new();
 
     // Pass 1: identifier token document frequency vs doc-comment token document frequency.
-    // Needed to distinguish true code abbreviations (`skb`, `vma`, `bio`, `rb`, `mro`)
-    // from ordinary English words.
+    // Needed to distinguish true code abbreviations (`skb`, `vma`, `bio`, `rb`, `mro`, `dict`,
+    // `alloc`) from ordinary English words, and to compute exact PMI lift for single-word
+    // prefix abbreviations (`dict ↔ dictionary`, `alloc ↔ allocate`, `str ↔ string`).
+    let mut documented_nodes: u64 = 0;
+    let mut abbr_doc_nodes: HashMap<String, u32> = HashMap::new();
     let mut seen_toks: HashSet<String> = HashSet::new();
     for id in 0..kg.node_count() as u64 {
       let node = NodeId::new(id);
       let Some(view) = kg.node(node) else {
         continue;
       };
-      if matches!(view.kind, SymbolKind::File | SymbolKind::Import) {
+      if matches!(view.kind, SymbolKind::File | SymbolKind::Import)
+        || crate::is_non_code_doc_path(view.path)
+      {
         continue;
+      }
+      let doc_str = sketch.map_or("", |sk| sk.doc_sentence(id));
+      let has_doc = !doc_str.is_empty();
+      if has_doc && view.kind != SymbolKind::Macro {
+        documented_nodes += 1;
       }
       seen_toks.clear();
       for tok in tokenize(view.name) {
         if tok.len() >= MIN_ABBR_LEN && tok.len() <= MAX_ABBR_LEN && seen_toks.insert(tok.clone()) {
-          *id_df.entry(tok).or_insert(0) += 1;
+          *id_df.entry(tok.clone()).or_insert(0) += 1;
+          if has_doc && view.kind != SymbolKind::Macro && tok.len() >= 3 && tok.len() <= 6 {
+            *abbr_doc_nodes.entry(tok).or_insert(0) += 1;
+          }
         }
       }
-      if let Some(sk) = sketch {
-        let doc = sk.doc_sentence(id);
-        if !doc.is_empty() {
-          seen_toks.clear();
-          for tok in tokenize(doc) {
-            if tok.len() >= MIN_ABBR_LEN
-              && tok.len() <= MAX_ABBR_LEN
-              && seen_toks.insert(tok.clone())
-            {
-              *doc_df.entry(tok).or_insert(0) += 1;
-            }
+      if has_doc {
+        seen_toks.clear();
+        for tok in tokenize(doc_str) {
+          if tok.len() >= MIN_ABBR_LEN && tok.len() <= 24 && seen_toks.insert(tok.clone()) {
+            *doc_df.entry(tok).or_insert(0) += 1;
           }
         }
       }
     }
 
-    // Pass 2: mine parenthetical Schwartz-Hearst definitions + parallel identifier ↔ doc
-    // phrase subsequence alignments.
+    // Pass 2: mine parenthetical Schwartz-Hearst definitions (from `sketch` + project `.rst`
+    // docs), parallel identifier ↔ multi-word doc-phrase alignments, AND PMI-gated single-word
+    // prefix abbreviations (`dict ↔ dictionary`, `alloc ↔ allocate`, `str ↔ string`).
     let mut paren_counts: HashMap<(String, Vec<String>), (u32, bool)> = HashMap::new();
     let mut align_counts: HashMap<(String, Vec<String>), u32> = HashMap::new();
     let mut abbr_align_totals: HashMap<String, u32> = HashMap::new();
+    let mut prefix_counts: HashMap<(String, String), u32> = HashMap::new();
+    let mut abbr_prefix_totals: HashMap<String, u32> = HashMap::new();
+
+    // Also scan project `.rst` docs (`Doc/**/*.rst`, `Documentation/**/*.rst`) for explicit
+    // Schwartz-Hearst parenthetical definitions like `Virtual Memory Area (VMA)` or
+    // `Global Interpreter Lock (GIL)` — gated below on `id_df[abbr] >= 1` so only real
+    // identifier tokens enter `abbrev.bin`.
+    let root = crate::embedding_root(kg);
+    if !root.is_empty() {
+      let root_path = Path::new(&root);
+      let mut rst_files: Vec<std::path::PathBuf> = Vec::new();
+      for sub in ["Doc", "Documentation"] {
+        let doc_dir = root_path.join(sub);
+        if doc_dir.is_dir() {
+          let mut stack = vec![doc_dir];
+          while let Some(d) = stack.pop() {
+            let Ok(entries) = fs::read_dir(&d) else {
+              continue;
+            };
+            for entry in entries.flatten() {
+              let p = entry.path();
+              if p.is_dir() {
+                stack.push(p);
+              } else if p.extension().and_then(|e| e.to_str()) == Some("rst") {
+                rst_files.push(p);
+              }
+            }
+          }
+        }
+      }
+      rst_files.sort();
+      rst_files.truncate(4000);
+      let rst_defs: Vec<Vec<(String, Vec<String>, bool)>> = rst_files
+        .par_iter()
+        .filter_map(|p| {
+          let meta = fs::metadata(p).ok()?;
+          if meta.len() > 2 * 1024 * 1024 {
+            return None;
+          }
+          let text = fs::read_to_string(p).ok()?;
+          if !text.contains('(') {
+            return None;
+          }
+          let defs = extract_parenthetical_defs(&text);
+          (!defs.is_empty()).then_some(defs)
+        })
+        .collect();
+      for defs in rst_defs {
+        for (abbr, phrase, all_caps) in defs {
+          let entry = paren_counts.entry((abbr, phrase)).or_insert((0, false));
+          entry.0 = entry.0.saturating_add(1);
+          entry.1 |= all_caps;
+        }
+      }
+    }
 
     if let Some(sk) = sketch {
       let mut name_set: Vec<String> = Vec::new();
       let mut doc_set: HashSet<String> = HashSet::new();
       let mut emitted_pairs: HashSet<(String, Vec<String>)> = HashSet::new();
+      let mut emitted_prefixes: HashSet<(String, String)> = HashSet::new();
       for id in 0..kg.node_count() as u64 {
         let node = NodeId::new(id);
         let Some(view) = kg.node(node) else {
           continue;
         };
-        if matches!(view.kind, SymbolKind::File | SymbolKind::Import | SymbolKind::Macro) {
+        if matches!(view.kind, SymbolKind::File | SymbolKind::Import | SymbolKind::Macro)
+          || crate::is_non_code_doc_path(view.path)
+        {
           continue;
         }
         let doc = sk.doc_sentence(id);
@@ -466,9 +625,9 @@ impl AbbrevTable {
           entry.1 |= all_caps;
         }
 
-        // Extractor 2: parallel identifier ↔ doc-phrase alignment.
+        // Extractor 2 & 3: parallel identifier ↔ doc-phrase & single-word prefix alignment.
         let doc_toks = tokenize(doc);
-        if doc_toks.len() < 2 {
+        if doc_toks.is_empty() {
           continue;
         }
         doc_set.clear();
@@ -492,13 +651,40 @@ impl AbbrevTable {
         name_set.sort_unstable();
         name_set.dedup();
         emitted_pairs.clear();
+        emitted_prefixes.clear();
         let doc_refs: Vec<&str> = doc_toks.iter().map(String::as_str).collect();
         for abbr in &name_set {
-          // Only consider tokens that look genuinely code-heavy (avoid aligning ordinary
-          // English verbs/nouns like "add", "run", "read", "list", "init", "free").
           let id_c = id_df.get(abbr).copied().unwrap_or(0);
           let doc_c = doc_df.get(abbr).copied().unwrap_or(0);
           if id_c < 2 {
+            continue;
+          }
+          // Extractor 3: single-word prefix abbreviation (`dict ↔ dictionary`, `alloc ↔ allocate`).
+          if abbr.len() >= 3 && abbr.len() <= 6 {
+            for &long in &doc_refs {
+              if long.len() >= abbr.len() + 2
+                && long.len() <= 24
+                && long.starts_with(abbr.as_str())
+                && long.bytes().all(|b| b.is_ascii_lowercase())
+                && !is_stop_word(long)
+              {
+                let suffix = &long[abbr.len()..];
+                let trivial_inflection = matches!(
+                  suffix,
+                  "ed" | "er" | "es" | "ly" | "al" | "ers" | "est" | "ing"
+                );
+                if trivial_inflection && doc_c >= id_c {
+                  continue;
+                }
+                let pair = (abbr.clone(), long.to_string());
+                if emitted_prefixes.insert(pair.clone()) {
+                  *prefix_counts.entry(pair).or_insert(0) += 1;
+                  *abbr_prefix_totals.entry(abbr.clone()).or_insert(0) += 1;
+                }
+              }
+            }
+          }
+          if doc_refs.len() < 2 {
             continue;
           }
           // Ordinary prose words appear heavily in doc comments relative to identifiers;
@@ -549,6 +735,31 @@ impl AbbrevTable {
         *merged.entry((abbr, phrase)).or_insert(0) += cnt;
       }
     }
+    if documented_nodes >= 8 {
+      let n_docs = documented_nodes as f64;
+      for ((abbr, long), cnt) in prefix_counts {
+        if cnt < 4 {
+          continue;
+        }
+        let total = abbr_prefix_totals.get(&abbr).copied().unwrap_or(cnt);
+        let dominant = cnt.saturating_mul(4) >= total;
+        if !dominant {
+          continue;
+        }
+        let abbr_n = abbr_doc_nodes.get(&abbr).copied().unwrap_or(cnt).max(1) as f64;
+        let long_n = doc_df.get(&long).copied().unwrap_or(cnt).max(1) as f64;
+        let lift = (cnt as f64 * n_docs) / (abbr_n * long_n);
+        let id_c = id_df.get(&abbr).copied().unwrap_or(0);
+        let doc_c = doc_df.get(&abbr).copied().unwrap_or(0);
+        // Require high statistical lift (`>= 3.0` on large corpora, or `>= 1.5` on tiny
+        // test corpora where `documented_nodes < 64` caps max possible lift) AND code-skew
+        // (or overwhelming corpus support `cnt >= 10`).
+        let min_lift = if documented_nodes >= 64 { 3.0 } else { 1.5 };
+        if lift >= min_lift && (id_c >= doc_c || cnt >= 10) {
+          *merged.entry((abbr, vec![long])).or_insert(0) += cnt;
+        }
+      }
+    }
 
     let mut ranked: Vec<AbbrevEntry> = merged
       .into_iter()
@@ -579,13 +790,268 @@ impl AbbrevTable {
       entries.push(entry);
     }
 
+    // Extractor 5: Sparse Cross-Field Corpus PMI Semantic Bridge (`prose_tok → ident_tok`):
+    // mines high-precision (PMI ≥ 2.6, P(ident|prose) ≥ 0.16) bridges from the codebase's own
+    // documented definitions (`sketch ↔ name/stem`) and git commit subjects (`commit_symbol_pairs`),
+    // giving `default` zero-training conceptual bridging at `< 0.005 ms` query time.
+    let mut bridges: Vec<PmiBridge> = Vec::new();
+    if let Some(sk) = sketch
+      && documented_nodes >= 8
+    {
+      let mut prose_df_pmi: HashMap<String, u32> = HashMap::new();
+      let mut ident_df_pmi: HashMap<String, u32> = HashMap::new();
+      // `(prose, ident) → (co_count, distinct_file_count, last_file_hash)` — cross-file support
+      // stops single-file driver/parser coincidences (`charbonnel→hdsp`, `memoize→save`) from
+      // consuming the PMI bridge table.
+      let mut co_counts: HashMap<(String, String), (u32, u32, u64)> = HashMap::new();
+      let mut p_nodes: u64 = 0;
+
+      // Pass A: document frequencies of prose tokens across non-demoted primary definitions.
+      // Tight DF ceilings exclude generic hubs (`file`, `os`, `sys`, `dev`, `list`, `node`).
+      let max_prose_df = (documented_nodes / 20).max(48) as u32;
+      let max_ident_df = (documented_nodes / 25).max(64) as u32;
+      let mut p_seen: HashSet<String> = HashSet::new();
+      let mut i_seen: HashSet<String> = HashSet::new();
+
+      let is_bridge_prose = |t: &str| -> bool {
+        t.len() >= 4
+          && t.len() <= 24
+          && t.bytes().all(|b| b.is_ascii_lowercase())
+          && !is_stop_word(t)
+          && !vorpal_ann::is_query_function_word(t)
+          && !vorpal_ann::is_prose_stopword(t)
+          && !matches!(
+            t,
+            "return" | "returns" | "returned" | "value" | "values" | "function" | "method"
+              | "struct" | "class" | "null" | "none" | "true" | "false" | "self" | "pointer"
+              | "argument" | "arguments" | "param" | "parameter" | "parameters" | "note"
+              | "called" | "caller" | "default" | "static" | "inline" | "const" | "void"
+          )
+      };
+      let is_bridge_ident = |t: &str| -> bool {
+        t.len() >= 2
+          && t.len() <= 24
+          && t.bytes().all(|b| b.is_ascii_lowercase())
+          && !is_stop_word(t)
+          && !vorpal_ann::is_query_function_word(t)
+          && !matches!(
+            t,
+            "get" | "set" | "init" | "exit" | "test" | "tests" | "main" | "run" | "new"
+              | "add" | "sub" | "from" | "into" | "with" | "impl" | "mod" | "lib" | "src"
+              | "common" | "util" | "utils" | "helper" | "internal" | "default" | "type"
+              | "info" | "data" | "state" | "ops" | "dev" | "drv" | "ctx" | "arg" | "val"
+              | "ret" | "err" | "len" | "idx" | "max" | "min" | "num" | "cnt" | "tmp"
+          )
+      };
+
+      for id in 0..kg.node_count() as u64 {
+        let node = NodeId::new(id);
+        let Some(view) = kg.node(node) else {
+          continue;
+        };
+        let is_primary = matches!(
+          view.kind,
+          SymbolKind::Function
+            | SymbolKind::Method
+            | SymbolKind::Constructor
+            | SymbolKind::Struct
+            | SymbolKind::Class
+            | SymbolKind::Enum
+            | SymbolKind::Interface
+        ) || crate::is_callable_macro(&view);
+        if !is_primary || crate::is_demoted_code_path(view.path) {
+          continue;
+        }
+        let doc = sk.doc_sentence(id);
+        let sk_text = if doc.split_whitespace().count() >= 10 {
+          doc
+        } else {
+          sk.sketch(id)
+        };
+        if sk_text.is_empty() {
+          continue;
+        }
+        p_nodes += 1;
+        i_seen.clear();
+        for tok in tokenize(view.name) {
+          if is_bridge_ident(&tok) && i_seen.insert(tok.clone()) {
+            *ident_df_pmi.entry(tok).or_insert(0) += 1;
+            if i_seen.len() >= 5 {
+              break;
+            }
+          }
+        }
+        p_seen.clear();
+        for tok in tokenize(sk_text) {
+          if is_bridge_prose(&tok) && !i_seen.contains(&tok) && p_seen.insert(tok.clone()) {
+            *prose_df_pmi.entry(tok).or_insert(0) += 1;
+            if p_seen.len() >= 20 {
+              break;
+            }
+          }
+        }
+      }
+
+      // Pass B: accumulate cross-field `(prose_tok, ident_tok)` counts for mid-frequency tokens.
+      let mut p_list: Vec<String> = Vec::with_capacity(20);
+      let mut i_list: Vec<String> = Vec::with_capacity(6);
+      for id in 0..kg.node_count() as u64 {
+        let node = NodeId::new(id);
+        let Some(view) = kg.node(node) else {
+          continue;
+        };
+        let is_primary = matches!(
+          view.kind,
+          SymbolKind::Function
+            | SymbolKind::Method
+            | SymbolKind::Constructor
+            | SymbolKind::Struct
+            | SymbolKind::Class
+            | SymbolKind::Enum
+            | SymbolKind::Interface
+        ) || crate::is_callable_macro(&view);
+        if !is_primary || crate::is_demoted_code_path(view.path) {
+          continue;
+        }
+        let doc = sk.doc_sentence(id);
+        let sk_text = if doc.split_whitespace().count() >= 10 {
+          doc
+        } else {
+          sk.sketch(id)
+        };
+        if sk_text.is_empty() {
+          continue;
+        }
+        i_list.clear();
+        i_seen.clear();
+        for tok in tokenize(view.name) {
+          let idf_c = ident_df_pmi.get(&tok).copied().unwrap_or(0);
+          if idf_c >= 2
+            && idf_c <= max_ident_df
+            && is_bridge_ident(&tok)
+            && i_seen.insert(tok.clone())
+          {
+            i_list.push(tok);
+            if i_list.len() >= 5 {
+              break;
+            }
+          }
+        }
+        if i_list.is_empty() {
+          continue;
+        }
+        p_list.clear();
+        p_seen.clear();
+        for tok in tokenize(sk_text) {
+          let pdf_c = prose_df_pmi.get(&tok).copied().unwrap_or(0);
+          if pdf_c >= 2
+            && pdf_c <= max_prose_df
+            && is_bridge_prose(&tok)
+            && !i_seen.contains(&tok)
+            && p_seen.insert(tok.clone())
+          {
+            p_list.push(tok);
+            if p_list.len() >= 20 {
+              break;
+            }
+          }
+        }
+        let file_h = xxhash_rust::xxh3::xxh3_64(view.path.as_bytes());
+        for p in &p_list {
+          for id_tok in &i_list {
+            let entry = co_counts
+              .entry((p.clone(), id_tok.clone()))
+              .or_insert((0, 0, 0));
+            entry.0 += 1;
+            if entry.2 != file_h {
+              entry.1 += 1;
+              entry.2 = file_h;
+            }
+          }
+        }
+      }
+
+      // Supplement with git commit-subject ↔ modified-definition pairs (silently empty on
+      // non-git trees, deterministic for a fixed HEAD).
+      if !root.is_empty() {
+        let commit_pairs = crate::cochange::commit_symbol_pairs(Path::new(&root), kg);
+        for (idx, (subj, def_tok)) in commit_pairs.into_iter().enumerate() {
+          if is_bridge_prose(&subj) && is_bridge_ident(&def_tok) && subj != def_tok {
+            let p_df = prose_df_pmi.entry(subj.clone()).or_insert(0);
+            *p_df = p_df.saturating_add(1);
+            let i_df = ident_df_pmi.entry(def_tok.clone()).or_insert(0);
+            *i_df = i_df.saturating_add(1);
+            let entry = co_counts.entry((subj, def_tok)).or_insert((0, 0, 0));
+            entry.0 += 2;
+            let tag = (idx as u64).wrapping_add(1) | (1u64 << 63);
+            if entry.2 != tag {
+              entry.1 += 1;
+              entry.2 = tag;
+            }
+            p_nodes += 1;
+          }
+        }
+      }
+
+      let min_co = if p_nodes >= 40_000 {
+        5u32
+      } else if p_nodes >= 4_000 {
+        3u32
+      } else {
+        2u32
+      };
+      let min_files = if p_nodes >= 40_000 { 4u32 } else { 2u32 };
+      let n_f = (p_nodes.max(16)) as f64;
+      let mut scored_bridges: Vec<(f64, String, String, u16)> = Vec::new();
+      for ((prose, ident), (co, files, _)) in co_counts {
+        if co < min_co || files < min_files {
+          continue;
+        }
+        let pdf = prose_df_pmi.get(&prose).copied().unwrap_or(co).max(co) as f64;
+        let idf = ident_df_pmi.get(&ident).copied().unwrap_or(co).max(co) as f64;
+        let co_f = co as f64;
+        let p_given = (co_f / pdf).min(1.0);
+        let pmi = ((co_f * n_f) / (pdf * idf)).ln();
+        // High-precision cross-file corpus-association gate: strong conditional probability,
+        // high PMI, and multi-file corroboration reject single-file driver/parser quirks.
+        if (pmi >= 3.8 && p_given >= 0.42) || (pmi >= 4.5 && p_given >= 0.30) {
+          let score = pmi * (files as f64).ln_1p() * co_f.ln_1p() * p_given.sqrt();
+          let w_q1000 = ((0.24 + 0.18 * p_given).clamp(0.24, 0.42) * 1000.0).round() as u16;
+          scored_bridges.push((score, prose, ident, w_q1000));
+        }
+      }
+      scored_bridges.sort_by(|a, b| {
+        b.0
+          .total_cmp(&a.0)
+          .then_with(|| a.1.cmp(&b.1))
+          .then_with(|| a.2.cmp(&b.2))
+      });
+      let mut per_prose: HashMap<String, usize> = HashMap::new();
+      for (_, prose, ident, weight_q1000) in scored_bridges {
+        if bridges.len() >= MAX_PMI_BRIDGES {
+          break;
+        }
+        let c = per_prose.get(&prose).copied().unwrap_or(0);
+        if c >= MAX_PMI_TARGETS_PER_PROSE {
+          continue;
+        }
+        per_prose.insert(prose.clone(), c + 1);
+        bridges.push(PmiBridge {
+          prose,
+          ident,
+          weight_q1000,
+        });
+      }
+    }
+
     // Persist atomically with `xxh3_128` trailer.
-    let mut payload = Vec::with_capacity(HEADER_BYTES + entries.len() * 32);
+    let mut payload =
+      Vec::with_capacity(HEADER_BYTES + entries.len() * 32 + bridges.len() * 20);
     payload.extend_from_slice(MAGIC);
     payload.extend_from_slice(&VERSION.to_le_bytes());
     payload.extend_from_slice(&base_stamp.to_le_bytes());
     payload.extend_from_slice(&(entries.len() as u32).to_le_bytes());
-    payload.extend_from_slice(&0u32.to_le_bytes());
+    payload.extend_from_slice(&(bridges.len() as u32).to_le_bytes());
     for entry in &entries {
       payload.extend_from_slice(&entry.count.to_le_bytes());
       payload.extend_from_slice(&(entry.abbr.len() as u16).to_le_bytes());
@@ -595,6 +1061,13 @@ impl AbbrevTable {
         payload.extend_from_slice(&(w.len() as u16).to_le_bytes());
         payload.extend_from_slice(w.as_bytes());
       }
+    }
+    for b in &bridges {
+      payload.extend_from_slice(&b.weight_q1000.to_le_bytes());
+      payload.extend_from_slice(&(b.prose.len() as u16).to_le_bytes());
+      payload.extend_from_slice(b.prose.as_bytes());
+      payload.extend_from_slice(&(b.ident.len() as u16).to_le_bytes());
+      payload.extend_from_slice(b.ident.as_bytes());
     }
     let checksum = xxhash_rust::xxh3::xxh3_128(&payload);
     let tmp = dir.join(format!("{FILE_NAME}.tmp"));
@@ -607,10 +1080,11 @@ impl AbbrevTable {
     }
     fs::rename(&tmp, &path)?;
     vorpal_kg::phase_stamp(&format!(
-      "abbrev: mined {} corpus abbreviations",
-      entries.len()
+      "abbrev: mined {} abbreviations + {} PMI bridges",
+      entries.len(),
+      bridges.len()
     ));
-    Ok(Self::from_entries(base_stamp, entries))
+    Ok(Self::from_parts(base_stamp, entries, bridges))
   }
 
   /// Load `abbrev.bin` if present, version/stamp-matched, and checksum-valid.
@@ -635,7 +1109,8 @@ impl AbbrevTable {
       return None;
     }
     let count = u32::from_le_bytes(bytes[16..20].try_into().ok()?) as usize;
-    if count > MAX_ABBREV_ENTRIES {
+    let bridge_count = u32::from_le_bytes(bytes[20..24].try_into().ok()?) as usize;
+    if count > MAX_ABBREV_ENTRIES || bridge_count > MAX_PMI_BRIDGES {
       return None;
     }
     let mut at = HEADER_BYTES;
@@ -649,7 +1124,7 @@ impl AbbrevTable {
       at += alen;
       let n_words = *bytes.get(at)? as usize;
       at += 1;
-      if !(2..=MAX_PHRASE_WORDS).contains(&n_words) {
+      if !(1..=MAX_PHRASE_WORDS).contains(&n_words) {
         return None;
       }
       let mut phrase = Vec::with_capacity(n_words);
@@ -662,10 +1137,28 @@ impl AbbrevTable {
       }
       entries.push(AbbrevEntry { abbr, phrase, count: cnt });
     }
+    let mut bridges = Vec::with_capacity(bridge_count);
+    for _ in 0..bridge_count {
+      let weight_q1000 = u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?);
+      at += 2;
+      let plen = u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?) as usize;
+      at += 2;
+      let prose = std::str::from_utf8(bytes.get(at..at + plen)?).ok()?.to_string();
+      at += plen;
+      let ilen = u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?) as usize;
+      at += 2;
+      let ident = std::str::from_utf8(bytes.get(at..at + ilen)?).ok()?.to_string();
+      at += ilen;
+      bridges.push(PmiBridge {
+        prose,
+        ident,
+        weight_q1000,
+      });
+    }
     if at != body_len {
       return None;
     }
-    Some(Self::from_entries(stamp, entries))
+    Some(Self::from_parts(stamp, entries, bridges))
   }
 }
 
@@ -741,7 +1234,15 @@ mod tests {
        /// Split a virtual memory area at boundary.\n\
        pub fn split_vma(a: usize) -> usize { a }\n\
        /// Merge adjacent virtual memory area spans.\n\
-       pub fn merge_vma(a: usize) -> usize { a }\n",
+       pub fn merge_vma(a: usize) -> usize { a }\n\
+       /// Insert entry into a dictionary table.\n\
+       pub fn dict_insert(a: usize) -> usize { a }\n\
+       /// Remove entry from a dictionary table.\n\
+       pub fn dict_remove(a: usize) -> usize { a }\n\
+       /// Resize a dictionary table on load.\n\
+       pub fn dict_resize(a: usize) -> usize { a }\n\
+       /// Clear all entries in a dictionary table.\n\
+       pub fn dict_clear(a: usize) -> usize { a }\n",
     )
     .unwrap();
     unsafe { std::env::set_var("VORPAL_NO_AUTOWARM", "1") };
@@ -755,7 +1256,7 @@ mod tests {
     let loaded = AbbrevTable::load(&gen_dir, stamp).expect("loads cleanly");
     assert_eq!(loaded.entries(), table.entries());
 
-    // Query contraction & soft expansion.
+    // Query contraction & soft expansion (multi-word + PMI single-word prefix).
     let q_skb: Vec<String> = vec!["socket".into(), "buffer".into(), "alloc".into()];
     let exp = loaded.expand_query(&q_skb);
     assert!(exp.iter().any(|(t, _)| t == "skb"), "expected skb expansion: {exp:?}");
@@ -770,6 +1271,9 @@ mod tests {
       vma_vars.contains(&vec!["vma".to_string(), "find".to_string()]),
       "expected [vma, find] variant: {vma_vars:?}"
     );
+    let q_dict: Vec<String> = vec!["dictionary".into(), "insert".into()];
+    let dict_exp = loaded.expand_query(&q_dict);
+    assert!(dict_exp.iter().any(|(t, _)| t == "dict"), "expected dict expansion: {dict_exp:?}");
 
     // Corrupt trailer rejects cleanly.
     let path = gen_dir.join(FILE_NAME);

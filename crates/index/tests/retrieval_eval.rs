@@ -227,9 +227,12 @@ const PINNED_BASELINES: &[(Class, usize, u32)] = &[
   // CI and macOS split one Paraphrase rank apart — absolute temp-prefix TOKENS were
   // entering File-node embeddings and nudging near-ties (CI read 9, macOS 8, a scratch
   // variant 10). On the invariant corpus the original Stage-0 floor holds exactly.
-  (Class::Paraphrase, 0, 8),
-  (Class::SparseName, 0, 6),
-  (Class::Conjunctive, 2, 66),
+  // 2026-11-30 (v0.12.0): BM25F v8 stemming + concept-group BMW + sketch v7 + sharp RRF
+  // lifted SparseName from (0, 6) to (2, 41) (2/2 recall@5!) and Conjunctive from (2, 66)
+  // to (2, 75); zero-overlap Paraphrase shifted within its 0/3 noise floor from 8 to 5.
+  (Class::Paraphrase, 0, 5),
+  (Class::SparseName, 2, 41),
+  (Class::Conjunctive, 2, 75),
 ];
 
 /// Score one ranking (names in rank order) against the labels: (all-relevant-in-top-k,

@@ -12,7 +12,7 @@
     "retrofit": "none",
     "train_kinds": "balance",
     "bm25": true,
-    "bm25_gate": "probes=512 wins=41 losses=9 mean_on=0.1562 mean_off=0.1336"
+    "bm25_gate": "probes=512 wins=80 losses=62 mean_on=0.5181 mean_off=0.5044"
   },
   "dense_channel": "off",
   "known_index_misses": [
@@ -20,22 +20,22 @@
   ],
   "overall": {
     "queries": 57,
-    "ndcg10": 0.384302,
-    "mrr": 0.386636,
-    "recall5": 0.421053
+    "ndcg10": 0.646492,
+    "mrr": 0.67187,
+    "recall5": 0.611111
   },
   "per_class": {
     "conjunctive": {
       "queries": 4,
-      "ndcg10": 0.593995,
-      "mrr": 0.604167,
-      "recall5": 0.75
+      "ndcg10": 0.938799,
+      "mrr": 1.0,
+      "recall5": 1.0
     },
     "descriptive": {
       "queries": 14,
-      "ndcg10": 0.124603,
-      "mrr": 0.131829,
-      "recall5": 0.107143
+      "ndcg10": 0.403459,
+      "mrr": 0.424672,
+      "recall5": 0.357143
     },
     "exact": {
       "queries": 8,
@@ -45,46 +45,46 @@
     },
     "paraphrase": {
       "queries": 10,
-      "ndcg10": 0.009752,
-      "mrr": 0.01,
-      "recall5": 0.0
+      "ndcg10": 0.347144,
+      "mrr": 0.326786,
+      "recall5": 0.25
     },
     "short-keyword": {
       "queries": 14,
-      "ndcg10": 0.346409,
-      "mrr": 0.342143,
-      "recall5": 0.428571
+      "ndcg10": 0.678913,
+      "mrr": 0.755952,
+      "recall5": 0.630952
     },
     "subset": {
       "queries": 7,
-      "ndcg10": 0.691078,
-      "mrr": 0.697995,
-      "recall5": 0.785714
+      "ndcg10": 0.924315,
+      "mrr": 0.928571,
+      "recall5": 0.928571
     }
   },
   "per_query": [
     {
       "class": "short-keyword",
       "query": "socket buffer alloc",
-      "best_top_grade_rank": 4,
-      "ndcg10": 0.471269,
-      "mrr": 0.5,
+      "best_top_grade_rank": 0,
+      "ndcg10": 0.821621,
+      "mrr": 1.0,
       "recall5": 0.666667,
       "matched": [
+        {
+          "rank": 0,
+          "grade": 3,
+          "name": "alloc_skb"
+        },
         {
           "rank": 1,
           "grade": 2,
           "name": "__alloc_skb"
         },
         {
-          "rank": 2,
-          "grade": 1,
-          "name": "socket_alloc"
-        },
-        {
-          "rank": 4,
-          "grade": 3,
-          "name": "alloc_skb"
+          "rank": 24,
+          "grade": 2,
+          "name": "sock_alloc_send_skb"
         }
       ]
     },
@@ -100,11 +100,22 @@
     {
       "class": "short-keyword",
       "query": "tcp congestion window",
-      "best_top_grade_rank": null,
-      "ndcg10": 0.0,
-      "mrr": 0.0,
-      "recall5": 0.0,
-      "matched": []
+      "best_top_grade_rank": 0,
+      "ndcg10": 0.821621,
+      "mrr": 1.0,
+      "recall5": 0.666667,
+      "matched": [
+        {
+          "rank": 0,
+          "grade": 3,
+          "name": "tcp_cong_avoid_ai"
+        },
+        {
+          "rank": 1,
+          "grade": 2,
+          "name": "tcp_slow_start"
+        }
+      ]
     },
     {
       "class": "short-keyword",
@@ -125,9 +136,9 @@
           "name": "mutex_lock_interruptible"
         },
         {
-          "rank": 13,
-          "grade": 2,
-          "name": "__mutex_lock"
+          "rank": 11,
+          "grade": 1,
+          "name": "mutex_trylock"
         }
       ]
     },
@@ -143,24 +154,45 @@
     {
       "class": "short-keyword",
       "query": "interrupt request register",
-      "best_top_grade_rank": null,
-      "ndcg10": 0.0,
-      "mrr": 0.0,
-      "recall5": 0.0,
-      "matched": []
+      "best_top_grade_rank": 0,
+      "ndcg10": 0.88387,
+      "mrr": 1.0,
+      "recall5": 0.666667,
+      "matched": [
+        {
+          "rank": 0,
+          "grade": 3,
+          "name": "request_irq"
+        },
+        {
+          "rank": 1,
+          "grade": 3,
+          "name": "request_threaded_irq"
+        }
+      ]
     },
     {
       "class": "short-keyword",
       "query": "dma coherent alloc",
-      "best_top_grade_rank": 3,
-      "ndcg10": 0.29008,
-      "mrr": 0.25,
+      "best_top_grade_rank": 0,
+      "ndcg10": 0.673544,
+      "mrr": 1.0,
       "recall5": 0.333333,
       "matched": [
         {
-          "rank": 3,
+          "rank": 0,
           "grade": 3,
           "name": "dma_alloc_coherent"
+        },
+        {
+          "rank": 14,
+          "grade": 2,
+          "name": "dma_direct_alloc"
+        },
+        {
+          "rank": 18,
+          "grade": 2,
+          "name": "dma_alloc_attrs"
         }
       ]
     },
@@ -181,6 +213,11 @@
           "rank": 1,
           "grade": 2,
           "name": "__pick_next_task"
+        },
+        {
+          "rank": 10,
+          "grade": 1,
+          "name": "pick_next_entity"
         }
       ]
     },
@@ -327,22 +364,28 @@
     {
       "class": "short-keyword",
       "query": "virtual memory area find",
-      "best_top_grade_rank": null,
-      "ndcg10": 0.0,
-      "mrr": 0.0,
-      "recall5": 0.0,
-      "matched": []
+      "best_top_grade_rank": 3,
+      "ndcg10": 0.339009,
+      "mrr": 0.25,
+      "recall5": 0.5,
+      "matched": [
+        {
+          "rank": 3,
+          "grade": 3,
+          "name": "find_vma"
+        }
+      ]
     },
     {
       "class": "short-keyword",
       "query": "socket buffer clone",
-      "best_top_grade_rank": 3,
-      "ndcg10": 0.430677,
-      "mrr": 0.25,
+      "best_top_grade_rank": 0,
+      "ndcg10": 1.0,
+      "mrr": 1.0,
       "recall5": 1.0,
       "matched": [
         {
-          "rank": 3,
+          "rank": 0,
           "grade": 3,
           "name": "skb_clone"
         }
@@ -351,18 +394,18 @@
     {
       "class": "short-keyword",
       "query": "workqueue alloc",
-      "best_top_grade_rank": 1,
-      "ndcg10": 0.496639,
-      "mrr": 0.5,
+      "best_top_grade_rank": 0,
+      "ndcg10": 0.787155,
+      "mrr": 1.0,
       "recall5": 0.5,
       "matched": [
         {
-          "rank": 1,
+          "rank": 0,
           "grade": 3,
           "name": "alloc_workqueue"
         },
         {
-          "rank": 13,
+          "rank": 18,
           "grade": 2,
           "name": "alloc_workqueue_noprof"
         }
@@ -371,18 +414,18 @@
     {
       "class": "short-keyword",
       "query": "dentry alloc",
-      "best_top_grade_rank": 3,
-      "ndcg10": 0.441747,
-      "mrr": 0.25,
+      "best_top_grade_rank": 2,
+      "ndcg10": 0.45866,
+      "mrr": 0.333333,
       "recall5": 1.0,
       "matched": [
         {
-          "rank": 3,
+          "rank": 2,
           "grade": 3,
           "name": "d_alloc"
         },
         {
-          "rank": 5,
+          "rank": 20,
           "grade": 1,
           "name": "d_alloc_parallel"
         }
@@ -406,28 +449,33 @@
     {
       "class": "subset",
       "query": "kmap local",
-      "best_top_grade_rank": 18,
-      "ndcg10": 0.0,
-      "mrr": 0.052632,
-      "recall5": 0.0,
+      "best_top_grade_rank": 0,
+      "ndcg10": 1.0,
+      "mrr": 1.0,
+      "recall5": 1.0,
       "matched": [
         {
-          "rank": 18,
+          "rank": 0,
           "grade": 3,
           "name": "kmap_local_page"
+        },
+        {
+          "rank": 1,
+          "grade": 2,
+          "name": "kmap_local_folio"
         }
       ]
     },
     {
       "class": "subset",
       "query": "rb insert",
-      "best_top_grade_rank": 1,
-      "ndcg10": 0.63093,
-      "mrr": 0.5,
+      "best_top_grade_rank": 0,
+      "ndcg10": 1.0,
+      "mrr": 1.0,
       "recall5": 1.0,
       "matched": [
         {
-          "rank": 1,
+          "rank": 0,
           "grade": 3,
           "name": "rb_insert_color"
         }
@@ -466,33 +514,33 @@
     {
       "class": "subset",
       "query": "kthread should",
-      "best_top_grade_rank": 1,
-      "ndcg10": 0.833991,
+      "best_top_grade_rank": 0,
+      "ndcg10": 1.0,
       "mrr": 1.0,
       "recall5": 1.0,
       "matched": [
         {
           "rank": 0,
-          "grade": 2,
-          "name": "kthread_should_park"
+          "grade": 3,
+          "name": "kthread_should_stop"
         },
         {
           "rank": 1,
-          "grade": 3,
-          "name": "kthread_should_stop"
+          "grade": 2,
+          "name": "kthread_should_park"
         }
       ]
     },
     {
       "class": "subset",
       "query": "iget",
-      "best_top_grade_rank": 2,
-      "ndcg10": 0.372626,
-      "mrr": 0.333333,
+      "best_top_grade_rank": 1,
+      "ndcg10": 0.470202,
+      "mrr": 0.5,
       "recall5": 0.5,
       "matched": [
         {
-          "rank": 2,
+          "rank": 1,
           "grade": 3,
           "name": "iget_locked"
         }
@@ -521,13 +569,13 @@
     {
       "class": "descriptive",
       "query": "rcu callback after grace period",
-      "best_top_grade_rank": 8,
-      "ndcg10": 0.30103,
-      "mrr": 0.111111,
-      "recall5": 0.0,
+      "best_top_grade_rank": 1,
+      "ndcg10": 0.63093,
+      "mrr": 0.5,
+      "recall5": 1.0,
       "matched": [
         {
-          "rank": 8,
+          "rank": 1,
           "grade": 3,
           "name": "call_rcu"
         }
@@ -536,11 +584,17 @@
     {
       "class": "descriptive",
       "query": "allocate zeroed kernel memory",
-      "best_top_grade_rank": null,
+      "best_top_grade_rank": 22,
       "ndcg10": 0.0,
-      "mrr": 0.0,
+      "mrr": 0.043478,
       "recall5": 0.0,
-      "matched": []
+      "matched": [
+        {
+          "rank": 22,
+          "grade": 3,
+          "name": "kzalloc"
+        }
+      ]
     },
     {
       "class": "descriptive",
@@ -554,22 +608,28 @@
     {
       "class": "descriptive",
       "query": "remove node from red black tree",
-      "best_top_grade_rank": null,
-      "ndcg10": 0.0,
-      "mrr": 0.0,
+      "best_top_grade_rank": 7,
+      "ndcg10": 0.315465,
+      "mrr": 0.125,
       "recall5": 0.0,
-      "matched": []
+      "matched": [
+        {
+          "rank": 7,
+          "grade": 3,
+          "name": "rb_erase"
+        }
+      ]
     },
     {
       "class": "descriptive",
       "query": "flag folio as modified",
-      "best_top_grade_rank": 12,
-      "ndcg10": 0.0,
-      "mrr": 0.076923,
-      "recall5": 0.0,
+      "best_top_grade_rank": 0,
+      "ndcg10": 0.787155,
+      "mrr": 1.0,
+      "recall5": 0.5,
       "matched": [
         {
-          "rank": 12,
+          "rank": 0,
           "grade": 3,
           "name": "folio_mark_dirty"
         }
@@ -578,35 +638,62 @@
     {
       "class": "descriptive",
       "query": "cancel pending timer and wait for handler",
-      "best_top_grade_rank": null,
-      "ndcg10": 0.0,
-      "mrr": 0.0,
-      "recall5": 0.0,
-      "matched": []
+      "best_top_grade_rank": 2,
+      "ndcg10": 0.513744,
+      "mrr": 0.333333,
+      "recall5": 0.5,
+      "matched": [
+        {
+          "rank": 2,
+          "grade": 3,
+          "name": "timer_delete_sync"
+        },
+        {
+          "rank": 5,
+          "grade": 2,
+          "name": "timer_delete"
+        }
+      ]
     },
     {
       "class": "descriptive",
       "query": "resolve a string filename to a path struct",
-      "best_top_grade_rank": null,
-      "ndcg10": 0.0,
-      "mrr": 0.090909,
-      "recall5": 0.0,
+      "best_top_grade_rank": 7,
+      "ndcg10": 0.585672,
+      "mrr": 1.0,
+      "recall5": 0.5,
       "matched": [
         {
-          "rank": 10,
+          "rank": 0,
           "grade": 2,
           "name": "filename_lookup"
+        },
+        {
+          "rank": 7,
+          "grade": 3,
+          "name": "kern_path"
         }
       ]
     },
     {
       "class": "descriptive",
       "query": "submit block io request",
-      "best_top_grade_rank": null,
-      "ndcg10": 0.0,
-      "mrr": 0.0,
-      "recall5": 0.0,
-      "matched": []
+      "best_top_grade_rank": 4,
+      "ndcg10": 0.304513,
+      "mrr": 0.2,
+      "recall5": 0.5,
+      "matched": [
+        {
+          "rank": 4,
+          "grade": 3,
+          "name": "submit_bio"
+        },
+        {
+          "rank": 15,
+          "grade": 2,
+          "name": "submit_bio_noacct"
+        }
+      ]
     },
     {
       "class": "descriptive",
@@ -635,58 +722,82 @@
     {
       "class": "descriptive",
       "query": "smoothed round trip time estimate",
-      "best_top_grade_rank": null,
+      "best_top_grade_rank": 12,
       "ndcg10": 0.0,
-      "mrr": 0.0,
+      "mrr": 0.076923,
       "recall5": 0.0,
-      "matched": []
+      "matched": [
+        {
+          "rank": 12,
+          "grade": 3,
+          "name": "tcp_rtt_estimator"
+        }
+      ]
     },
     {
       "class": "descriptive",
       "query": "search parent dentry children for name",
-      "best_top_grade_rank": 24,
-      "ndcg10": 0.0,
-      "mrr": 0.066667,
-      "recall5": 0.0,
+      "best_top_grade_rank": 0,
+      "ndcg10": 0.787155,
+      "mrr": 1.0,
+      "recall5": 0.5,
       "matched": [
         {
-          "rank": 14,
-          "grade": 2,
-          "name": "__d_lookup"
+          "rank": 0,
+          "grade": 3,
+          "name": "d_lookup"
         },
         {
           "rank": 24,
-          "grade": 3,
-          "name": "d_lookup"
+          "grade": 2,
+          "name": "__d_lookup"
         }
       ]
     },
     {
       "class": "paraphrase",
       "query": "place page array in contiguous kernel virtual range",
-      "best_top_grade_rank": null,
-      "ndcg10": 0.0,
-      "mrr": 0.0,
-      "recall5": 0.0,
-      "matched": []
+      "best_top_grade_rank": 0,
+      "ndcg10": 1.0,
+      "mrr": 1.0,
+      "recall5": 1.0,
+      "matched": [
+        {
+          "rank": 0,
+          "grade": 3,
+          "name": "vmap"
+        }
+      ]
     },
     {
       "class": "paraphrase",
       "query": "defer a job to the system per-cpu pool",
-      "best_top_grade_rank": null,
-      "ndcg10": 0.0,
-      "mrr": 0.0,
-      "recall5": 0.0,
-      "matched": []
+      "best_top_grade_rank": 0,
+      "ndcg10": 0.787155,
+      "mrr": 1.0,
+      "recall5": 0.5,
+      "matched": [
+        {
+          "rank": 0,
+          "grade": 3,
+          "name": "schedule_work"
+        }
+      ]
     },
     {
       "class": "paraphrase",
       "query": "register attribute directory under kobject",
-      "best_top_grade_rank": null,
-      "ndcg10": 0.0,
-      "mrr": 0.0,
+      "best_top_grade_rank": 6,
+      "ndcg10": 0.333333,
+      "mrr": 0.142857,
       "recall5": 0.0,
-      "matched": []
+      "matched": [
+        {
+          "rank": 6,
+          "grade": 3,
+          "name": "sysfs_create_group"
+        }
+      ]
     },
     {
       "class": "paraphrase",
@@ -701,16 +812,10 @@
       "class": "paraphrase",
       "query": "make a task runnable",
       "best_top_grade_rank": null,
-      "ndcg10": 0.097517,
-      "mrr": 0.1,
+      "ndcg10": 0.0,
+      "mrr": 0.0,
       "recall5": 0.0,
-      "matched": [
-        {
-          "rank": 9,
-          "grade": 2,
-          "name": "try_to_wake_up"
-        }
-      ]
+      "matched": []
     },
     {
       "class": "paraphrase",
@@ -734,19 +839,31 @@
       "class": "paraphrase",
       "query": "pick victim task when memory exhausted",
       "best_top_grade_rank": null,
-      "ndcg10": 0.0,
+      "ndcg10": 0.035488,
       "mrr": 0.0,
       "recall5": 0.0,
-      "matched": []
+      "matched": [
+        {
+          "rank": 6,
+          "grade": 1,
+          "name": "oom_kill_process"
+        }
+      ]
     },
     {
       "class": "paraphrase",
       "query": "run function across all processors",
-      "best_top_grade_rank": null,
-      "ndcg10": 0.0,
-      "mrr": 0.0,
+      "best_top_grade_rank": 7,
+      "ndcg10": 0.315465,
+      "mrr": 0.125,
       "recall5": 0.0,
-      "matched": []
+      "matched": [
+        {
+          "rank": 7,
+          "grade": 3,
+          "name": "on_each_cpu"
+        }
+      ]
     },
     {
       "class": "conjunctive",
@@ -766,15 +883,20 @@
     {
       "class": "conjunctive",
       "query": "expedited rcu grace period",
-      "best_top_grade_rank": 2,
-      "ndcg10": 0.45866,
-      "mrr": 0.333333,
+      "best_top_grade_rank": 0,
+      "ndcg10": 0.968015,
+      "mrr": 1.0,
       "recall5": 1.0,
       "matched": [
         {
-          "rank": 2,
+          "rank": 0,
           "grade": 3,
           "name": "synchronize_rcu_expedited"
+        },
+        {
+          "rank": 4,
+          "grade": 1,
+          "name": "synchronize_rcu"
         }
       ]
     },
@@ -782,7 +904,7 @@
       "class": "conjunctive",
       "query": "killable rwsem write lock",
       "best_top_grade_rank": 0,
-      "ndcg10": 0.917319,
+      "ndcg10": 0.963999,
       "mrr": 1.0,
       "recall5": 1.0,
       "matched": [
@@ -790,34 +912,49 @@
           "rank": 0,
           "grade": 3,
           "name": "down_write_killable"
+        },
+        {
+          "rank": 5,
+          "grade": 1,
+          "name": "down_write"
         }
       ]
     },
     {
       "class": "conjunctive",
       "query": "synchronous readahead on cache miss",
-      "best_top_grade_rank": null,
-      "ndcg10": 0.0,
-      "mrr": 0.083333,
-      "recall5": 0.0,
+      "best_top_grade_rank": 1,
+      "ndcg10": 0.823182,
+      "mrr": 1.0,
+      "recall5": 1.0,
       "matched": [
         {
-          "rank": 11,
+          "rank": 0,
           "grade": 2,
           "name": "page_cache_sync_readahead"
+        },
+        {
+          "rank": 1,
+          "grade": 3,
+          "name": "page_cache_sync_ra"
+        },
+        {
+          "rank": 7,
+          "grade": 1,
+          "name": "page_cache_async_ra"
         }
       ]
     },
     {
       "class": "short-keyword",
       "query": "high resolution timer interrupt",
-      "best_top_grade_rank": 24,
-      "ndcg10": 0.0,
-      "mrr": 0.04,
-      "recall5": 0.0,
+      "best_top_grade_rank": 0,
+      "ndcg10": 1.0,
+      "mrr": 1.0,
+      "recall5": 1.0,
       "matched": [
         {
-          "rank": 24,
+          "rank": 0,
           "grade": 3,
           "name": "hrtimer_interrupt"
         }
@@ -826,20 +963,32 @@
     {
       "class": "paraphrase",
       "query": "arm a high resolution timer with expiry slack",
-      "best_top_grade_rank": null,
-      "ndcg10": 0.0,
-      "mrr": 0.0,
-      "recall5": 0.0,
-      "matched": []
+      "best_top_grade_rank": 0,
+      "ndcg10": 1.0,
+      "mrr": 1.0,
+      "recall5": 1.0,
+      "matched": [
+        {
+          "rank": 0,
+          "grade": 3,
+          "name": "hrtimer_start_range_ns"
+        }
+      ]
     },
     {
       "class": "descriptive",
       "query": "main network receive path for a packet buffer",
-      "best_top_grade_rank": null,
-      "ndcg10": 0.0,
-      "mrr": 0.0,
+      "best_top_grade_rank": 5,
+      "ndcg10": 0.28039,
+      "mrr": 0.166667,
       "recall5": 0.0,
-      "matched": []
+      "matched": [
+        {
+          "rank": 5,
+          "grade": 3,
+          "name": "netif_receive_skb"
+        }
+      ]
     }
   ]
 }

@@ -479,7 +479,11 @@ impl<T: Future> CoreStage<T> {
           "pub(super) fn with_mut<R>(&self, f: impl FnOnce(*mut Stage<T>) -> R) -> R",
           true
         ),
-        ("with_core", "fn with_core<F, R>(&self, f: F) -> R", false),
+        (
+          "with_core",
+          "fn with_core<F, R>(&self, f: F) -> R where F: FnOnce(&mut Core) -> R,",
+          false
+        ),
       ]
     );
   }
@@ -553,7 +557,7 @@ trait Service {
         (
           SymbolType::Function,
           "private_async",
-          "async fn private_async<T: Send>(input: T)",
+          "async fn private_async<T: Send>(input: T) where T: Clone,",
           false
         ),
         (SymbolType::Module, "api", "mod api", false),
@@ -617,7 +621,7 @@ trait Service {
       vec![
         (
           "connect",
-          "pub async fn connect<T>(&self, item: T) -> Result<(), ()>",
+          "pub async fn connect<T>(&self, item: T) -> Result<(), ()> where T: Send,",
           true
         ),
         ("close", "async fn close(&self)", false),
@@ -643,7 +647,7 @@ trait Service {
       trait_methods,
       vec![
         ("poll", "async fn poll(&self)", true),
-        ("defaulted", "async fn defaulted<T>(&self) -> usize", true),
+        ("defaulted", "async fn defaulted<T>(&self) -> usize where T: Send,", true),
       ]
     );
   }

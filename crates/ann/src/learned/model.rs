@@ -358,6 +358,87 @@ pub(super) fn embed_tokens_via<L: TokenLexicon + ?Sized, S: AsRef<str>>(
   }
 }
 
+/// Field-weighted uSIF pooling + sentence-component removal + L2 normalization over
+/// `(token, field_weight)` pairs — zero per-token heap allocations for `dim <= 256`,
+/// shared by BOTH [`LearnedModel`] and [`crate::learned::persist::ModelView`] so
+/// build-side and query-side embeddings stay 100% bit-identical.
+pub(super) fn embed_weighted_tokens_via<L: TokenLexicon + ?Sized, S: AsRef<str>>(
+  lex: &L,
+  weighted: &[(S, f32)],
+  out: &mut [f32],
+) {
+  debug_assert_eq!(out.len(), lex.dim());
+  let dim = lex.dim();
+  if weighted.is_empty() {
+    out.fill(0.0);
+    return;
+  }
+  let pooled = if dim <= DIMENSION_CLAMP.1 {
+    let mut token_stack = [0.0f32; DIMENSION_CLAMP.1];
+    let mut gram_stack = [0.0f64; DIMENSION_CLAMP.1];
+    pooled_weighted_with_scratch(
+      lex,
+      weighted,
+      out,
+      &mut token_stack[..dim],
+      &mut gram_stack[..dim],
+    )
+  } else {
+    let mut token_vec = vec![0.0f32; dim];
+    let mut gram_acc = vec![0.0f64; dim];
+    pooled_weighted_with_scratch(lex, weighted, out, &mut token_vec, &mut gram_acc)
+  };
+  if pooled.is_err() {
+    out.fill(0.0);
+    return;
+  }
+  lex.sentence().remove(out);
+  let norm = out.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>().sqrt();
+  if norm > 0.0 && norm.is_finite() {
+    let inverse = (1.0 / norm) as f32;
+    for value in out.iter_mut() {
+      *value *= inverse;
+    }
+  } else {
+    out.fill(0.0);
+  }
+}
+
+fn pooled_weighted_with_scratch<L: TokenLexicon + ?Sized, S: AsRef<str>>(
+  lex: &L,
+  weighted: &[(S, f32)],
+  out: &mut [f32],
+  token_vec: &mut [f32],
+  gram_acc: &mut [f64],
+) -> Result<(), ()> {
+  out.fill(0.0);
+  let mut weight_sum = 0.0f32;
+  let mut used = 0usize;
+  for (token, field_w) in weighted {
+    if *field_w <= 0.0 || !field_w.is_finite() {
+      continue;
+    }
+    let tok = token.as_ref();
+    let (word_row, freq) = lex.word_row_and_freq(tok);
+    if token_vector_from_row_via(lex, tok, word_row, token_vec, gram_acc) {
+      let weight = *field_w * (lex.usif().weight(freq) as f32);
+      for (slot, &value) in out.iter_mut().zip(token_vec.iter()) {
+        *slot += weight * value;
+      }
+      weight_sum += *field_w;
+      used += 1;
+    }
+  }
+  if used == 0 || weight_sum <= 0.0 {
+    return Err(());
+  }
+  let inverse = 1.0 / weight_sum;
+  for value in out.iter_mut() {
+    *value *= inverse;
+  }
+  Ok(())
+}
+
 /// Embed arbitrary text: tokenize (the system-wide rules) → uSIF pooling → piecewise
 /// sentence-component removal → final L2 normalization. No representable token = the
 /// zero vector ("no semantic signal", exactly like the lexical embedder's empty case).
@@ -1137,6 +1218,11 @@ impl LearnedModel {
   /// Embed pre-tokenized words directly without re-tokenizing or allocating a `Vec<String>`.
   pub fn embed_tokens_into<S: AsRef<str>>(&self, tokens: &[S], out: &mut [f32]) {
     embed_tokens_via(self, tokens, out);
+  }
+
+  /// Embed field-weighted `(token, weight)` pairs directly through the ONE generic pipeline.
+  pub fn embed_weighted_tokens_into<S: AsRef<str>>(&self, weighted: &[(S, f32)], out: &mut [f32]) {
+    embed_weighted_tokens_via(self, weighted, out);
   }
 }
 

@@ -328,12 +328,13 @@ impl FusionCalib {
 
   /// Fuse channel candidate lists using **Scale-Invariant NQC × Empirical Null-CDF RRF**:
   ///
-  /// Every channel operates on the exact same `1/(RRF_K + rank)` scale so no single channel
-  /// can swamp `named` or blind Stage-6 `z(RRF)`:
-  /// - `0` (`named`) & `2` (`by_degree`): `0.5 / (RRF_K + rank)` (no `named` double-count)
-  /// - `1` (`semantic`), `3` (`bm25`), `4` (`dense`):
-  ///   `w_c^{NQC}(q) * (0.5 + 0.5 * F_c(s)) / (RRF_K + rank)`
-  /// - `5` (`body`): `1.0 / (RRF_K + rank)`
+  /// Every channel operates on the exact same `1/(SHARP_RRF_K + rank)` scale as `fuse_inner`
+  /// (`SHARP_RRF_K = RRF_K / 3 = 20.0`) with matching 3-way channel symmetry:
+  /// - `0` (`named`) & `2` (`by_degree`): `0.75` each when `named` is non-empty (total `1.5`),
+  ///   else `0.5`
+  /// - `1` (`semantic`): `0.75 * w_c^{NQC}(q) * (0.5 + 0.5 * F_c(s))`
+  /// - `3` (`bm25`) & `4` (`dense`): `1.5 * w_c^{NQC}(q) * (0.5 + 0.5 * F_c(s))`
+  /// - `5` (`body`): `1.0`
   #[allow(clippy::type_complexity)]
   pub(crate) fn fuse_lists_scored(
     &self,
@@ -343,7 +344,9 @@ impl FusionCalib {
     dense_scores: &[f32],
     k: usize,
   ) -> Vec<(u64, f32, Vec<Option<usize>>)> {
+    const SHARP_RRF_K: f64 = RRF_K / 3.0;
     let n_ch = lists.len();
+    let no_named = lists.first().is_none_or(Vec::is_empty);
     let w_sem = self.semantic.nqc_weight(semantic_cos);
     let w_bm25 = self.bm25.nqc_weight(bm25_scores);
     let w_dense = self.dense.nqc_weight(dense_scores);
@@ -354,34 +357,35 @@ impl FusionCalib {
         continue;
       }
       for (rank, &id) in list.iter().enumerate() {
-        let base_rrf = 1.0 / (RRF_K + rank as f64);
+        let base_rrf = 1.0 / (SHARP_RRF_K + rank as f64);
         let evidence = match channel {
-          0 | 2 => 0.5 * base_rrf,
+          0 | 2 if no_named => 0.5 * base_rrf,
+          0 | 2 => 0.75 * base_rrf,
           1 => {
             if self.semantic.n_samples > 0
               && let Some(&s) = semantic_cos.get(rank)
             {
-              w_sem * (0.5 + 0.5 * self.semantic.empirical_cdf(s)) * base_rrf
+              0.75 * w_sem * (0.5 + 0.5 * self.semantic.empirical_cdf(s)) * base_rrf
             } else {
-              base_rrf
+              0.75 * base_rrf
             }
           }
           3 => {
             if self.bm25.n_samples > 0
               && let Some(&s) = bm25_scores.get(rank)
             {
-              w_bm25 * (0.5 + 0.5 * self.bm25.empirical_cdf(s)) * base_rrf
+              1.5 * w_bm25 * (0.5 + 0.5 * self.bm25.empirical_cdf(s)) * base_rrf
             } else {
-              base_rrf
+              1.5 * base_rrf
             }
           }
           4 => {
             if self.dense.n_samples > 0
               && let Some(&s) = dense_scores.get(rank)
             {
-              w_dense * (0.5 + 0.5 * self.dense.empirical_cdf(s)) * base_rrf
+              1.5 * w_dense * (0.5 + 0.5 * self.dense.empirical_cdf(s)) * base_rrf
             } else {
-              base_rrf
+              1.5 * base_rrf
             }
           }
           _ => base_rrf,
@@ -466,8 +470,10 @@ mod tests {
     let dense_cos = [0.90f32, 0.42, 0.41];
     let fused = calib.fuse_lists_scored(&lists, &sem_cos, &[], &dense_cos, 3);
     assert_eq!(fused[0].0, 200, "outlier non-null CDF + high NQC must rank Doc 200 first");
-    // Scale-invariance check: score stays on the exact RRF 1/(K+r) scale (`<= 1.5 / 60`).
-    assert!(fused[0].1 <= 1.5 / 60.0 + 1e-6 && fused[0].1 >= 0.5 / 60.0);
+    // Scale-invariance check: dense channel stays strictly bounded on the sharp RRF
+    // `1/(SHARP_RRF_K + r)` scale (`[1.5 * 0.25 / 20, 1.5 * 1.5 / 20]`).
+    let sharp_k = (RRF_K / 3.0) as f32;
+    assert!(fused[0].1 <= 1.5 * 1.5 / sharp_k + 1e-6 && fused[0].1 >= 1.5 * 0.25 / sharp_k);
 
     let tmp = std::env::temp_dir().join(format!("vorpal-fusion-calib-test-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);

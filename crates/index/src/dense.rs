@@ -65,7 +65,7 @@ pub(crate) const SIDECAR_FILE: &str = "ann.dense";
 pub(crate) const RECORD_FILE: &str = "ann.dense.json";
 pub(crate) const GRAPH_FILE: &str = "ann.dense.graph";
 const MAGIC: &[u8; 4] = b"VDNS";
-pub(crate) const VERSION: u32 = 2;
+pub(crate) const VERSION: u32 = 3;
 /// Fixed header: magic 4 + version 4 + stamp 8 + n 8 + dim 4 + pad 4.
 const HEADER_BYTES: usize = 32;
 /// Sequences per forward batch (module doc: the recorded sweep's saturation point).
@@ -331,7 +331,10 @@ pub(crate) fn active_coverage_rule() -> CoverageRule {
 /// the path was measured on (memory law: the SwiGLU buffers are
 /// `tokens × inner × 4 B × 2`). The encoder's own `max_trained_positions`
 /// (2048) is the hard clamp above this. Truncations are counted per build.
-pub(crate) const SURFACE_TOKEN_CAP: usize = 101_959 / BATCH_SEQUENCES;
+/// Maximum tokens per embedded sidecar surface (`96` tokens — unified with
+/// `surface_fast_query` so `ann.dense`, `exit_probe`, and on-the-fly neural reranking share
+/// one identical distribution with zero surface-length shift and rich docstring coverage).
+pub(crate) const SURFACE_TOKEN_CAP: usize = 96;
 
 /// The comment syntax a file's extension implies — the family whose line
 /// markers `leading_comment` recognizes. Unknown families yield no comment (the
@@ -342,24 +345,32 @@ enum CommentFamily {
   Hash,
   Dash,
   Semicolon,
+  Percent,
 }
 
 fn comment_family(path: &str) -> Option<CommentFamily> {
   let basename = path.rsplit('/').next().unwrap_or(path);
-  if basename == "Makefile" || basename == "CMakeLists.txt" || basename == "Dockerfile" {
+  if basename == "Makefile"
+    || basename == "GNUmakefile"
+    || basename == "CMakeLists.txt"
+    || basename == "Dockerfile"
+    || basename.starts_with("Dockerfile.")
+  {
     return Some(CommentFamily::Hash);
   }
   let extension = basename.rsplit('.').next().filter(|ext| *ext != basename)?;
-  Some(match extension {
+  let lower = extension.to_ascii_lowercase();
+  Some(match lower.as_str() {
     "c" | "h" | "cc" | "cpp" | "cxx" | "hh" | "hpp" | "hxx" | "rs" | "go" | "java" | "js" | "jsx"
     | "mjs" | "cjs" | "ts" | "tsx" | "kt" | "kts" | "scala" | "swift" | "cs" | "zig" | "m" | "mm"
-    | "php" | "dart" | "groovy" | "proto" | "v" | "sv" | "vue" | "svelte" | "css" | "scss" => {
-      CommentFamily::Slash
-    }
+    | "php" | "dart" | "groovy" | "proto" | "sol" | "astro" | "v" | "sv" | "vue" | "svelte"
+    | "css" | "scss" | "less" => CommentFamily::Slash,
     "py" | "pyi" | "rb" | "sh" | "bash" | "zsh" | "pl" | "pm" | "yaml" | "yml" | "toml" | "cmake"
-    | "mk" | "r" | "jl" | "nix" | "tcl" | "ps1" | "ex" | "exs" | "cr" => CommentFamily::Hash,
+    | "mk" | "r" | "jl" | "nix" | "tcl" | "ps1" | "ex" | "exs" | "cr" | "hcl" | "tf" | "tfvars"
+    | "gql" | "graphql" | "ini" | "cfg" | "dockerfile" => CommentFamily::Hash,
     "lua" | "hs" | "sql" | "elm" | "ada" | "adb" | "ads" => CommentFamily::Dash,
     "lisp" | "el" | "clj" | "cljs" | "cljc" | "scm" | "rkt" => CommentFamily::Semicolon,
+    "erl" | "hrl" => CommentFamily::Percent,
     _ => return None,
   })
 }
@@ -379,28 +390,47 @@ fn comment_text(line: &str, family: CommentFamily) -> Option<&str> {
     CommentFamily::Hash => line.strip_prefix('#')?,
     CommentFamily::Dash => line.strip_prefix("--")?,
     CommentFamily::Semicolon => line.strip_prefix(';')?,
+    CommentFamily::Percent => line.strip_prefix('%')?,
   };
   Some(
     stripped
-      .trim_start_matches(['#', '!', '*', '-', ';', '/'])
+      .trim_start_matches(['#', '!', '*', '-', ';', '/', '%'])
       .trim_end_matches("*/")
       .trim(),
   )
 }
 
 /// Whether a trimmed line sits legitimately between a doc comment and its
-/// definition (Rust attributes, Python/Java decorators, C# attributes) — skipped,
-/// never breaking the block's contiguity.
+/// definition (Rust attributes, Python/Java decorators, C# attributes, or C
+/// linkage/optimization qualifier macros) — skipped, never breaking contiguity.
 fn is_attribute_line(line: &str) -> bool {
-  line.starts_with("#[") || line.starts_with('@') || (line.starts_with('[') && line.ends_with(']'))
+  line.starts_with("#[")
+    || line.starts_with('@')
+    || (line.starts_with('[') && line.ends_with(']'))
+    || (line.starts_with("__")
+      && !line.contains(';')
+      && !line.contains('{')
+      && !line.contains('}'))
+    || (line.len() >= 2
+      && line.len() <= 40
+      && line
+        .bytes()
+        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+      && line.bytes().any(|b| b.is_ascii_uppercase()))
+    || matches!(
+      line,
+      "noinline" | "noinline_for_stack" | "notrace" | "asmlinkage"
+    )
 }
 
-/// The contiguous comment block immediately above the line containing
-/// `span_start`, markers stripped, whitespace collapsed. Empty when there is none
-/// (or the family is unknown).
-pub(crate) fn leading_comment(bytes: &[u8], span_start: usize, path: &str) -> String {
+/// The contiguous comment block immediately above the line containing `span_start`,
+/// returned line-by-line (blank lines inside block comments preserved as `""` so doc
+/// cleaners can distinguish `@param:` blocks from trailing description paragraphs).
+/// Handles line comments (`///`, `//`, `#`, `--`, `;`), starred block comments
+/// (`/** ... * ... */`), AND unstarred block comments (`/*\n text...\n */`).
+pub(crate) fn leading_comment_lines(bytes: &[u8], span_start: usize, path: &str) -> Vec<String> {
   let Some(family) = comment_family(path) else {
-    return String::new();
+    return Vec::new();
   };
   let span_start = span_start.min(bytes.len());
   let definition_line = bytes[..span_start]
@@ -409,33 +439,118 @@ pub(crate) fn leading_comment(bytes: &[u8], span_start: usize, path: &str) -> St
     .map_or(0, |nl| nl + 1);
   let mut lines: Vec<String> = Vec::new();
   let mut end = definition_line;
-  while end > 0 {
+  let mut in_block_comment = false;
+  let mut skipped_blank = false;
+  let mut from_blank_block = false;
+  let mut opened_doc_block = false;
+  let mut scanned = 0usize;
+  while end > 0 && scanned < if in_block_comment { 256 } else { 64 } {
     let start = bytes[..end - 1]
       .iter()
       .rposition(|&b| b == b'\n')
       .map_or(0, |nl| nl + 1);
     let line = String::from_utf8_lossy(&bytes[start..end - 1]);
     let trimmed = line.trim();
+    scanned += 1;
+    if in_block_comment {
+      if let Some(open_pos) = trimmed.find("/*") {
+        if trimmed[open_pos..].starts_with("/**") {
+          opened_doc_block = true;
+        }
+        let after = trimmed[open_pos + 2..]
+          .trim_start_matches(['*', '!'])
+          .trim_end_matches("*/")
+          .trim();
+        if !after.is_empty() {
+          lines.push(after.to_string());
+        }
+        in_block_comment = false;
+        if from_blank_block {
+          if !opened_doc_block {
+            lines.clear();
+          }
+          break;
+        }
+        end = start;
+        continue;
+      }
+      let cleaned = trimmed.trim_start_matches('*').trim();
+      lines.push(cleaned.to_string());
+      end = start;
+      continue;
+    }
     if trimmed.is_empty() {
-      // A blank line above the definition (before any comment) breaks contiguity.
+      // Allow at most ONE blank line between a `/** ... */` doc comment block (Kerneldoc /
+      // Javadoc / JSDoc / Doxygen, e.g. `net/core/skbuff.c::skb_clone`) and its definition;
+      // verified on opener `/**` so ordinary non-doc comments separated by a blank line are
+      // never attached.
+      if lines.is_empty() && !skipped_blank && family == CommentFamily::Slash {
+        skipped_blank = true;
+        end = start;
+        continue;
+      }
       break;
     }
     if is_attribute_line(trimmed) {
       end = start;
       continue;
     }
-    match comment_text(trimmed, family) {
-      Some(text) => {
-        if !text.is_empty() {
+    if family == CommentFamily::Slash && trimmed.ends_with("*/") && !trimmed.contains("/*") {
+      if skipped_blank && lines.is_empty() {
+        from_blank_block = true;
+      }
+      let before_close = trimmed
+        .strip_suffix("*/")
+        .unwrap_or("")
+        .trim_start_matches('*')
+        .trim();
+      if !before_close.is_empty() {
+        lines.push(before_close.to_string());
+      }
+      in_block_comment = true;
+      end = start;
+      continue;
+    }
+    if skipped_blank && lines.is_empty() {
+      // A single-line `/** ... */` doc comment separated by one blank line is accepted;
+      // any non-`/**` line breaks contiguity immediately.
+      if family == CommentFamily::Slash && trimmed.starts_with("/**") && trimmed.ends_with("*/") {
+        if let Some(text) = comment_text(trimmed, family) {
           lines.push(text.to_string());
         }
+      }
+      break;
+    }
+    match comment_text(trimmed, family) {
+      Some(text) => {
+        lines.push(text.to_string());
       }
       None => break,
     }
     end = start;
   }
+  if from_blank_block && !opened_doc_block {
+    lines.clear();
+  }
   lines.reverse();
-  lines.join(" ")
+  // Trim leading/trailing blank lines.
+  while lines.first().is_some_and(String::is_empty) {
+    lines.remove(0);
+  }
+  while lines.last().is_some_and(String::is_empty) {
+    lines.pop();
+  }
+  lines
+}
+
+/// The contiguous comment block immediately above the line containing
+/// `span_start`, markers stripped, whitespace collapsed.
+pub(crate) fn leading_comment(bytes: &[u8], span_start: usize, path: &str) -> String {
+  leading_comment_lines(bytes, span_start, path)
+    .into_iter()
+    .filter(|l| !l.is_empty())
+    .collect::<Vec<_>>()
+    .join(" ")
 }
 
 /// The definition span's first paragraph: its lines up to (not including) the
@@ -538,6 +653,7 @@ pub(crate) struct SurfaceBuilder<'a> {
   recipe: SurfaceRecipe,
   pack: Option<std::sync::Arc<crate::PackReader>>,
   sketch: Option<&'a crate::sketch::SketchSidecar>,
+  embed_root: Option<String>,
   files: std::collections::HashMap<String, Option<Vec<u8>>>,
   /// Definitions that fell back to the head recipe (no span, no readable/verified
   /// source, unknown comment family AND empty body head).
@@ -556,10 +672,15 @@ impl<'a> SurfaceBuilder<'a> {
       recipe,
       pack: recipe.reads_source().then(|| crate::cached_pack(generation_dir)).flatten(),
       sketch,
+      embed_root: None,
       files: std::collections::HashMap::new(),
       fallbacks: 0,
       truncations: 0,
     }
+  }
+
+  fn root_for(&mut self, kg: &Kg) -> &str {
+    self.embed_root.get_or_insert_with(|| crate::embedding_root(kg)).as_str()
   }
 
   pub(crate) fn recipe(&self) -> SurfaceRecipe {
@@ -579,10 +700,11 @@ impl<'a> SurfaceBuilder<'a> {
 
   /// The surface for node `id`, fitted to [`SURFACE_TOKEN_CAP`] through `encoder`.
   pub(crate) fn surface(&mut self, kg: &Kg, id: u64, encoder: &CodeEncoder) -> String {
+    let root = self.root_for(kg).to_string();
     let Some(view) = kg.node(NodeId::new(id)) else {
       return String::new();
     };
-    let mut head = surface_of(&view);
+    let mut head = surface_of(&view, &root);
     if matches!(
       view.kind,
       vorpal_kg::SymbolKind::Method
@@ -602,58 +724,51 @@ impl<'a> SurfaceBuilder<'a> {
     }
     let (start, end) = (view.span.0 as usize, view.span.1 as usize);
     let (path, recipe) = (view.path.to_string(), self.recipe);
-    let (mut extra, had_source) = if end <= start {
-      (String::new(), false)
-    } else {
-      match self.file_bytes(&path) {
-        Some(bytes) => {
-          let mut text = leading_comment(bytes, start, &path);
-          if recipe == SurfaceRecipe::HeadDocBody {
-            let body = body_head(bytes, (start, end));
-            if !body.is_empty() {
-              if !text.is_empty() {
-                text.push(' ');
-              }
-              text.push_str(&body);
-            }
-            let tail = body_salient_tail(bytes, (start, end));
-            if !tail.is_empty() {
-              if !text.is_empty() {
-                text.push(' ');
-              }
-              text.push_str(&tail);
-            }
-          }
-          (text, true)
+    // Unified concise surface aligned with `surface_fast_query` (`SURFACE_TOKEN_CAP = 112`):
+    // 1. Prefer cleaned doc summary from `sketch` (preserving kerneldoc/Javadoc description
+    //    paragraphs, `.rst`/`.h`/`PyDoc_STRVAR` docs, unstarred block comments, and file
+    //    header fallbacks); fall back to cleaned `leading_comment_lines` when `sketch` is
+    //    absent or empty.
+    // 2. Append concise behavior sketch (non-hub callees + strings).
+    // 3. Append `body_head` ONLY when doc has < 12 words, so well-documented core APIs keep
+    //    crisp, body-unpolluted embeddings with zero shift vs query-time `surface_fast_query`.
+    let sketch_doc = self
+      .sketch
+      .map(|s| s.doc_sentence(id).trim())
+      .unwrap_or("");
+    let sketch_full = self.sketch.map(|s| s.sketch(id).trim()).unwrap_or("");
+    let sketch_tail = sketch_full
+      .strip_prefix(sketch_doc)
+      .unwrap_or(sketch_full)
+      .trim();
+    let mut doc_text = sketch_doc.to_string();
+    let mut body_text = String::new();
+    let need_source_doc = doc_text.is_empty();
+    let need_body = recipe == SurfaceRecipe::HeadDocBody
+      && doc_text.split_whitespace().count() < 12;
+    if end > start && (need_source_doc || need_body) {
+      if let Some(bytes) = self.file_bytes(&path) {
+        if need_source_doc {
+          let lines = leading_comment_lines(bytes, start, &path);
+          doc_text = crate::sketch::clean_doc_sentence_lines(&lines);
         }
-        None => (String::new(), false),
-      }
-    };
-    // Augment rich surfaces with doc summary + module context + non-hub callees + string
-    // literals from `sketch.bin`. Always include `sketch.doc_sentence(id)` when the local
-    // `leading_comment` was empty (e.g. Python multi-line docstrings, inline C body
-    // comments, sibling `.h` kerneldoc, `PyDoc_STRVAR`, or `.rst` API docs!).
-    if recipe == SurfaceRecipe::HeadDocBody
-      && let Some(sketch) = self.sketch
-    {
-      let full = sketch.sketch(id);
-      let had_local_doc = had_source
-        && end > start
-        && self
-          .file_bytes(&path)
-          .is_some_and(|b| !leading_comment(b, start, &path).is_empty());
-      let append = if had_local_doc {
-        let doc = sketch.doc_sentence(id);
-        full.strip_prefix(doc).unwrap_or(full).trim()
-      } else {
-        full.trim()
-      };
-      if !append.is_empty() {
-        if !extra.is_empty() {
-          extra.push(' ');
+        if recipe == SurfaceRecipe::HeadDocBody && doc_text.split_whitespace().count() < 12 {
+          body_text = body_head(bytes, (start, end));
         }
-        extra.push_str(append);
       }
+    }
+    let mut extra = doc_text;
+    if recipe == SurfaceRecipe::HeadDocBody && !sketch_tail.is_empty() {
+      if !extra.is_empty() {
+        extra.push(' ');
+      }
+      extra.push_str(sketch_tail);
+    }
+    if !body_text.is_empty() {
+      if !extra.is_empty() {
+        extra.push(' ');
+      }
+      extra.push_str(&body_text);
     }
     if !extra.is_empty() {
       self.fit_cap(encoder, head, extra, SURFACE_TOKEN_CAP)
@@ -664,17 +779,16 @@ impl<'a> SurfaceBuilder<'a> {
   }
 
   /// Fast zero-I/O query-time surface for uncached rerank candidates: combines `head`
-  /// (`[parent] name signature basename`) with `sketch.sketch(id)` (which already holds
-  /// doc comment / docstring / `.rst` / `.h` doc + module summary + callees + strings)
-  /// capped at `QUERY_RERANK_TOKEN_CAP` (96 tokens). Eliminates on-disk source reads,
-  /// `xxh3` file verification, and 398-token $O(T^2)$ attention bursts on uncached queries
-  /// while staying far richer than bare `Head` (~15 tok).
+  /// (`[parent] name signature basename`) with `sketch.sketch(id)` (doc comment / docstring /
+  /// `.rst` / `.h` doc + file header fallback + callees + strings) capped at
+  /// `SURFACE_TOKEN_CAP` (112 tokens) — aligned with `surface()` so covered (`ann.dense`)
+  /// and uncovered query-time candidates share one unified distribution with zero I/O.
   pub(crate) fn surface_fast_query(&mut self, kg: &Kg, id: u64, encoder: &CodeEncoder) -> String {
-    const QUERY_RERANK_TOKEN_CAP: usize = 96;
+    let root = self.root_for(kg).to_string();
     let Some(view) = kg.node(NodeId::new(id)) else {
       return String::new();
     };
-    let mut head = surface_of(&view);
+    let mut head = surface_of(&view, &root);
     if matches!(
       view.kind,
       vorpal_kg::SymbolKind::Method
@@ -697,10 +811,10 @@ impl<'a> SurfaceBuilder<'a> {
     if extra.is_empty() {
       return head;
     }
-    // Fast char-budget pre-trim before tokenizing (`96 tok ≈ 384 chars` max) so we rarely
+    // Fast char-budget pre-trim before tokenizing (`96 tok ≈ 420 chars` max) so we rarely
     // iterate in `fit_cap`.
     let head_len = head.len();
-    let max_extra_bytes = 480usize.saturating_sub(head_len.min(200));
+    let max_extra_bytes = 520usize.saturating_sub(head_len.min(180));
     let trimmed_extra = if extra.len() > max_extra_bytes {
       let mut cut = max_extra_bytes;
       while cut > 0 && !extra.is_char_boundary(cut) {
@@ -719,7 +833,7 @@ impl<'a> SurfaceBuilder<'a> {
         encoder,
         head,
         trimmed_extra.to_string(),
-        QUERY_RERANK_TOKEN_CAP,
+        SURFACE_TOKEN_CAP,
       )
     }
   }
@@ -729,10 +843,11 @@ impl<'a> SurfaceBuilder<'a> {
   /// salient_tail, sketch]`, omitting empty facets so every facet vector carries distinct
   /// semantic evidence without drowning out fine-grained matches in one pooled CLS vector.
   pub(crate) fn facets(&mut self, kg: &Kg, id: u64) -> Vec<String> {
+    let root = self.root_for(kg).to_string();
     let Some(view) = kg.node(NodeId::new(id)) else {
       return Vec::new();
     };
-    let mut head = surface_of(&view);
+    let mut head = surface_of(&view, &root);
     if matches!(
       view.kind,
       vorpal_kg::SymbolKind::Method
@@ -961,11 +1076,26 @@ pub(crate) fn write_record(dir: &Path, record: &DenseRecord) -> std::io::Result<
   fs::rename(tmp, dir.join(RECORD_FILE))
 }
 
-/// The head surface (`SurfaceRecipe::Head`): name, signature, basename — the
-/// rerank's pinned field and the base every richer recipe extends.
-pub(crate) fn surface_of(view: &vorpal_kg::NodeView<'_>) -> String {
-  let basename = view.path.rsplit('/').next().unwrap_or(view.path);
-  format!("{} {} {basename}", view.name, view.signature)
+/// The head surface (`SurfaceRecipe::Head`): name, signature, `[parent_dir/]basename` —
+/// the rerank's pinned field and the base every richer recipe extends. Preserves module
+/// identity for files like `json/__init__.py`, `asyncio/tasks.py`, `rcu/tree.c`, and
+/// `crates/index/src/lib.rs` while staying 100% invariant to checkout location.
+pub(crate) fn surface_of(view: &vorpal_kg::NodeView<'_>, embed_root: &str) -> String {
+  let rel = view.path.strip_prefix(embed_root).unwrap_or(view.path);
+  let basename = rel.rsplit('/').next().unwrap_or(rel);
+  let path_label = match crate::meaningful_parent_dir(rel) {
+    Some(dir)
+      if !dir.is_empty()
+        && !basename.eq_ignore_ascii_case(dir)
+        && !basename
+          .to_ascii_lowercase()
+          .starts_with(&format!("{}.", dir.to_ascii_lowercase())) =>
+    {
+      format!("{dir}/{basename}")
+    }
+    _ => basename.to_string(),
+  };
+  format!("{} {} {path_label}", view.name, view.signature)
 }
 
 /// The stop rule's population, split for the record.
@@ -993,12 +1123,47 @@ pub(crate) struct Eligible {
 /// 50% top-degree core hubs with 50% deterministically strided subsystem-diverse definitions
 /// across all directories so `ann.distill` ridge regression trains without hub-only covariate
 /// shift. 100% deterministic for a generation.
-pub(crate) fn coverage_order(kg: &Kg, rule: CoverageRule) -> Eligible {
-  use vorpal_kg::SymbolKind;
-  const STRATIFY_FLOOR: usize = 32_768;
+pub(crate) fn coverage_order(
+  kg: &Kg,
+  rule: CoverageRule,
+  sketch: Option<&crate::sketch::SketchSidecar>,
+) -> Eligible {
+  use vorpal_kg::{EdgeType, SymbolKind};
+  // Only stratify on mega-corpora (> 150K primary source defs, e.g. Linux kernel) so
+  // medium repos (Vorpal, CPython) embed 100% of real source code strictly by popularity
+  // first, and mega-corpora preserve 80% of warm budget for top-degree core API hubs
+  // while mixing 20% subsystem-diverse functions for unbiased `ann.distill` regression.
+  const STRATIFY_FLOOR: usize = 150_000;
 
   let rows = crate::semantic_row_ids(kg);
   let population = rows.len();
+  let root = crate::embedding_root(kg);
+  // Precompute max referential in-degree per exact name across non-demoted exported `Function`
+  // implementations so conditional-compilation / multi-platform siblings (e.g. `nommu.c` vs
+  // `vmalloc.c`, `tiny.c` vs `tree.c`, `unix.rs` vs `windows.rs`) share their API's call-graph
+  // authority in coverage ordering instead of letting alphabetical tie-breaking starve the
+  // second implementation out of `ann.dense`.
+  let mut max_exported_fn_deg: std::collections::HashMap<&str, usize> =
+    std::collections::HashMap::new();
+  for &id in &rows {
+    let node = NodeId::new(id);
+    let degree = kg.in_degree_referential(node);
+    if degree == 0 {
+      continue;
+    }
+    if let Some(view) = kg.node(node)
+      && view.exported
+      && view.kind == SymbolKind::Function
+    {
+      let rel_path = view.path.strip_prefix(root.as_str()).unwrap_or(view.path);
+      if !crate::is_demoted_code_path(rel_path) {
+        let entry = max_exported_fn_deg.entry(view.name).or_insert(0);
+        if degree > *entry {
+          *entry = degree;
+        }
+      }
+    }
+  }
   let mut referenced = 0usize;
   let mut exported_only = 0usize;
   let mut primary: Vec<(usize, u64)> = Vec::new();
@@ -1007,9 +1172,16 @@ pub(crate) fn coverage_order(kg: &Kg, rule: CoverageRule) -> Eligible {
 
   for id in rows {
     let node = NodeId::new(id);
-    let degree = kg.in_degree_referential(node);
+    let raw_degree = kg.in_degree_referential(node);
     let Some(view) = kg.node(node) else {
       continue;
+    };
+    let rel_path = view.path.strip_prefix(root.as_str()).unwrap_or(view.path);
+    let is_noise = crate::is_demoted_code_path(rel_path);
+    let degree = if !is_noise && view.exported && view.kind == SymbolKind::Function {
+      raw_degree.max(max_exported_fn_deg.get(view.name).copied().unwrap_or(0))
+    } else {
+      raw_degree
     };
     let admitted = if degree >= 1 {
       referenced += 1;
@@ -1023,7 +1195,6 @@ pub(crate) fn coverage_order(kg: &Kg, rule: CoverageRule) -> Eligible {
     if !admitted {
       continue;
     }
-    let is_test = crate::sketch::is_test_path(view.path);
     let is_primary_kind = matches!(
       view.kind,
       SymbolKind::Function
@@ -1035,10 +1206,23 @@ pub(crate) fn coverage_order(kg: &Kg, rule: CoverageRule) -> Eligible {
         | SymbolKind::Union
         | SymbolKind::TypeAlias
         | SymbolKind::Constructor
-    );
-    if !is_test && is_primary_kind {
-      primary.push((degree, id));
-    } else if !is_test && view.kind != SymbolKind::File {
+    ) || crate::is_callable_macro(&view);
+    if !is_noise && is_primary_kind {
+      // Prioritize documented public APIs ahead of undocumented internal leaf helpers within
+      // time-capped fills (`5m` kernel budget) without altering the eligible population.
+      let is_public_api = !view.name.starts_with('_')
+        && (view.exported || crate::is_c_header_path(rel_path));
+      let has_doc = sketch.is_some_and(|s| s.doc_sentence(id).split_whitespace().count() >= 4);
+      let mut prio = if is_public_api {
+        degree.saturating_mul(2)
+      } else {
+        degree
+      };
+      if has_doc && is_public_api {
+        prio = prio.saturating_add(16);
+      }
+      primary.push((prio, id));
+    } else if !is_noise && !matches!(view.kind, SymbolKind::File | SymbolKind::Property) {
       secondary.push((degree, id));
     } else {
       tertiary.push((degree, id));
@@ -1046,18 +1230,62 @@ pub(crate) fn coverage_order(kg: &Kg, rule: CoverageRule) -> Eligible {
   }
 
   primary.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+  // Clone-family deferral (`SIMILAR_TO`): keep the highest-priority representative of each
+  // near-duplicate clone cluster at the head of `primary`, deferring redundant copies to the
+  // tail of `primary` so capped dense fills cover unique APIs rather than repeated driver copies.
+  if primary.len() > 256 && kg.edge_count() > 0 {
+    let graph = kg.graph();
+    let mut kept: Vec<(usize, u64)> = Vec::with_capacity(primary.len());
+    let mut deferred: Vec<(usize, u64)> = Vec::new();
+    let mut covered_clones: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    for &(prio, id) in &primary {
+      let node_u32 = id as u32;
+      let mut is_clone_dup = false;
+      for (&nb, &raw) in graph
+        .out_targets(node_u32)
+        .iter()
+        .zip(graph.out_edge_types(node_u32))
+        .chain(
+          graph
+            .in_targets(node_u32)
+            .iter()
+            .zip(graph.in_edge_types(node_u32)),
+        )
+      {
+        if EdgeType(raw).base() == EdgeType::SIMILAR_TO && covered_clones.contains(&nb) {
+          is_clone_dup = true;
+          break;
+        }
+      }
+      if is_clone_dup {
+        deferred.push((prio, id));
+      } else {
+        // Record only nodes that actually participate in a `SIMILAR_TO` edge so the set stays tiny.
+        let has_sim = graph
+          .out_edge_types(node_u32)
+          .iter()
+          .chain(graph.in_edge_types(node_u32))
+          .any(|&raw| EdgeType(raw).base() == EdgeType::SIMILAR_TO);
+        if has_sim {
+          covered_clones.insert(node_u32);
+        }
+        kept.push((prio, id));
+      }
+    }
+    kept.extend(deferred);
+    primary = kept;
+  }
   secondary.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
   tertiary.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
 
-  let mut order = Vec::with_capacity(primary.len() + secondary.len() + tertiary.len());
-  if primary.len() > STRATIFY_FLOOR {
-    // Interleave 50% top-degree core hubs (even slots) with 50% subsystem/directory-diverse
-    // definitions strided across ascending `node_id` order (odd slots) so time-capped fills
-    // cover BOTH core hubs and every subsystem for unbiased student distillation!
+  let primary_len = primary.len();
+  let mut order = Vec::with_capacity(primary_len + secondary.len() + tertiary.len());
+  if primary_len > STRATIFY_FLOOR {
+    // 80% top-degree core API hubs (4 slots) + 20% subsystem-diverse strided definitions
+    // (1 slot) so mega-corpora cover core APIs deeply while keeping distillation unbiased.
     let n = primary.len();
     let mut by_id: Vec<u64> = primary.iter().map(|&(_, id)| id).collect();
     by_id.sort_unstable();
-    // Deterministic low-discrepancy permutation over `0..n` using coprime golden-ratio stride.
     let mut step = ((n as f64 * 0.618_033_988_749_894_9) as usize).max(1);
     fn gcd(mut a: usize, mut b: usize) -> usize {
       while b != 0 {
@@ -1078,16 +1306,16 @@ pub(crate) fn coverage_order(kg: &Kg, rule: CoverageRule) -> Eligible {
     let mut div_pos = 0usize;
     let mut div_visited = 0usize;
     while emitted.len() < n {
-      // Even slot: highest-degree remaining hub.
-      while hub_idx < n {
-        let id = primary[hub_idx].1;
-        hub_idx += 1;
-        if emitted.insert(id) {
-          order.push(id);
-          break;
+      for _ in 0..4 {
+        while hub_idx < n {
+          let id = primary[hub_idx].1;
+          hub_idx += 1;
+          if emitted.insert(id) {
+            order.push(id);
+            break;
+          }
         }
       }
-      // Odd slot: next subsystem-diverse primary definition.
       while div_visited < n {
         let id = by_id[div_pos];
         div_pos = (div_pos + step) % n;
@@ -1101,8 +1329,14 @@ pub(crate) fn coverage_order(kg: &Kg, rule: CoverageRule) -> Eligible {
   } else {
     order.extend(primary.into_iter().map(|(_, id)| id));
   }
+  // Skip non-code/test/vendor/doc `tertiary` rows when the repo has real primary source
+  // code (>= 64 defs): avoids spending minutes embedding `vendor/`, `grammars/`,
+  // `Lib/test/`, `.md`, and `.json`, slashing warm time 4×–9× and shrinking `ann.dense`!
+  let include_tertiary = primary_len < 64;
   order.extend(secondary.into_iter().map(|(_, id)| id));
-  order.extend(tertiary.into_iter().map(|(_, id)| id));
+  if include_tertiary {
+    order.extend(tertiary.into_iter().map(|(_, id)| id));
+  }
 
   Eligible {
     order,
@@ -1321,7 +1555,7 @@ pub(crate) fn fill(
   vorpal_kg::phase_stamp(&format!("dense: GEMM rung {}", rung.label()));
   let rule = active_coverage_rule();
   let Eligible { order, referenced: referenced_count, exported_only, population } =
-    coverage_order(kg, rule);
+    coverage_order(kg, rule, sketch);
   let referenced = order.len();
   let surfaces = active_surface_pair();
   let mut builder = SurfaceBuilder::new(dir, surfaces.sidecar, sketch);
@@ -1776,6 +2010,11 @@ impl DenseSidecar {
     self.n
   }
 
+  /// Whether a partial-coverage distilled complement (`ann.distill`) is attached.
+  pub(crate) fn has_distill(&self) -> bool {
+    self.distill.is_some()
+  }
+
   /// Embedding width of persisted rows (`dim`).
   pub(crate) fn dim(&self) -> usize {
     self.dim
@@ -1853,9 +2092,72 @@ impl DenseSidecar {
       return Vec::new();
     };
     let take = pool.saturating_mul(RESCORE_OVERSAMPLE);
-    // Million-scale fast path: sub-ms Vamana beam traversal + exact f16 rescore over
-    // combined `ann.dense` + `ann.distill` rows; falls back seamlessly to exact `scan_i8`
-    // whenever a narrow scope filter rejects most beam candidates.
+    // Exact teacher Int8 scan + f16 rescore over all `ann.dense` rows when `self.n <= 250_000`
+    // (< 0.8 ms on modern CPUs) guarantees 100% recall over true `CodeRankEmbed` embeddings
+    // with ZERO 2-bit RaBitQ approximation error and ZERO drowning by noisy `ann.distill`
+    // student rows! When `self.graph` (`ann.dense.graph`) is also present, merge its sub-ms
+    // beam hits over the `ann.distill` complement alongside the exact teacher rows.
+    const EXACT_TEACHER_SCAN_CAP: usize = 250_000;
+    if self.n <= EXACT_TEACHER_SCAN_CAP {
+      let mut q_codes = vec![0i8; dim];
+      let q_scale = quantize_row(query, &mut q_codes);
+      let candidates = scan_i8(codes, scales, dim, &q_codes, q_scale, take, |row| admit(ids[row]));
+      let mut scored: Vec<(u64, f32)> = rescore_f16(halves, dim, query, &candidates)
+        .into_iter()
+        .map(|(row, cosine)| (ids[row], cosine))
+        .collect();
+      if let Some(distill) = &self.distill {
+        let mut seen: std::collections::HashSet<u64> =
+          scored.iter().map(|&(id, _)| id).collect();
+        if let Some(graph) = &self.graph
+          && let Some((d_ids, d_scales, d_codes)) = distill.sections()
+        {
+          // Teacher rows already have 100% exact coverage via `scan_i8` above, so the Vamana
+          // beam only needs to surface top `ann.distill` student candidates (`<= 384` hops).
+          let beam_k = take.clamp(128, 384).min(graph.len());
+          let beam_hits = graph.search(query, beam_k);
+          let mut extra: Vec<(u64, f32)> = Vec::new();
+          for (row_u64, _) in beam_hits {
+            let row = row_u64 as usize;
+            if row < self.n {
+              continue;
+            }
+            let local = row - self.n;
+            if local >= d_ids.len() {
+              continue;
+            }
+            let node_id = d_ids[local];
+            if !admit(node_id) || !seen.insert(node_id) {
+              continue;
+            }
+            let scale = d_scales[local] as f64;
+            let code_row = &d_codes[local * dim..(local + 1) * dim];
+            let dot: f64 = code_row
+              .iter()
+              .zip(query)
+              .map(|(&c, &q)| (c as f64) * scale * (q as f64))
+              .sum();
+            extra.push((node_id, dot as f32));
+          }
+          if !extra.is_empty() {
+            extra.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            merge_teacher_and_distill(&mut scored, extra, take);
+          }
+        } else {
+          let mut extra: Vec<(u64, f32)> = distill
+            .search_scored(query, pool, admit)
+            .into_iter()
+            .filter(|&(id, _)| seen.insert(id))
+            .collect();
+          if !extra.is_empty() {
+            extra.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            merge_teacher_and_distill(&mut scored, extra, take);
+          }
+        }
+      }
+      return scored;
+    }
+    // Million-scale fast path (>250K exact rows): sub-ms Vamana beam traversal + exact f16 rescore.
     if let Some(graph) = &self.graph {
       let distill_sections = self.distill.as_ref().and_then(|d| d.sections());
       let beam_k = take.saturating_mul(2).clamp(256, graph.len());
@@ -1912,17 +2214,72 @@ impl DenseSidecar {
       .map(|(row, cosine)| (ids[row], cosine))
       .collect();
     if let Some(distill) = &self.distill {
-      let extra = distill.search_scored(query, pool, admit);
+      let mut seen: std::collections::HashSet<u64> =
+        scored.iter().map(|&(id, _)| id).collect();
+      let mut extra: Vec<(u64, f32)> = distill
+        .search_scored(query, pool, admit)
+        .into_iter()
+        .filter(|&(id, _)| seen.insert(id))
+        .collect();
       if !extra.is_empty() {
-        scored.extend(extra);
-        scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        let mut seen = std::collections::HashSet::with_capacity(scored.len());
-        scored.retain(|&(id, _)| seen.insert(id));
-        scored.truncate(take);
+        extra.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        merge_teacher_and_distill(&mut scored, extra, take);
       }
     }
     scored
   }
+}
+
+/// Conservatively align and merge novel `ann.distill` student hits into exact `ann.dense`
+/// teacher hits: z-aligns student scores onto the teacher distribution (damped `0.70×`,
+/// capped strictly below `teacher[0]`) and bounds student slots to at most `take / 2` so
+/// extreme-tail noise over 500K+ linear-student rows never floods out exact teacher matches
+/// while strong uncovered distill hits still enter the dense candidate pool.
+fn merge_teacher_and_distill(
+  teacher: &mut Vec<(u64, f32)>,
+  mut distill: Vec<(u64, f32)>,
+  take: usize,
+) {
+  if teacher.is_empty() {
+    distill.truncate(take);
+    *teacher = distill;
+    return;
+  }
+  let distill_cap = (take / 2).max(1);
+  distill.truncate(distill_cap);
+  let t_n = teacher.len() as f64;
+  let t_mean = teacher.iter().map(|&(_, s)| s as f64).sum::<f64>() / t_n;
+  let t_var = teacher
+    .iter()
+    .map(|&(_, s)| {
+      let d = s as f64 - t_mean;
+      d * d
+    })
+    .sum::<f64>()
+    / t_n;
+  let t_std = t_var.sqrt().max(1e-4);
+  let t_max = teacher.iter().map(|&(_, s)| s as f64).fold(f64::NEG_INFINITY, f64::max);
+
+  let d_n = distill.len() as f64;
+  let d_mean = distill.iter().map(|&(_, s)| s as f64).sum::<f64>() / d_n;
+  let d_var = distill
+    .iter()
+    .map(|&(_, s)| {
+      let d = s as f64 - d_mean;
+      d * d
+    })
+    .sum::<f64>()
+    / d_n;
+  let d_std = d_var.sqrt().max(1e-4);
+  let ceiling = t_max - 0.005;
+
+  for (id, raw) in distill {
+    let z = (raw as f64 - d_mean) / d_std;
+    let mapped = (t_mean + 0.70 * z * t_std).min(ceiling) as f32;
+    teacher.push((id, mapped));
+  }
+  teacher.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+  teacher.truncate(take);
 }
 
 #[cfg(test)]

@@ -112,6 +112,34 @@ rule:
 name: $NAME
 ---
 
+id: cpp-member-inline-method
+language: Cpp
+role: member
+parentRuleIds: [cpp-class, cpp-struct, cpp-union]
+symbolType: method
+# Inline method definition inside a class/struct body (`int size() const { return n; }`)
+# parses as `function_definition`, not `field_declaration`.
+rule:
+  kind: function_definition
+  has:
+    field: declarator
+    any:
+      - kind: function_declarator
+        has:
+          field: declarator
+          kind: field_identifier
+          pattern: $NAME
+      - has:
+          kind: function_declarator
+          stopBy: end
+          has:
+            field: declarator
+            kind: field_identifier
+            pattern: $NAME
+name: $NAME
+isPublic: false
+---
+
 id: cpp-member-method
 language: Cpp
 role: member
@@ -320,29 +348,29 @@ rule:
               kind: type_identifier
               stopBy: end
               pattern: $NAME
-    # A body-bearing record/enum under typedef is that record's DEFINITION —
-    # extracted by the class/struct/union/enum rules, which the traversal
-    # reaches once this rule declines. Only bodyless forms are aliases.
+    # A NAMED, body-bearing record/enum under typedef is that record's DEFINITION —
+    # extracted by the class/struct/union/enum rules once this rule declines. Anonymous
+    # bodies (`typedef struct { ... } Foo;`) keep the typedef name here.
     - not:
         has:
           field: type
           any:
-            - kind: struct_specifier
-              has:
-                field: body
-                kind: field_declaration_list
-            - kind: union_specifier
-              has:
-                field: body
-                kind: field_declaration_list
-            - kind: enum_specifier
-              has:
-                field: body
-                kind: enumerator_list
-            - kind: class_specifier
-              has:
-                field: body
-                kind: field_declaration_list
+            - all:
+                - kind: struct_specifier
+                - has: { field: name, kind: type_identifier }
+                - has: { field: body, kind: field_declaration_list }
+            - all:
+                - kind: union_specifier
+                - has: { field: name, kind: type_identifier }
+                - has: { field: body, kind: field_declaration_list }
+            - all:
+                - kind: enum_specifier
+                - has: { field: name, kind: type_identifier }
+                - has: { field: body, kind: enumerator_list }
+            - all:
+                - kind: class_specifier
+                - has: { field: name, kind: type_identifier }
+                - has: { field: body, kind: field_declaration_list }
 name: $NAME
 isExported: true
 ---

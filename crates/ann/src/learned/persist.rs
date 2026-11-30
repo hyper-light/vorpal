@@ -38,7 +38,7 @@ use crate::learned::pool::{Abtt, SentenceComponents, UsifWeighting};
 /// offset/permutation tables, term blobs. v4: eigenbasis-rotated rows with canonical
 /// post-uSIF coordinate ordering and compact `sentence_mode` header field (mode 0 =
 /// full sentence vectors, mode 1 = `u32` canonical coordinate indices).
-pub const LEARNED_MODEL_VERSION: u32 = 4;
+pub const LEARNED_MODEL_VERSION: u32 = 5;
 
 const MAGIC: &[u8; 4] = b"VMD1";
 
@@ -544,7 +544,9 @@ use vorpal_mem::{
   AccessPattern, CorpusProbe, Hotness, MappedStore, PodColumn, ResourcePolicy, StoreKind,
 };
 
-use crate::learned::model::{TokenLexicon, embed_text_via, embed_tokens_via, fnv1a64};
+use crate::learned::model::{
+  TokenLexicon, embed_text_via, embed_tokens_via, embed_weighted_tokens_via, fnv1a64,
+};
 
 /// Full `xxh3_128` verification threshold for [`ModelView::open`]: files at or below
 /// 4 MiB hash in <0.3 ms (keeping eager byte-level tamper detection for small corpora
@@ -844,6 +846,11 @@ impl ModelView {
   /// Uses the single-lookup `word_row_and_freq` path and stack scratch buffers (`dim <= 256`).
   pub fn embed_tokens_into<S: AsRef<str>>(&self, tokens: &[S], out: &mut [f32]) {
     embed_tokens_via(self, tokens, out);
+  }
+
+  /// Embed field-weighted `(token, weight)` pairs — bit-identical to [`LearnedModel`].
+  pub fn embed_weighted_tokens_into<S: AsRef<str>>(&self, weighted: &[(S, f32)], out: &mut [f32]) {
+    embed_weighted_tokens_via(self, weighted, out);
   }
 
   fn cache_slots(&self) -> &[AtomicU64] {

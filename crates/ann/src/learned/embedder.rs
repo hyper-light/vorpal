@@ -17,7 +17,9 @@ use crate::learned::persist::ModelView;
 /// vectors — the same contract `LEXICAL_EMBED_VERSION` carries for the default.
 /// v2: Pantel–Lin PPMI discount, word-only factorization with frequency-weighted gram
 /// folding, scale-matched OOV gram averaging, and Block Lanczos SVD.
-pub const LEARNED_EMBED_VERSION: u32 = 2;
+/// v3: node surfaces incorporate enclosing container + meaningful tree-relative parent directory.
+/// v4: field-weighted uSIF pooling + non-demoted primary training + 1-hop call-graph pairs.
+pub const LEARNED_EMBED_VERSION: u32 = 4;
 
 /// The two backings of one embedder: the owned in-RAM model (the BUILD side — training
 /// just produced it and still has to persist it) and the zero-copy mapped view (the
@@ -84,6 +86,18 @@ impl LearnedStaticEmbedder {
     match &self.backing {
       ModelBacking::Owned(model) => model.embed_tokens_into(tokens, out),
       ModelBacking::Mapped(view) => view.embed_tokens_into(tokens, out),
+    }
+  }
+
+  /// Embed field-weighted `(token, weight)` pairs directly into `out` (owned or mapped).
+  pub fn embed_weighted_tokens_into<S: AsRef<str>>(
+    &self,
+    weighted: &[(S, f32)],
+    out: &mut [f32],
+  ) {
+    match &self.backing {
+      ModelBacking::Owned(model) => model.embed_weighted_tokens_into(weighted, out),
+      ModelBacking::Mapped(view) => view.embed_weighted_tokens_into(weighted, out),
     }
   }
 

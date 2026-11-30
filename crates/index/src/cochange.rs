@@ -535,6 +535,7 @@ pub(crate) fn commit_symbol_pairs(src: &Path, kg: &vorpal_kg::Kg) -> Vec<(String
       view.kind,
       vorpal_kg::SymbolKind::File | vorpal_kg::SymbolKind::Import | vorpal_kg::SymbolKind::Macro
     ) || view.name.is_empty()
+      || crate::is_non_code_doc_path(view.path)
     {
       continue;
     }

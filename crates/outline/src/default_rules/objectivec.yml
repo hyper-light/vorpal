@@ -52,6 +52,14 @@ rule:
         kind: identifier
         pattern: $NAME
 name: '$NAME'
+# Internal linkage parity with C/C++: `static` C functions in `.m`/`.mm`/`.h` are TU-local
+# (header `static inline`s still resolve via `#include`/`#import` reachability).
+isExported:
+  not:
+    has:
+      kind: storage_class_specifier
+      regex: ^static$
+swallowRecovery: true
 ---
 id: objc-property
 language: ObjectiveC

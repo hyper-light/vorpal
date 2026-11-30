@@ -18,8 +18,8 @@ transform:
   SIG:
     replace:
       source: $BODYLESS
-      replace: '\n[\s\S]*$'
-      by: ''
+      replace: '\s*\n\s*'
+      by: ' '
 name: '$NAME'
 signature: '$SIG'
 ---
@@ -83,8 +83,8 @@ transform:
   SIG:
     replace:
       source: $BODYLESS
-      replace: '\n[\s\S]*$'
-      by: ''
+      replace: '\s*\n\s*'
+      by: ' '
 name: '$NAME'
 signature: '$SIG'
 ---
@@ -249,7 +249,7 @@ transform:
   SIG:
     replace:
       source: $BODYLESS
-      replace: '\n[\s\S]*$'
-      by: ''
+      replace: '\s*\n\s*'
+      by: ' '
 name: '$NAME'
 signature: '$SIG'

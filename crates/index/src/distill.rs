@@ -43,7 +43,7 @@ use crate::sketch::SketchSidecar;
 pub(crate) const DISTILL_FILE: &str = "ann.distill";
 pub(crate) const DISTILL_RECORD_FILE: &str = "ann.distill.json";
 const MAGIC: &[u8; 4] = b"VDSL";
-pub(crate) const VERSION: u32 = 5;
+pub(crate) const VERSION: u32 = 6;
 /// Fixed header: magic(4) + version(4) + stamp(8) + base_coverage(8) + n(8) + dim(4) + pad(4).
 const HEADER_BYTES: usize = 40;
 /// Neural vocabulary bridge sidecar (`ann.vocab.dense`, Wave C1): persists the quantized
@@ -279,20 +279,28 @@ fn write_sidecar(
 }
 
 /// Tokenize one eligible definition into its four structural fields:
-/// `[name, container+signature+basename, doc_sentence, behaviour_sketch]`.
+/// `[name, container+parent_dir+signature+basename, doc_sentence, behaviour_sketch]`.
 fn definition_field_tokens(
   kg: &Kg,
   id: u64,
   sketch: Option<&SketchSidecar>,
   abbrev: Option<&crate::abbrev::AbbrevTable>,
+  embed_root: &str,
 ) -> [Vec<String>; NUM_FIELDS] {
   let Some(view) = kg.node(NodeId::new(id)) else {
     return Default::default();
   };
+  if crate::is_non_code_doc_path(view.path) {
+    return Default::default();
+  }
   let name = vorpal_ann::tokenize(view.name);
 
   let mut ctx = vorpal_ann::tokenize(view.signature);
-  let basename = view.path.rsplit('/').next().unwrap_or(view.path);
+  let rel = view.path.strip_prefix(embed_root).unwrap_or(view.path);
+  let basename = rel.rsplit('/').next().unwrap_or(rel);
+  if let Some(dir) = crate::meaningful_parent_dir(rel) {
+    ctx.extend(vorpal_ann::tokenize(dir));
+  }
   ctx.extend(vorpal_ann::tokenize(basename));
   let containers = crate::postings::enclosing_container_names(kg, NodeId::new(id));
   if let Some(parent) = containers.first() {
@@ -1809,7 +1817,7 @@ pub(crate) fn build_for_partial_dense(
   }
   let dim = encoder.dim();
   let rule = active_coverage_rule();
-  let eligible = coverage_order(kg, rule);
+  let eligible = coverage_order(kg, rule, sketch);
   let total = eligible.order.len();
   let covered = dense_record.coverage.min(total);
   if covered == 0 || covered >= total {
@@ -1826,6 +1834,7 @@ pub(crate) fn build_for_partial_dense(
   }
 
   let abbrev = crate::abbrev::AbbrevTable::load(dir, stamp);
+  let embed_root = crate::embedding_root(kg);
 
   // Step 1: Zero-retention streaming token counts in 4,096-node chunks (O(vocab) RAM).
   let chunk_counts: Vec<(HashMap<String, u64>, u64)> = eligible
@@ -1835,7 +1844,7 @@ pub(crate) fn build_for_partial_dense(
       let mut local: HashMap<String, u64> = HashMap::new();
       let mut events = 0u64;
       for &id in chunk {
-        let fields = definition_field_tokens(kg, id, sketch, abbrev.as_ref());
+        let fields = definition_field_tokens(kg, id, sketch, abbrev.as_ref(), &embed_root);
         for field in fields {
           events += field.len() as u64;
           for tok in field {
@@ -1927,7 +1936,7 @@ pub(crate) fn build_for_partial_dense(
   // 100%-sample Golub–Heath–Wahba analytic LOO-CV** (Wave C1).
   let covered_fields: Vec<[Vec<String>; NUM_FIELDS]> = eligible.order[..covered]
     .par_iter()
-    .map(|&id| definition_field_tokens(kg, id, sketch, abbrev.as_ref()))
+    .map(|&id| definition_field_tokens(kg, id, sketch, abbrev.as_ref(), &embed_root))
     .collect();
   let field_model = FieldRidgeModel::fit(covered, dim, &true_anchor_rows, |row, out| {
     let mut any = false;
@@ -2028,7 +2037,7 @@ pub(crate) fn build_for_partial_dense(
           )
         },
         |(f_scratch, c_scratch, o_scratch, k_scratch), (out, &id)| {
-          let fields = definition_field_tokens(kg, id, sketch, abbrev.as_ref());
+          let fields = definition_field_tokens(kg, id, sketch, abbrev.as_ref(), &embed_root);
           let mut any = false;
           for f in 0..NUM_FIELDS {
             any |= pool_field_into(&fields[f], &vocab_map, &token_vecs, dim, &mut f_scratch[f]);
@@ -2522,18 +2531,19 @@ pub(crate) fn ensure_vocab_dense(
   let started = std::time::Instant::now();
   let dim = encoder.dim();
   let rule = active_coverage_rule();
-  let eligible = coverage_order(kg, rule);
+  let eligible = coverage_order(kg, rule, sketch);
   if eligible.order.is_empty() {
     return Ok(());
   }
   let abbrev = crate::abbrev::AbbrevTable::load(dir, stamp);
+  let embed_root = crate::embedding_root(kg);
   let chunk_counts: Vec<HashMap<String, u64>> = eligible
     .order
     .par_chunks(STREAM_CHUNK)
     .map(|chunk| {
       let mut local: HashMap<String, u64> = HashMap::new();
       for &id in chunk {
-        for field in definition_field_tokens(kg, id, sketch, abbrev.as_ref()) {
+        for field in definition_field_tokens(kg, id, sketch, abbrev.as_ref(), &embed_root) {
           for tok in field {
             *local.entry(tok).or_insert(0) += 1;
           }

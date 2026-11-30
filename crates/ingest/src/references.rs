@@ -880,6 +880,10 @@ const C_LIKE: RefSpec = RefSpec {
     qualifier: QualSource::None,
   }],
   types: TYPE_ID,
+  implements: &[ImplSpec {
+    kind: "base_class_clause",
+    target: None,
+  }],
   type_params: &["template_parameter_list"],
   static_callee_kinds: &["qualified_identifier"],
   method_callee_kinds: &["field_expression"],
