@@ -15,29 +15,40 @@ const UNVISITED: u32 = u32::MAX;
 /// Component size per node over the CALLS edges in `edges`. `n` bounds the id space;
 /// out-of-range endpoints (impossible in a sealed writer, tolerated totally) are skipped.
 pub(crate) fn scc_sizes(n: usize, edges: &EdgeLog) -> Vec<u32> {
-  // Counting-sort adjacency over calls edges only.
+  // Counting-sort adjacency over calls edges only. A node with no outgoing or no incoming
+  // calls edge cannot sit on a cycle: it keeps size 1, Tarjan never roots at it, and no
+  // adjacency row stores an edge into or out of it.
   let mut degree = vec![0u32; n + 1];
+  let mut has_caller = vec![false; n];
   let mut call_edges = 0usize;
   for (src, dst, etype) in edges.iter() {
     if etype.base() == EdgeType::CALLS && (src as usize) < n && (dst as usize) < n {
       degree[src as usize] += 1;
+      has_caller[dst as usize] = true;
       call_edges += 1;
     }
   }
+  let cyclic: Vec<bool> = degree[..n]
+    .iter()
+    .zip(&has_caller)
+    .map(|(&out, &called)| out > 0 && called)
+    .collect();
+  drop(has_caller);
   let mut offsets = vec![0u32; n + 1];
   for i in 0..n {
     offsets[i + 1] = offsets[i] + degree[i];
   }
+  drop(degree);
   let mut adj = vec![0u32; call_edges];
-  let mut cursor = offsets.clone();
+  // `row_end[v]` closes v's row after the scatter: rows keep only edges between cyclic nodes.
+  let mut row_end = offsets[..n].to_vec();
   for (src, dst, etype) in edges.iter() {
-    if etype.base() == EdgeType::CALLS && (src as usize) < n && (dst as usize) < n {
-      adj[cursor[src as usize] as usize] = dst;
-      cursor[src as usize] += 1;
+    let (s, d) = (src as usize, dst as usize);
+    if etype.base() == EdgeType::CALLS && s < n && d < n && cyclic[s] && cyclic[d] {
+      adj[row_end[s] as usize] = dst;
+      row_end[s] += 1;
     }
   }
-  drop(cursor);
-  drop(degree);
 
   let mut index = vec![UNVISITED; n];
   let mut lowlink = vec![0u32; n];
@@ -49,7 +60,7 @@ pub(crate) fn scc_sizes(n: usize, edges: &EdgeLog) -> Vec<u32> {
   let mut frames: Vec<(u32, u32)> = Vec::new();
 
   for root in 0..n as u32 {
-    if index[root as usize] != UNVISITED {
+    if !cyclic[root as usize] || index[root as usize] != UNVISITED {
       continue;
     }
     frames.push((root, 0));
@@ -64,7 +75,7 @@ pub(crate) fn scc_sizes(n: usize, edges: &EdgeLog) -> Vec<u32> {
         on_stack[vi] = true;
       }
       let start = offsets[vi] as usize;
-      let end = offsets[vi + 1] as usize;
+      let end = row_end[vi] as usize;
       let mut descended = false;
       while (frame.1 as usize) < end - start {
         let w = adj[start + frame.1 as usize];
@@ -134,6 +145,49 @@ mod tests {
     edges.push(0, 1, EdgeType::CALLS.with_confidence(100));
     edges.push(1, 0, EdgeType::REFERENCES.with_confidence(100));
     assert_eq!(scc_sizes(2, &edges), vec![1, 1]);
+  }
+
+  /// Sizes equal the mutual-reachability class sizes of a naive closure, on seeded random
+  /// graphs mixing calls and non-calls edges, self-loops, and out-of-range endpoints.
+  #[test]
+  fn sizes_match_mutual_reachability_oracle() {
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let mut next = move || {
+      state ^= state << 13;
+      state ^= state >> 7;
+      state ^= state << 17;
+      state
+    };
+    for round in 0..48u64 {
+      let n = 1 + (round as usize * 7) % 30;
+      let mut log = EdgeLog::new();
+      let mut calls: Vec<(usize, usize)> = Vec::new();
+      for _ in 0..(round as usize * 5) % 70 {
+        let (s, d) = ((next() % (n as u64 + 2)) as u32, (next() % n as u64) as u32);
+        let etype = if next() % 4 == 0 { EdgeType::REFERENCES } else { EdgeType::CALLS };
+        log.push(s, d, etype.with_confidence(100));
+        if etype == EdgeType::CALLS && (s as usize) < n {
+          calls.push((s as usize, d as usize));
+        }
+      }
+      let mut reach = vec![vec![false; n]; n];
+      for (u, row) in reach.iter_mut().enumerate() {
+        row[u] = true;
+        let mut queue = vec![u];
+        while let Some(at) = queue.pop() {
+          for &(s, d) in &calls {
+            if s == at && !row[d] {
+              row[d] = true;
+              queue.push(d);
+            }
+          }
+        }
+      }
+      let expected: Vec<u32> = (0..n)
+        .map(|u| (0..n).filter(|&v| reach[u][v] && reach[v][u]).count() as u32)
+        .collect();
+      assert_eq!(scc_sizes(n, &log), expected, "round {round}");
+    }
   }
 
   #[test]

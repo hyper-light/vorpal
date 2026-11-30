@@ -167,10 +167,21 @@ impl<'a> SegmentBuilder<'a> {
     for (i, desc) in descs.iter().enumerate() {
       desc.encode(&mut buf, dir_offset as usize + i * DIR_ENTRY_LEN);
     }
+    // Column data regions ascend and never overlap, so each column copies into its own
+    // disjoint slice of the buffer in parallel.
+    let mut rest: &mut [u8] = &mut buf[..];
+    let mut rest_start = 0usize;
+    let mut regions: Vec<(&mut [u8], &[u8])> = Vec::with_capacity(ncols);
     for (col, desc) in self.columns.iter().zip(&descs) {
-      let off = desc.data_offset as usize;
-      buf[off..off + col.data.len()].copy_from_slice(col.data);
+      let (_, tail) = std::mem::take(&mut rest).split_at_mut(desc.data_offset as usize - rest_start);
+      let (region, tail) = tail.split_at_mut(col.data.len());
+      regions.push((region, col.data));
+      rest = tail;
+      rest_start = desc.data_offset as usize + col.data.len();
     }
+    regions
+      .into_par_iter()
+      .for_each(|(region, data)| region.copy_from_slice(data));
 
     let foff = footer_offset as usize;
     buf[foff..foff + 8].copy_from_slice(FOOTER_MAGIC);

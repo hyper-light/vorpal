@@ -1,9 +1,90 @@
 //! Directed CSR with an aligned edge-type payload column (read form, §9.3).
 //!
 //! Built by GVEL-style counting-scatter (degree histogram → prefix sum → scatter, §11.2): one
-//! pass to count, one to place, keeping the `etype` column in step with `targets`.
+//! pass to count, one to place, keeping the `etype` column in step with `targets`. Both passes
+//! split the ROW space into one contiguous range per pool thread: each range counts and places
+//! only its own rows while walking the edges in their original order, so every row fills in
+//! exactly the serial order and the bytes never depend on the thread count.
 
+use rayon::prelude::*;
 use vorpal_mem::{PodColumn, prefetch_read};
+
+/// Rows per partition when `node_count` rows split across `parts` workers.
+fn rows_per_part(node_count: usize, parts: usize) -> usize {
+  node_count.div_ceil(parts.max(1)).max(1)
+}
+
+/// Prefix row offsets (length `node_count + 1`) for one row per `keys` entry.
+///
+/// Panics when a key is outside `0..node_count`, as indexing the row table always did.
+fn row_offsets_of(node_count: usize, keys: &[u32], parts: usize) -> Vec<u64> {
+  let mut row_offsets = vec![0u64; node_count + 1];
+  let rows_per = rows_per_part(node_count, parts);
+  row_offsets[1..]
+    .par_chunks_mut(rows_per)
+    .enumerate()
+    .for_each(|(part, counts)| {
+      let lo = part * rows_per;
+      for &key in keys {
+        if let Some(count) = (key as usize).checked_sub(lo).and_then(|row| counts.get_mut(row)) {
+          *count += 1;
+        }
+      }
+    });
+  for i in 1..=node_count {
+    row_offsets[i] += row_offsets[i - 1];
+  }
+  assert_eq!(
+    row_offsets[node_count] as usize,
+    keys.len(),
+    "edge endpoint outside the node range"
+  );
+  row_offsets
+}
+
+/// Place every `(row, other, etype)` the `edges` walk yields into its row, rows filling in walk
+/// order. `edges` is walked once per partition; each partition writes only its own rows'
+/// disjoint slot range.
+fn scatter_rows<I, F>(row_offsets: &[u64], parts: usize, edges: F) -> (Vec<u32>, Vec<u16>)
+where
+  F: Fn() -> I + Sync,
+  I: Iterator<Item = (u32, u32, u16)>,
+{
+  let node_count = row_offsets.len() - 1;
+  let m = row_offsets[node_count] as usize;
+  let mut targets = vec![0u32; m];
+  let mut out_etypes = vec![0u16; m];
+  let rows_per = rows_per_part(node_count, parts);
+  let mut regions = Vec::with_capacity(node_count.div_ceil(rows_per));
+  let mut targets_rest: &mut [u32] = &mut targets;
+  let mut etypes_rest: &mut [u16] = &mut out_etypes;
+  for lo in (0..node_count).step_by(rows_per) {
+    let hi = (lo + rows_per).min(node_count);
+    let len = (row_offsets[hi] - row_offsets[lo]) as usize;
+    let (region_targets, rest) = std::mem::take(&mut targets_rest).split_at_mut(len);
+    targets_rest = rest;
+    let (region_etypes, rest) = std::mem::take(&mut etypes_rest).split_at_mut(len);
+    etypes_rest = rest;
+    regions.push((lo, hi, region_targets, region_etypes));
+  }
+  regions
+    .into_par_iter()
+    .for_each(|(lo, hi, region_targets, region_etypes)| {
+      let base = row_offsets[lo];
+      let mut cursor: Vec<usize> = row_offsets[lo..hi]
+        .iter()
+        .map(|&offset| (offset - base) as usize)
+        .collect();
+      for (row, other, etype) in edges() {
+        if let Some(next) = (row as usize).checked_sub(lo).and_then(|at| cursor.get_mut(at)) {
+          region_targets[*next] = other;
+          region_etypes[*next] = etype;
+          *next += 1;
+        }
+      }
+    });
+  (targets, out_etypes)
+}
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct DirectedCsr {
@@ -19,25 +100,24 @@ impl DirectedCsr {
   /// Build from parallel `(key, other, etype)` columns, where `key` is the row (src for out,
   /// dst for in). All three slices have equal length.
   pub(crate) fn build(node_count: u32, keys: &[u32], others: &[u32], etypes: &[u16]) -> Self {
-    let n = node_count as usize;
-    let m = keys.len();
-    let mut row_offsets = vec![0u64; n + 1];
-    for &k in keys {
-      row_offsets[k as usize + 1] += 1;
-    }
-    for i in 1..=n {
-      row_offsets[i] += row_offsets[i - 1];
-    }
-    let mut targets = vec![0u32; m];
-    let mut out_etypes = vec![0u16; m];
-    let mut cursor = row_offsets[..n].to_vec();
-    for i in 0..m {
-      let k = keys[i] as usize;
-      let slot = cursor[k] as usize;
-      targets[slot] = others[i];
-      out_etypes[slot] = etypes[i];
-      cursor[k] += 1;
-    }
+    Self::build_in_parts(node_count, keys, others, etypes, rayon::current_num_threads())
+  }
+
+  fn build_in_parts(
+    node_count: u32,
+    keys: &[u32],
+    others: &[u32],
+    etypes: &[u16],
+    parts: usize,
+  ) -> Self {
+    let row_offsets = row_offsets_of(node_count as usize, keys, parts);
+    let (targets, out_etypes) = scatter_rows(&row_offsets, parts, || {
+      keys
+        .iter()
+        .zip(others)
+        .zip(etypes)
+        .map(|((&key, &other), &etype)| (key, other, etype))
+    });
     Self {
       row_offsets: PodColumn::from_vec(row_offsets),
       targets: PodColumn::from_vec(targets),
@@ -51,28 +131,22 @@ impl DirectedCsr {
   /// out-CSR (degree histogram, then scatter); the scatter walks rows in ascending `u`, so
   /// every in-row fills in source order.
   pub(crate) fn transpose(&self, node_count: u32) -> Self {
+    self.transpose_in_parts(node_count, rayon::current_num_threads())
+  }
+
+  fn transpose_in_parts(&self, node_count: u32, parts: usize) -> Self {
     let n = node_count as usize;
-    let m = self.targets.len();
-    let mut row_offsets = vec![0u64; n + 1];
-    for &t in self.targets.iter() {
-      row_offsets[t as usize + 1] += 1;
-    }
-    for i in 1..=n {
-      row_offsets[i] += row_offsets[i - 1];
-    }
-    let mut targets = vec![0u32; m];
-    let mut out_etypes = vec![0u16; m];
-    let mut cursor = row_offsets[..n].to_vec();
+    let row_offsets = row_offsets_of(n, &self.targets, parts);
     let offsets = &self.row_offsets;
-    for u in 0..n {
-      let (a, b) = (offsets[u] as usize, offsets[u + 1] as usize);
-      for (&v, &et) in self.targets[a..b].iter().zip(&self.etypes[a..b]) {
-        let slot = cursor[v as usize] as usize;
-        targets[slot] = u as u32;
-        out_etypes[slot] = et;
-        cursor[v as usize] += 1;
-      }
-    }
+    let (targets, out_etypes) = scatter_rows(&row_offsets, parts, || {
+      (0..n).flat_map(move |u| {
+        let (a, b) = (offsets[u] as usize, offsets[u + 1] as usize);
+        self.targets[a..b]
+          .iter()
+          .zip(&self.etypes[a..b])
+          .map(move |(&v, &et)| (v, u as u32, et))
+      })
+    });
     Self {
       row_offsets: PodColumn::from_vec(row_offsets),
       targets: PodColumn::from_vec(targets),
@@ -172,6 +246,46 @@ mod transpose_tests {
       etypes.push((next() % 7) as u16);
     }
     (srcs, dsts, etypes)
+  }
+
+  /// Rows hold their edges in input order: the oracle is a stable sort of the edge indices
+  /// by row. Every partition count yields the same bytes, including more parts than rows.
+  #[test]
+  fn build_and_transpose_match_stable_sort_for_every_partition_count() {
+    for (n, m, seed) in [(1u32, 0usize, 7u64), (3, 50, 8), (64, 1_000, 9), (500, 9_000, 10)] {
+      let (srcs, dsts, etypes) = edges(n, m, seed);
+      let mut order: Vec<usize> = (0..m).collect();
+      order.sort_by_key(|&i| srcs[i]);
+      let mut expected_offsets = vec![0u64; n as usize + 1];
+      for &s in &srcs {
+        expected_offsets[s as usize + 1] += 1;
+      }
+      for i in 1..=n as usize {
+        expected_offsets[i] += expected_offsets[i - 1];
+      }
+      let expected_targets: Vec<u32> = order.iter().map(|&i| dsts[i]).collect();
+      let expected_etypes: Vec<u16> = order.iter().map(|&i| etypes[i]).collect();
+      let serial_in = DirectedCsr::build_in_parts(n, &dsts, &srcs, &etypes, 1);
+      for parts in [1usize, 2, 3, 7, 64, 1_000] {
+        let out = DirectedCsr::build_in_parts(n, &srcs, &dsts, &etypes, parts);
+        assert_eq!(out.row_offsets(), &expected_offsets[..], "offsets n={n} parts={parts}");
+        assert_eq!(out.raw_targets(), &expected_targets[..], "targets n={n} parts={parts}");
+        assert_eq!(out.raw_etypes(), &expected_etypes[..], "etypes n={n} parts={parts}");
+        let inc = out.transpose_in_parts(n, parts);
+        let serial = out.transpose_in_parts(n, 1);
+        assert_eq!(inc.row_offsets(), serial.row_offsets(), "in offsets n={n} parts={parts}");
+        assert_eq!(inc.raw_targets(), serial.raw_targets(), "in targets n={n} parts={parts}");
+        assert_eq!(inc.raw_etypes(), serial.raw_etypes(), "in etypes n={n} parts={parts}");
+        assert_eq!(inc.row_offsets(), serial_in.row_offsets(), "in rows n={n}");
+      }
+    }
+  }
+
+  /// An endpoint outside the node range fails loudly instead of dropping the edge.
+  #[test]
+  #[should_panic(expected = "edge endpoint outside the node range")]
+  fn out_of_range_endpoint_panics() {
+    DirectedCsr::build_in_parts(2, &[0, 5], &[1, 0], &[0, 0], 2);
   }
 
   /// The transpose of the out-CSR must equal the in-CSR built from the src-major edge

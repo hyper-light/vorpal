@@ -934,16 +934,16 @@ fn save_bucketed(
   let prior_toc = prior.and_then(|p| EvidenceToc::load(&p.join(EVIDENCE_TOC)));
   let prior_ok = prior_toc.as_ref().is_some_and(|toc| toc.rows.len() == buckets);
 
-  // Bounded parallel waves (16 buckets at a time): build, extract deduped usage pairs,
-  // land to disk, and drop each slab buffer immediately so all 256 encoded slabs never
+  // Bounded parallel waves (one bucket per pool thread): build, extract deduped usage
+  // pairs, land to disk, and drop each slab buffer immediately so all encoded slabs never
   // coexist in RAM simultaneously.
   type WaveItem = (EvidenceTocRow, Vec<(u32, u64)>);
-  const SLAB_WAVE: usize = 16;
+  let slab_wave = rayon::current_num_threads().max(1);
   let mut toc_rows: Vec<EvidenceTocRow> = Vec::with_capacity(buckets);
   let mut usage_pairs: Vec<(u32, u64)> = Vec::new();
   crate::phase_stamp("evidence: write start");
-  for wave_start in (0..buckets).step_by(SLAB_WAVE) {
-    let wave_end = (wave_start + SLAB_WAVE).min(buckets);
+  for wave_start in (0..buckets).step_by(slab_wave) {
+    let wave_end = (wave_start + slab_wave).min(buckets);
     let wave: io::Result<Vec<WaveItem>> = (wave_start..wave_end)
       .into_par_iter()
       .map(|bucket| {
@@ -1007,12 +1007,12 @@ fn save_bucketed_packed(
   let prior_ok = prior_toc.as_ref().is_some_and(|toc| toc.rows.len() == buckets);
 
   type WaveItem = (EvidenceTocRow, Vec<(u32, u64)>);
-  const SLAB_WAVE: usize = 16;
+  let slab_wave = rayon::current_num_threads().max(1);
   let mut toc_rows: Vec<EvidenceTocRow> = Vec::with_capacity(buckets);
   let mut usage_pairs: Vec<(u32, u64)> = Vec::new();
   crate::phase_stamp("evidence: write start");
-  for wave_start in (0..buckets).step_by(SLAB_WAVE) {
-    let wave_end = (wave_start + SLAB_WAVE).min(buckets);
+  for wave_start in (0..buckets).step_by(slab_wave) {
+    let wave_end = (wave_start + slab_wave).min(buckets);
     let wave: io::Result<Vec<WaveItem>> = (wave_start..wave_end)
       .into_par_iter()
       .map(|bucket| {

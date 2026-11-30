@@ -164,30 +164,35 @@ impl<'i> SymbolTable<'i> {
     // Derived from THIS import stream alone: a retained (maintained) table re-learns on
     // every link, and support must equal what a from-scratch table learns from the same
     // alive set — accumulation across links would let historical edits sway rung 2.
-    self.root_support.clear();
-    for reference in imports {
-      if reference.kind != crate::reference::RefKind::Import {
-        continue;
-      }
-      let name = interner.text_of(reference.name);
-      let Some((dir, basename)) = name.rsplit_once('/') else {
-        continue;
-      };
-      if dir.is_empty() {
-        continue;
-      }
-      let Some(bucket) = self.file_suffixes.get(basename) else {
-        continue;
-      };
-      for &(path, _) in bucket {
-        if let Some(at) = suffix_boundary(path, name) {
-          if let Some(root) = path.get(..at) {
-            let entry = self.root_support.entry(root).or_insert(0);
+    // Counts are non-negative saturating sums, so per-thread partial maps merge to the
+    // same totals in any order.
+    use rayon::prelude::*;
+    let file_suffixes = &self.file_suffixes;
+    self.root_support = imports
+      .par_iter()
+      .fold(FxHashMap::default, |mut support, reference| {
+        if reference.kind != crate::reference::RefKind::Import {
+          return support;
+        }
+        let name = interner.text_of(reference.name);
+        let Some((dir, basename)) = name.rsplit_once('/') else {
+          return support;
+        };
+        if dir.is_empty() {
+          return support;
+        }
+        let Some(bucket) = file_suffixes.get(basename) else {
+          return support;
+        };
+        for &(path, _) in bucket {
+          if let Some(root) = suffix_boundary(path, name).and_then(|at| path.get(..at)) {
+            let entry = support.entry(root).or_insert(0u32);
             *entry = entry.saturating_add(1);
           }
         }
-      }
-    }
+        support
+      })
+      .reduce(FxHashMap::default, merge_root_support);
   }
 
   /// The learned include-root support, sorted by root: what [`Self::learn_include_roots`]
@@ -500,6 +505,21 @@ impl RetainedSymbolTable {
 /// Where `path` ends with `/name`: the byte offset of that `/`, else `None`.
 /// Pure byte comparison — never a char-boundary panic (`/` is ASCII, so a match
 /// proves the boundary).
+/// Sum two partial include-root support maps (saturating, so merge order never matters).
+fn merge_root_support<'i>(
+  mut into: FxHashMap<&'i str, u32>,
+  from: FxHashMap<&'i str, u32>,
+) -> FxHashMap<&'i str, u32> {
+  if into.len() < from.len() {
+    return merge_root_support(from, into);
+  }
+  for (root, count) in from {
+    let entry = into.entry(root).or_insert(0);
+    *entry = entry.saturating_add(count);
+  }
+  into
+}
+
 fn suffix_boundary(path: &str, name: &str) -> Option<usize> {
   let at = path.len().checked_sub(name.len() + 1)?;
   let bytes = path.as_bytes();

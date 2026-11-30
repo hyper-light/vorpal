@@ -271,15 +271,35 @@ impl NodeIdMap {
 
   /// The dense table for bulk conversion (write paths): one O(nodes) fill, then O(1) per
   /// endpoint.
+  ///
+  /// The table fills in one contiguous id range per pool thread; each range applies every
+  /// file row in `by_start` order, so a later row wins on any overlap exactly as a serial
+  /// fill would. Panics when a file row runs past the last base, as indexing always did.
   fn dense_table(&self) -> &[(u64, u32)] {
     self.dense.get_or_init(|| {
+      use rayon::prelude::*;
       let total = self.bases.last().copied().unwrap_or(0) as usize;
+      assert!(
+        self
+          .by_start
+          .iter()
+          .all(|&(_, start, rows)| start + u64::from(rows) <= total as u64),
+        "file row past the last dense base"
+      );
       let mut table = vec![(u64::MAX, u32::MAX); total];
-      for &(key, start, rows) in &self.by_start {
-        for ordinal in 0..rows {
-          table[(start + u64::from(ordinal)) as usize] = (key, ordinal);
-        }
-      }
+      let ids_per_part = total.div_ceil(rayon::current_num_threads().max(1)).max(1);
+      table
+        .par_chunks_mut(ids_per_part)
+        .enumerate()
+        .for_each(|(part, out)| {
+          let lo = (part * ids_per_part) as u64;
+          let hi = lo + out.len() as u64;
+          for &(key, start, rows) in &self.by_start {
+            for id in start.max(lo)..(start + u64::from(rows)).min(hi) {
+              out[(id - lo) as usize] = (key, (id - start) as u32);
+            }
+          }
+        });
       table
     })
   }
@@ -1422,12 +1442,20 @@ impl Kg {
         // names.idx under the bucketed format is a WARM DERIVED artifact: written
         // eagerly for query UX, excluded from the generation's identity (its ids move
         // with every id shift, and queries fall back to the scan when it is absent).
-        self.write_names_index(dir)?;
         // Derived CSR/CSC cache (`graph.bin` + `graph.stamp`): best-effort — never
         // load-bearing (the loader rebuilds from slabs on any mismatch), never identity.
-        if let Some(stamp) = crate::edgestore::expected_stamp(dir, node_fold) {
-          let _ = crate::edgestore::write_cache(dir, &self.graph, stamp);
-        }
+        // The two write different files from immutable state, and the cache streams
+        // through a fixed buffer, so they run side by side without stacking transients.
+        std::thread::scope(|scope| {
+          let cache = scope.spawn(|| {
+            if let Some(stamp) = crate::edgestore::expected_stamp(dir, node_fold) {
+              let _ = crate::edgestore::write_cache(dir, &self.graph, stamp);
+            }
+          });
+          let names = self.write_names_index(dir);
+          cache.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+          names
+        })?;
       }
     }
     crate::phase_stamp("kg save: done");
@@ -1489,9 +1517,9 @@ impl Kg {
       .as_ref()
       .is_some_and(|toc| toc.rows.len() as u32 == buckets);
 
-    // Build and land bucket slabs in bounded parallel waves (16 at a time) so we never
-    // materialize all 256 encoded `.vseg` buffers in RAM simultaneously, while retaining
-    // only the tiny per-bucket TOC metadata across waves.
+    // Build and land bucket slabs in bounded parallel waves (one bucket per pool thread) so
+    // we never materialize every encoded `.vseg` buffer in RAM simultaneously, while
+    // retaining only the tiny per-bucket TOC metadata across waves.
     struct BuiltBucketMeta {
       rows: u32,
       vseg_len: u64,
@@ -1499,11 +1527,11 @@ impl Kg {
       heap_len: usize,
       heap_digest: u64,
     }
-    const SLAB_WAVE: usize = 16;
+    let slab_wave = rayon::current_num_threads().max(1);
     let total_buckets = buckets as usize;
     let mut metas: Vec<BuiltBucketMeta> = Vec::with_capacity(total_buckets);
-    for wave_start in (0..total_buckets).step_by(SLAB_WAVE) {
-      let wave_end = (wave_start + SLAB_WAVE).min(total_buckets);
+    for wave_start in (0..total_buckets).step_by(slab_wave) {
+      let wave_end = (wave_start + slab_wave).min(total_buckets);
       let wave: io::Result<Vec<BuiltBucketMeta>> = (wave_start..wave_end)
         .into_par_iter()
         .map(|k| -> io::Result<BuiltBucketMeta> {
@@ -1694,43 +1722,45 @@ impl Kg {
     let (start, end) = (bounds.row_starts[k] as usize, bounds.row_starts[k + 1] as usize);
     let rows = end - start;
 
-    let slice_u8 = |col: usize| -> io::Result<Vec<u8>> {
+    // Columns borrow straight from the sealed segment; only the three heap-offset columns,
+    // which rebase below, are copied.
+    let slice_u8 = |col: usize| -> io::Result<&[u8]> {
       let view = segment
         .column_at(col)
         .ok_or_else(|| io::Error::other("column vanished mid-save"))?;
       let all = view
         .as_slice::<u8>()
         .ok_or_else(|| io::Error::other("column not sliceable"))?;
-      Ok(all[start..end].to_vec())
+      Ok(&all[start..end])
     };
-    let slice_u32 = |col: usize| -> io::Result<Vec<u32>> {
+    let slice_u32 = |col: usize| -> io::Result<&[u32]> {
       let view = segment
         .column_at(col)
         .ok_or_else(|| io::Error::other("column vanished mid-save"))?;
       let all = view
         .as_slice::<u32>()
         .ok_or_else(|| io::Error::other("column not sliceable"))?;
-      Ok(all[start..end].to_vec())
+      Ok(&all[start..end])
     };
-    let slice_u64 = |col: usize| -> io::Result<Vec<u64>> {
+    let slice_u64 = |col: usize| -> io::Result<&[u64]> {
       let view = segment
         .column_at(col)
         .ok_or_else(|| io::Error::other("column vanished mid-save"))?;
       let all = view
         .as_slice::<u64>()
         .ok_or_else(|| io::Error::other("column not sliceable"))?;
-      Ok(all[start..end].to_vec())
+      Ok(&all[start..end])
     };
     let col_or = |col: Option<usize>, what: &str| -> io::Result<usize> {
       col.ok_or_else(|| io::Error::other(format!("sealed segment missing {what}")))
     };
 
     let kind = slice_u8(cols.kind)?;
-    let mut name_off = slice_u32(cols.name_off)?;
+    let mut name_off = slice_u32(cols.name_off)?.to_vec();
     let name_len = slice_u32(cols.name_len)?;
-    let mut path_off = slice_u32(cols.path_off)?;
+    let mut path_off = slice_u32(cols.path_off)?.to_vec();
     let path_len = slice_u32(cols.path_len)?;
-    let mut sig_off = slice_u32(cols.sig_off)?;
+    let mut sig_off = slice_u32(cols.sig_off)?.to_vec();
     let sig_len = slice_u32(cols.sig_len)?;
     let content_hash = slice_u64(cols.content_hash)?;
     let eid_lo = slice_u64(col_or(cols.eid_lo, "eid_lo")?)?;
@@ -1783,20 +1813,20 @@ impl Kg {
 
     let mut builder = SegmentBuilder::new(0);
     let build_err = |_| io::Error::other("bucket slab build failed");
-    builder.add_u8("kind", &kind).map_err(build_err)?;
+    builder.add_u8("kind", kind).map_err(build_err)?;
     builder.add_u32("name_off", &name_off).map_err(build_err)?;
-    builder.add_u32("name_len", &name_len).map_err(build_err)?;
+    builder.add_u32("name_len", name_len).map_err(build_err)?;
     builder.add_u32("path_off", &path_off).map_err(build_err)?;
-    builder.add_u32("path_len", &path_len).map_err(build_err)?;
+    builder.add_u32("path_len", path_len).map_err(build_err)?;
     builder.add_u32("sig_off", &sig_off).map_err(build_err)?;
-    builder.add_u32("sig_len", &sig_len).map_err(build_err)?;
-    builder.add_u64("content_hash", &content_hash).map_err(build_err)?;
-    builder.add_u64("eid_lo", &eid_lo).map_err(build_err)?;
-    builder.add_u64("eid_hi", &eid_hi).map_err(build_err)?;
-    builder.add_u8("flags", &flags).map_err(build_err)?;
-    builder.add_u32("span_start", &span_start).map_err(build_err)?;
-    builder.add_u32("span_end", &span_end).map_err(build_err)?;
-    builder.add_u32("scc_size", &scc_size).map_err(build_err)?;
+    builder.add_u32("sig_len", sig_len).map_err(build_err)?;
+    builder.add_u64("content_hash", content_hash).map_err(build_err)?;
+    builder.add_u64("eid_lo", eid_lo).map_err(build_err)?;
+    builder.add_u64("eid_hi", eid_hi).map_err(build_err)?;
+    builder.add_u8("flags", flags).map_err(build_err)?;
+    builder.add_u32("span_start", span_start).map_err(build_err)?;
+    builder.add_u32("span_end", span_end).map_err(build_err)?;
+    builder.add_u32("scc_size", scc_size).map_err(build_err)?;
     let vseg = builder.build().map_err(build_err)?;
     let vseg_digest = xxhash_rust::xxh3::xxh3_64(&vseg);
     let heap_digest = xxhash_rust::xxh3::xxh3_64(&self.heaps[0][heap_start..heap_end]);
@@ -1889,8 +1919,10 @@ pub(crate) fn write_names_index_pairs(dir: &Path, pairs: &[(u64, u64)]) -> io::R
       // write each as one bulk slice on LE hosts (byte-identical to the per-element
       // `to_le_bytes` loop it replaces — that loop did 2×n eight-byte `write_all`s); the
       // per-element form remains the portable path for big-endian targets.
-      let hashes: Vec<u64> = pairs.iter().map(|&(h, _)| h).collect();
-      let ids: Vec<u64> = pairs.iter().map(|&(_, i)| i).collect();
+      let (hashes, ids): (Vec<u64>, Vec<u64>) = {
+        use rayon::prelude::*;
+        pairs.par_iter().copied().unzip()
+      };
       if cfg!(target_endian = "little") {
         out.write_all(bytemuck::cast_slice(&hashes))?;
         out.write_all(bytemuck::cast_slice(&ids))?;
@@ -2166,4 +2198,34 @@ fn is_containment(e: EdgeType) -> bool {
     e.base(),
     EdgeType::DEFINES | EdgeType::HAS_METHOD | EdgeType::HAS_FIELD
   )
+}
+
+#[cfg(test)]
+mod node_id_map_tests {
+  use super::NodeIdMap;
+
+  /// Every dense id maps to its file row's `(key, ordinal)`; ids no row covers map to
+  /// nothing, and ids past the last base are out of range.
+  #[test]
+  fn locate_bulk_matches_file_rows_with_gaps() {
+    let map = NodeIdMap::from_parts(vec![0, 6, 13], vec![(70, 0, 3), (90, 5, 4), (40, 10, 3)]);
+    let expected: Vec<Option<(u64, u32)>> = vec![
+      Some((70, 0)),
+      Some((70, 1)),
+      Some((70, 2)),
+      None,
+      None,
+      Some((90, 0)),
+      Some((90, 1)),
+      Some((90, 2)),
+      Some((90, 3)),
+      None,
+      Some((40, 0)),
+      Some((40, 1)),
+      Some((40, 2)),
+      None,
+    ];
+    let got: Vec<Option<(u64, u32)>> = (0..14).map(|id| map.locate_bulk(id)).collect();
+    assert_eq!(got, expected);
+  }
 }

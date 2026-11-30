@@ -113,10 +113,8 @@ impl<'i> IncludeReach<'i> {
 
     // Tarjan emits SCCs in reverse topological order: successors of an SCC always
     // have SMALLER scc ids. Closures build LEVEL-PARALLEL over the condensation
-    // DAG — measured serial at kernel scale this was 1.58 s on one thread (12 %
-    // of the whole build): every SCC at the same depth merges its successors'
-    // finished spans independently, and each closure is ONE exact-capacity
-    // allocation merged then deduped in place (no growth-and-copy chains).
+    // DAG: every SCC at the same depth unions its successors' finished closures
+    // independently (`closures_by_bitset`).
     let mut members: Vec<Vec<u32>> = vec![Vec::new(); scc_count as usize];
     for (node, &scc) in scc_id.iter().enumerate() {
       members[scc as usize].push(node as u32);
@@ -154,41 +152,14 @@ impl<'i> IncludeReach<'i> {
       by_level[l as usize].push(scc as u32);
     }
 
-    let mut spans: Vec<(u32, u32)> = vec![(0, 0); scc_count as usize];
-    let mut closure_data: Vec<NameId<'i>> = Vec::new();
-    for level_sccs in &by_level {
-      // Build every closure in this level in parallel; successors' spans are
-      // finished (strictly lower levels). Deterministic: rayon's collect
-      // preserves input order, and the serial append below walks that order.
-      use rayon::prelude::*;
-      let built: Vec<Vec<NameId<'i>>> = level_sccs
-        .par_iter()
-        .map(|&scc| {
-          let scc = scc as usize;
-          let cap = members[scc].len()
-            + scc_succs[scc]
-              .iter()
-              .map(|&s| spans[s as usize].1 as usize)
-              .sum::<usize>();
-          let mut closure: Vec<NameId<'i>> = Vec::with_capacity(cap);
-          for &member in &members[scc] {
-            closure.push(files[member as usize]);
-          }
-          for &succ in &scc_succs[scc] {
-            let (start, len) = spans[succ as usize];
-            closure.extend_from_slice(&closure_data[start as usize..(start + len) as usize]);
-          }
-          closure.sort_unstable();
-          closure.dedup();
-          closure
-        })
-        .collect();
-      for (&scc, closure) in level_sccs.iter().zip(&built) {
-        let start = closure_data.len() as u32;
-        spans[scc as usize] = (start, closure.len() as u32);
-        closure_data.extend_from_slice(closure);
-      }
-    }
+    let (spans, closure_data) = closures_by_bitset(&ClosureInputs {
+      files: &files,
+      adjacency: &adjacency,
+      members: &members,
+      scc_succs: &scc_succs,
+      level: &level,
+      by_level: &by_level,
+    });
 
     let scc_of = files
       .iter()
@@ -219,6 +190,131 @@ impl<'i> IncludeReach<'i> {
   pub fn file_count(&self) -> usize {
     self.scc_of.len()
   }
+}
+
+/// The condensation [`closures_by_bitset`] reads, borrowed from `from_edges`.
+struct ClosureInputs<'a, 'i> {
+  /// Sorted unique files: file index order is `NameId` order.
+  files: &'a [NameId<'i>],
+  adjacency: &'a [Vec<u32>],
+  /// Per SCC, member file indices ascending.
+  members: &'a [Vec<u32>],
+  /// Per SCC, deduped successor SCCs (always smaller ids).
+  scc_succs: &'a [Vec<u32>],
+  level: &'a [u32],
+  by_level: &'a [Vec<u32>],
+}
+
+/// Every SCC's sorted, deduped closure as `(spans, closure_data)`, built level by level.
+///
+/// Only include targets (files some edge points at) can sit in another SCC's closure, so
+/// closures union as bitsets over the target set, numbered in ascending file order: set
+/// bits emit already sorted, with no concat, sort, or dedup. An SCC's own non-target
+/// member (a file nothing includes) merges in at its sorted position. A bitset is kept
+/// only until the last level that reads it.
+fn closures_by_bitset<'i>(inputs: &ClosureInputs<'_, 'i>) -> (Vec<(u32, u32)>, Vec<NameId<'i>>) {
+  use rayon::prelude::*;
+  const ABSENT: u32 = u32::MAX;
+  let ClosureInputs {
+    files,
+    adjacency,
+    members,
+    scc_succs,
+    level,
+    by_level,
+  } = *inputs;
+  let scc_count = members.len();
+
+  let mut bit_of = vec![ABSENT; files.len()];
+  for list in adjacency {
+    for &child in list {
+      bit_of[child as usize] = 0;
+    }
+  }
+  let mut target_files: Vec<u32> = Vec::new();
+  for (file, bit) in bit_of.iter_mut().enumerate() {
+    if *bit != ABSENT {
+      *bit = target_files.len() as u32;
+      target_files.push(file as u32);
+    }
+  }
+  let words = target_files.len().div_ceil(64);
+
+  let mut last_reader_level = vec![ABSENT; scc_count];
+  for (scc, succs) in scc_succs.iter().enumerate() {
+    for &succ in succs {
+      let slot = &mut last_reader_level[succ as usize];
+      *slot = if *slot == ABSENT { level[scc] } else { (*slot).max(level[scc]) };
+    }
+  }
+  let mut free_after_level: Vec<Vec<u32>> = vec![Vec::new(); by_level.len()];
+  for (scc, &last) in last_reader_level.iter().enumerate() {
+    if last != ABSENT {
+      free_after_level[last as usize].push(scc as u32);
+    }
+  }
+
+  let mut bitsets: Vec<Vec<u64>> = vec![Vec::new(); scc_count];
+  let mut spans: Vec<(u32, u32)> = vec![(0, 0); scc_count];
+  let mut closure_data: Vec<NameId<'i>> = Vec::new();
+  for (level_index, level_sccs) in by_level.iter().enumerate() {
+    let built: Vec<(Vec<u64>, Vec<NameId<'i>>)> = level_sccs
+      .par_iter()
+      .map_init(
+        || vec![0u64; words],
+        |scratch, &scc| {
+          let scc = scc as usize;
+          scratch.fill(0);
+          for &member in &members[scc] {
+            let bit = bit_of[member as usize];
+            if bit != ABSENT {
+              scratch[bit as usize / 64] |= 1u64 << (bit % 64);
+            }
+          }
+          for &succ in &scc_succs[scc] {
+            for (word, &succ_word) in scratch.iter_mut().zip(&bitsets[succ as usize]) {
+              *word |= succ_word;
+            }
+          }
+          let set_bits: usize = scratch.iter().map(|word| word.count_ones() as usize).sum();
+          let mut closure: Vec<NameId<'i>> = Vec::with_capacity(set_bits + members[scc].len());
+          let mut sources = members[scc]
+            .iter()
+            .copied()
+            .filter(|&member| bit_of[member as usize] == ABSENT)
+            .peekable();
+          for (word_index, &word) in scratch.iter().enumerate() {
+            let mut rest = word;
+            while rest != 0 {
+              let file = target_files[word_index * 64 + rest.trailing_zeros() as usize];
+              rest &= rest - 1;
+              while let Some(source) = sources.next_if(|&source| source < file) {
+                closure.push(files[source as usize]);
+              }
+              closure.push(files[file as usize]);
+            }
+          }
+          closure.extend(sources.map(|source| files[source as usize]));
+          let kept = if last_reader_level[scc] == ABSENT {
+            Vec::new()
+          } else {
+            scratch.clone()
+          };
+          (kept, closure)
+        },
+      )
+      .collect();
+    for (&scc, (bits, closure)) in level_sccs.iter().zip(built) {
+      let start = closure_data.len() as u32;
+      spans[scc as usize] = (start, closure.len() as u32);
+      closure_data.extend_from_slice(&closure);
+      bitsets[scc as usize] = bits;
+    }
+    for &scc in &free_after_level[level_index] {
+      bitsets[scc as usize] = Vec::new();
+    }
+  }
+  (spans, closure_data)
 }
 
 #[cfg(test)]
@@ -259,6 +355,81 @@ mod tests {
     assert!(!reach.reaches(f[2], f[0]));
     assert!(reach.reaches(f[3], f[3]), "self-reach holds for unlisted files");
     assert!(!reach.reaches(f[3], f[0]));
+  }
+
+  /// Every (from, def) pair answers exactly as a per-file BFS over the raw edges, on
+  /// seeded random graphs dense enough to form cycles, diamonds, self-loops, and
+  /// files nothing includes.
+  #[test]
+  fn reaches_matches_breadth_first_oracle_on_random_graphs() {
+    let interner = Interner::default();
+    let names: Vec<String> = (0..40).map(|i| format!("f{i}.h")).collect();
+    let f: Vec<NameId> = names.iter().map(|n| interner.intern(n)).collect();
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = move || {
+      state ^= state << 13;
+      state ^= state >> 7;
+      state ^= state << 17;
+      state
+    };
+    for round in 0..64 {
+      let edge_count = 10 + (round * 3) % 90;
+      let edges: Vec<(NameId, NameId)> = (0..edge_count)
+        .map(|_| (f[(next() % 40) as usize], f[(next() % 40) as usize]))
+        .collect();
+      let reach = IncludeReach::from_edges(&edges);
+      for &from in &f {
+        let mut seen = vec![from];
+        let mut queue = vec![from];
+        while let Some(at) = queue.pop() {
+          for &(a, b) in &edges {
+            if a == at && !seen.contains(&b) {
+              seen.push(b);
+              queue.push(b);
+            }
+          }
+        }
+        for &def in &f {
+          assert_eq!(
+            reach.reaches(from, def),
+            seen.contains(&def),
+            "round {round}: {} -> {}",
+            interner.text_of(from),
+            interner.text_of(def)
+          );
+        }
+      }
+    }
+  }
+
+  /// Each SCC's closure is sorted and deduped, and holds its own members — including a
+  /// file nothing includes — exactly once.
+  #[test]
+  fn closures_are_sorted_unique_and_hold_own_members() {
+    let interner = Interner::default();
+    let f = ids(&interner, &["main.c", "a.h", "b.h", "c.h", "other.c"]);
+    let reach = IncludeReach::from_edges(&[
+      (f[0], f[1]),
+      (f[1], f[2]),
+      (f[2], f[1]),
+      (f[0], f[3]),
+      (f[4], f[3]),
+      (f[3], f[3]),
+    ]);
+    let closure_of = |file: NameId| {
+      let (start, len) = reach.spans[reach.scc_of[&file] as usize];
+      reach.closure_data[start as usize..(start + len) as usize].to_vec()
+    };
+    let mut expected_main = vec![f[0], f[1], f[2], f[3]];
+    expected_main.sort_unstable();
+    assert_eq!(closure_of(f[0]), expected_main);
+    let mut expected_other = vec![f[4], f[3]];
+    expected_other.sort_unstable();
+    assert_eq!(closure_of(f[4]), expected_other);
+    let mut expected_cycle = vec![f[1], f[2]];
+    expected_cycle.sort_unstable();
+    assert_eq!(closure_of(f[1]), expected_cycle);
+    assert_eq!(closure_of(f[3]), vec![f[3]]);
   }
 
   #[test]

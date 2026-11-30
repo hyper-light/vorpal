@@ -554,7 +554,6 @@ impl KgWriter {
     // and the absorb/shrink column discipline does not apply to it.
     let scc = crate::scc::scc_sizes(n as usize, &self.edges);
     crate::phase_stamp("seal: columns");
-    self.canonical.seal();
     drop(std::mem::take(&mut self.canonical));
 
     // The builder borrows the writer's columns directly — zero copies into the builder (the
