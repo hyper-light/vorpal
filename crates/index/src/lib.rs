@@ -2738,7 +2738,7 @@ pub mod tune;
 /// hot path.
 const ENCODER_CACHE_ROWS: usize = 16_384;
 const RERANK_CACHE_FILE: &str = "ann.rerank.cache";
-const EXIT_CACHE_FILE: &str = "ann.exit.cache";
+pub(crate) const EXIT_CACHE_FILE: &str = "ann.exit.cache";
 const RERANK_CACHE_MAGIC: &[u8; 4] = b"VRKC";
 pub(crate) const RERANK_CACHE_VERSION: u32 = 1;
 /// Header: magic(4) + version(4) + stamp(8) + model_identity(16) + recipe_hash(8) + dim(4) + count(4) = 48B.
@@ -2755,6 +2755,14 @@ fn rerank_recipe_hash(has_sidecar: bool, gemm_label: &str) -> u64 {
   h.update(label.as_bytes());
   h.update(b"|fast-query-v4|");
   h.update(gemm_label.as_bytes());
+  h.digest()
+}
+
+fn exit_cache_recipe_hash(base_recipe: u64, probe: &exit_probe::ExitProbe) -> u64 {
+  let mut h = xxhash_rust::xxh3::Xxh3::new();
+  h.update(b"VEXT-CACHE-V1");
+  h.update(&base_recipe.to_le_bytes());
+  h.update(&probe.fingerprint().to_le_bytes());
   h.digest()
 }
 
@@ -4077,7 +4085,7 @@ fn ensure_ann(
       sketch::SketchSidecar::build(&kg, index_dir, current).ok()
     };
     if !abbrev::is_fresh(index_dir, current) {
-      let _ = abbrev::AbbrevTable::build(&kg, index_dir, current, sketch.as_ref(), &repo_commit_pairs(&kg));
+      let _ = abbrev::AbbrevTable::build(&kg, index_dir, current, sketch.as_ref());
     }
     // The vector tier is current, but the lexical tier heals independently (it can be
     // missing on indexes warmed by older builds, or after a partial cleanup).
@@ -4135,7 +4143,7 @@ fn ensure_ann(
     let abbrev = if abbrev_fresh {
       abbrev::AbbrevTable::load(index_dir, current)
     } else {
-      abbrev::AbbrevTable::build(&kg, index_dir, current, sketch.as_ref(), &commit_pairs).ok()
+      abbrev::AbbrevTable::build_with_commit_pairs(&kg, index_dir, current, sketch.as_ref(), &commit_pairs).ok()
     };
     let commit_pairs = if selection == SemanticTier::Learned {
       commit_pairs
@@ -4372,6 +4380,7 @@ fn train_learned_model(
   let scratch = index_dir.join("train.scratch");
   let _ = fs::remove_dir_all(&scratch);
   fs::create_dir_all(&scratch).map_err(|e| format!("creating {}: {e}", scratch.display()))?;
+  let _scratch_guard = ScratchDirGuard(scratch.clone());
   let policy = vorpal_mem::ResourcePolicy::new(
     vorpal_mem::HardwareProbe::detect(),
     vorpal_mem::CorpusProbe::new(kg.node_segment_slabs().map(|s| s.len() as u64).sum::<u64>(), kg.node_count() as u64),
@@ -4711,7 +4720,6 @@ fn train_learned_model(
   )?;
   drop(admitted_ids);
   vorpal_kg::phase_stamp("ann: train done");
-  let _ = fs::remove_dir_all(&scratch);
   Ok(LearnedStaticEmbedder::new(model))
 }
 
@@ -4754,8 +4762,8 @@ impl Drop for UnlinkOnDrop {
   }
 }
 
-/// Removes `self.0` on drop so `retrofit.scratch` never lingers past handoff, cancel, or error.
-struct ScratchDirGuard(PathBuf);
+/// Removes `self.0` on drop so scratch directories never linger past handoff, cancel, or error.
+pub(crate) struct ScratchDirGuard(pub(crate) PathBuf);
 
 impl Drop for ScratchDirGuard {
   fn drop(&mut self) {
@@ -5837,8 +5845,14 @@ where
   if !whole_rows && handoff == RefinedHandoff::Q8 {
     let kept_count = kept.len();
     let edge_count = edges.targets.len();
+    check_scratch_space(
+      scratch_dir,
+      "retrofit stripe state",
+      kept_count.saturating_mul(row_bytes).saturating_mul(3),
+    )?;
     let mut max_abs = vec![0.0f32; kept_count];
-    let report = vorpal_ann::retrofit::retrofit_striped(
+    let report = vorpal_ann::retrofit::retrofit_striped_in(
+      Some(scratch_dir),
       dim,
       stripes.width,
       &identity_edges(),
@@ -5906,8 +5920,14 @@ where
     whole = Some((anchors, spare));
     report
   } else {
+    check_scratch_space(
+      scratch_dir,
+      "retrofit stripe state",
+      kept.len().saturating_mul(row_bytes).saturating_mul(3),
+    )?;
     let out = scratch_rows_mut(&mut refined)?;
-    let report = vorpal_ann::retrofit::retrofit_striped(
+    let report = vorpal_ann::retrofit::retrofit_striped_in(
+      Some(scratch_dir),
       dim,
       stripes.width,
       &identity_edges(),
@@ -6331,10 +6351,11 @@ const ANN_CALIB_VERSION: u32 = 1;
 const ANN_CALIB_MAGIC: &[u8; 4] = b"VCAL";
 
 /// Find the smallest power-of-2 beam width `< node_count` whose median probe time exceeds
-/// `scan_floor` (returning `node_count` if none crosses). When a single coarse probe finishes
-/// well below `scan_floor` (`elapsed < scan_floor / 8`), jumps geometrically by a conservative
-/// power-of-2 step derived from `scan_floor / elapsed`, then binary-searches the resulting
-/// power-of-2 exponent bracket with full 3-sample median probes.
+/// `scan_floor` (returning `node_count` if none crosses). Every bracket boundary is confirmed
+/// by `probe_exceeds_after_first` (median majority across the probe queries) before advancing;
+/// when confirmed below `scan_floor` and the first sample is well below (`< scan_floor / 8`),
+/// jumps geometrically by a conservative power-of-2 step derived from `scan_floor / elapsed`,
+/// then binary-searches the resulting power-of-2 exponent bracket.
 fn find_cutover_width(
   node_count: usize,
   scan_floor: f64,
@@ -6353,13 +6374,17 @@ fn find_cutover_width(
   while exp <= max_exp {
     let width = 1usize << exp;
     let t0 = probe_one(width);
-    if scan_floor > 0.0 && t0 < fast_skip_limit {
-      lo_exp = Some(exp);
-      if exp == max_exp {
-        break;
-      }
-      let remaining = max_exp - exp;
-      let step_exp = if t0 > 0.0 {
+    if probe_exceeds_after_first(width, t0) {
+      hi_exp = Some(exp);
+      break;
+    }
+    lo_exp = Some(exp);
+    if exp == max_exp {
+      break;
+    }
+    let remaining = max_exp - exp;
+    let step_exp = if scan_floor > 0.0 && t0 < fast_skip_limit {
+      if t0 > 0.0 {
         let jump_factor = (scan_floor / t0) / 4.0;
         let log_step = jump_factor.log2().floor();
         if log_step.is_finite() && log_step >= 1.0 {
@@ -6369,18 +6394,11 @@ fn find_cutover_width(
         }
       } else {
         2u32.min(remaining)
-      };
-      exp += step_exp;
-    } else if probe_exceeds_after_first(width, t0) {
-      hi_exp = Some(exp);
-      break;
-    } else {
-      lo_exp = Some(exp);
-      if exp == max_exp {
-        break;
       }
-      exp += 1;
-    }
+    } else {
+      1
+    };
+    exp += step_exp;
   }
 
   let Some(mut hi) = hi_exp else {
@@ -8260,17 +8278,16 @@ impl Searcher {
           enc.dim(),
         )
         .filter(exit_probe::ExitProbe::is_accepted);
-        let cache = if probe.is_some() {
-          EncoderCache::load_named(
+        let cache = match probe.as_ref() {
+          Some(active_probe) => EncoderCache::load_named(
             &generation_dir,
             EXIT_CACHE_FILE,
             stamp,
             enc.model_identity(),
-            recipe,
+            exit_cache_recipe_hash(recipe, active_probe),
             enc.dim(),
-          )
-        } else {
-          EncoderCache::default()
+          ),
+          None => EncoderCache::default(),
         };
         (probe, cache)
       }
@@ -10296,12 +10313,13 @@ impl Searcher {
                 l4_rows.insert(id, proj);
               }
               if !self.exact_only {
+                let base_recipe = rerank_recipe_hash(sidecar.is_some(), gemm_path.label());
                 l4c.save_named_async(
                   &self.generation_dir,
                   EXIT_CACHE_FILE,
                   self.stamp,
                   encoder.model_identity(),
-                  rerank_recipe_hash(sidecar.is_some(), gemm_path.label()),
+                  exit_cache_recipe_hash(base_recipe, probe),
                   encoder.dim(),
                 );
               }
@@ -14886,6 +14904,14 @@ pub fn detached_b(x: u32) -> u32 { x * 2 }
         }
       }
     }
+
+    // Skewed-query regression: probe 0 stays far below `scan_floor / 8`, while the
+    // 3-query median crosses at width 32; `lo_exp` must never advance without confirming
+    // median majority first.
+    let floor = 100.0;
+    let times = |w: usize| [1.0, if w >= 32 { 101.0 } else { 10.0 }, if w >= 32 { 102.0 } else { 11.0 }];
+    let got = super::find_cutover_width(1024, floor, |w| times(w)[0], |w, _first| times(w)[1] > floor);
+    assert_eq!(got, 32, "must confirm median crossing even when probe 0 stays below scan_floor / 8");
   }
 
   /// Across many full-space row chunks, the candidate-compacted edge build must

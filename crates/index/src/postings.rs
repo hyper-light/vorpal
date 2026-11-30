@@ -1434,7 +1434,7 @@ impl BlockMeta {
   }
 }
 
-/// Build and atomically persist the v6 BP + SIMD-BP16 + VBMW posting index for `kg` into
+/// Build and atomically persist the v8 BP + SIMD-BP16 + VBMW posting index for `kg` into
 /// `dir`, stamped with `base_stamp` using streaming sharded parallel passes (100%
 /// byte-identical across thread counts).
 pub fn build_postings(

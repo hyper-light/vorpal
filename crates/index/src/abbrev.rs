@@ -580,16 +580,34 @@ impl AbbrevTable {
   }
 
   /// Mine `abbrev.bin` deterministically from `kg` and `sketch` and atomically persist it.
-  /// `commit_pairs` are the repository's commit-subject ↔ modified-definition token pairs
-  /// (`cochange::commit_symbol_pairs` over [`crate::embedding_root`]; empty off git), mined
-  /// once by the caller and shared with learned training. Output is byte-identical for any
-  /// rayon thread count.
+  /// Output is byte-identical for any rayon thread count.
   pub fn build(
     kg: &Kg,
     dir: &Path,
     base_stamp: u64,
     sketch: Option<&SketchSidecar>,
+  ) -> io::Result<AbbrevTable> {
+    Self::build_inner(kg, dir, base_stamp, sketch, None)
+  }
+
+  /// Mine `abbrev.bin` using pre-mined `commit_pairs` (`cochange::commit_symbol_pairs` over
+  /// [`crate::embedding_root`]; empty off git) shared with learned training.
+  pub(crate) fn build_with_commit_pairs(
+    kg: &Kg,
+    dir: &Path,
+    base_stamp: u64,
+    sketch: Option<&SketchSidecar>,
     commit_pairs: &[(String, String)],
+  ) -> io::Result<AbbrevTable> {
+    Self::build_inner(kg, dir, base_stamp, sketch, Some(commit_pairs))
+  }
+
+  fn build_inner(
+    kg: &Kg,
+    dir: &Path,
+    base_stamp: u64,
+    sketch: Option<&SketchSidecar>,
+    commit_pairs: Option<&[(String, String)]>,
   ) -> io::Result<AbbrevTable> {
     vorpal_kg::phase_stamp("abbrev: mine start");
     let ranges = NodeRanges::new(kg.node_count());
@@ -619,7 +637,15 @@ impl AbbrevTable {
     // zero-training conceptual bridging at `< 0.005 ms` query time.
     let bridges = match sketch {
       Some(sk) if stats.documented_nodes >= 8 => {
-        mine_bridges(kg, sk, stats.documented_nodes, commit_pairs, ranges)
+        let owned_pairs;
+        let pairs = match commit_pairs {
+          Some(pairs) => pairs,
+          None => {
+            owned_pairs = crate::repo_commit_pairs(kg);
+            &owned_pairs
+          }
+        };
+        mine_bridges(kg, sk, stats.documented_nodes, pairs, ranges)
       }
       _ => Vec::new(),
     };
@@ -1615,7 +1641,7 @@ mod tests {
     let kg = Kg::load(&gen_dir).unwrap();
     let stamp = crate::stamp_of(&kg);
     let sketch = SketchSidecar::build(&kg, &gen_dir, stamp).unwrap();
-    let table = AbbrevTable::build(&kg, &gen_dir, stamp, Some(&sketch), &[]).unwrap();
+    let table = AbbrevTable::build(&kg, &gen_dir, stamp, Some(&sketch)).unwrap();
     assert!(is_fresh(&gen_dir, stamp));
     let loaded = AbbrevTable::load(&gen_dir, stamp).expect("loads cleanly");
     assert_eq!(loaded.entries(), table.entries());
@@ -2430,7 +2456,9 @@ mod tests {
           .num_threads(threads)
           .build()
           .unwrap()
-          .install(|| AbbrevTable::build(&kg, &dir, stamp, Some(&sketch), pairs).unwrap());
+          .install(|| {
+            AbbrevTable::build_with_commit_pairs(&kg, &dir, stamp, Some(&sketch), pairs).unwrap()
+          });
         let bytes = fs::read(dir.join(FILE_NAME)).unwrap();
         assert!(bytes == oracle, "abbrev.bin differs from the serial v4 oracle at {threads} threads");
         let loaded = AbbrevTable::load(&dir, stamp).expect("loads cleanly");
@@ -2444,7 +2472,7 @@ mod tests {
         != serial_v4_oracle_bytes(&kg, stamp, Some(&sketch), &commit_pairs),
       "commit pairs must change the mined bridges"
     );
-    let table = AbbrevTable::build(&kg, &base, stamp, Some(&sketch), &[]).unwrap();
+    let table = AbbrevTable::build_with_commit_pairs(&kg, &base, stamp, Some(&sketch), &[]).unwrap();
     let entries = table.entries();
     assert!(entries.iter().any(|e| e.abbr == "skb" && e.phrase == ["socket", "buffer"]), "{entries:?}");
     assert!(entries.iter().any(|e| e.abbr == "dict" && e.phrase == ["dictionary"]), "{entries:?}");
