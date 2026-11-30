@@ -19,7 +19,7 @@ use std::sync::OnceLock;
 
 use super::forward::{
   AttentionMask, GemmPath, LayerWeights, ModelWeights, NormKind, NormPlacement, PoolingKind,
-  SequenceClassifierHead, TransformerSpec, WordEmbeddings, score_pairs_cached_prefix,
+  SequenceClassifierHead, TransformerSpec, WeightMatrix, WordEmbeddings, score_pairs_cached_prefix,
 };
 use super::gemm_i8::{self, Int8Isa, Int8Layer, QuantizedMatrix};
 use super::safetensors::SafeTensors;
@@ -526,6 +526,14 @@ impl CrossEncoder {
   ) -> Result<ModelWeights<'a>, String> {
     let qkv_out = self.qkv_out();
     let empty: &'a [f32] = &[];
+    let empty_mat = WeightMatrix::empty();
+    let dense_mat = |name: &str, rows: usize, cols: usize| -> Result<WeightMatrix<'_>, String> {
+      if self.weights.is_f16() {
+        Ok(WeightMatrix::F16(self.weights.raw_matrix_bytes(name, rows, cols)?))
+      } else {
+        Ok(WeightMatrix::F32(self.weights.matrix(name, rows, cols)?))
+      }
+    };
     let mut layers = Vec::with_capacity(self.layers);
     for layer in 0..self.layers {
       let prefix = format!("encoder.layers.{layer}.");
@@ -560,24 +568,14 @@ impl CrossEncoder {
       };
       let (wqkv, out_proj, fc11, fc12, fc2) = if need_f32_gemm {
         (
-          self
-            .weights
-            .matrix(&format!("{prefix}attn.Wqkv.weight"), qkv_out, self.dim)?,
-          self
-            .weights
-            .matrix(&format!("{prefix}attn.out_proj.weight"), self.dim, self.dim)?,
-          self
-            .weights
-            .matrix(&format!("{prefix}mlp.fc11.weight"), self.inner, self.dim)?,
-          self
-            .weights
-            .matrix(&format!("{prefix}mlp.fc12.weight"), self.inner, self.dim)?,
-          self
-            .weights
-            .matrix(&format!("{prefix}mlp.fc2.weight"), self.dim, self.inner)?,
+          dense_mat(&format!("{prefix}attn.Wqkv.weight"), qkv_out, self.dim)?,
+          dense_mat(&format!("{prefix}attn.out_proj.weight"), self.dim, self.dim)?,
+          dense_mat(&format!("{prefix}mlp.fc11.weight"), self.inner, self.dim)?,
+          dense_mat(&format!("{prefix}mlp.fc12.weight"), self.inner, self.dim)?,
+          dense_mat(&format!("{prefix}mlp.fc2.weight"), self.dim, self.inner)?,
         )
       } else {
-        (empty, empty, empty, empty, empty)
+        (empty_mat, empty_mat, empty_mat, empty_mat, empty_mat)
       };
       layers.push(LayerWeights {
         int8: int8.and_then(|l| l.get(layer)),

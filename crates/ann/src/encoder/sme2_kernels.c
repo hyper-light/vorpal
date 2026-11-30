@@ -234,3 +234,138 @@ void vorpal_sme2_w8a8_32x32_pairs(
     }
   }
 }
+
+/*
+ * Pack up to 32 rows of f32 [m_rem][k] (even k) into a_strip [k/2][64] __fp16:
+ *   a_strip[k2 * 64 + 0..32]  = rows 0..16, interleaved (k, k+1) pairs
+ *   a_strip[k2 * 64 + 32..64] = rows 16..32, interleaved (k, k+1) pairs
+ * Unused tail rows (r >= m_rem) are zero-filled so the full 32x32 FMOPA stays clean.
+ */
+void vorpal_pack_f32_to_f16_strip32(
+    const float *src,
+    size_t m_rem,
+    size_t k,
+    __fp16 *dst
+) {
+  size_t k2_steps = k / 2;
+  for (size_t k2 = 0; k2 < k2_steps; ++k2) {
+    __fp16 *p0 = dst + k2 * 64;
+    __fp16 *p1 = p0 + 32;
+    size_t kk = k2 * 2;
+    for (size_t r = 0; r < 16; ++r) {
+      if (r < m_rem) {
+        const float *row = src + r * k + kk;
+        p0[r * 2]     = (__fp16)row[0];
+        p0[r * 2 + 1] = (__fp16)row[1];
+      } else {
+        p0[r * 2]     = (__fp16)0.0f;
+        p0[r * 2 + 1] = (__fp16)0.0f;
+      }
+      if (r + 16 < m_rem) {
+        const float *row = src + (r + 16) * k + kk;
+        p1[r * 2]     = (__fp16)row[0];
+        p1[r * 2 + 1] = (__fp16)row[1];
+      } else {
+        p1[r * 2]     = (__fp16)0.0f;
+        p1[r * 2 + 1] = (__fp16)0.0f;
+      }
+    }
+  }
+}
+
+/*
+ * Pack up to 32 rows of raw little-endian IEEE-754 binary16 [n_rem][k] (even k) into
+ * one 32-col SME2 FMOPA panel [k/2][64] __fp16 (two 16-col subpanels per k2 step).
+ */
+void vorpal_pack_f16_panel32(
+    const __fp16 *src,
+    size_t n_rem,
+    size_t k,
+    __fp16 *dst
+) {
+  size_t k2_steps = k / 2;
+  for (size_t k2 = 0; k2 < k2_steps; ++k2) {
+    __fp16 *p0 = dst + k2 * 64;
+    __fp16 *p1 = p0 + 32;
+    size_t kk = k2 * 2;
+    for (size_t c = 0; c < 16; ++c) {
+      if (c < n_rem) {
+        const __fp16 *row = src + c * k + kk;
+        p0[c * 2]     = row[0];
+        p0[c * 2 + 1] = row[1];
+      } else {
+        p0[c * 2]     = (__fp16)0.0f;
+        p0[c * 2 + 1] = (__fp16)0.0f;
+      }
+      if (c + 16 < n_rem) {
+        const __fp16 *row = src + (c + 16) * k + kk;
+        p1[c * 2]     = row[0];
+        p1[c * 2 + 1] = row[1];
+      } else {
+        p1[c * 2]     = (__fp16)0.0f;
+        p1[c * 2 + 1] = (__fp16)0.0f;
+      }
+    }
+  }
+}
+
+/*
+ * 4-ZA-tile (32x32) SME2 FMOPA FP16xFP16 -> FP32 over one M-strip (1..=32 rows) and
+ * all 32-col B panels covering n_cols output columns (exact ascending-K reduction).
+ */
+__arm_locally_streaming __arm_new("za")
+void vorpal_sme2_f16f32_mstrip(
+    const __fp16 *a_strip,
+    const __fp16 *b_panels,
+    size_t k2_steps,
+    size_t m_rem,
+    size_t n_cols,
+    float *out,
+    size_t ldc
+) {
+  svbool_t pg16 = svptrue_b16();
+  svbool_t pg32 = svptrue_b32();
+  size_t panel_elems = k2_steps * 64;
+  size_t n_tiles = (n_cols + 31) / 32;
+  uint32_t m0 = (uint32_t)(m_rem < 16 ? m_rem : 16);
+  uint32_t m1 = (uint32_t)(m_rem > 16 ? m_rem - 16 : 0);
+
+  for (size_t nt = 0; nt < n_tiles; ++nt) {
+    const __fp16 *bp = b_panels + nt * panel_elems;
+    svzero_za();
+    for (size_t k2 = 0; k2 < k2_steps; ++k2) {
+      size_t off = k2 * 64;
+      svfloat16_t va0 = svld1_f16(pg16, a_strip + off);
+      svfloat16_t va1 = svld1_f16(pg16, a_strip + off + 32);
+      svfloat16_t vb0 = svld1_f16(pg16, bp + off);
+      svfloat16_t vb1 = svld1_f16(pg16, bp + off + 32);
+      svmopa_za32_f16_m(0, pg16, pg16, va0, vb0);
+      svmopa_za32_f16_m(1, pg16, pg16, va0, vb1);
+      svmopa_za32_f16_m(2, pg16, pg16, va1, vb0);
+      svmopa_za32_f16_m(3, pg16, pg16, va1, vb1);
+    }
+    size_t col = nt * 32;
+    float *col_out = out + col;
+    if (col + 32 <= n_cols) {
+      for (uint32_t r = 0; r < m0; ++r) {
+        svst1_f32(pg32, col_out + r * ldc,      svread_hor_za32_f32_m(svundef_f32(), pg32, 0, r));
+        svst1_f32(pg32, col_out + r * ldc + 16, svread_hor_za32_f32_m(svundef_f32(), pg32, 1, r));
+      }
+      for (uint32_t r = 0; r < m1; ++r) {
+        svst1_f32(pg32, col_out + (r + 16) * ldc,      svread_hor_za32_f32_m(svundef_f32(), pg32, 2, r));
+        svst1_f32(pg32, col_out + (r + 16) * ldc + 16, svread_hor_za32_f32_m(svundef_f32(), pg32, 3, r));
+      }
+    } else {
+      svbool_t pn0 = svwhilelt_b32((uint64_t)col, (uint64_t)n_cols);
+      svbool_t pn1 = svwhilelt_b32((uint64_t)(col + 16), (uint64_t)n_cols);
+      for (uint32_t r = 0; r < m0; ++r) {
+        svst1_f32(pn0, col_out + r * ldc,      svread_hor_za32_f32_m(svundef_f32(), pg32, 0, r));
+        svst1_f32(pn1, col_out + r * ldc + 16, svread_hor_za32_f32_m(svundef_f32(), pg32, 1, r));
+      }
+      for (uint32_t r = 0; r < m1; ++r) {
+        svst1_f32(pn0, col_out + (r + 16) * ldc,      svread_hor_za32_f32_m(svundef_f32(), pg32, 2, r));
+        svst1_f32(pn1, col_out + (r + 16) * ldc + 16, svread_hor_za32_f32_m(svundef_f32(), pg32, 3, r));
+      }
+    }
+  }
+}

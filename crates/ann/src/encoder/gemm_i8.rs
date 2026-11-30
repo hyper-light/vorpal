@@ -1191,17 +1191,17 @@ unsafe fn shard_driver_cols(
       let dst = unsafe { out_base.add(col_start) };
       // SAFETY: `ArmSme2` availability checked before dispatch; `[col_start..col_start + full_panels*16)` exclusive.
       unsafe {
-        super::gemm_sme2::run_q8b32_panels(
+        super::gemm_sme2::run_q8b32_panels(super::gemm_sme2::Q8b32PanelsArgs {
           x_codes,
           x_scales,
           b_packed,
           b_scales,
           blocks,
           rows,
-          full_panels,
-          dst,
+          n_panels: full_panels,
+          out: dst,
           ldc,
-        );
+        });
       }
     }
     let tail_start = col_start + full_panels * 16;
@@ -1642,7 +1642,6 @@ mod neon {
   }
 
   /// Zero-spill pre-packed `4×4` `smmla` kernel (18/32 live vregs).
-  #[allow(clippy::needless_range_loop)]
   #[target_feature(enable = "neon,dotprod,i8mm")]
   pub(super) unsafe fn tile_i8mm_packed_4x4(
     x_codes: &[i8],
@@ -1675,7 +1674,7 @@ mod neon {
           w_ptr = w_ptr.add(64);
           (lo0, hi0, lo1, hi1)
         };
-        for p in 0..2 {
+        for (p, blk_p) in blk.iter_mut().enumerate() {
           let (r0, r1) = unsafe {
             (
               vreinterpretq_s64_s8(vld1q_s8(x_codes.as_ptr().add((2 * p) * stride + k))),
@@ -1690,8 +1689,8 @@ mod neon {
               "smmla {acc0:v}.4s, {a1:v}.16b, {b01:v}.16b",
               "smmla {acc1:v}.4s, {a0:v}.16b, {b10:v}.16b",
               "smmla {acc1:v}.4s, {a1:v}.16b, {b11:v}.16b",
-              acc0 = inout(vreg) blk[p][0],
-              acc1 = inout(vreg) blk[p][1],
+              acc0 = inout(vreg) blk_p[0],
+              acc1 = inout(vreg) blk_p[1],
               a0 = in(vreg) x_lo,
               a1 = in(vreg) x_hi,
               b00 = in(vreg) w_lo0,
@@ -1707,29 +1706,34 @@ mod neon {
       let sw1 = unsafe { vcvt_f64_f32(vld1_f32(ws_ptr.add(2))) };
       ws_ptr = unsafe { ws_ptr.add(4) };
 
-      for p in 0..2 {
+      for (p, ((lo_p, hi_p), blk_p)) in acc_lo
+        .iter_mut()
+        .zip(acc_hi.iter_mut())
+        .zip(blk.iter())
+        .enumerate()
+      {
         let sx0 = vdupq_n_f64(x_scales[(2 * p) * blocks + b] as f64);
         let sx1 = vdupq_n_f64(x_scales[(2 * p + 1) * blocks + b] as f64);
 
-        let d0_lo = vcvtq_f64_s64(vmovl_s32(vget_low_s32(blk[p][0])));
-        let d0_hi = vcvtq_f64_s64(vmovl_high_s32(blk[p][0]));
-        acc_lo[p][0] = vaddq_f64(acc_lo[p][0], vmulq_f64(d0_lo, vmulq_f64(sx0, sw0)));
-        acc_hi[p][0] = vaddq_f64(acc_hi[p][0], vmulq_f64(d0_hi, vmulq_f64(sx1, sw0)));
+        let d0_lo = vcvtq_f64_s64(vmovl_s32(vget_low_s32(blk_p[0])));
+        let d0_hi = vcvtq_f64_s64(vmovl_high_s32(blk_p[0]));
+        lo_p[0] = vaddq_f64(lo_p[0], vmulq_f64(d0_lo, vmulq_f64(sx0, sw0)));
+        hi_p[0] = vaddq_f64(hi_p[0], vmulq_f64(d0_hi, vmulq_f64(sx1, sw0)));
 
-        let d1_lo = vcvtq_f64_s64(vmovl_s32(vget_low_s32(blk[p][1])));
-        let d1_hi = vcvtq_f64_s64(vmovl_high_s32(blk[p][1]));
-        acc_lo[p][1] = vaddq_f64(acc_lo[p][1], vmulq_f64(d1_lo, vmulq_f64(sx0, sw1)));
-        acc_hi[p][1] = vaddq_f64(acc_hi[p][1], vmulq_f64(d1_hi, vmulq_f64(sx1, sw1)));
+        let d1_lo = vcvtq_f64_s64(vmovl_s32(vget_low_s32(blk_p[1])));
+        let d1_hi = vcvtq_f64_s64(vmovl_high_s32(blk_p[1]));
+        lo_p[1] = vaddq_f64(lo_p[1], vmulq_f64(d1_lo, vmulq_f64(sx0, sw1)));
+        hi_p[1] = vaddq_f64(hi_p[1], vmulq_f64(d1_hi, vmulq_f64(sx1, sw1)));
       }
     }
-    for p in 0..2 {
+    for (p, (lo_p, hi_p)) in acc_lo.iter().zip(acc_hi.iter()).enumerate() {
       let r0 = 2 * p;
       let r1 = r0 + 1;
       unsafe {
-        vst1_f32(out.add(r0 * ldc), vcvt_f32_f64(acc_lo[p][0]));
-        vst1_f32(out.add(r0 * ldc + 2), vcvt_f32_f64(acc_lo[p][1]));
-        vst1_f32(out.add(r1 * ldc), vcvt_f32_f64(acc_hi[p][0]));
-        vst1_f32(out.add(r1 * ldc + 2), vcvt_f32_f64(acc_hi[p][1]));
+        vst1_f32(out.add(r0 * ldc), vcvt_f32_f64(lo_p[0]));
+        vst1_f32(out.add(r0 * ldc + 2), vcvt_f32_f64(lo_p[1]));
+        vst1_f32(out.add(r1 * ldc), vcvt_f32_f64(hi_p[0]));
+        vst1_f32(out.add(r1 * ldc + 2), vcvt_f32_f64(hi_p[1]));
       }
     }
   }

@@ -224,13 +224,29 @@ fn exp_fast(x: f32) -> f32 {
 }
 
 /// Apple Accelerate's row-major `cblas_sgemm` (the framework ships with every
-/// macOS SDK; AMX-backed on Apple silicon). Linked only on macOS — nothing else
-/// in the crate references the framework.
+/// macOS SDK; AMX-backed on Apple silicon) plus dynamic per-thread `BLASSetThreading`
+/// (macOS 15+, `vecLib/thread_api.h`) so Rayon worker threads run single-threaded
+/// Accelerate kernels without spawning nested GCD thread pools.
 #[cfg(target_os = "macos")]
 mod accelerate {
+  use std::cell::Cell;
+  use std::ffi::{c_char, c_int, c_void};
+  use std::sync::OnceLock;
+
   pub const CBLAS_ROW_MAJOR: i32 = 101;
   pub const CBLAS_NO_TRANS: i32 = 111;
   pub const CBLAS_TRANS: i32 = 112;
+
+  /// `RTLD_DEFAULT` from `/usr/include/dlfcn.h` (`((void *) -2)` on macOS).
+  const RTLD_DEFAULT: *mut c_void = (-2isize) as *mut c_void;
+  /// `BLAS_THREADING_SINGLE_THREADED` from `vecLib/thread_api.h` (`= 1`).
+  const BLAS_THREADING_SINGLE_THREADED: u32 = 1;
+
+  type BlasSetThreadingFn = unsafe extern "C" fn(u32) -> c_int;
+
+  unsafe extern "C" {
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+  }
 
   #[link(name = "Accelerate", kind = "framework")]
   unsafe extern "C" {
@@ -252,6 +268,86 @@ mod accelerate {
       ldc: i32,
     );
   }
+
+  fn resolve_set_threading() -> Option<BlasSetThreadingFn> {
+    static RESOLVED: OnceLock<Option<BlasSetThreadingFn>> = OnceLock::new();
+    *RESOLVED.get_or_init(|| {
+      // SAFETY: `RTLD_DEFAULT` and NUL-terminated symbol name are valid `dlsym` arguments.
+      // When present (macOS 15+), `BLASSetThreading` has C ABI `int (unsigned int)`.
+      let ptr = unsafe { dlsym(RTLD_DEFAULT, c"BLASSetThreading".as_ptr()) };
+      if ptr.is_null() {
+        None
+      } else {
+        Some(unsafe { std::mem::transmute::<*mut c_void, BlasSetThreadingFn>(ptr) })
+      }
+    })
+  }
+
+  /// Whether this macOS runtime exposes per-thread `BLASSetThreading` (macOS 15+).
+  pub fn has_single_threaded_control() -> bool {
+    resolve_set_threading().is_some()
+  }
+
+  /// Put the calling thread into `BLAS_THREADING_SINGLE_THREADED` once (`BLASSetThreading`
+  /// is stored in a per-thread TLS slot per `vecLib/thread_api.h`), preventing nested
+  /// Accelerate GCD dispatch inside Rayon worker pools.
+  #[inline]
+  pub fn ensure_thread_single_threaded() -> bool {
+    thread_local! {
+      static THREAD_SINGLE: Cell<u8> = const { Cell::new(0) };
+    }
+    THREAD_SINGLE.with(|state| match state.get() {
+      1 => true,
+      2 => false,
+      _ => {
+        let ok = resolve_set_threading()
+          .is_some_and(|set_fn| unsafe { set_fn(BLAS_THREADING_SINGLE_THREADED) == 0 });
+        state.set(if ok { 1 } else { 2 });
+        ok
+      }
+    })
+  }
+}
+
+/// A dense projection weight matrix: either zero-copy F32 from mmap or zero-copy raw
+/// little-endian IEEE-754 binary16 bytes decoded layer-by-layer into a small reusable
+/// scratch buffer so F16 models never materialize a 548 MB full-model F32 arena.
+#[derive(Clone, Copy)]
+pub enum WeightMatrix<'a> {
+  F32(&'a [f32]),
+  F16(&'a [u8]),
+}
+
+impl<'a> WeightMatrix<'a> {
+  #[inline]
+  pub fn empty() -> Self {
+    WeightMatrix::F32(&[])
+  }
+
+  #[inline]
+  pub(crate) fn as_f32<'b>(&'a self, scratch: &'b mut Vec<f32>) -> &'b [f32]
+  where
+    'a: 'b,
+  {
+    match *self {
+      WeightMatrix::F32(slice) => slice,
+      WeightMatrix::F16(raw) => {
+        let len = raw.len() / 2;
+        scratch.resize(len, 0.0);
+        super::f16::decode_f16_le_to_f32(raw, scratch);
+        scratch.as_slice()
+      }
+    }
+  }
+
+  #[cfg(feature = "encoder-gpu")]
+  #[inline]
+  pub(crate) fn f32_slice(&self) -> Option<&'a [f32]> {
+    match *self {
+      WeightMatrix::F32(slice) => Some(slice),
+      WeightMatrix::F16(_) => None,
+    }
+  }
 }
 
 /// One layer's weight slices (all row-major `[out][in]`, biasless per config).
@@ -265,15 +361,15 @@ pub struct LayerWeights<'a> {
   /// QuIP# 2-bit `T-MAC` LUT forms of the five projections — present only under
   /// [`GemmPath::Tmac`].
   pub tmac: Option<&'a TmacLayer>,
-  pub wqkv: &'a [f32],
-  pub out_proj: &'a [f32],
+  pub wqkv: WeightMatrix<'a>,
+  pub out_proj: WeightMatrix<'a>,
   pub norm1_weight: &'a [f32],
   pub norm1_bias: &'a [f32],
   pub norm2_weight: &'a [f32],
   pub norm2_bias: &'a [f32],
-  pub fc11: &'a [f32],
-  pub fc12: &'a [f32],
-  pub fc2: &'a [f32],
+  pub fc11: WeightMatrix<'a>,
+  pub fc12: WeightMatrix<'a>,
+  pub fc2: WeightMatrix<'a>,
 }
 
 /// Word embedding matrix: zero-copy F32 mmap slice or zero-copy F16 mmap bytes
@@ -526,6 +622,15 @@ struct ForwardScratch {
   scores: Vec<f32>,
   out_panel: Vec<f32>,
   h_acc: Vec<f32>,
+  w_decode_a: Vec<f32>,
+  w_decode_b: Vec<f32>,
+  w_decode_c: Vec<f32>,
+  #[cfg(vorpal_has_sme2)]
+  w_pack_a: Vec<u16>,
+  #[cfg(vorpal_has_sme2)]
+  w_pack_b: Vec<u16>,
+  #[cfg(vorpal_has_sme2)]
+  w_pack_c: Vec<u16>,
   act_qkv: QuantizedActivations,
   act_tmp: QuantizedActivations,
   act_fc2: QuantizedActivations,
@@ -545,18 +650,26 @@ impl ForwardScratch {
       + self.scores.capacity()
       + self.out_panel.capacity()
       + self.h_acc.capacity()
+      + self.w_decode_a.capacity()
+      + self.w_decode_b.capacity()
+      + self.w_decode_c.capacity()
       + self.act_qkv.scales.capacity()
       + self.act_tmp.scales.capacity()
       + self.act_fc2.scales.capacity();
+    #[cfg(vorpal_has_sme2)]
+    let u16s = self.w_pack_a.capacity() + self.w_pack_b.capacity() + self.w_pack_c.capacity();
+    #[cfg(not(vorpal_has_sme2))]
+    let u16s = 0usize;
     let i8s =
       self.act_qkv.codes.capacity() + self.act_tmp.codes.capacity() + self.act_fc2.codes.capacity();
-    f32s * std::mem::size_of::<f32>() + i8s
+    f32s * std::mem::size_of::<f32>() + u16s * std::mem::size_of::<u16>() + i8s
   }
 
   fn release_if_oversized(&mut self) {
-    // Retain normal token-budgeted warm & rerank batches (up to 128 MiB total scratch)
-    // so consecutive batches and checkpoint sweeps never drop and re-fault pages.
-    const MAX_RETAIN_BYTES: usize = 128 * 1024 * 1024;
+    // Retain normal token-budgeted warm & rerank batches (96 MiB non-MLP + <= 36 MiB MLP +
+    // <= 29 MiB layer-streamed weight scratch = ~165 MiB ceiling) so consecutive batches
+    // never drop and re-fault pages; `release_thread_scratch` trims to <= 16 MiB at exit.
+    const MAX_RETAIN_BYTES: usize = 180 * 1024 * 1024;
     if self.total_bytes() > MAX_RETAIN_BYTES {
       *self = Self::default();
     }
@@ -575,26 +688,36 @@ thread_local! {
     std::cell::RefCell::new(ForwardScratch::default());
 }
 
-/// Trim the calling thread's reusable forward scratch back down to query-rerank size
-/// (<= 16 MiB). Batch warm passes call this once when finished so a long-lived daemon
-/// warm thread never retains warm-batch scratch after warm completes.
+/// Trim the calling thread's reusable forward and attention scratch back down to
+/// query-rerank size (<= 16 MiB). Batch warm passes call this once when finished so a
+/// long-lived daemon warm thread never retains warm-batch scratch after warm completes.
 pub fn release_thread_scratch() {
   FORWARD_SCRATCH.with(|cell| {
     if let Ok(mut scratch) = cell.try_borrow_mut() {
       scratch.trim_to_query_budget();
     }
   });
+  ATTN_SCRATCH.with(|cell| {
+    if let Ok(mut attn) = cell.try_borrow_mut() {
+      *attn = AttnThreadScratch::default();
+    }
+  });
 }
 
-/// Hardware-derived MLP token strip-mining tile width: sizes `mlp_y + mlp_gate`
-/// (`2 * tile_m * inner * 4` bytes) to 3/4 of the performance-cluster L2 cache (512 tokens
-/// = 12 MiB on Apple M3/M4/M5 Max 16 MiB L2 for `inner = 3072`), keeping SwiGLU activations
-/// L2-resident and cutting peak MLP scratch by >200× vs full-batch materialization.
+/// Trim forward and attention scratch on the calling thread AND every Rayon worker thread.
+pub fn release_all_thread_scratch() {
+  release_thread_scratch();
+  rayon::broadcast(|_| release_thread_scratch());
+}
+
+/// Hardware-derived MLP token strip-mining tile width: balances L2 locality against
+/// per-tile weight re-reads and Rayon barrier overhead across multi-thousand-token warm
+/// batches (capped at 1536 tokens = 36 MiB for `mlp_y + mlp_gate` at `inner = 3072`).
 fn mlp_tile_tokens(inner: usize) -> usize {
   let l2 = super::cache::perf_l2_cache_bytes().unwrap_or(8 << 20);
   let bytes_per_token = (2 * inner * std::mem::size_of::<f32>()).max(1);
-  let raw = ((l2 * 3) / 4) / bytes_per_token;
-  ((raw / 64) * 64).clamp(128, 512)
+  let raw = (l2 * 2) / bytes_per_token;
+  ((raw / 64) * 64).clamp(128, 1536)
 }
 
 #[derive(Default)]
@@ -691,6 +814,7 @@ unsafe fn attend_seq_head(
   #[cfg(target_os = "macos")]
   if use_blas_attn && keys >= 32 {
     if let (Ok(m_i32), Ok(d_i32)) = (i32::try_from(keys), i32::try_from(head_dim)) {
+      accelerate::ensure_thread_single_threaded();
       scores_buf.resize(keys * keys, 0.0);
       out_panel.resize(panel_len, 0.0);
       // SAFETY: `q_panel` and `k_panel` have `keys * head_dim` elements, `scores_buf` has
@@ -1006,9 +1130,13 @@ fn accelerate_shards_for(rows: usize) -> usize {
   if explicit > 0 {
     return explicit.clamp(1, rows.max(1));
   }
+  if !accelerate::has_single_threaded_control() {
+    // Pre-macOS-15 fallback without `BLASSetThreading`: keep a single outer call so
+    // Accelerate manages its own GCD threads without nesting under Rayon.
+    return 1;
+  }
   // Cap Accelerate concurrency to avoid oversubscribing Apple Silicon AMX/SME units
-  // (measured on 18-core M5 Max: 8 shards @ M=512 = 1853 GFLOPS vs 1188 @ 18 shards;
-  // 12 shards @ M=4096 = 2462 GFLOPS) while ensuring >= 64 rows per shard.
+  // while ensuring >= 64 rows per single-threaded shard.
   let ncpu = std::thread::available_parallelism().map_or(1, |n| n.get());
   let hw_cap = ((ncpu * 2) / 3).max(1);
   let size_cap = rows.div_ceil(64).max(1);
@@ -1031,6 +1159,9 @@ fn gemm_throughput(
   let shards = accelerate_shards_for(rows);
   if shards <= 1 {
     let m = extent(rows)?;
+    if accelerate::has_single_threaded_control() && rows <= 64 {
+      accelerate::ensure_thread_single_threaded();
+    }
     // SAFETY: extents validated by `gemm_full`; single contiguous call owns `out`.
     unsafe {
       accelerate::cblas_sgemm(
@@ -1057,6 +1188,7 @@ fn gemm_throughput(
     .par_chunks_mut(shard_rows * rows_out)
     .enumerate()
     .map(|(shard, out_shard)| {
+      accelerate::ensure_thread_single_threaded();
       let first = shard * shard_rows;
       let count = out_shard.len() / rows_out;
       let Ok(m) = extent(count) else {
@@ -1400,7 +1532,9 @@ fn run_layers_range_with_scratch(
 
   let scale = (1.0 / (head_dim as f64).sqrt()) as f32;
   let exact_exp = path == GemmPath::FixedOrder;
-  let use_blas_attn = cfg!(target_os = "macos") && path == GemmPath::Throughput;
+  // Keep self-attention on our L1-resident NEON/fixed-8 kernel rather than dispatching
+  // hundreds of thousands of tiny `cblas_sgemm` calls from 18 Rayon worker threads.
+  let use_blas_attn = false;
   let mut clock = StageClock::new();
   let fuse_q8 = path == GemmPath::Int8;
   let mut has_qkv_act = false;
@@ -1415,17 +1549,52 @@ fn run_layers_range_with_scratch(
     } else {
       path
     };
-    clock.time(|c| &mut c.gemm, || {
+    #[cfg(vorpal_has_sme2)]
+    let use_sme2_f16 = path == GemmPath::Throughput
+      && super::gemm_sme2::is_f16f32_available()
+      && dim.is_multiple_of(2)
+      && weights.inner.is_multiple_of(2)
+      && matches!(layer.wqkv, WeightMatrix::F16(_))
+      && matches!(layer.out_proj, WeightMatrix::F16(_))
+      && matches!(layer.fc11, WeightMatrix::F16(_))
+      && matches!(layer.fc12, WeightMatrix::F16(_))
+      && matches!(layer.fc2, WeightMatrix::F16(_));
+    #[cfg(not(vorpal_has_sme2))]
+    let use_sme2_f16 = false;
+    let need_f32_w = !use_sme2_f16
+      && !matches!(
+        path,
+        GemmPath::Int8 | GemmPath::Int4 | GemmPath::Mixed48 | GemmPath::Tmac
+      );
+    clock.time(|c| &mut c.gemm, || -> Result<(), String> {
+      #[cfg(vorpal_has_sme2)]
+      if use_sme2_f16 && let WeightMatrix::F16(raw) = layer.wqkv {
+        super::gemm_sme2::pack_f16_panels_32(raw, 3 * dim, dim, &mut scratch.w_pack_a);
+        super::gemm_sme2::gemm_f16f32_sme2_packed(
+          x,
+          dim,
+          &scratch.w_pack_a,
+          3 * dim,
+          total,
+          &mut scratch.qkv,
+        );
+        return Ok(());
+      }
       if fuse_q8 && !has_qkv_act {
         scratch.act_qkv.quantize_into(x, total, dim);
         has_qkv_act = true;
       }
+      let wqkv_f32 = if need_f32_w {
+        layer.wqkv.as_f32(&mut scratch.w_decode_a)
+      } else {
+        &[]
+      };
       gemm_full(
         path,
         x,
         has_qkv_act.then(|| scratch.act_qkv.as_ref()),
         dim,
-        layer.wqkv,
+        wqkv_f32,
         int8_of(|l| &l.wqkv),
         int4_of(|l| &l.wqkv),
         tmac_of(|l| &l.wqkv),
@@ -1535,19 +1704,37 @@ fn run_layers_range_with_scratch(
         });
       }
     });
-    clock.time(|c| &mut c.gemm, || {
+    clock.time(|c| &mut c.gemm, || -> Result<(), String> {
+      #[cfg(vorpal_has_sme2)]
+      if use_sme2_f16 && let WeightMatrix::F16(raw) = layer.out_proj {
+        super::gemm_sme2::pack_f16_panels_32(raw, dim, dim, &mut scratch.w_pack_a);
+        super::gemm_sme2::gemm_f16f32_sme2_packed(
+          &scratch.context,
+          dim,
+          &scratch.w_pack_a,
+          dim,
+          total,
+          &mut scratch.proj_out,
+        );
+        return Ok(());
+      }
       let prequant = if fuse_q8 {
         scratch.act_tmp.quantize_into(&scratch.context, total, dim);
         Some(scratch.act_tmp.as_ref())
       } else {
         None
       };
+      let out_proj_f32 = if need_f32_w {
+        layer.out_proj.as_f32(&mut scratch.w_decode_a)
+      } else {
+        &[]
+      };
       gemm_full(
         path,
         &scratch.context,
         prequant,
         dim,
-        layer.out_proj,
+        out_proj_f32,
         int8_of(|l| &l.out_proj),
         int4_of(|l| &l.out_proj),
         tmac_of(|l| &l.out_proj),
@@ -1575,10 +1762,17 @@ fn run_layers_range_with_scratch(
     });
     let fused = clock.time(|c| &mut c.gemm, || match path {
       #[cfg(feature = "encoder-gpu")]
-      GemmPath::Gpu(gpu) => gpu
-        .mlp(x, dim, layer.fc11, layer.fc12, layer.fc2, weights.inner, total, &mut scratch.proj_out)
-        .map_err(|reason| gpu.retire(reason))
-        .is_ok(),
+      GemmPath::Gpu(gpu) => match (
+        layer.fc11.f32_slice(),
+        layer.fc12.f32_slice(),
+        layer.fc2.f32_slice(),
+      ) {
+        (Some(fc11), Some(fc12), Some(fc2)) => gpu
+          .mlp(x, dim, fc11, fc12, fc2, weights.inner, total, &mut scratch.proj_out)
+          .map_err(|reason| gpu.retire(reason))
+          .is_ok(),
+        _ => false,
+      },
       #[cfg(not(feature = "encoder-gpu"))]
       GemmPath::_CpuOnly(_, never) => match never {},
       GemmPath::FixedOrder
@@ -1591,7 +1785,26 @@ fn run_layers_range_with_scratch(
     if !fused {
       // Token-strip-mined SwiGLU MLP: tiles `total` tokens in L2-resident strips of `mlp_tile`
       // tokens (`<= 12 MiB` for `mlp_y + mlp_gate` instead of multi-GiB full-batch tensors).
-      // Each token's MLP is independent, so outputs are bit-identical across all deterministic paths.
+      // For F16 weights, decode `fc11`/`fc12`/`fc2` ONCE per layer into reusable scratch so
+      // multi-tile batches never re-decode weights AND single-tile batches reuse one 9.4 MB slot.
+      let multi_tile = total > mlp_tile;
+      #[cfg(vorpal_has_sme2)]
+      if use_sme2_f16 && multi_tile {
+        if let WeightMatrix::F16(raw) = layer.fc11 {
+          super::gemm_sme2::pack_f16_panels_32(raw, weights.inner, dim, &mut scratch.w_pack_a);
+        }
+        if let WeightMatrix::F16(raw) = layer.fc12 {
+          super::gemm_sme2::pack_f16_panels_32(raw, weights.inner, dim, &mut scratch.w_pack_b);
+        }
+        if let WeightMatrix::F16(raw) = layer.fc2 {
+          super::gemm_sme2::pack_f16_panels_32(raw, dim, weights.inner, &mut scratch.w_pack_c);
+        }
+      }
+      if need_f32_w && multi_tile {
+        let _ = layer.fc11.as_f32(&mut scratch.w_decode_a);
+        let _ = layer.fc12.as_f32(&mut scratch.w_decode_b);
+        let _ = layer.fc2.as_f32(&mut scratch.w_decode_c);
+      }
       let mut t0 = 0usize;
       while t0 < total {
         let tm = (total - t0).min(mlp_tile);
@@ -1601,13 +1814,38 @@ fn run_layers_range_with_scratch(
         let mlp_gate_tile = &mut scratch.mlp_gate[..tm * weights.inner];
         let proj_tile = &mut scratch.proj_out[t0 * dim..(t0 + tm) * dim];
 
-        clock.time(|c| &mut c.gemm, || {
+        clock.time(|c| &mut c.gemm, || -> Result<(), String> {
+          #[cfg(vorpal_has_sme2)]
+          if use_sme2_f16 && let WeightMatrix::F16(raw) = layer.fc11 {
+            if !multi_tile {
+              super::gemm_sme2::pack_f16_panels_32(raw, weights.inner, dim, &mut scratch.w_pack_a);
+            }
+            super::gemm_sme2::gemm_f16f32_sme2_packed(
+              x_tile,
+              dim,
+              &scratch.w_pack_a,
+              weights.inner,
+              tm,
+              mlp_y_tile,
+            );
+            return Ok(());
+          }
+          let fc11_f32 = if !need_f32_w {
+            &[]
+          } else if multi_tile {
+            match layer.fc11 {
+              WeightMatrix::F32(s) => s,
+              WeightMatrix::F16(_) => scratch.w_decode_a.as_slice(),
+            }
+          } else {
+            layer.fc11.as_f32(&mut scratch.w_decode_a)
+          };
           gemm_full(
             path,
             x_tile,
             act_tile,
             dim,
-            layer.fc11,
+            fc11_f32,
             int8_of(|l| &l.fc11),
             int4_of(|l| &l.fc11),
             tmac_of(|l| &l.fc11),
@@ -1615,13 +1853,41 @@ fn run_layers_range_with_scratch(
             mlp_y_tile,
           )
         })?;
-        clock.time(|c| &mut c.gemm, || {
+        clock.time(|c| &mut c.gemm, || -> Result<(), String> {
+          #[cfg(vorpal_has_sme2)]
+          if use_sme2_f16 && let WeightMatrix::F16(raw) = layer.fc12 {
+            let panels = if multi_tile {
+              &scratch.w_pack_b
+            } else {
+              super::gemm_sme2::pack_f16_panels_32(raw, weights.inner, dim, &mut scratch.w_pack_a);
+              &scratch.w_pack_a
+            };
+            super::gemm_sme2::gemm_f16f32_sme2_packed(
+              x_tile,
+              dim,
+              panels,
+              weights.inner,
+              tm,
+              mlp_gate_tile,
+            );
+            return Ok(());
+          }
+          let fc12_f32 = if !need_f32_w {
+            &[]
+          } else if multi_tile {
+            match layer.fc12 {
+              WeightMatrix::F32(s) => s,
+              WeightMatrix::F16(_) => scratch.w_decode_b.as_slice(),
+            }
+          } else {
+            layer.fc12.as_f32(&mut scratch.w_decode_a)
+          };
           gemm_full(
             path,
             x_tile,
             act_tile,
             dim,
-            layer.fc12,
+            fc12_f32,
             int8_of(|l| &l.fc12),
             int4_of(|l| &l.fc12),
             tmac_of(|l| &l.fc12),
@@ -1682,13 +1948,41 @@ fn run_layers_range_with_scratch(
             false
           }
         });
-        clock.time(|c| &mut c.gemm, || {
+        clock.time(|c| &mut c.gemm, || -> Result<(), String> {
+          #[cfg(vorpal_has_sme2)]
+          if use_sme2_f16 && let WeightMatrix::F16(raw) = layer.fc2 {
+            let panels = if multi_tile {
+              &scratch.w_pack_c
+            } else {
+              super::gemm_sme2::pack_f16_panels_32(raw, dim, weights.inner, &mut scratch.w_pack_a);
+              &scratch.w_pack_a
+            };
+            super::gemm_sme2::gemm_f16f32_sme2_packed(
+              mlp_y_tile,
+              weights.inner,
+              panels,
+              dim,
+              tm,
+              proj_tile,
+            );
+            return Ok(());
+          }
+          let fc2_f32 = if !need_f32_w {
+            &[]
+          } else if multi_tile {
+            match layer.fc2 {
+              WeightMatrix::F32(s) => s,
+              WeightMatrix::F16(_) => scratch.w_decode_c.as_slice(),
+            }
+          } else {
+            layer.fc2.as_f32(&mut scratch.w_decode_a)
+          };
           gemm_full(
             fc2_path,
             mlp_y_tile,
             has_fc2_act.then(|| scratch.act_fc2.as_ref()),
             weights.inner,
-            layer.fc2,
+            fc2_f32,
             int8_of(|l| &l.fc2),
             int4_of(|l| &l.fc2),
             tmac_of(|l| &l.fc2),
@@ -2116,6 +2410,11 @@ pub fn forward_batch_general(
   let mut mlp_gate = vec![0.0f32; total * weights.inner];
   let scale = (1.0 / (head_dim as f64).sqrt()) as f32;
 
+  let mut w_scratch = Vec::new();
+  let need_f32_w = !matches!(
+    path,
+    GemmPath::Int8 | GemmPath::Int4 | GemmPath::Mixed48 | GemmPath::Tmac
+  );
   for layer in &weights.layers {
     let int8_of = |pick: fn(&Int8Layer) -> &QuantizedMatrix| layer.int8.map(pick);
     let int4_of = |pick: fn(&Int4Layer) -> &QuantizedMatrixI4| layer.int4.map(pick);
@@ -2134,11 +2433,12 @@ pub fn forward_batch_general(
         &normed
       }
     };
+    let wqkv_f32 = if need_f32_w { layer.wqkv.as_f32(&mut w_scratch) } else { &[] };
     gemm(
       path,
       attn_in,
       dim,
-      layer.wqkv,
+      wqkv_f32,
       int8_of(|l| &l.wqkv),
       int4_of(|l| &l.wqkv),
       qkv_out,
@@ -2204,11 +2504,12 @@ pub fn forward_batch_general(
         },
       );
 
+    let out_proj_f32 = if need_f32_w { layer.out_proj.as_f32(&mut w_scratch) } else { &[] };
     gemm(
       path,
       &context,
       dim,
-      layer.out_proj,
+      out_proj_f32,
       int8_of(|l| &l.out_proj),
       int4_of(|l| &l.out_proj),
       dim,
@@ -2241,21 +2542,23 @@ pub fn forward_batch_general(
         &normed
       }
     };
+    let fc11_f32 = if need_f32_w { layer.fc11.as_f32(&mut w_scratch) } else { &[] };
     gemm(
       path,
       mlp_in,
       dim,
-      layer.fc11,
+      fc11_f32,
       int8_of(|l| &l.fc11),
       int4_of(|l| &l.fc11),
       weights.inner,
       &mut mlp_y,
     )?;
+    let fc12_f32 = if need_f32_w { layer.fc12.as_f32(&mut w_scratch) } else { &[] };
     gemm(
       path,
       mlp_in,
       dim,
-      layer.fc12,
+      fc12_f32,
       int8_of(|l| &l.fc12),
       int4_of(|l| &l.fc12),
       weights.inner,
@@ -2270,11 +2573,12 @@ pub fn forward_batch_general(
           *y = (*y as f64 * (g / (1.0 + (-g).exp()))) as f32;
         }
       });
+    let fc2_f32 = if need_f32_w { layer.fc2.as_f32(&mut w_scratch) } else { &[] };
     gemm(
       path,
       &mlp_y,
       weights.inner,
-      layer.fc2,
+      fc2_f32,
       int8_of(|l| &l.fc2),
       int4_of(|l| &l.fc2),
       dim,
@@ -2500,6 +2804,11 @@ pub fn forward_batch_cached_prefix(
   let mut p_mlp_gate = vec![0.0f32; p_len * weights.inner];
 
   let mut kv_cache: Vec<(Vec<f32>, Vec<f32>)> = Vec::with_capacity(weights.layers.len());
+  let mut w_scratch = Vec::new();
+  let need_f32_w = !matches!(
+    path,
+    GemmPath::Int8 | GemmPath::Int4 | GemmPath::Mixed48 | GemmPath::Tmac
+  );
   for layer in &weights.layers {
     let int8_of = |pick: fn(&Int8Layer) -> &QuantizedMatrix| layer.int8.map(pick);
     let int4_of = |pick: fn(&Int4Layer) -> &QuantizedMatrixI4| layer.int4.map(pick);
@@ -2518,11 +2827,12 @@ pub fn forward_batch_cached_prefix(
         &p_normed
       }
     };
+    let wqkv_f32 = if need_f32_w { layer.wqkv.as_f32(&mut w_scratch) } else { &[] };
     gemm(
       path,
       attn_in,
       dim,
-      layer.wqkv,
+      wqkv_f32,
       int8_of(|l| &l.wqkv),
       int4_of(|l| &l.wqkv),
       qkv_out,
@@ -2580,11 +2890,12 @@ pub fn forward_batch_cached_prefix(
       );
     kv_cache.push((k_p, v_p));
 
+    let out_proj_f32 = if need_f32_w { layer.out_proj.as_f32(&mut w_scratch) } else { &[] };
     gemm(
       path,
       &p_ctx,
       dim,
-      layer.out_proj,
+      out_proj_f32,
       int8_of(|l| &l.out_proj),
       int4_of(|l| &l.out_proj),
       dim,
@@ -2616,21 +2927,23 @@ pub fn forward_batch_cached_prefix(
         &p_normed
       }
     };
+    let fc11_f32 = if need_f32_w { layer.fc11.as_f32(&mut w_scratch) } else { &[] };
     gemm(
       path,
       mlp_in,
       dim,
-      layer.fc11,
+      fc11_f32,
       int8_of(|l| &l.fc11),
       int4_of(|l| &l.fc11),
       weights.inner,
       &mut p_mlp_y,
     )?;
+    let fc12_f32 = if need_f32_w { layer.fc12.as_f32(&mut w_scratch) } else { &[] };
     gemm(
       path,
       mlp_in,
       dim,
-      layer.fc12,
+      fc12_f32,
       int8_of(|l| &l.fc12),
       int4_of(|l| &l.fc12),
       weights.inner,
@@ -2640,11 +2953,12 @@ pub fn forward_batch_cached_prefix(
       let g = *gate as f64;
       *y = (*y as f64 * (g / (1.0 + (-g).exp()))) as f32;
     }
+    let fc2_f32 = if need_f32_w { layer.fc2.as_f32(&mut w_scratch) } else { &[] };
     gemm(
       path,
       &p_mlp_y,
       weights.inner,
-      layer.fc2,
+      fc2_f32,
       int8_of(|l| &l.fc2),
       int4_of(|l| &l.fc2),
       dim,
@@ -2712,11 +3026,12 @@ pub fn forward_batch_cached_prefix(
           &s_normed
         }
       };
+      let wqkv_f32 = if need_f32_w { layer.wqkv.as_f32(&mut w_scratch) } else { &[] };
       gemm(
         path,
         attn_in,
         dim,
-        layer.wqkv,
+        wqkv_f32,
         int8_of(|l| &l.wqkv),
         int4_of(|l| &l.wqkv),
         qkv_out,
@@ -2797,11 +3112,12 @@ pub fn forward_batch_cached_prefix(
           },
         );
 
+      let out_proj_f32 = if need_f32_w { layer.out_proj.as_f32(&mut w_scratch) } else { &[] };
       gemm(
         path,
         &s_ctx,
         dim,
-        layer.out_proj,
+        out_proj_f32,
         int8_of(|l| &l.out_proj),
         int4_of(|l| &l.out_proj),
         dim,
@@ -2833,21 +3149,23 @@ pub fn forward_batch_cached_prefix(
           &s_normed
         }
       };
+      let fc11_f32 = if need_f32_w { layer.fc11.as_f32(&mut w_scratch) } else { &[] };
       gemm(
         path,
         mlp_in,
         dim,
-        layer.fc11,
+        fc11_f32,
         int8_of(|l| &l.fc11),
         int4_of(|l| &l.fc11),
         weights.inner,
         &mut s_mlp_y,
       )?;
+      let fc12_f32 = if need_f32_w { layer.fc12.as_f32(&mut w_scratch) } else { &[] };
       gemm(
         path,
         mlp_in,
         dim,
-        layer.fc12,
+        fc12_f32,
         int8_of(|l| &l.fc12),
         int4_of(|l| &l.fc12),
         weights.inner,
@@ -2862,11 +3180,12 @@ pub fn forward_batch_cached_prefix(
             *y = (*y as f64 * (g / (1.0 + (-g).exp()))) as f32;
           }
         });
+      let fc2_f32 = if need_f32_w { layer.fc2.as_f32(&mut w_scratch) } else { &[] };
       gemm(
         path,
         &s_mlp_y,
         weights.inner,
-        layer.fc2,
+        fc2_f32,
         int8_of(|l| &l.fc2),
         int4_of(|l| &l.fc2),
         dim,
@@ -2987,15 +3306,15 @@ mod multi_arch_tests {
         int8: Some(&int8_layer),
         int4: None,
         tmac: None,
-        wqkv: &wqkv,
-        out_proj: &out_proj,
+        wqkv: WeightMatrix::F32(&wqkv),
+        out_proj: WeightMatrix::F32(&out_proj),
         norm1_weight: &ones,
         norm1_bias: &zeros,
         norm2_weight: &ones,
         norm2_bias: &zeros,
-        fc11: &fc11,
-        fc12: &fc12,
-        fc2: &fc2,
+        fc11: WeightMatrix::F32(&fc11),
+        fc12: WeightMatrix::F32(&fc12),
+        fc2: WeightMatrix::F32(&fc2),
       }],
       dim,
       heads,
@@ -3185,15 +3504,15 @@ mod multi_arch_tests {
         int8: Some(&i8_layers[idx]),
         int4: None,
         tmac: Some(&tmac_layers[idx]),
-        wqkv: &raw_layers[idx].0,
-        out_proj: &raw_layers[idx].1,
+        wqkv: WeightMatrix::F32(&raw_layers[idx].0),
+        out_proj: WeightMatrix::F32(&raw_layers[idx].1),
         norm1_weight: &ones,
         norm1_bias: &zeros,
         norm2_weight: &ones,
         norm2_bias: &zeros,
-        fc11: &raw_layers[idx].2,
-        fc12: &raw_layers[idx].3,
-        fc2: &raw_layers[idx].4,
+        fc11: WeightMatrix::F32(&raw_layers[idx].2),
+        fc12: WeightMatrix::F32(&raw_layers[idx].3),
+        fc2: WeightMatrix::F32(&raw_layers[idx].4),
       })
       .collect();
     let weights = ModelWeights {

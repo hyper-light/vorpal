@@ -48,6 +48,17 @@ unsafe extern "C" {
     out: *mut f32,
     ldc: usize,
   );
+  fn vorpal_pack_f32_to_f16_strip32(src: *const f32, m_rem: usize, k: usize, dst: *mut u16);
+  fn vorpal_pack_f16_panel32(src: *const u16, n_rem: usize, k: usize, dst: *mut u16);
+  fn vorpal_sme2_f16f32_mstrip(
+    a_strip: *const u16,
+    b_panels: *const u16,
+    k2_steps: usize,
+    m_rem: usize,
+    n_cols: usize,
+    out: *mut f32,
+    ldc: usize,
+  );
 }
 
 /// Whether this process has both compiled SME2 kernels and runtime CPU support
@@ -55,6 +66,47 @@ unsafe extern "C" {
 pub fn is_available() -> bool {
   static AVAILABLE: OnceLock<bool> = OnceLock::new();
   *AVAILABLE.get_or_init(detect_runtime)
+}
+
+/// Whether runtime CPU supports SME2 FP16×FP16 → FP32 outer-product (`FMOPA` `za32_f16`).
+pub fn is_f16f32_available() -> bool {
+  static AVAILABLE: OnceLock<bool> = OnceLock::new();
+  *AVAILABLE.get_or_init(detect_f16f32_runtime)
+}
+
+#[cfg(all(vorpal_has_sme2, target_os = "macos", target_arch = "aarch64"))]
+fn detect_f16f32_runtime() -> bool {
+  if !is_available() {
+    return false;
+  }
+  unsafe extern "C" {
+    fn sysctlbyname(
+      name: *const std::ffi::c_char,
+      oldp: *mut std::ffi::c_void,
+      oldlenp: *mut usize,
+      newp: *mut std::ffi::c_void,
+      newlen: usize,
+    ) -> std::ffi::c_int;
+  }
+  let name = c"hw.optional.arm.SME_F16F32";
+  let mut val: u32 = 0;
+  let mut len = std::mem::size_of::<u32>();
+  // SAFETY: `name` is NUL-terminated; `val` and `len` are valid locals for read-only sysctl.
+  let rc = unsafe {
+    sysctlbyname(
+      name.as_ptr(),
+      (&mut val as *mut u32).cast(),
+      &mut len,
+      std::ptr::null_mut(),
+      0,
+    )
+  };
+  rc == 0 && val != 0
+}
+
+#[cfg(not(all(vorpal_has_sme2, target_os = "macos", target_arch = "aarch64")))]
+fn detect_f16f32_runtime() -> bool {
+  false
 }
 
 #[cfg(all(vorpal_has_sme2, target_os = "macos", target_arch = "aarch64"))]
@@ -157,25 +209,39 @@ pub(super) fn pack_b_panels_16(
   (packed_c, packed_s)
 }
 
+/// Parameters for [`run_q8b32_panels`] so callers cannot swap identically typed extents.
+#[cfg(vorpal_has_sme2)]
+pub(super) struct Q8b32PanelsArgs<'a> {
+  pub x_codes: &'a [i8],
+  pub x_scales: &'a [f32],
+  pub b_packed: &'a [i8],
+  pub b_scales: &'a [f32],
+  pub blocks: usize,
+  pub rows: usize,
+  pub n_panels: usize,
+  pub out: *mut f32,
+  pub ldc: usize,
+}
+
 /// Execute exact bit-identical `Q8_BLOCK=32` `SME2 SMOPA` over `rows` rows × `n_panels * 16`
 /// packed weight columns, writing `out[0..rows, 0..n_panels*16]` with row stride `ldc`.
 ///
 /// # Safety
-/// Caller must verify `is_available()` is true and `out` has valid exclusive storage for
-/// `rows` rows of stride `ldc` covering `n_panels * 16` columns.
+/// Caller must verify `is_available()` is true and `args.out` has valid exclusive storage for
+/// `args.rows` rows of stride `args.ldc` covering `args.n_panels * 16` columns.
 #[cfg(vorpal_has_sme2)]
-#[allow(clippy::too_many_arguments)]
-pub(super) unsafe fn run_q8b32_panels(
-  x_codes: &[i8],
-  x_scales: &[f32],
-  b_packed: &[i8],
-  b_scales: &[f32],
-  blocks: usize,
-  rows: usize,
-  n_panels: usize,
-  out: *mut f32,
-  ldc: usize,
-) {
+pub(super) unsafe fn run_q8b32_panels(args: Q8b32PanelsArgs<'_>) {
+  let Q8b32PanelsArgs {
+    x_codes,
+    x_scales,
+    b_packed,
+    b_scales,
+    blocks,
+    rows,
+    n_panels,
+    out,
+    ldc,
+  } = args;
   let stride = blocks * Q8_BLOCK;
   let mut a_buf = Vec::with_capacity(blocks * 512);
   let mut r0 = 0usize;
@@ -220,7 +286,6 @@ pub(super) unsafe fn run_q8b32_panels(
 
 /// Borrowed row-major per-row int8 operand for full-K `W8A8` `SME2 SMOPA` GEMM.
 #[cfg(vorpal_has_sme2)]
-#[allow(dead_code)]
 #[derive(Clone, Copy)]
 pub struct W8MatrixRef<'a> {
   pub codes: &'a [i8],
@@ -234,7 +299,6 @@ pub struct W8MatrixRef<'a> {
 /// (4.89 TOPS on Apple M5 Max). Exposed for verified W8A8 workloads and parity tests;
 /// `GemmPath::Throughput` stays on FP32 `cblas_sgemm` where 0.9999 cosine parity is required.
 #[cfg(vorpal_has_sme2)]
-#[allow(dead_code)]
 pub fn gemm_w8a8_sme2(
   x: W8MatrixRef<'_>,
   w: W8MatrixRef<'_>,
@@ -303,6 +367,117 @@ pub fn gemm_w8a8_sme2(
     }
   }
   Ok(())
+}
+
+/// Pack raw little-endian IEEE-754 binary16 weights `[rows_out × k]` (even `k`) into
+/// 32-col SME2 `FMOPA` panels `[ceil(rows_out/32)][k/2][64]` `u16` in parallel.
+#[cfg(vorpal_has_sme2)]
+pub(super) fn pack_f16_panels_32(
+  raw_f16: &[u8],
+  rows_out: usize,
+  k: usize,
+  dst: &mut Vec<u16>,
+) {
+  use rayon::prelude::*;
+  debug_assert_eq!(k % 2, 0);
+  debug_assert_eq!(raw_f16.len(), rows_out * k * 2);
+  let n_tiles = rows_out.div_ceil(32);
+  let panel_elems = (k / 2) * 64;
+  dst.resize(n_tiles * panel_elems, 0);
+  let aligned = (raw_f16.as_ptr() as usize).is_multiple_of(2);
+  let pack_one = |nt: usize, panel: &mut [u16]| {
+    let col0 = nt * 32;
+    let n_rem = (rows_out - col0).min(32);
+    let src_bytes = &raw_f16[col0 * k * 2..(col0 + n_rem) * k * 2];
+    if aligned {
+      // SAFETY: `raw_f16` is 2-byte aligned, little-endian (aarch64), and covers `n_rem * k` u16s.
+      unsafe {
+        vorpal_pack_f16_panel32(src_bytes.as_ptr().cast::<u16>(), n_rem, k, panel.as_mut_ptr());
+      }
+    } else {
+      let mut tmp: Vec<u16> = Vec::with_capacity(n_rem * k);
+      for pair in src_bytes.chunks_exact(2) {
+        tmp.push(u16::from_le_bytes([pair[0], pair[1]]));
+      }
+      // SAFETY: `tmp` holds `n_rem * k` little-endian f16 bit patterns.
+      unsafe {
+        vorpal_pack_f16_panel32(tmp.as_ptr(), n_rem, k, panel.as_mut_ptr());
+      }
+    }
+  };
+  if n_tiles <= 4 {
+    for (nt, panel) in dst.chunks_exact_mut(panel_elems).enumerate() {
+      pack_one(nt, panel);
+    }
+  } else {
+    dst
+      .par_chunks_exact_mut(panel_elems)
+      .enumerate()
+      .for_each(|(nt, panel)| pack_one(nt, panel));
+  }
+}
+
+/// Execute 4-ZA-tile (`32×32`) SME2 `FMOPA` FP16×FP16 → FP32 (`out[rows × rows_out] = X · Wᵀ`)
+/// against pre-packed 32-col F16 weight panels (`pack_f16_panels_32`).
+///
+/// Every output element accumulates in strictly ascending `k` order (step 2) inside one
+/// `za32` tile, making the output 100% bitwise deterministic across any Rayon thread count.
+#[cfg(vorpal_has_sme2)]
+pub(super) fn gemm_f16f32_sme2_packed(
+  x: &[f32],
+  dim_in: usize,
+  b_panels: &[u16],
+  rows_out: usize,
+  rows: usize,
+  out: &mut [f32],
+) {
+  use rayon::prelude::*;
+  debug_assert!(is_f16f32_available());
+  debug_assert_eq!(dim_in % 2, 0);
+  let k2_steps = dim_in / 2;
+  let strip_elems = k2_steps * 64;
+  let run_strip = |strip_idx: usize, out_strip: &mut [f32]| {
+    let r0 = strip_idx * 32;
+    let m_rem = out_strip.len() / rows_out;
+    thread_local! {
+      static A_PACK: std::cell::RefCell<Vec<u16>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    A_PACK.with(|cell| {
+      let mut a_buf = cell.borrow_mut();
+      if a_buf.len() < strip_elems {
+        a_buf.resize(strip_elems, 0);
+      }
+      // SAFETY: `x[r0*dim_in .. (r0+m_rem)*dim_in]` has `m_rem * dim_in` f32s; `a_buf` has
+      // `k2_steps * 64` u16s; `b_panels` covers `ceil(rows_out/32)` panels; `out_strip` has
+      // `m_rem * rows_out` f32s exclusively borrowed by this strip.
+      unsafe {
+        vorpal_pack_f32_to_f16_strip32(
+          x.as_ptr().add(r0 * dim_in),
+          m_rem,
+          dim_in,
+          a_buf.as_mut_ptr(),
+        );
+        vorpal_sme2_f16f32_mstrip(
+          a_buf.as_ptr(),
+          b_panels.as_ptr(),
+          k2_steps,
+          m_rem,
+          rows_out,
+          out_strip.as_mut_ptr(),
+          rows_out,
+        );
+      }
+    });
+  };
+  let m_strips = rows.div_ceil(32);
+  if m_strips <= 1 {
+    run_strip(0, out);
+  } else {
+    out
+      .par_chunks_mut(32 * rows_out)
+      .enumerate()
+      .for_each(|(strip_idx, out_strip)| run_strip(strip_idx, out_strip));
+  }
 }
 
 #[cfg(test)]

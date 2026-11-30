@@ -44,7 +44,7 @@ use std::sync::OnceLock;
 
 use rayon::prelude::*;
 
-use forward::{LayerWeights, ModelWeights, WordEmbeddings};
+use forward::{LayerWeights, ModelWeights, WeightMatrix, WordEmbeddings};
 use gemm_i4::Int4Layer;
 use gemm_i8::Int8Layer;
 use gemm_tmac::TmacLayer;
@@ -65,6 +65,8 @@ pub use gemm_i8::{
   Int8Isa, QuantizedMatrix, detect as int8_kernel, gemm_i8, gemm_i8_under,
   present_kernels as int8_kernels_present,
 };
+#[cfg(vorpal_has_sme2)]
+pub use gemm_sme2::{W8MatrixRef, gemm_w8a8_sme2};
 pub use gemm_tmac::{
   QuantizedMatrixTmac, TmacIsa, detect_tmac, gemm_tmac, gemm_tmac_under, present_tmac_kernels,
 };
@@ -182,6 +184,10 @@ impl DocSideRung {
 
 /// One GEMM's shape: `(dim_in, weight [rows_out][dim_in], rows_out)`.
 pub type GemmShape<'a> = (usize, &'a [f32], usize);
+/// Single-pass multi-checkpoint `(checkpoint_cls_per_layer, full_cls)` embeddings.
+pub type CheckpointBatch = (Vec<Vec<Vec<f32>>>, Vec<Vec<f32>>);
+/// Single-pass `(layer_k_cls, full_cls)` embeddings.
+pub type PrefixFullBatch = (Vec<Vec<f32>>, Vec<Vec<f32>>);
 
 /// The task instruction the model card requires on every QUERY (verbatim;
 /// documents embed without it).
@@ -524,6 +530,13 @@ impl CodeEncoder {
     self.weights.has_f32_arena()
   }
 
+  /// Advise the OS to reclaim clean resident safetensors mmap pages and trim all Rayon
+  /// thread-local forward/attention scratch buffers back to query-rerank size.
+  pub fn release_weight_pages(&self) {
+    self.weights.advise_dontneed();
+    forward::release_all_thread_scratch();
+  }
+
   /// The group-32 int4 projections (`gemm_i4`), quantized once per handle at
   /// first use — streamed layer-by-layer from mmap; ~64 MB for CodeRankEmbed-137M.
   fn int4_layers(&self) -> Result<&[Int4Layer], String> {
@@ -638,14 +651,29 @@ impl CodeEncoder {
     self.tmac.get().and_then(|r| r.as_ref().ok()).map_or(0, |layers| layers.iter().map(TmacLayer::bytes).sum())
   }
 
+  fn dense_weight_matrix(
+    &self,
+    name: &str,
+    rows: usize,
+    cols: usize,
+    force_resident_f32: bool,
+  ) -> Result<WeightMatrix<'_>, String> {
+    if self.weights.is_f16() && !force_resident_f32 {
+      Ok(WeightMatrix::F16(self.weights.raw_matrix_bytes(name, rows, cols)?))
+    } else {
+      Ok(WeightMatrix::F32(self.weights.matrix(name, rows, cols)?))
+    }
+  }
+
   fn model_weights<'a>(
     &'a self,
     int8: Option<&'a [Int8Layer]>,
     int4: Option<&'a [Int4Layer]>,
     tmac: Option<&'a [TmacLayer]>,
     need_f32_gemm: bool,
+    force_resident_f32: bool,
   ) -> Result<ModelWeights<'a>, String> {
-    let empty: &'a [f32] = &[];
+    let empty = WeightMatrix::empty();
     let mut layers = Vec::with_capacity(self.layers);
     for layer in 0..self.layers {
       let prefix = format!("encoder.layers.{layer}.");
@@ -668,21 +696,36 @@ impl CodeEncoder {
       };
       let (wqkv, out_proj, fc11, fc12, fc2) = if need_f32_gemm {
         (
-          self
-            .weights
-            .matrix(&format!("{prefix}attn.Wqkv.weight"), 3 * self.dim, self.dim)?,
-          self
-            .weights
-            .matrix(&format!("{prefix}attn.out_proj.weight"), self.dim, self.dim)?,
-          self
-            .weights
-            .matrix(&format!("{prefix}mlp.fc11.weight"), self.inner, self.dim)?,
-          self
-            .weights
-            .matrix(&format!("{prefix}mlp.fc12.weight"), self.inner, self.dim)?,
-          self
-            .weights
-            .matrix(&format!("{prefix}mlp.fc2.weight"), self.dim, self.inner)?,
+          self.dense_weight_matrix(
+            &format!("{prefix}attn.Wqkv.weight"),
+            3 * self.dim,
+            self.dim,
+            force_resident_f32,
+          )?,
+          self.dense_weight_matrix(
+            &format!("{prefix}attn.out_proj.weight"),
+            self.dim,
+            self.dim,
+            force_resident_f32,
+          )?,
+          self.dense_weight_matrix(
+            &format!("{prefix}mlp.fc11.weight"),
+            self.inner,
+            self.dim,
+            force_resident_f32,
+          )?,
+          self.dense_weight_matrix(
+            &format!("{prefix}mlp.fc12.weight"),
+            self.inner,
+            self.dim,
+            force_resident_f32,
+          )?,
+          self.dense_weight_matrix(
+            &format!("{prefix}mlp.fc2.weight"),
+            self.dim,
+            self.inner,
+            force_resident_f32,
+          )?,
         )
       } else {
         (empty, empty, empty, empty, empty)
@@ -762,10 +805,12 @@ impl CodeEncoder {
   #[cfg(feature = "encoder-gpu")]
   pub fn open_gpu_with(&self, tile: Option<Tile>) -> Result<GpuGemm, String> {
     let mut gpu = GpuGemm::open_with(&[self.dim, self.inner], tile)?;
-    let weights = self.model_weights(None, None, None, true)?;
+    let weights = self.model_weights(None, None, None, true, true)?;
     for layer in &weights.layers {
       for matrix in [layer.wqkv, layer.out_proj, layer.fc11, layer.fc12, layer.fc2] {
-        gpu.make_resident(matrix)?;
+        if let Some(slice) = matrix.f32_slice() {
+          gpu.make_resident(slice)?;
+        }
       }
     }
     Ok(gpu)
@@ -774,17 +819,36 @@ impl CodeEncoder {
   /// The six GEMM shapes of one layer as `(dim_in, weight, rows_out)` — the
   /// bench's dispatch-only ceiling walks them with the resident weights.
   pub fn layer_gemm_shapes(&self, layer: usize) -> Result<Vec<GemmShape<'_>>, String> {
-    let weights = self.model_weights(None, None, None, true)?;
-    let layer = weights
-      .layers
-      .get(layer)
-      .ok_or_else(|| format!("encoder: layer {layer} of {}", weights.layers.len()))?;
+    if layer >= self.layers {
+      return Err(format!("encoder: layer {layer} of {}", self.layers));
+    }
+    let prefix = format!("encoder.layers.{layer}.");
     Ok(vec![
-      (self.dim, layer.wqkv, 3 * self.dim),
-      (self.dim, layer.out_proj, self.dim),
-      (self.dim, layer.fc11, self.inner),
-      (self.dim, layer.fc12, self.inner),
-      (self.inner, layer.fc2, self.dim),
+      (
+        self.dim,
+        self.weights.matrix(&format!("{prefix}attn.Wqkv.weight"), 3 * self.dim, self.dim)?,
+        3 * self.dim,
+      ),
+      (
+        self.dim,
+        self.weights.matrix(&format!("{prefix}attn.out_proj.weight"), self.dim, self.dim)?,
+        self.dim,
+      ),
+      (
+        self.dim,
+        self.weights.matrix(&format!("{prefix}mlp.fc11.weight"), self.inner, self.dim)?,
+        self.inner,
+      ),
+      (
+        self.dim,
+        self.weights.matrix(&format!("{prefix}mlp.fc12.weight"), self.inner, self.dim)?,
+        self.inner,
+      ),
+      (
+        self.inner,
+        self.weights.matrix(&format!("{prefix}mlp.fc2.weight"), self.dim, self.inner)?,
+        self.dim,
+      ),
     ])
   }
 
@@ -867,7 +931,7 @@ impl CodeEncoder {
 
   /// CLS embedding BEFORE normalization — the reference-parity surface.
   pub fn embed_raw(&self, text: &str) -> Result<Vec<f32>, String> {
-    forward::forward(&self.model_weights(None, None, None, true)?, &self.clamped_ids(text))
+    forward::forward(&self.model_weights(None, None, None, true, false)?, &self.clamped_ids(text))
   }
 
   /// Query-side GEMM path: defaults to group-32 `Int8` (`Q8_0`, 0.9977 cosine
@@ -910,7 +974,11 @@ impl CodeEncoder {
       path,
       GemmPath::Int8 | GemmPath::Int4 | GemmPath::Mixed48 | GemmPath::Tmac
     );
-    self.model_weights(int8, int4, tmac, need_f32_gemm)
+    #[cfg(feature = "encoder-gpu")]
+    let force_resident_f32 = matches!(path, GemmPath::Gpu(_));
+    #[cfg(not(feature = "encoder-gpu"))]
+    let force_resident_f32 = false;
+    self.model_weights(int8, int4, tmac, need_f32_gemm, force_resident_f32)
   }
 
   /// L2-normalized embeddings for a BATCH of texts in ONE forward pass (the
@@ -937,13 +1005,12 @@ impl CodeEncoder {
   }
 
   /// [`Self::embed_batch_checkpoints_and_full`] on pre-tokenized clamped sequences.
-  #[allow(clippy::type_complexity)]
   pub fn embed_token_batch_checkpoints_and_full(
     &self,
     sequences: &[&[u32]],
     checkpoints: &[usize],
     path: GemmPath<'_>,
-  ) -> Result<(Vec<Vec<Vec<f32>>>, Vec<Vec<f32>>), String> {
+  ) -> Result<CheckpointBatch, String> {
     let weights = self.weights_for_path(path)?;
     let (mut snaps, mut full) =
       forward::forward_batch_checkpoints_and_full(&weights, sequences, checkpoints, path)?;
@@ -973,13 +1040,12 @@ impl CodeEncoder {
   /// Single-pass multi-checkpoint `(checkpoint_cls_per_layer, full_cls)` normalized embeddings
   /// (zero extra FLOPs over a single full forward — used to analytically select the fastest
   /// conformal early-exit depth `l* ∈ {L/3, L/2, 2L/3}` at warm time).
-  #[allow(clippy::type_complexity)]
   pub fn embed_batch_checkpoints_and_full(
     &self,
     texts: &[&str],
     checkpoints: &[usize],
     path: GemmPath<'_>,
-  ) -> Result<(Vec<Vec<Vec<f32>>>, Vec<Vec<f32>>), String> {
+  ) -> Result<CheckpointBatch, String> {
     let sequences = self.tokenize_batch(texts);
     let borrowed: Vec<&[u32]> = sequences.iter().map(Vec::as_slice).collect();
     self.embed_token_batch_checkpoints_and_full(&borrowed, checkpoints, path)
@@ -987,13 +1053,12 @@ impl CodeEncoder {
 
   /// Single-pass `(layer_k_cls, full_cls)` normalized embeddings (used at warm time to
   /// fit the Conformal Layer-4 Early-Exit Ridge probe and split-conformal quantile).
-  #[allow(clippy::type_complexity)]
   pub fn embed_batch_prefix_and_full(
     &self,
     texts: &[&str],
     stop_layer: usize,
     path: GemmPath<'_>,
-  ) -> Result<(Vec<Vec<f32>>, Vec<Vec<f32>>), String> {
+  ) -> Result<PrefixFullBatch, String> {
     let sequences = self.tokenize_batch(texts);
     let borrowed: Vec<&[u32]> = sequences.iter().map(Vec::as_slice).collect();
     let weights = self.weights_for_path(path)?;
@@ -1270,14 +1335,22 @@ mod f16_mmap_tests {
       f16_cached.iter().flatten().map(|v| v.to_bits()).collect::<Vec<_>>()
     );
 
-    // Explicit FixedOrder fallback lazily materializes the F32 arena and matches bit-for-bit!
+    // FixedOrder and Throughput also stream F16->F32 per layer, never allocating the 548 MB F32 arena!
     let f32_fixed = f32_enc.embed_batch_with(&texts, GemmPath::FixedOrder).unwrap();
     let f16_fixed = f16_enc.embed_batch_with(&texts, GemmPath::FixedOrder).unwrap();
-    assert!(f16_enc.has_f32_arena(), "FixedOrder fallback materializes lazy F32 arena on demand");
+    let f16_fast = f16_enc.embed_batch_with(&texts, GemmPath::Throughput).unwrap();
+    assert!(
+      !f16_enc.has_f32_arena(),
+      "layer-streamed FixedOrder/Throughput must NEVER materialize the 548 MB F32 arena"
+    );
     assert_eq!(
       f32_fixed.iter().flatten().map(|v| v.to_bits()).collect::<Vec<_>>(),
       f16_fixed.iter().flatten().map(|v| v.to_bits()).collect::<Vec<_>>()
     );
+    for (a, b) in f32_fixed.iter().zip(&f16_fast) {
+      let cos: f64 = a.iter().zip(b).map(|(&x, &y)| x as f64 * y as f64).sum();
+      assert!(cos >= 0.9999, "streamed F16 Throughput cosine drifted: {cos}");
+    }
 
     let _ = std::fs::remove_dir_all(&base);
   }
