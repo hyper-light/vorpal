@@ -66,18 +66,21 @@ pub fn f16_bits_to_f32(bits: u16) -> f32 {
 }
 
 /// Widen a contiguous slice of little-endian IEEE-754 binary16 bytes (`raw.len() == out.len() * 2`)
-/// into `out`, bit-identical to elementwise [`f16_bits_to_f32`]. Uses ARMv8 NEON `fcvtl`/`fcvtl2`
-/// on `aarch64` (8 elements per 2 instructions) and parallelizes across Rayon chunks for large
-/// weight tensors so layer-streamed F16→F32 decode adds <0.5 ms per layer.
+/// into `out`, bit-identical to elementwise [`f16_bits_to_f32`]. Uses 4×-unrolled ARMv8 NEON
+/// `fcvtl`/`fcvtl2` on `aarch64` (32 elements per loop iteration). Tensors whose f32 output fits
+/// within one performance-cluster L2 cache decode serially on the calling thread to avoid Rayon
+/// barrier and cross-cluster cache-coherency overhead; larger tensors split into coarse
+/// hardware-parallel chunks.
 pub fn decode_f16_le_to_f32(raw: &[u8], out: &mut [f32]) {
   debug_assert_eq!(raw.len(), out.len() * 2);
-  const PAR_ELEM_THRESHOLD: usize = 65_536;
-  if out.len() >= PAR_ELEM_THRESHOLD {
+  let l2_elems = super::cache::perf_l2_cache_bytes().unwrap_or(8 << 20) / std::mem::size_of::<f32>();
+  if out.len() > l2_elems {
     use rayon::prelude::*;
-    const CHUNK_ELEMS: usize = 32_768;
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let chunk_elems = out.len().div_ceil(workers).next_multiple_of(32);
     out
-      .par_chunks_mut(CHUNK_ELEMS)
-      .zip(raw.par_chunks(CHUNK_ELEMS * 2))
+      .par_chunks_mut(chunk_elems)
+      .zip(raw.par_chunks(chunk_elems * 2))
       .for_each(|(dst, src)| decode_f16_le_chunk(src, dst));
   } else {
     decode_f16_le_chunk(raw, out);
@@ -89,15 +92,48 @@ fn decode_f16_le_chunk(raw: &[u8], out: &mut [f32]) {
   #[cfg(target_arch = "aarch64")]
   {
     let n = out.len();
-    let vec_n = n & !7usize;
+    let vec32_n = n & !31usize;
+    let vec8_n = n & !7usize;
     let src_ptr = raw.as_ptr();
     let dst_ptr = out.as_mut_ptr();
     let mut i = 0usize;
-    // SAFETY: `aarch64` guarantees base ARMv8.0 AdvSIMD (`ld1`, `fcvtl`, `fcvtl2`, `st1`).
-    // `i + 8 <= n` implies `src_ptr.add(i * 2)` has 16 readable bytes and `dst_ptr.add(i)`
-    // has 8 writable `f32`s.
+    // SAFETY: `aarch64` guarantees base ARMv8.0 AdvSIMD (`ldp`, `ldr`, `fcvtl`, `fcvtl2`, `stp`).
+    // `i + 32 <= n` guarantees 64 readable source bytes and 32 writable destination `f32`s;
+    // `i + 8 <= n` guarantees 16 readable source bytes and 8 writable destination `f32`s.
     unsafe {
-      while i < vec_n {
+      while i < vec32_n {
+        let sp = src_ptr.add(i * 2);
+        let dp = dst_ptr.add(i);
+        std::arch::asm!(
+          "ldp q0, q1, [{src}]",
+          "ldp q2, q3, [{src}, #32]",
+          "fcvtl  v4.4s, v0.4h",
+          "fcvtl2 v5.4s, v0.8h",
+          "fcvtl  v6.4s, v1.4h",
+          "fcvtl2 v7.4s, v1.8h",
+          "stp q4, q5, [{dst}]",
+          "stp q6, q7, [{dst}, #32]",
+          "fcvtl  v4.4s, v2.4h",
+          "fcvtl2 v5.4s, v2.8h",
+          "fcvtl  v6.4s, v3.4h",
+          "fcvtl2 v7.4s, v3.8h",
+          "stp q4, q5, [{dst}, #64]",
+          "stp q6, q7, [{dst}, #96]",
+          src = in(reg) sp,
+          dst = in(reg) dp,
+          out("v0") _,
+          out("v1") _,
+          out("v2") _,
+          out("v3") _,
+          out("v4") _,
+          out("v5") _,
+          out("v6") _,
+          out("v7") _,
+          options(nostack),
+        );
+        i += 32;
+      }
+      while i < vec8_n {
         let sp = src_ptr.add(i * 2);
         let dp = dst_ptr.add(i);
         std::arch::asm!(
@@ -115,7 +151,7 @@ fn decode_f16_le_chunk(raw: &[u8], out: &mut [f32]) {
         i += 8;
       }
     }
-    for j in vec_n..n {
+    for j in vec8_n..n {
       out[j] = f16_bits_to_f32(u16::from_le_bytes([raw[j * 2], raw[j * 2 + 1]]));
     }
   }

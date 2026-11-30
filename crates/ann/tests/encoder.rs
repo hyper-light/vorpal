@@ -596,3 +596,51 @@ fn batched_embeddings_equal_individual_ones_bitwise() {
     );
   }
 }
+
+#[test]
+fn throughput_large_batch_preserves_cosine_thread_determinism_and_f16_streaming() {
+  use vorpal_ann::encoder::GemmPath;
+  let Some(dir) = model_dir() else {
+    eprintln!("skipped: VORPAL_CODERANK_DIR unset");
+    return;
+  };
+  let encoder = CodeEncoder::open(&dir).unwrap();
+  let base = parity_battery(&dir);
+  // Build a multi-shard batch (~1,200+ tokens) so hardware shard caps and fused MLP sub-strips
+  // both execute on real CodeRankEmbed weights.
+  let texts: Vec<String> = (0..64)
+    .map(|i| format!("{} {} {}", base[i % base.len()], base[(i + 3) % base.len()], base[(i + 7) % base.len()]))
+    .collect();
+  let borrowed: Vec<&str> = texts.iter().map(String::as_str).collect();
+
+  let fast_a = encoder.embed_batch_with(&borrowed, GemmPath::Throughput).unwrap();
+  let fast_b = encoder.embed_batch_with(&borrowed, GemmPath::Throughput).unwrap();
+  let fast_1t = rayon::ThreadPoolBuilder::new()
+    .num_threads(1)
+    .build()
+    .unwrap()
+    .install(|| encoder.embed_batch_with(&borrowed, GemmPath::Throughput).unwrap());
+  assert_eq!(bits(&fast_a), bits(&fast_b), "Throughput must be run-to-run bit-identical");
+  assert_eq!(bits(&fast_a), bits(&fast_1t), "Throughput must be 1-vs-N thread bit-identical");
+  if encoder.weights_is_f16() {
+    assert!(
+      !encoder.has_f32_arena(),
+      "F16 Throughput must stream layers without materializing the 548 MB F32 weight arena"
+    );
+  }
+
+  let fixed = encoder.embed_batch_with(&borrowed[..8], GemmPath::FixedOrder).unwrap();
+  let mut min_cos = 1.0f64;
+  for (idx, (f, t)) in fixed.iter().zip(&fast_a[..8]).enumerate() {
+    let c = cosine(f, t);
+    min_cos = min_cos.min(c);
+    assert!(c >= 0.999999, "large-batch Throughput drifted at seq {idx}: cosine {c:.7}");
+  }
+  eprintln!(
+    "large-batch throughput ({}, {} seqs, f16={}, arena={}): min cosine {min_cos:.7}, 1-vs-N bit-identical",
+    GemmPath::Throughput.label(),
+    texts.len(),
+    encoder.weights_is_f16(),
+    encoder.has_f32_arena(),
+  );
+}

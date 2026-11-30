@@ -48,8 +48,11 @@ unsafe extern "C" {
     out: *mut f32,
     ldc: usize,
   );
+  #[cfg(any(test, not(target_os = "macos")))]
   fn vorpal_pack_f32_to_f16_strip32(src: *const f32, m_rem: usize, k: usize, dst: *mut u16);
+  #[cfg(any(test, not(target_os = "macos")))]
   fn vorpal_pack_f16_panel32(src: *const u16, n_rem: usize, k: usize, dst: *mut u16);
+  #[cfg(any(test, not(target_os = "macos")))]
   fn vorpal_sme2_f16f32_shard(
     a_strips: *const u16,
     b_panels: *const u16,
@@ -69,17 +72,18 @@ pub fn is_available() -> bool {
 }
 
 /// Whether runtime CPU supports SME2 FP16×FP16 → FP32 outer-product (`FMOPA` `za32_f16`).
+#[cfg(any(test, not(target_os = "macos")))]
 pub fn is_f16f32_available() -> bool {
   static AVAILABLE: OnceLock<bool> = OnceLock::new();
   *AVAILABLE.get_or_init(detect_f16f32_runtime)
 }
 
-#[cfg(all(vorpal_has_sme2, target_os = "macos", target_arch = "aarch64"))]
+#[cfg(all(vorpal_has_sme2, test, target_os = "macos", target_arch = "aarch64"))]
 fn detect_f16f32_runtime() -> bool {
   is_available() && sysctl_u32("hw.optional.arm.SME_F16F32").is_some_and(|v| v != 0)
 }
 
-#[cfg(not(all(vorpal_has_sme2, target_os = "macos", target_arch = "aarch64")))]
+#[cfg(all(any(test, not(target_os = "macos")), not(all(vorpal_has_sme2, target_os = "macos", target_arch = "aarch64"))))]
 fn detect_f16f32_runtime() -> bool {
   false
 }
@@ -324,7 +328,7 @@ pub fn gemm_w8a8_sme2(
 
 /// Pack raw little-endian IEEE-754 binary16 weights `[rows_out × k]` (even `k`) into
 /// 32-col SME2 `FMOPA` panels `[ceil(rows_out/32)][k/2][64]` `u16` in parallel.
-#[cfg(vorpal_has_sme2)]
+#[cfg(all(vorpal_has_sme2, any(test, not(target_os = "macos"))))]
 pub(super) fn pack_f16_panels_32(
   raw_f16: &[u8],
   rows_out: usize,
@@ -373,7 +377,7 @@ pub(super) fn pack_f16_panels_32(
 /// Concurrent SME2 matrix units on this host. Apple silicon shares one SME unit among
 /// the cores of a cluster (cores sharing an L2), so this is the L2 cluster count summed
 /// over performance levels: `Σ hw.perflevel{i}.physicalcpu / hw.perflevel{i}.cpusperl2`.
-#[cfg(all(vorpal_has_sme2, target_os = "macos", target_arch = "aarch64"))]
+#[cfg(all(vorpal_has_sme2, test, target_os = "macos", target_arch = "aarch64"))]
 fn sme2_units() -> usize {
   static UNITS: OnceLock<usize> = OnceLock::new();
   *UNITS.get_or_init(|| {
@@ -389,7 +393,7 @@ fn sme2_units() -> usize {
   })
 }
 
-#[cfg(all(vorpal_has_sme2, not(all(target_os = "macos", target_arch = "aarch64"))))]
+#[cfg(all(vorpal_has_sme2, not(target_os = "macos")))]
 fn sme2_units() -> usize {
   1
 }
@@ -429,7 +433,7 @@ fn sysctl_u32(name: &str) -> Option<u32> {
 /// Every output element accumulates in strictly ascending `k` order (step 2) inside one
 /// `za32` tile, making the output 100% bitwise deterministic across any shard or Rayon
 /// thread count.
-#[cfg(vorpal_has_sme2)]
+#[cfg(all(vorpal_has_sme2, any(test, not(target_os = "macos"))))]
 pub(super) fn gemm_f16f32_sme2_packed(
   x: &[f32],
   dim_in: usize,

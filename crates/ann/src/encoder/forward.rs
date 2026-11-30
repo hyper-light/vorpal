@@ -229,7 +229,6 @@ fn exp_fast(x: f32) -> f32 {
 /// Accelerate kernels without spawning nested GCD thread pools.
 #[cfg(target_os = "macos")]
 mod accelerate {
-  use std::cell::Cell;
   use std::ffi::{c_char, c_int, c_void};
   use std::sync::OnceLock;
 
@@ -239,6 +238,8 @@ mod accelerate {
 
   /// `RTLD_DEFAULT` from `/usr/include/dlfcn.h` (`((void *) -2)` on macOS).
   const RTLD_DEFAULT: *mut c_void = (-2isize) as *mut c_void;
+  /// `BLAS_THREADING_MULTI_THREADED` from `vecLib/thread_api.h` (`= 0`).
+  const BLAS_THREADING_MULTI_THREADED: u32 = 0;
   /// `BLAS_THREADING_SINGLE_THREADED` from `vecLib/thread_api.h` (`= 1`).
   const BLAS_THREADING_SINGLE_THREADED: u32 = 1;
 
@@ -288,24 +289,21 @@ mod accelerate {
     resolve_set_threading().is_some()
   }
 
-  /// Put the calling thread into `BLAS_THREADING_SINGLE_THREADED` once (`BLASSetThreading`
-  /// is stored in a per-thread TLS slot per `vecLib/thread_api.h`), preventing nested
-  /// Accelerate GCD dispatch inside Rayon worker pools.
+  /// Put the calling thread into `BLAS_THREADING_SINGLE_THREADED` (`vecLib/thread_api.h`
+  /// TLS slot), preventing nested Accelerate GCD dispatch inside Rayon worker pools.
   #[inline]
   pub fn ensure_thread_single_threaded() -> bool {
-    thread_local! {
-      static THREAD_SINGLE: Cell<u8> = const { Cell::new(0) };
-    }
-    THREAD_SINGLE.with(|state| match state.get() {
-      1 => true,
-      2 => false,
-      _ => {
-        let ok = resolve_set_threading()
-          .is_some_and(|set_fn| unsafe { set_fn(BLAS_THREADING_SINGLE_THREADED) == 0 });
-        state.set(if ok { 1 } else { 2 });
-        ok
-      }
-    })
+    resolve_set_threading()
+      .is_some_and(|set_fn| unsafe { set_fn(BLAS_THREADING_SINGLE_THREADED) == 0 })
+  }
+
+  /// Restore the calling thread to `BLAS_THREADING_MULTI_THREADED` (`vecLib/thread_api.h`
+  /// TLS slot) so unsharded `cblas_sgemm` calls are never left pinned single-threaded by
+  /// an earlier sharded or small-batch call on the same thread.
+  #[inline]
+  pub fn ensure_thread_multi_threaded() -> bool {
+    resolve_set_threading()
+      .is_some_and(|set_fn| unsafe { set_fn(BLAS_THREADING_MULTI_THREADED) == 0 })
   }
 }
 
@@ -441,26 +439,32 @@ pub struct ModelWeights<'a> {
   pub vocab_rows: usize,
 }
 
+/// LayerNorm over a single `dim`-element row in place: f64 moments (population
+/// variance), f32 storage. Shared by standalone [`layer_norm`] and fused macOS
+/// throughput shards so every path produces bit-identical normalized rows.
+#[inline]
+fn layer_norm_row(row: &mut [f32], dim: usize, weight: &[f32], bias: &[f32], eps: f64) {
+  let mut total = 0.0f64;
+  for value in row.iter() {
+    total += *value as f64;
+  }
+  let mean = total / dim as f64;
+  let mut spread = 0.0f64;
+  for value in row.iter() {
+    let diff = *value as f64 - mean;
+    spread += diff * diff;
+  }
+  let inv = 1.0 / (spread / dim as f64 + eps).sqrt();
+  for (value, (w, b)) in row.iter_mut().zip(weight.iter().zip(bias)) {
+    *value = (((*value as f64 - mean) * inv) * *w as f64 + *b as f64) as f32;
+  }
+}
+
 /// LayerNorm over each `dim`-row of `x`, in place: f64 moments (population
 /// variance), f32 storage. Serial in L1 for small query batches (≤ 32 rows) to avoid
 /// Rayon barrier overhead; row-parallel for larger batches (bit-identical either way).
 fn layer_norm(x: &mut [f32], dim: usize, weight: &[f32], bias: &[f32], eps: f64) {
-  let norm_row = |row: &mut [f32]| {
-    let mut total = 0.0f64;
-    for value in row.iter() {
-      total += *value as f64;
-    }
-    let mean = total / dim as f64;
-    let mut spread = 0.0f64;
-    for value in row.iter() {
-      let diff = *value as f64 - mean;
-      spread += diff * diff;
-    }
-    let inv = 1.0 / (spread / dim as f64 + eps).sqrt();
-    for (value, (w, b)) in row.iter_mut().zip(weight.iter().zip(bias)) {
-      *value = (((*value as f64 - mean) * inv) * *w as f64 + *b as f64) as f32;
-    }
-  };
+  let norm_row = |row: &mut [f32]| layer_norm_row(row, dim, weight, bias, eps);
   if x.len() <= 32 * dim {
     for row in x.chunks_exact_mut(dim) {
       norm_row(row);
@@ -625,11 +629,11 @@ struct ForwardScratch {
   w_decode_a: Vec<f32>,
   w_decode_b: Vec<f32>,
   w_decode_c: Vec<f32>,
-  #[cfg(vorpal_has_sme2)]
+  #[cfg(all(vorpal_has_sme2, not(target_os = "macos")))]
   w_pack_a: Vec<u16>,
-  #[cfg(vorpal_has_sme2)]
+  #[cfg(all(vorpal_has_sme2, not(target_os = "macos")))]
   w_pack_b: Vec<u16>,
-  #[cfg(vorpal_has_sme2)]
+  #[cfg(all(vorpal_has_sme2, not(target_os = "macos")))]
   w_pack_c: Vec<u16>,
   act_qkv: QuantizedActivations,
   act_tmp: QuantizedActivations,
@@ -656,9 +660,9 @@ impl ForwardScratch {
       + self.act_qkv.scales.capacity()
       + self.act_tmp.scales.capacity()
       + self.act_fc2.scales.capacity();
-    #[cfg(vorpal_has_sme2)]
+    #[cfg(all(vorpal_has_sme2, not(target_os = "macos")))]
     let u16s = self.w_pack_a.capacity() + self.w_pack_b.capacity() + self.w_pack_c.capacity();
-    #[cfg(not(vorpal_has_sme2))]
+    #[cfg(not(all(vorpal_has_sme2, not(target_os = "macos"))))]
     let u16s = 0usize;
     let i8s =
       self.act_qkv.codes.capacity() + self.act_tmp.codes.capacity() + self.act_fc2.codes.capacity();
@@ -666,11 +670,13 @@ impl ForwardScratch {
   }
 
   fn release_if_oversized(&mut self) {
-    // Retain normal token-budgeted warm & rerank batches (96 MiB non-MLP + <= 36 MiB MLP +
-    // <= 29 MiB layer-streamed weight scratch = ~165 MiB ceiling) so consecutive batches
-    // never drop and re-fault pages; `release_thread_scratch` trims to <= 16 MiB at exit.
-    const MAX_RETAIN_BYTES: usize = 180 * 1024 * 1024;
-    if self.total_bytes() > MAX_RETAIN_BYTES {
+    // Retain normal token-budgeted warm & rerank batches (<= 96 MiB non-MLP +
+    // <= 4 * perf_l2 fused MLP slab + <= 29 MiB layer-streamed weight scratch +
+    // Vec growth headroom) so consecutive batches never drop and re-fault pages;
+    // `release_thread_scratch` trims to <= 16 MiB at exit.
+    let l2 = super::cache::perf_l2_cache_bytes().unwrap_or(8 << 20);
+    let max_retain_bytes = (144 << 20) + l2.saturating_mul(4);
+    if self.total_bytes() > max_retain_bytes {
       *self = Self::default();
     }
   }
@@ -748,6 +754,233 @@ impl AttnThreadScratch {
 thread_local! {
   static ATTN_SCRATCH: std::cell::RefCell<AttnThreadScratch> =
     std::cell::RefCell::new(AttnThreadScratch::default());
+}
+
+/// Hardware-derived per-shard sub-strip row count for the fused macOS Accelerate MLP.
+/// Bounds total `mlp_y + mlp_gate` scratch across ALL active shards to `4 * perf_l2`
+/// (~64 MiB on 16 MiB P-cluster L2) so consecutive warm batches stay within the
+/// [`ForwardScratch::release_if_oversized`] retain budget without per-worker TLS buffers,
+/// while balancing sub-strips evenly so no shard hits a ragged tail tile.
+#[cfg(target_os = "macos")]
+fn mlp_fused_sub_rows(inner: usize, shard_rows: usize, shards: usize) -> usize {
+  let l2 = super::cache::perf_l2_cache_bytes().unwrap_or(8 << 20);
+  let bytes_per_token = (2 * inner * std::mem::size_of::<f32>()).max(1);
+  let total_budget_rows = (l2 * 4) / bytes_per_token;
+  let max_sub = total_budget_rows.div_ceil(shards.max(1)).max(64);
+  let n_sub = shard_rows.div_ceil(max_sub).max(1);
+  shard_rows.div_ceil(n_sub).max(1)
+}
+
+/// Fused macOS Accelerate `out_proj` + residual add + `norm1` across `shards` Rayon workers:
+/// every shard executes `cblas_sgemm` under `BLAS_THREADING_SINGLE_THREADED` and immediately
+/// applies `x += proj_out` and `layer_norm_row` while `proj_shard` is hot in L2 cache.
+/// Bit-identical to unfused `out_proj` + `residual_add` + `layer_norm`.
+#[cfg(target_os = "macos")]
+fn accelerate_fused_out_proj_res_norm(
+  weights: &ModelWeights<'_>,
+  layer: &LayerWeights<'_>,
+  total: usize,
+  shards: usize,
+  x: &mut [f32],
+  scratch: &mut ForwardScratch,
+) -> Result<(), String> {
+  let (dim, eps) = (weights.dim, weights.layer_norm_eps);
+  let (norm_weight, norm_bias) = (layer.norm1_weight, layer.norm1_bias);
+  let ForwardScratch { context, proj_out, w_decode_a, .. } = scratch;
+  let out_proj_w = layer.out_proj.as_f32(w_decode_a);
+  if dim == 0 || total == 0 {
+    return Err("encoder: zero-extent GEMM".to_string());
+  }
+  if context.len() < total * dim
+    || out_proj_w.len() < dim * dim
+    || x.len() < total * dim
+    || proj_out.len() < total * dim
+  {
+    return Err("encoder: GEMM operand shapes disagree".to_string());
+  }
+  let dim_i32 = i32::try_from(dim)
+    .map_err(|_| "encoder: GEMM extent exceeds the BLAS interface".to_string())?;
+  let shard_rows = total.div_ceil(shards);
+  let failures: usize = x[..total * dim]
+    .par_chunks_mut(shard_rows * dim)
+    .zip(proj_out[..total * dim].par_chunks_mut(shard_rows * dim))
+    .enumerate()
+    .map(|(shard, (x_shard, proj_shard))| {
+      accelerate::ensure_thread_single_threaded();
+      let first = shard * shard_rows;
+      let count = x_shard.len() / dim;
+      let Ok(m) = i32::try_from(count) else {
+        return 1usize;
+      };
+      let ctx_shard = &context[first * dim..(first + count) * dim];
+      // SAFETY: slice lengths validated above; each shard owns exclusive `x_shard` and
+      // `proj_shard` row slices and reads disjoint `ctx_shard` rows against shared `out_proj_w`.
+      unsafe {
+        accelerate::cblas_sgemm(
+          accelerate::CBLAS_ROW_MAJOR,
+          accelerate::CBLAS_NO_TRANS,
+          accelerate::CBLAS_TRANS,
+          m,
+          dim_i32,
+          dim_i32,
+          1.0,
+          ctx_shard.as_ptr(),
+          dim_i32,
+          out_proj_w.as_ptr(),
+          dim_i32,
+          0.0,
+          proj_shard.as_mut_ptr(),
+          dim_i32,
+        );
+      }
+      for (xv, &pv) in x_shard.iter_mut().zip(proj_shard.iter()) {
+        *xv += pv;
+      }
+      for row in x_shard.chunks_exact_mut(dim) {
+        layer_norm_row(row, dim, norm_weight, norm_bias, eps);
+      }
+      0usize
+    })
+    .sum();
+  if failures > 0 {
+    return Err("encoder: GEMM shard extent exceeds the BLAS interface".to_string());
+  }
+  Ok(())
+}
+
+/// Fused macOS Accelerate SwiGLU MLP (`fc11`, `fc12`, SwiGLU gate, `fc2`, residual add, `norm2`)
+/// in a single Rayon dispatch across `shards` workers. Borrows disjoint shard slices from
+/// `ForwardScratch`'s `mlp_y`, `mlp_gate`, and `proj_out` (zero worker-thread TLS allocations)
+/// so intermediate tensors stream through L2 cache with bounded peak RSS while staying
+/// bit-identical across Rayon thread counts.
+#[cfg(target_os = "macos")]
+fn accelerate_fused_mlp_res_norm(
+  weights: &ModelWeights<'_>,
+  layer: &LayerWeights<'_>,
+  total: usize,
+  shards: usize,
+  x: &mut [f32],
+  scratch: &mut ForwardScratch,
+) -> Result<(), String> {
+  let (dim, inner, eps) = (weights.dim, weights.inner, weights.layer_norm_eps);
+  let (norm_weight, norm_bias) = (layer.norm2_weight, layer.norm2_bias);
+  let ForwardScratch { proj_out, mlp_y, mlp_gate, w_decode_a, w_decode_b, w_decode_c, .. } =
+    scratch;
+  let fc11_w = layer.fc11.as_f32(w_decode_a);
+  let fc12_w = layer.fc12.as_f32(w_decode_b);
+  let fc2_w = layer.fc2.as_f32(w_decode_c);
+  if dim == 0 || inner == 0 || total == 0 {
+    return Err("encoder: zero-extent GEMM".to_string());
+  }
+  if fc11_w.len() < inner * dim
+    || fc12_w.len() < inner * dim
+    || fc2_w.len() < dim * inner
+    || x.len() < total * dim
+    || proj_out.len() < total * dim
+  {
+    return Err("encoder: GEMM operand shapes disagree".to_string());
+  }
+  let dim_i32 = i32::try_from(dim)
+    .map_err(|_| "encoder: GEMM extent exceeds the BLAS interface".to_string())?;
+  let inner_i32 = i32::try_from(inner)
+    .map_err(|_| "encoder: GEMM extent exceeds the BLAS interface".to_string())?;
+  let shard_rows = total.div_ceil(shards);
+  let active_shards = total.div_ceil(shard_rows);
+  let sub_rows = mlp_fused_sub_rows(inner, shard_rows, active_shards);
+  let slab_len = active_shards * sub_rows * inner;
+  mlp_y.resize(slab_len, 0.0);
+  mlp_gate.resize(slab_len, 0.0);
+  let failures: usize = x[..total * dim]
+    .par_chunks_mut(shard_rows * dim)
+    .zip(proj_out[..total * dim].par_chunks_mut(shard_rows * dim))
+    .zip(mlp_y[..slab_len].par_chunks_mut(sub_rows * inner))
+    .zip(mlp_gate[..slab_len].par_chunks_mut(sub_rows * inner))
+    .map(|(((x_shard, proj_shard), y_buf), gate_buf)| {
+      accelerate::ensure_thread_single_threaded();
+      let count = x_shard.len() / dim;
+      let mut off = 0usize;
+      while off < count {
+        let cm = (count - off).min(sub_rows);
+        let Ok(m) = i32::try_from(cm) else {
+          return 1usize;
+        };
+        let x_sub = &mut x_shard[off * dim..(off + cm) * dim];
+        let proj_sub = &mut proj_shard[off * dim..(off + cm) * dim];
+        let y_sub = &mut y_buf[..cm * inner];
+        let gate_sub = &mut gate_buf[..cm * inner];
+        // SAFETY: all extents validated above; `x_sub`, `proj_sub`, `y_sub`, `gate_sub` are
+        // exclusively borrowed disjoint shard slices sized to `cm * dim` / `cm * inner`.
+        unsafe {
+          accelerate::cblas_sgemm(
+            accelerate::CBLAS_ROW_MAJOR,
+            accelerate::CBLAS_NO_TRANS,
+            accelerate::CBLAS_TRANS,
+            m,
+            inner_i32,
+            dim_i32,
+            1.0,
+            x_sub.as_ptr(),
+            dim_i32,
+            fc11_w.as_ptr(),
+            dim_i32,
+            0.0,
+            y_sub.as_mut_ptr(),
+            inner_i32,
+          );
+          accelerate::cblas_sgemm(
+            accelerate::CBLAS_ROW_MAJOR,
+            accelerate::CBLAS_NO_TRANS,
+            accelerate::CBLAS_TRANS,
+            m,
+            inner_i32,
+            dim_i32,
+            1.0,
+            x_sub.as_ptr(),
+            dim_i32,
+            fc12_w.as_ptr(),
+            dim_i32,
+            0.0,
+            gate_sub.as_mut_ptr(),
+            inner_i32,
+          );
+        }
+        for (y, &gate) in y_sub.iter_mut().zip(gate_sub.iter()) {
+          *y *= gate / (1.0 + exp_fast(-gate));
+        }
+        // SAFETY: `y_sub` holds `cm * inner`, `fc2_w` holds `dim * inner`, `proj_sub` holds `cm * dim`.
+        unsafe {
+          accelerate::cblas_sgemm(
+            accelerate::CBLAS_ROW_MAJOR,
+            accelerate::CBLAS_NO_TRANS,
+            accelerate::CBLAS_TRANS,
+            m,
+            dim_i32,
+            inner_i32,
+            1.0,
+            y_sub.as_ptr(),
+            inner_i32,
+            fc2_w.as_ptr(),
+            inner_i32,
+            0.0,
+            proj_sub.as_mut_ptr(),
+            dim_i32,
+          );
+        }
+        for (xv, &pv) in x_sub.iter_mut().zip(proj_sub.iter()) {
+          *xv += pv;
+        }
+        for row in x_sub.chunks_exact_mut(dim) {
+          layer_norm_row(row, dim, norm_weight, norm_bias, eps);
+        }
+        off += cm;
+      }
+      0usize
+    })
+    .sum();
+  if failures > 0 {
+    return Err("encoder: GEMM shard extent exceeds the BLAS interface".to_string());
+  }
+  Ok(())
 }
 
 /// Fused L1-resident unpack + RoPE + bidirectional self-attention for ONE `(seq, head)`:
@@ -1159,8 +1392,12 @@ fn gemm_throughput(
   let shards = accelerate_shards_for(rows);
   if shards <= 1 {
     let m = extent(rows)?;
-    if accelerate::has_single_threaded_control() && rows <= 64 {
-      accelerate::ensure_thread_single_threaded();
+    if accelerate::has_single_threaded_control() {
+      if rows <= 64 {
+        accelerate::ensure_thread_single_threaded();
+      } else {
+        accelerate::ensure_thread_multi_threaded();
+      }
     }
     // SAFETY: extents validated by `gemm_full`; single contiguous call owns `out`.
     unsafe {
@@ -1523,12 +1760,27 @@ fn run_layers_range_with_scratch(
     }
   };
 
+  #[cfg(target_os = "macos")]
+  let fused_accel_shards = if path == GemmPath::Throughput
+    && total > 32
+    && accelerate::has_single_threaded_control()
+  {
+    accelerate_shards_for(total)
+  } else {
+    0
+  };
+  #[cfg(not(target_os = "macos"))]
+  let fused_accel_shards = 0usize;
+  let use_fused_accel = fused_accel_shards > 1;
+
   let mlp_tile = mlp_tile_tokens(weights.inner).min(total).max(1);
   scratch.qkv.resize(total * 3 * dim, 0.0);
   scratch.context.resize(total * dim, 0.0);
   scratch.proj_out.resize(total * dim, 0.0);
-  scratch.mlp_y.resize(mlp_tile * weights.inner, 0.0);
-  scratch.mlp_gate.resize(mlp_tile * weights.inner, 0.0);
+  if !use_fused_accel {
+    scratch.mlp_y.resize(mlp_tile * weights.inner, 0.0);
+    scratch.mlp_gate.resize(mlp_tile * weights.inner, 0.0);
+  }
 
   let scale = (1.0 / (head_dim as f64).sqrt()) as f32;
   let exact_exp = path == GemmPath::FixedOrder;
@@ -1549,7 +1801,7 @@ fn run_layers_range_with_scratch(
     } else {
       path
     };
-    #[cfg(vorpal_has_sme2)]
+    #[cfg(all(vorpal_has_sme2, not(target_os = "macos")))]
     let use_sme2_f16 = path == GemmPath::Throughput
       && super::gemm_sme2::is_f16f32_available()
       && dim.is_multiple_of(2)
@@ -1559,7 +1811,7 @@ fn run_layers_range_with_scratch(
       && matches!(layer.fc11, WeightMatrix::F16(_))
       && matches!(layer.fc12, WeightMatrix::F16(_))
       && matches!(layer.fc2, WeightMatrix::F16(_));
-    #[cfg(not(vorpal_has_sme2))]
+    #[cfg(not(all(vorpal_has_sme2, not(target_os = "macos"))))]
     let use_sme2_f16 = false;
     let need_f32_w = !use_sme2_f16
       && !matches!(
@@ -1567,7 +1819,7 @@ fn run_layers_range_with_scratch(
         GemmPath::Int8 | GemmPath::Int4 | GemmPath::Mixed48 | GemmPath::Tmac
       );
     clock.time(|c| &mut c.gemm, || -> Result<(), String> {
-      #[cfg(vorpal_has_sme2)]
+      #[cfg(all(vorpal_has_sme2, not(target_os = "macos")))]
       if use_sme2_f16 && let WeightMatrix::F16(raw) = layer.wqkv {
         super::gemm_sme2::pack_f16_panels_32(raw, 3 * dim, dim, &mut scratch.w_pack_a);
         super::gemm_sme2::gemm_f16f32_sme2_packed(
@@ -1704,62 +1956,93 @@ fn run_layers_range_with_scratch(
         });
       }
     });
-    clock.time(|c| &mut c.gemm, || -> Result<(), String> {
-      #[cfg(vorpal_has_sme2)]
-      if use_sme2_f16 && let WeightMatrix::F16(raw) = layer.out_proj {
-        super::gemm_sme2::pack_f16_panels_32(raw, dim, dim, &mut scratch.w_pack_a);
-        super::gemm_sme2::gemm_f16f32_sme2_packed(
+    #[cfg(target_os = "macos")]
+    let out_proj_fused = if use_fused_accel {
+      clock.time(|c| &mut c.gemm, || {
+        accelerate_fused_out_proj_res_norm(weights, layer, total, fused_accel_shards, x, scratch)
+      })?;
+      true
+    } else {
+      false
+    };
+    #[cfg(not(target_os = "macos"))]
+    let out_proj_fused = false;
+
+    let has_mlp_act = if out_proj_fused {
+      false
+    } else {
+      clock.time(|c| &mut c.gemm, || -> Result<(), String> {
+        #[cfg(all(vorpal_has_sme2, not(target_os = "macos")))]
+        if use_sme2_f16 && let WeightMatrix::F16(raw) = layer.out_proj {
+          super::gemm_sme2::pack_f16_panels_32(raw, dim, dim, &mut scratch.w_pack_a);
+          super::gemm_sme2::gemm_f16f32_sme2_packed(
+            &scratch.context,
+            dim,
+            &scratch.w_pack_a,
+            dim,
+            total,
+            &mut scratch.proj_out,
+          );
+          return Ok(());
+        }
+        let prequant = if fuse_q8 {
+          scratch.act_tmp.quantize_into(&scratch.context, total, dim);
+          Some(scratch.act_tmp.as_ref())
+        } else {
+          None
+        };
+        let out_proj_f32 = if need_f32_w {
+          layer.out_proj.as_f32(&mut scratch.w_decode_a)
+        } else {
+          &[]
+        };
+        gemm_full(
+          path,
           &scratch.context,
+          prequant,
           dim,
-          &scratch.w_pack_a,
+          out_proj_f32,
+          int8_of(|l| &l.out_proj),
+          int4_of(|l| &l.out_proj),
+          tmac_of(|l| &l.out_proj),
           dim,
-          total,
           &mut scratch.proj_out,
-        );
-        return Ok(());
-      }
-      let prequant = if fuse_q8 {
-        scratch.act_tmp.quantize_into(&scratch.context, total, dim);
-        Some(scratch.act_tmp.as_ref())
-      } else {
-        None
-      };
-      let out_proj_f32 = if need_f32_w {
-        layer.out_proj.as_f32(&mut scratch.w_decode_a)
-      } else {
-        &[]
-      };
-      gemm_full(
-        path,
-        &scratch.context,
-        prequant,
-        dim,
-        out_proj_f32,
-        int8_of(|l| &l.out_proj),
-        int4_of(|l| &l.out_proj),
-        tmac_of(|l| &l.out_proj),
-        dim,
-        &mut scratch.proj_out,
-      )
-    })?;
-    clock.time(|c| &mut c.other, || residual_add(x, &scratch.proj_out));
-    // Fused norm1 + Q8 activation quantization: feeds BOTH `fc11` AND `fc12` in ONE L1 pass!
-    let has_mlp_act = clock.time(|c| &mut c.norm, || {
-      if fuse_q8 {
-        layer_norm_and_quantize_q8_into(
-          x,
-          dim,
-          layer.norm1_weight,
-          layer.norm1_bias,
-          weights.layer_norm_eps,
-          &mut scratch.act_tmp,
-        );
-        true
-      } else {
-        layer_norm(x, dim, layer.norm1_weight, layer.norm1_bias, weights.layer_norm_eps);
-        false
-      }
-    });
+        )
+      })?;
+      clock.time(|c| &mut c.other, || residual_add(x, &scratch.proj_out));
+      // Fused norm1 + Q8 activation quantization: feeds BOTH `fc11` AND `fc12` in ONE L1 pass!
+      clock.time(|c| &mut c.norm, || {
+        if fuse_q8 {
+          layer_norm_and_quantize_q8_into(
+            x,
+            dim,
+            layer.norm1_weight,
+            layer.norm1_bias,
+            weights.layer_norm_eps,
+            &mut scratch.act_tmp,
+          );
+          true
+        } else {
+          layer_norm(x, dim, layer.norm1_weight, layer.norm1_bias, weights.layer_norm_eps);
+          false
+        }
+      })
+    };
+    #[cfg(target_os = "macos")]
+    let mlp_and_norm2_fused = if use_fused_accel {
+      clock.time(|c| &mut c.gemm, || {
+        accelerate_fused_mlp_res_norm(weights, layer, total, fused_accel_shards, x, scratch)
+      })?;
+      true
+    } else {
+      false
+    };
+    #[cfg(not(target_os = "macos"))]
+    let mlp_and_norm2_fused = false;
+
+    if mlp_and_norm2_fused {
+      continue;
+    }
     let fused = clock.time(|c| &mut c.gemm, || match path {
       #[cfg(feature = "encoder-gpu")]
       GemmPath::Gpu(gpu) => match (
@@ -1788,7 +2071,7 @@ fn run_layers_range_with_scratch(
       // For F16 weights, decode `fc11`/`fc12`/`fc2` ONCE per layer into reusable scratch so
       // multi-tile batches never re-decode weights AND single-tile batches reuse one 9.4 MB slot.
       let multi_tile = total > mlp_tile;
-      #[cfg(vorpal_has_sme2)]
+      #[cfg(all(vorpal_has_sme2, not(target_os = "macos")))]
       if use_sme2_f16 && multi_tile {
         if let WeightMatrix::F16(raw) = layer.fc11 {
           super::gemm_sme2::pack_f16_panels_32(raw, weights.inner, dim, &mut scratch.w_pack_a);
@@ -1815,7 +2098,7 @@ fn run_layers_range_with_scratch(
         let proj_tile = &mut scratch.proj_out[t0 * dim..(t0 + tm) * dim];
 
         clock.time(|c| &mut c.gemm, || -> Result<(), String> {
-          #[cfg(vorpal_has_sme2)]
+          #[cfg(all(vorpal_has_sme2, not(target_os = "macos")))]
           if use_sme2_f16 && let WeightMatrix::F16(raw) = layer.fc11 {
             if !multi_tile {
               super::gemm_sme2::pack_f16_panels_32(raw, weights.inner, dim, &mut scratch.w_pack_a);
@@ -1854,7 +2137,7 @@ fn run_layers_range_with_scratch(
           )
         })?;
         clock.time(|c| &mut c.gemm, || -> Result<(), String> {
-          #[cfg(vorpal_has_sme2)]
+          #[cfg(all(vorpal_has_sme2, not(target_os = "macos")))]
           if use_sme2_f16 && let WeightMatrix::F16(raw) = layer.fc12 {
             let panels = if multi_tile {
               &scratch.w_pack_b
@@ -1949,7 +2232,7 @@ fn run_layers_range_with_scratch(
           }
         });
         clock.time(|c| &mut c.gemm, || -> Result<(), String> {
-          #[cfg(vorpal_has_sme2)]
+          #[cfg(all(vorpal_has_sme2, not(target_os = "macos")))]
           if use_sme2_f16 && let WeightMatrix::F16(raw) = layer.fc2 {
             let panels = if multi_tile {
               &scratch.w_pack_c
@@ -3725,5 +4008,138 @@ mod multi_arch_tests {
         );
       }
     }
+  }
+
+  #[test]
+  fn throughput_f16_multi_shard_matches_fixed_order_and_is_thread_deterministic() {
+    use super::super::f16::f32_to_f16_bits;
+    let mut seed = 0xACCE_1E8A_F160_0042u64;
+    let (dim, heads, inner, vocab, n_layers) = (64usize, 4usize, 128usize, 64usize, 2usize);
+    let word_emb = det_vec(&mut seed, vocab * dim, 0.25);
+    let tok_type = det_vec(&mut seed, dim, 0.05);
+    let ones = vec![1.0f32; dim];
+    let zeros = vec![0.0f32; dim];
+    let to_f16_bytes = |vals: &[f32]| -> Vec<u8> {
+      let mut out = Vec::with_capacity(vals.len() * 2);
+      for &v in vals {
+        out.extend_from_slice(&f32_to_f16_bits(v).to_le_bytes());
+      }
+      out
+    };
+    struct F16LayerBufs {
+      wqkv: Vec<u8>,
+      out_proj: Vec<u8>,
+      fc11: Vec<u8>,
+      fc12: Vec<u8>,
+      fc2: Vec<u8>,
+    }
+    let raw_layers: Vec<F16LayerBufs> = (0..n_layers)
+      .map(|_| F16LayerBufs {
+        wqkv: to_f16_bytes(&det_vec(&mut seed, 3 * dim * dim, 0.2)),
+        out_proj: to_f16_bytes(&det_vec(&mut seed, dim * dim, 0.2)),
+        fc11: to_f16_bytes(&det_vec(&mut seed, inner * dim, 0.2)),
+        fc12: to_f16_bytes(&det_vec(&mut seed, inner * dim, 0.2)),
+        fc2: to_f16_bytes(&det_vec(&mut seed, dim * inner, 0.2)),
+      })
+      .collect();
+    let word_f16 = to_f16_bytes(&word_emb);
+    let layers: Vec<LayerWeights<'_>> = raw_layers
+      .iter()
+      .map(|bufs| LayerWeights {
+        int8: None,
+        int4: None,
+        tmac: None,
+        wqkv: WeightMatrix::F16(&bufs.wqkv),
+        out_proj: WeightMatrix::F16(&bufs.out_proj),
+        norm1_weight: &ones,
+        norm1_bias: &zeros,
+        norm2_weight: &ones,
+        norm2_bias: &zeros,
+        fc11: WeightMatrix::F16(&bufs.fc11),
+        fc12: WeightMatrix::F16(&bufs.fc12),
+        fc2: WeightMatrix::F16(&bufs.fc2),
+      })
+      .collect();
+    let weights = ModelWeights {
+      word_embeddings: WordEmbeddings::F16(&word_f16),
+      token_type_row0: &tok_type,
+      emb_ln_weight: &ones,
+      emb_ln_bias: &zeros,
+      layers,
+      dim,
+      heads,
+      inner,
+      layer_norm_eps: 1e-5,
+      rotary_base: 10_000.0,
+      vocab_rows: vocab,
+    };
+
+    // Exercise small (total <= 32, unsharded), ragged mid (total = 73), and wide multi-shard
+    // (total = 820, saturating hardware shard cap) batches in sequence so TLS BLAS threading
+    // transitions between single-threaded and sharded modes are covered.
+    // Note: `gemm_i8`'s unit test concurrently sweeps the process-global `THROUGHPUT_SHARDS`,
+    // so full-forward parity is checked against `FixedOrder` here (invariant to shard count),
+    // while explicit-shard bitwise 1-vs-N thread determinism of the fused macOS helpers is
+    // checked directly below (and end-to-end in the isolated `tests/encoder.rs` binary).
+    for (n_seqs, seq_len) in [(2usize, 8usize), (11, 7), (82, 10)] {
+      let seqs_owned: Vec<Vec<u32>> = (0..n_seqs)
+        .map(|s| (0..seq_len).map(|t| ((s * 7 + t * 3 + 1) % vocab) as u32).collect())
+        .collect();
+      let seqs: Vec<&[u32]> = seqs_owned.iter().map(Vec::as_slice).collect();
+      let fixed = forward_batch_with(&weights, &seqs, GemmPath::FixedOrder).unwrap();
+      let fast = forward_batch_with(&weights, &seqs, GemmPath::Throughput).unwrap();
+      for (i, (a, b)) in fixed.iter().zip(&fast).enumerate() {
+        let mut na = a.clone();
+        let mut nb = b.clone();
+        l2_normalize(&mut na);
+        l2_normalize(&mut nb);
+        let cos: f64 = na.iter().zip(&nb).map(|(&x, &y)| x as f64 * y as f64).sum();
+        assert!(cos >= 0.999999, "F16 Throughput diverged on ({n_seqs}×{seq_len}) seq {i}: cos {cos:.8}");
+      }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+      // Verify fused macOS Accelerate out_proj+res+norm1 and MLP+res+norm2 directly with
+      // explicit shard counts (including ragged `total.div_ceil(shard_rows) < shards`: 65 / 12):
+      // run-to-run and 1-vs-N Rayon threads must be bit-identical and match FixedOrder closely.
+      let layer = &weights.layers[0];
+      for (total, shards) in [(65usize, 12usize), (257, 12)] {
+        let ctx_in = det_vec(&mut seed, total * dim, 0.3);
+        let x_init = det_vec(&mut seed, total * dim, 0.3);
+
+        let run_fused = |threads: Option<usize>| -> Vec<f32> {
+          let exec = || {
+            let mut x_buf = x_init.clone();
+            let mut scratch = ForwardScratch {
+              context: ctx_in.clone(),
+              proj_out: vec![0.0f32; total * dim],
+              ..ForwardScratch::default()
+            };
+            accelerate_fused_out_proj_res_norm(&weights, layer, total, shards, &mut x_buf, &mut scratch)
+              .unwrap();
+            accelerate_fused_mlp_res_norm(&weights, layer, total, shards, &mut x_buf, &mut scratch)
+              .unwrap();
+            x_buf
+          };
+          match threads {
+            Some(t) => rayon::ThreadPoolBuilder::new().num_threads(t).build().unwrap().install(exec),
+            None => exec(),
+          }
+        };
+
+        let a = run_fused(None);
+        let b = run_fused(None);
+        let single = run_fused(Some(1));
+        let to_bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(to_bits(&a), to_bits(&b), "fused macOS pass run-to-run drift ({total}, {shards})");
+        assert_eq!(
+          to_bits(&a),
+          to_bits(&single),
+          "fused macOS pass 1-vs-N thread drift ({total}, {shards})"
+        );
+      }
+    }
+    release_all_thread_scratch();
   }
 }
