@@ -4077,7 +4077,7 @@ fn ensure_ann(
       sketch::SketchSidecar::build(&kg, index_dir, current).ok()
     };
     if !abbrev::is_fresh(index_dir, current) {
-      let _ = abbrev::AbbrevTable::build(&kg, index_dir, current, sketch.as_ref());
+      let _ = abbrev::AbbrevTable::build(&kg, index_dir, current, sketch.as_ref(), &repo_commit_pairs(&kg));
     }
     // The vector tier is current, but the lexical tier heals independently (it can be
     // missing on indexes warmed by older builds, or after a partial cleanup).
@@ -4118,24 +4118,30 @@ fn ensure_ann(
   // Build (or reuse fresh) per-definition behaviour sketches and mined corpus
   // abbreviations once for this generation — shared by learned training, learned node
   // embedding, BM25F postings, contracted-name lookup, distillation, and holdout probes.
-  // A learned selection's git-history pairs depend only on the repository, so they are
-  // mined on a scoped thread while both sidecars build.
+  // Git-history pairs depend only on the repository: one walk on a scoped thread, overlapping
+  // the sketch build, feeds both the abbreviation miner's PMI bridges and learned training.
+  let abbrev_fresh = abbrev::is_fresh(index_dir, current);
   let (sketch, abbrev, commit_pairs) = std::thread::scope(|scope| {
-    let commit_pairs =
-      (selection == SemanticTier::Learned).then(|| scope.spawn(|| learned_commit_pairs(&kg)));
+    let miner = (selection == SemanticTier::Learned || !abbrev_fresh)
+      .then(|| scope.spawn(|| repo_commit_pairs(&kg)));
     let sketch = if sketch::is_fresh(index_dir, current) {
       sketch::SketchSidecar::load(index_dir, current)
     } else {
       sketch::SketchSidecar::build(&kg, index_dir, current).ok()
     };
-    let abbrev = if abbrev::is_fresh(index_dir, current) {
-      abbrev::AbbrevTable::load(index_dir, current)
-    } else {
-      abbrev::AbbrevTable::build(&kg, index_dir, current, sketch.as_ref()).ok()
-    };
-    let commit_pairs = commit_pairs
+    let commit_pairs = miner
       .map(|miner| miner.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
       .unwrap_or_default();
+    let abbrev = if abbrev_fresh {
+      abbrev::AbbrevTable::load(index_dir, current)
+    } else {
+      abbrev::AbbrevTable::build(&kg, index_dir, current, sketch.as_ref(), &commit_pairs).ok()
+    };
+    let commit_pairs = if selection == SemanticTier::Learned {
+      commit_pairs
+    } else {
+      Vec::new()
+    };
     (sketch, abbrev, commit_pairs)
   });
   // Build under the SELECTED tier. A learned selection whose corpus is below the
@@ -4251,14 +4257,10 @@ fn ensure_ann(
 /// deterministic pipeline.
 const LEARNED_TRAIN_SEED: u64 = 1;
 
-/// Train the Tier-1 model over this generation's node surfaces (the same
-/// name/signature/basename recipe the embedder hashes; Imports excluded like the row
-/// set), with bounded-memory resources derived from the machine and corpus probes. The
-/// training scratch lives inside the generation dir, swept before and removed after —
-/// the scratch lifecycle law.
 /// Item 15: commit-subject ↔ symbol-name parallel pairs from git history (silently
-/// empty on non-git trees or shallow clones).
-fn learned_commit_pairs(kg: &Kg) -> Vec<(String, String)> {
+/// empty on non-git trees or shallow clones) — the input of both the abbreviation miner's
+/// PMI bridges and learned training.
+fn repo_commit_pairs(kg: &Kg) -> Vec<(String, String)> {
   let src_root = embedding_root(kg);
   if src_root.is_empty() {
     return Vec::new();
@@ -4266,7 +4268,99 @@ fn learned_commit_pairs(kg: &Kg) -> Vec<(String, String)> {
   cochange::commit_symbol_pairs(Path::new(&src_root), kg)
 }
 
-/// `commit_pairs` are [`learned_commit_pairs`] for this generation, mined by the caller
+/// Token pairs produced for a run of ids, in production order, in one reusable arena.
+#[derive(Default)]
+struct PairBuf {
+  text: String,
+  /// `(end of first token, end of second token)` per pair; each pair starts where the
+  /// previous one ended.
+  ends: Vec<(usize, usize)>,
+}
+
+impl PairBuf {
+  fn clear(&mut self) {
+    self.text.clear();
+    self.ends.clear();
+  }
+
+  fn push(&mut self, a: &str, b: &str) {
+    self.text.push_str(a);
+    let mid = self.text.len();
+    self.text.push_str(b);
+    self.ends.push((mid, self.text.len()));
+  }
+
+  fn emit_all(&self, emit: &mut dyn FnMut(&str, &str)) {
+    let mut start = 0;
+    for &(mid, end) in &self.ends {
+      emit(&self.text[start..mid], &self.text[mid..end]);
+      start = end;
+    }
+  }
+}
+
+/// Calls `emit` for every pair `produce` writes for each id of `ids`, in exactly `ids`
+/// order — the stream a serial loop would emit. Waves of `wave` ids are produced in
+/// parallel (one buffer per worker slice) while the previous wave is emitted, so memory
+/// stays bounded by two waves.
+fn stream_pairs_in_order(
+  ids: &[u64],
+  wave: usize,
+  produce: &(dyn Fn(u64, &mut PairBuf) + Sync),
+  emit: &mut dyn FnMut(&str, &str),
+) {
+  use rayon::prelude::*;
+  let slices = rayon::current_num_threads().max(1);
+  let fill = |wave_ids: &[u64], bufs: &mut Vec<PairBuf>| -> usize {
+    let per = wave_ids.len().div_ceil(slices).max(1);
+    let used = wave_ids.len().div_ceil(per);
+    if bufs.len() < used {
+      bufs.resize_with(used, PairBuf::default);
+    }
+    bufs[..used]
+      .par_iter_mut()
+      .zip(wave_ids.par_chunks(per))
+      .for_each(|(buf, part)| {
+        buf.clear();
+        for &id in part {
+          produce(id, buf);
+        }
+      });
+    used
+  };
+  let waves: Vec<&[u64]> = ids.chunks(wave.max(1)).collect();
+  let Some(&first) = waves.first() else {
+    return;
+  };
+  let mut cur: Vec<PairBuf> = Vec::new();
+  let mut next: Vec<PairBuf> = Vec::new();
+  let mut cur_used = fill(first, &mut cur);
+  for idx in 0..waves.len() {
+    if let Some(&next_wave) = waves.get(idx + 1) {
+      let mut next_used = 0;
+      rayon::in_place_scope(|s| {
+        s.spawn(|_| next_used = fill(next_wave, &mut next));
+        for buf in &cur[..cur_used] {
+          buf.emit_all(emit);
+        }
+      });
+      std::mem::swap(&mut cur, &mut next);
+      cur_used = next_used;
+    } else {
+      for buf in &cur[..cur_used] {
+        buf.emit_all(emit);
+      }
+    }
+  }
+}
+
+/// Train the Tier-1 model over this generation's node surfaces (the same
+/// name/signature/basename recipe the embedder hashes; Imports excluded like the row
+/// set), with bounded-memory resources derived from the machine and corpus probes. The
+/// training scratch lives inside the generation dir, swept before and removed after —
+/// the scratch lifecycle law.
+///
+/// `commit_pairs` are [`repo_commit_pairs`] for this generation, mined by the caller
 /// so the git walk overlaps other warm work.
 fn train_learned_model(
   kg: &Kg,
@@ -4493,10 +4587,10 @@ fn train_learned_model(
   let cross_pairs = |emit: &mut dyn FnMut(&str, &str)| {
     if let Some(sidecar) = sketch {
       let graph = kg.graph();
-      for &id in &admitted_ids {
+      let node_pairs = |id: u64, out: &mut PairBuf| {
         let node = NodeId::new(id);
         let Some(view) = kg.node(node) else {
-          continue;
+          return;
         };
         let sk = sidecar.sketch(id);
         let mut name_toks = tokenize(view.name);
@@ -4504,7 +4598,7 @@ fn train_learned_model(
         name_toks.sort_unstable();
         name_toks.dedup();
         if name_toks.is_empty() {
-          continue;
+          return;
         }
         if !sk.is_empty() {
           let mut sk_toks = tokenize(sk);
@@ -4514,7 +4608,7 @@ fn train_learned_model(
           for nt in &name_toks {
             for st in &sk_toks {
               if nt != st {
-                emit(nt, st);
+                out.push(nt, st);
               }
             }
           }
@@ -4577,7 +4671,7 @@ fn train_learned_model(
               }
               for ct in &nb_toks {
                 if nt != ct {
-                  emit(nt, ct);
+                  out.push(nt, ct);
                 }
               }
             }
@@ -4587,7 +4681,8 @@ fn train_learned_model(
             }
           }
         }
-      }
+      };
+      stream_pairs_in_order(&admitted_ids, chunk_docs, &node_pairs, emit);
     }
     for (subj_tok, def_tok) in &commit_pairs {
       emit(subj_tok, def_tok);
@@ -13755,7 +13850,43 @@ pub fn format_nodes(kg: &Kg, ids: &[NodeId]) -> String {
 
 #[cfg(test)]
 mod tests {
-  use super::{DENSE_LIST, DenseFusion, RRF_K, admit_dense, rrf_fuse_explained, rrf_fuse_with};
+  use super::{DENSE_LIST, DenseFusion, PairBuf, RRF_K, admit_dense, rrf_fuse_explained, rrf_fuse_with, stream_pairs_in_order};
+
+  /// The parallel cross-pair stream equals the serial loop's stream — same pairs, same
+  /// order — for every wave size and thread count, including ids that produce no pairs.
+  #[test]
+  fn ordered_pair_stream_matches_the_serial_loop() {
+    let produce = |id: u64, out: &mut PairBuf| {
+      for k in 0..id % 4 {
+        out.push(&format!("n{id}"), &format!("t{}_{k}", id * 7 % 13));
+      }
+    };
+    let ids: Vec<u64> = (0..1_000u64).filter(|id| id % 9 != 4).collect();
+    let mut serial: Vec<(String, String)> = Vec::new();
+    let mut buf = PairBuf::default();
+    for &id in &ids {
+      buf.clear();
+      produce(id, &mut buf);
+      buf.emit_all(&mut |a, b| serial.push((a.to_string(), b.to_string())));
+    }
+    assert!(serial.len() > 1_000);
+    for threads in [1, 3, 8] {
+      for wave in [1, 7, 64, 5_000] {
+        let mut got: Vec<(String, String)> = Vec::new();
+        rayon::ThreadPoolBuilder::new()
+          .num_threads(threads)
+          .build()
+          .unwrap()
+          .install(|| {
+            stream_pairs_in_order(&ids, wave, &produce, &mut |a, b| got.push((a.to_string(), b.to_string())))
+          });
+        assert!(got == serial, "stream differs at {threads} threads, wave {wave}");
+      }
+    }
+    let mut none: Vec<(String, String)> = Vec::new();
+    stream_pairs_in_order(&[], 4, &produce, &mut |a, b| none.push((a.to_string(), b.to_string())));
+    assert!(none.is_empty());
+  }
 
   /// The cached searcher is keyed on the ROOT's encoder selection and opened through the
   /// root: a per-index `encoder.dir` is honoured whatever the global enable says (it once
