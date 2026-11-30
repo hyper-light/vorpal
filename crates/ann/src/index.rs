@@ -9,7 +9,7 @@ use vorpal_mem::PodColumn;
 use crate::qmatrix::{QuantMatrix, QuantMatrixQ4, QuantMatrixRBQ2, QuantSpace, StarlingStore};
 use crate::quant::SignQuantizer;
 use crate::vamana::{
-  Adjacency, BuildParams, Vamana, VisitStamps, VisitStampsPool, greedy_search,
+  Adjacency, BeamParams, BuildParams, Vamana, VisitSet, VisitSetPool, greedy_search,
   greedy_search_converged,
 };
 use crate::{l2_sq, normalize};
@@ -97,7 +97,7 @@ fn pool_recall<M: QuantSpace>(
   probes: &[u32],
   oracle: &[Vec<u32>],
 ) -> f64 {
-  let mut stamps = VisitStamps::new(quant.len());
+  let mut visited_set = VisitSet::new(quant.len());
   let adjacency = Adjacency::FlatCap {
     flat: &vamana.flat,
     lens: &vamana.lens,
@@ -109,7 +109,7 @@ fn pool_recall<M: QuantSpace>(
       &adjacency,
       vamana.medoid,
       CALIBRATION_SEARCH_L.min(quant.len()),
-      &mut stamps,
+      &mut visited_set,
       |x| quant.dist_sq(x, *probe),
       |xs| quant.dist_sq_x4(xs, *probe),
       |x| quant.prefetch_row(x),
@@ -129,7 +129,7 @@ fn pool_recall_converged<M: QuantSpace>(
   probes: &[u32],
   oracle: &[Vec<u32>],
 ) -> f64 {
-  let mut stamps = VisitStamps::new(quant.len());
+  let mut visited_set = VisitSet::new(quant.len());
   let adjacency = Adjacency::FlatCap {
     flat: &vamana.flat,
     lens: &vamana.lens,
@@ -141,10 +141,12 @@ fn pool_recall_converged<M: QuantSpace>(
   for (probe, truth) in probes.iter().zip(oracle) {
     let visited = greedy_search_converged(
       &adjacency,
-      vamana.medoid,
-      l,
-      stop_k,
-      &mut stamps,
+      BeamParams {
+        medoid: vamana.medoid,
+        l,
+        stop_k: Some(stop_k),
+      },
+      &mut visited_set,
       |x| quant.dist_sq(x, *probe),
       |xs| quant.dist_sq_x4(xs, *probe),
       |x| quant.prefetch_row(x),
@@ -206,9 +208,8 @@ pub struct AnnIndex {
   calibration: Option<(u32, f32)>,
   /// Lazily verified: `ids` ascend (see [`AnnIndex::ids_ascending`]).
   ids_sorted: std::sync::OnceLock<bool>,
-  /// Generation-bumped pool of `VisitStamps` so `search(&self, ...)` reuses stamp
-  /// buffers across queries (zero alloc & zero 17.8 MB clear per warm query).
-  visit_stamps: VisitStampsPool,
+  /// Bounded pool of L1d-resident `VisitSet` tables reused across concurrent searches.
+  visit_sets: VisitSetPool,
 }
 
 /// The Vamana graph's storage form. Both expose identical rows via [`Adjacency`].
@@ -381,7 +382,7 @@ impl AnnIndex {
       medoid: 0,
       calibration: None,
       ids_sorted: std::sync::OnceLock::new(),
-      visit_stamps: VisitStampsPool::new(),
+      visit_sets: VisitSetPool::new(),
     }
   }
 
@@ -499,7 +500,7 @@ impl AnnIndex {
       medoid: vamana.medoid,
       calibration,
       ids_sorted: std::sync::OnceLock::new(),
-      visit_stamps: VisitStampsPool::new(),
+      visit_sets: VisitSetPool::new(),
     }
   }
 
@@ -606,7 +607,7 @@ impl AnnIndex {
       medoid: vamana.medoid,
       calibration,
       ids_sorted: std::sync::OnceLock::new(),
-      visit_stamps: VisitStampsPool::new(),
+      visit_sets: VisitSetPool::new(),
     }
   }
 
@@ -722,7 +723,7 @@ impl AnnIndex {
       medoid: vamana.medoid,
       calibration,
       ids_sorted: std::sync::OnceLock::new(),
-      visit_stamps: VisitStampsPool::new(),
+      visit_sets: VisitSetPool::new(),
     }
   }
 
@@ -1182,7 +1183,7 @@ impl AnnIndex {
         // labelled gate at ~8× fewer hops. The multiplier is read once (env override for
         // tuning) — never per query, which would put an env syscall on the hot path.
         let l = (k * ann_beam_mult()).clamp(64, n);
-        let mut stamps = self.visit_stamps.checkout(n);
+        let mut stamps = self.visit_sets.checkout(n);
         let adjacency = self.graph.adjacency();
         let mut pool = greedy_search(
           &adjacency,
@@ -1208,7 +1209,7 @@ impl AnnIndex {
         let quant = self.quant_q4.as_ref().expect("vamana-q4 tier carries 4-bit codes");
         let query = quant.quantize_query(&q);
         let l = (k * ann_beam_mult()).clamp(64, n);
-        let mut stamps = self.visit_stamps.checkout(n);
+        let mut stamps = self.visit_sets.checkout(n);
         let adjacency = self.graph.adjacency();
         let mut pool = greedy_search(
           &adjacency,
@@ -1237,7 +1238,7 @@ impl AnnIndex {
           .expect("vamana-rbq2 tier carries co-located starling records");
         let query = starling.quantize_query(&q);
         let l = (k * ann_beam_mult()).clamp(64, n);
-        let mut stamps = self.visit_stamps.checkout(n);
+        let mut stamps = self.visit_sets.checkout(n);
         let adjacency = Adjacency::Starling {
           offsets: &starling.offsets,
           blob: &starling.blob,
@@ -1246,9 +1247,11 @@ impl AnnIndex {
         let mut pool = if self.early_stop_ok {
           greedy_search_converged(
             &adjacency,
-            self.medoid,
-            l,
-            k.min(l),
+            BeamParams {
+              medoid: self.medoid,
+              l,
+              stop_k: Some(k.min(l)),
+            },
             &mut stamps,
             |i| starling.dist_to_query(i, &query),
             |xs| starling.dist_to_query_x4(xs, &query),
@@ -1592,7 +1595,7 @@ impl AnnIndex {
         base_stamp,
         calibration: None,
         ids_sorted: std::sync::OnceLock::new(),
-        visit_stamps: VisitStampsPool::new(),
+        visit_sets: VisitSetPool::new(),
         dim,
         vectors: Vec::new(),
         ids: PodColumn::from_vec(Vec::new()),
@@ -1631,7 +1634,7 @@ impl AnnIndex {
         base_stamp,
         calibration: None,
         ids_sorted: std::sync::OnceLock::new(),
-        visit_stamps: VisitStampsPool::new(),
+        visit_sets: VisitSetPool::new(),
         dim,
         vectors: Vec::new(),
         ids,
@@ -1664,7 +1667,7 @@ impl AnnIndex {
         base_stamp,
         calibration: None,
         ids_sorted: std::sync::OnceLock::new(),
-        visit_stamps: VisitStampsPool::new(),
+        visit_sets: VisitSetPool::new(),
         dim,
         vectors: Vec::new(),
         ids,
@@ -1696,7 +1699,7 @@ impl AnnIndex {
       base_stamp,
       calibration: None,
       ids_sorted: std::sync::OnceLock::new(),
-      visit_stamps: VisitStampsPool::new(),
+      visit_sets: VisitSetPool::new(),
       dim,
       vectors,
       ids,

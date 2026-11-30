@@ -100,74 +100,117 @@ pub(crate) struct BuildParams {
 /// A candidate node with its distance to the query.
 pub(crate) type Scored = (u32, f32);
 
-/// O(1) membership for beam search: an epoch-stamped mark per node, reused across searches
-/// (bump the epoch instead of clearing 11 MB of marks per query). The linear beam/visited
-/// scans this replaces were O(beam × degree × visited) id compares per search — at kernel
-/// scale, a second quadratic cost rivaling the distance work itself.
-#[derive(Default)]
-pub(crate) struct VisitStamps {
-  epoch: u16,
-  mark: Vec<u16>,
+/// L1d-resident open-addressed hash table for beam-search visited tracking.
+/// Replaces the `2 * n`-byte stamp array (320 MB across 18 build threads / 71 MB daemon
+/// pool at 8.5M nodes) with a 16 KiB power-of-2 table (`4096 × u32`) that stays L1d-resident
+/// and grows only when a search visits more than half the table.
+pub(crate) struct VisitSet {
+  table: Vec<u32>,
+  shift: u32,
+  len: usize,
 }
 
-impl VisitStamps {
+impl VisitSet {
+  const EMPTY: u32 = u32::MAX;
+  /// 32-bit Fibonacci multiplicative hash constant (`floor(2^32 / phi)`).
+  const HASH_MULT: u32 = 0x9E37_79B9;
+  /// 4096 × 4 B = 16 KiB: fits within L1d cache while covering typical beam visits without
+  /// rehashing.
+  const INITIAL_CAP: usize = 4096;
+  /// 16384 × 4 B = 64 KiB cap on retained pooled tables so an outlier wide-beam query never
+  /// leaves subsequent searches spilling past L1d/L2.
+  const RETAIN_MAX_CAP: usize = 16_384;
+
   pub fn new(n: usize) -> Self {
+    let cap = n.saturating_mul(2).clamp(64, Self::INITIAL_CAP).next_power_of_two();
     Self {
-      epoch: 0,
-      mark: vec![0; n],
+      table: vec![Self::EMPTY; cap],
+      shift: 32 - cap.trailing_zeros(),
+      len: 0,
     }
   }
 
-  /// Grow `mark` if `n` exceeds the pooled array's length. Safe without clearing
-  /// existing entries because `begin()` never leaves `self.epoch == 0`.
-  pub fn ensure_len(&mut self, n: usize) {
-    if self.mark.len() < n {
-      self.mark.resize(n, 0);
+  pub(crate) fn begin(&mut self) {
+    if self.table.len() > Self::RETAIN_MAX_CAP {
+      self.table.truncate(Self::INITIAL_CAP);
+      self.table.shrink_to_fit();
+      self.shift = 32 - Self::INITIAL_CAP.trailing_zeros();
+      self.table.fill(Self::EMPTY);
+      self.len = 0;
+    } else if self.len > 0 {
+      self.table.fill(Self::EMPTY);
+      self.len = 0;
     }
   }
 
-  fn begin(&mut self) {
-    // u16 epochs halve the resident mark array (~2 bytes/node); the wrap-around
-    // clear runs once per 65,535 searches per pooled instance — noise.
-    self.epoch = self.epoch.wrapping_add(1);
-    if self.epoch == 0 {
-      self.mark.fill(0);
-      self.epoch = 1;
-    }
-  }
-
-  /// Stage `v`'s mark slot into cache ahead of the `seen` probe (a random 2-byte load into
-  /// a multi-MB array — the expansion loop's other unhidden memory dependency).
   #[inline]
   pub fn prefetch(&self, v: u32) {
-    if let Some(slot) = self.mark.get(v as usize) {
-      vorpal_mem::prefetch::prefetch_read(slot as *const u16 as *const u8);
+    if self.table.len() > Self::INITIAL_CAP {
+      let slot = (v.wrapping_mul(Self::HASH_MULT) >> self.shift) as usize;
+      vorpal_mem::prefetch::prefetch_read(&self.table[slot] as *const u32 as *const u8);
     }
   }
 
   #[inline]
-  fn seen(&mut self, v: u32) -> bool {
-    let slot = &mut self.mark[v as usize];
-    if *slot == self.epoch {
-      true
-    } else {
-      *slot = self.epoch;
-      false
+  pub(crate) fn seen(&mut self, v: u32) -> bool {
+    debug_assert_ne!(v, Self::EMPTY, "node id collides with VisitSet empty sentinel");
+    if self.len * 2 >= self.table.len() {
+      self.grow();
     }
+    let mask = self.table.len() - 1;
+    let mut slot = (v.wrapping_mul(Self::HASH_MULT) >> self.shift) as usize;
+    loop {
+      let cur = self.table[slot];
+      if cur == v {
+        return true;
+      }
+      if cur == Self::EMPTY {
+        self.table[slot] = v;
+        self.len += 1;
+        return false;
+      }
+      slot = (slot + 1) & mask;
+    }
+  }
+
+  #[cold]
+  #[inline(never)]
+  fn grow(&mut self) {
+    let new_cap = self.table.len() * 2;
+    let new_shift = 32 - new_cap.trailing_zeros();
+    let new_mask = new_cap - 1;
+    let mut new_table = vec![Self::EMPTY; new_cap];
+    for &v in &self.table {
+      if v != Self::EMPTY {
+        let mut slot = (v.wrapping_mul(Self::HASH_MULT) >> new_shift) as usize;
+        while new_table[slot] != Self::EMPTY {
+          slot = (slot + 1) & new_mask;
+        }
+        new_table[slot] = v;
+      }
+    }
+    self.table = new_table;
+    self.shift = new_shift;
   }
 }
 
-/// Bounded thread-safe pool of generation-bumped [`VisitStamps`] arrays so
-/// `AnnIndex::search(&self, ...)` avoids allocating and zeroing `2 * n` bytes
-/// (17.8 MB at 8.9M nodes) on every search call. Starts empty (0 bytes at open)
-/// and retains at most `max_pooled` warm instances.
-pub(crate) struct VisitStampsPool {
-  pool: std::sync::Mutex<Vec<VisitStamps>>,
+impl Default for VisitSet {
+  fn default() -> Self {
+    Self::new(Self::INITIAL_CAP)
+  }
+}
+
+#[cfg(test)]
+pub(crate) type VisitStamps = VisitSet;
+
+/// Bounded thread-safe pool of reusable [`VisitSet`] tables for concurrent `AnnIndex::search`
+/// queries. Starts empty (0 bytes at open) and retains at most `max_pooled` L1d-sized tables.
+pub(crate) struct VisitSetPool {
+  pool: std::sync::Mutex<Vec<VisitSet>>,
   max_pooled: usize,
 }
 
-impl VisitStampsPool {
-  /// Default bounded pool retaining up to 4 warm stamp arrays for concurrent queries.
+impl VisitSetPool {
   pub fn new() -> Self {
     Self::with_max_pooled(4)
   }
@@ -179,54 +222,51 @@ impl VisitStampsPool {
     }
   }
 
-  /// Check out a warm [`VisitStamps`] sized for at least `n` nodes; automatically
-  /// returned to the pool on drop (even across panics).
-  pub fn checkout(&self, n: usize) -> VisitStampsGuard<'_> {
-    let mut stamps = self
+  pub fn checkout(&self, n: usize) -> VisitSetGuard<'_> {
+    let set = self
       .pool
       .lock()
       .unwrap_or_else(|poisoned| poisoned.into_inner())
       .pop()
-      .unwrap_or_else(|| VisitStamps::new(n));
-    stamps.ensure_len(n);
-    VisitStampsGuard {
+      .unwrap_or_else(|| VisitSet::new(n));
+    VisitSetGuard {
       pool: self,
-      stamps: Some(stamps),
+      set: Some(set),
     }
   }
 }
 
-pub(crate) struct VisitStampsGuard<'a> {
-  pool: &'a VisitStampsPool,
-  stamps: Option<VisitStamps>,
+pub(crate) struct VisitSetGuard<'a> {
+  pool: &'a VisitSetPool,
+  set: Option<VisitSet>,
 }
 
-impl std::ops::Deref for VisitStampsGuard<'_> {
-  type Target = VisitStamps;
+impl std::ops::Deref for VisitSetGuard<'_> {
+  type Target = VisitSet;
 
   #[inline]
   fn deref(&self) -> &Self::Target {
-    self.stamps.as_ref().expect("guard holds VisitStamps until Drop")
+    self.set.as_ref().expect("guard holds VisitSet until Drop")
   }
 }
 
-impl std::ops::DerefMut for VisitStampsGuard<'_> {
+impl std::ops::DerefMut for VisitSetGuard<'_> {
   #[inline]
   fn deref_mut(&mut self) -> &mut Self::Target {
-    self.stamps.as_mut().expect("guard holds VisitStamps until Drop")
+    self.set.as_mut().expect("guard holds VisitSet until Drop")
   }
 }
 
-impl Drop for VisitStampsGuard<'_> {
+impl Drop for VisitSetGuard<'_> {
   fn drop(&mut self) {
-    if let Some(stamps) = self.stamps.take() {
+    if let Some(set) = self.set.take() {
       let mut guard = self
         .pool
         .pool
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
       if guard.len() < self.pool.max_pooled {
-        guard.push(stamps);
+        guard.push(set);
       }
     }
   }
@@ -265,17 +305,36 @@ pub(crate) struct BeamScratch {
   fresh: Vec<u32>,
 }
 
+/// Parameters controlling a greedy beam traversal.
+pub(crate) struct BeamParams {
+  pub medoid: u32,
+  pub l: usize,
+  pub stop_k: Option<usize>,
+}
+
 pub(crate) fn greedy_search(
   graph: &Adjacency<'_>,
   medoid: u32,
   l: usize,
-  stamps: &mut VisitStamps,
+  visited: &mut VisitSet,
   dist: impl Fn(u32) -> f32,
   dist4: impl Fn([u32; 4]) -> [f32; 4],
   prefetch: impl Fn(u32),
 ) -> Vec<Scored> {
   let mut scratch = BeamScratch::default();
-  greedy_search_into(graph, medoid, l, None, stamps, &mut scratch, dist, dist4, prefetch);
+  greedy_search_into(
+    graph,
+    BeamParams {
+      medoid,
+      l,
+      stop_k: None,
+    },
+    visited,
+    &mut scratch,
+    dist,
+    dist4,
+    prefetch,
+  );
   scratch.visited
 }
 
@@ -284,13 +343,10 @@ pub(crate) fn greedy_search(
 /// `floor(log2(l)) + 1` consecutive tail expansions that make zero improvement to the
 /// top-`stop_k` prefix. Self-verified against exact oracle probes at index build time so
 /// it activates ONLY when it preserves 100% of oracle recall on the corpus.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn greedy_search_converged(
   graph: &Adjacency<'_>,
-  medoid: u32,
-  l: usize,
-  stop_k: usize,
-  stamps: &mut VisitStamps,
+  params: BeamParams,
+  visited: &mut VisitSet,
   dist: impl Fn(u32) -> f32,
   dist4: impl Fn([u32; 4]) -> [f32; 4],
   prefetch: impl Fn(u32),
@@ -298,10 +354,12 @@ pub(crate) fn greedy_search_converged(
   let mut scratch = BeamScratch::default();
   greedy_search_into(
     graph,
-    medoid,
-    l,
-    Some(stop_k.clamp(1, l.max(1))),
-    stamps,
+    BeamParams {
+      medoid: params.medoid,
+      l: params.l,
+      stop_k: params.stop_k.map(|k| k.clamp(1, params.l.max(1))),
+    },
+    visited,
     &mut scratch,
     dist,
     dist4,
@@ -312,18 +370,16 @@ pub(crate) fn greedy_search_converged(
 
 /// The beam search proper; leaves every visited node with its distance in
 /// `scratch.visited` (cleared on entry, so pooled scratch never leaks a prior search).
-#[allow(clippy::too_many_arguments)]
 fn greedy_search_into(
   graph: &Adjacency<'_>,
-  medoid: u32,
-  l: usize,
-  stop_k: Option<usize>,
-  stamps: &mut VisitStamps,
+  params: BeamParams,
+  visit_set: &mut VisitSet,
   scratch: &mut BeamScratch,
   dist: impl Fn(u32) -> f32,
   dist4: impl Fn([u32; 4]) -> [f32; 4],
   prefetch: impl Fn(u32),
 ) {
+  let BeamParams { medoid, l, stop_k } = params;
   let BeamScratch {
     beam,
     beam_next,
@@ -336,8 +392,8 @@ fn greedy_search_into(
   if graph.is_empty() {
     return;
   }
-  stamps.begin();
-  stamps.seen(medoid);
+  visit_set.begin();
+  visit_set.seen(medoid);
   // (distance, id, expanded) — kept sorted ascending by (distance, id).
   beam.reserve(l + 1);
   beam_next.reserve(l + 1);
@@ -348,10 +404,6 @@ fn greedy_search_into(
   let patience = (l.max(2).ilog2() as usize) + 1;
   let mut stale = 0usize;
 
-  // Frontier cursor: entries before `frontier` are all expanded, so the first unexpanded
-  // entry (the (distance, id) minimum among unexpanded — the array is sorted) is found in
-  // O(1) instead of the previous rescan-from-zero (O(beam) per expansion, ~1.7×10¹⁰ flag
-  // reads per kernel-scale build).
   let mut frontier = 0usize;
   while frontier < beam.len() {
     if beam[frontier].2 {
@@ -362,12 +414,6 @@ fn greedy_search_into(
     let (dist_next, next, _) = beam[frontier];
     frontier += 1;
     visited.push((next, dist_next));
-    // The expansion is memory-latency-bound (one random ~256 B row per candidate). Two
-    // passes convert a 1-deep prefetch pipeline into full-fan memory-level parallelism:
-    // the FILTER pass runs the visited checks (staging each upcoming mark slot) and issues
-    // the row prefetch for every survivor — putting all of them in flight at once — and
-    // the DISTANCE pass then evaluates rows the memory system has already been fetching.
-    // Same survivors, same distances, same admission set: bit-identical output (sha-pinned).
     let row = graph.row(next);
     cand.clear();
     fresh.clear();
@@ -375,9 +421,9 @@ fn greedy_search_into(
     fresh.reserve(row.len());
     for (i, &nb) in row.iter().enumerate() {
       if let Some(&ahead) = row.get(i + 1) {
-        stamps.prefetch(ahead);
+        visit_set.prefetch(ahead);
       }
-      if stamps.seen(nb) {
+      if visit_set.seen(nb) {
         continue;
       }
       prefetch(nb);
@@ -462,41 +508,36 @@ fn greedy_search_into(
   }
 }
 
-/// Per-task build working set: the visit stamps plus every buffer the search → prune →
+/// Per-task build working set: L1d [`VisitSet`] plus every buffer the search → prune →
 /// merge pipeline touches, so steady-state rounds allocate nothing per point.
 #[derive(Default)]
 struct BuildScratch {
-  stamps: VisitStamps,
+  visited: VisitSet,
   beam: BeamScratch,
   candidates: Vec<Scored>,
   merged: Vec<u32>,
 }
 
 /// Build scratch reused across tasks and rounds, bounded by in-flight task count and dropped
-/// with the build. A fresh zero-filled ~9 MB stamp array per task per round re-faulted its
-/// pages on every allocation under immediate-decay jemalloc — ~700k minor faults per
-/// kernel-scale build.
+/// with the build.
 struct ScratchPool {
-  n: usize,
   free: std::sync::Mutex<Vec<BuildScratch>>,
 }
 
 impl ScratchPool {
-  fn new(n: usize) -> Self {
+  fn new() -> Self {
     Self {
-      n,
       free: std::sync::Mutex::new(Vec::new()),
     }
   }
 
   fn checkout(&self) -> ScratchGuard<'_> {
-    let mut scratch = self
+    let scratch = self
       .free
       .lock()
       .unwrap_or_else(|poisoned| poisoned.into_inner())
       .pop()
       .unwrap_or_default();
-    scratch.stamps.ensure_len(self.n);
     ScratchGuard {
       pool: self,
       scratch,
@@ -554,6 +595,29 @@ impl Proposals<'_> {
   }
 }
 
+/// Parameters controlling one bulk-synchronous insertion or refinement round.
+struct RoundSpec<'a> {
+  params: &'a BuildParams,
+  l_search: usize,
+  alpha: f32,
+  medoid: u32,
+  include_existing: bool,
+}
+
+/// Mutable graph slab updated in place during a build round.
+struct GraphSlab<'a> {
+  flat: &'a mut [u32],
+  lens: &'a mut [u8],
+  hubness_out: Option<&'a mut [f32]>,
+}
+
+/// Per-range scratch slices for counting-scatter back-edge transpose.
+struct RangeTranspose<'a> {
+  counts: &'a mut [u32],
+  cursors: &'a mut [u32],
+  incoming: &'a mut Vec<u32>,
+}
+
 /// One bulk-synchronous insertion round: every point in `batch` searches the FROZEN graph
 /// and proposes its pruned out-neighborhood into a batch-order slab; then each target range
 /// (one disjoint slice of rows per task) swaps in its points' forward edges, transposes the
@@ -563,21 +627,20 @@ impl Proposals<'_> {
 /// the outcome. With `include_existing`, a point's current out-edges join its candidate
 /// pool — the refinement pass's guarantee that re-pruning never silently drops an edge the
 /// fresh search missed.
-#[allow(clippy::too_many_arguments)]
 fn run_round<M: QuantSpace>(
   matrix: &M,
-  params: &BuildParams,
-  l_search: usize,
-  alpha: f32,
-  medoid: u32,
-  flat: &mut [u32],
-  lens: &mut [u8],
+  spec: &RoundSpec<'_>,
+  slab: GraphSlab<'_>,
   bufs: &mut RoundBuffers,
   pool: &ScratchPool,
   batch: &[u32],
-  include_existing: bool,
-  hubness_out: Option<&mut [f32]>,
 ) {
+  let GraphSlab {
+    flat,
+    lens,
+    hubness_out,
+  } = slab;
+  let params = spec.params;
   let n = lens.len();
   let r = params.r;
   if n == 0 || r == 0 || batch.is_empty() {
@@ -606,8 +669,6 @@ fn run_round<M: QuantSpace>(
       lens: lens_now,
       cap: r,
     };
-    // Rayon's adaptive splitting balances the per-point searches across heterogeneous cores
-    // by work stealing; each split checks one scratch out of the pool.
     proposals
       .par_chunks_mut(r)
       .zip(proposal_lens.par_iter_mut())
@@ -619,10 +680,12 @@ fn run_round<M: QuantSpace>(
           let s = &mut guard.scratch;
           greedy_search_into(
             &graph,
-            medoid,
-            l_search,
-            None,
-            &mut s.stamps,
+            BeamParams {
+              medoid: spec.medoid,
+              l: spec.l_search,
+              stop_k: None,
+            },
+            &mut s.visited,
             &mut s.beam,
             |x| matrix.dist_sq(x, p),
             |xs| matrix.dist_sq_x4(xs, p),
@@ -631,7 +694,7 @@ fn run_round<M: QuantSpace>(
           s.candidates.clear();
           s.candidates
             .extend(s.beam.visited.iter().copied().filter(|&(v, _)| v != p));
-          if include_existing {
+          if spec.include_existing {
             let at = p as usize * r;
             for &v in &flat_now[at..at + lens_now[p as usize] as usize] {
               s.candidates.push((v, matrix.dist_sq(v, p)));
@@ -640,7 +703,7 @@ fn run_round<M: QuantSpace>(
           let (kept, rt) = robust_prune_into(
             matrix,
             &mut s.candidates,
-            alpha,
+            spec.alpha,
             params.l_build,
             capture_hubness,
             row,
@@ -677,17 +740,18 @@ fn run_round<M: QuantSpace>(
     .for_each(|(t, (((((flat_t, lens_t), counts_t), cursors_t), incoming_t), hub_t))| {
       merge_range(
         matrix,
-        params,
-        alpha,
+        spec,
         t * width,
         RangeRows {
           flat: flat_t,
           lens: lens_t,
           hubness: hub_t,
         },
-        counts_t,
-        cursors_t,
-        incoming_t,
+        RangeTranspose {
+          counts: counts_t,
+          cursors: cursors_t,
+          incoming: incoming_t,
+        },
         &round,
         pool,
       );
@@ -705,16 +769,12 @@ struct RangeRows<'a> {
 /// it owns, then every back-edge aimed into it (sources in batch order, exactly the serial
 /// transpose's order), merged into each touched row and α-pruned when it overflows `r`.
 /// Reads only its own rows plus the immutable proposals and matrix.
-#[allow(clippy::too_many_arguments)]
 fn merge_range<M: QuantSpace>(
   matrix: &M,
-  params: &BuildParams,
-  alpha: f32,
+  spec: &RoundSpec<'_>,
   lo: usize,
   rows: RangeRows<'_>,
-  counts: &mut [u32],
-  cursors: &mut [u32],
-  incoming: &mut Vec<u32>,
+  transpose: RangeTranspose<'_>,
   round: &Proposals<'_>,
   pool: &ScratchPool,
 ) {
@@ -723,6 +783,13 @@ fn merge_range<M: QuantSpace>(
     lens,
     mut hubness,
   } = rows;
+  let RangeTranspose {
+    counts,
+    cursors,
+    incoming,
+  } = transpose;
+  let params = spec.params;
+  let alpha = spec.alpha;
   let r = params.r;
   let span = lens.len();
   counts.fill(0);
@@ -837,7 +904,7 @@ impl Vamana {
       BUILD_DIST_EVALS.store(0, Ordering::Relaxed);
       BUILD_EXPANSIONS.store(0, Ordering::Relaxed);
     }
-    let pool = ScratchPool::new(n);
+    let pool = ScratchPool::new();
     {
       // Released at the end of this block, before reachability repair, so the proposal and
       // transpose slabs never stack on the repair or save phases' peak.
@@ -847,22 +914,26 @@ impl Vamana {
       // Substrate width experiments (2/3·l_build, with one and two refinement passes)
       // were gated and REJECTED — the insertion pass's fidelity is load-bearing; see
       // docs/wip/ANN_FRONTIER.md. Insertion and refinement both run at full l_build.
-      let l_substrate = params.l_build;
+      let insert_spec = RoundSpec {
+        params,
+        l_search: params.l_build,
+        alpha: params.alpha,
+        medoid,
+        include_existing: false,
+      };
       let phase_t0 = std::time::Instant::now();
       while start < n {
         run_round(
           matrix,
-          params,
-          l_substrate,
-          params.alpha,
-          medoid,
-          &mut flat,
-          &mut lens,
+          &insert_spec,
+          GraphSlab {
+            flat: &mut flat,
+            lens: &mut lens,
+            hubness_out: None,
+          },
           &mut bufs,
           &pool,
           &order[start..(start + round).min(n)],
-          false,
-          None,
         );
         start += round;
         round *= 2;
@@ -871,6 +942,13 @@ impl Vamana {
         crate::trace(&format!("vamana: insertion rounds {:?}", phase_t0.elapsed()));
       }
       const REFINEMENT_PASSES: usize = 2;
+      let refine_spec = RoundSpec {
+        params,
+        l_search: params.l_build,
+        alpha: params.alpha,
+        medoid,
+        include_existing: true,
+      };
       let refine: Vec<u32> = (0..n as u32).collect();
       for pass in 0..REFINEMENT_PASSES {
         let pass_t0 = std::time::Instant::now();
@@ -881,17 +959,15 @@ impl Vamana {
         };
         run_round(
           matrix,
-          params,
-          params.l_build,
-          params.alpha,
-          medoid,
-          &mut flat,
-          &mut lens,
+          &refine_spec,
+          GraphSlab {
+            flat: &mut flat,
+            lens: &mut lens,
+            hubness_out: capture,
+          },
           &mut bufs,
           &pool,
           &refine,
-          true,
-          capture,
         );
         if counters_enabled() {
           crate::trace(&format!("vamana: refine pass {} {:?}", pass + 1, pass_t0.elapsed()));
@@ -1244,59 +1320,56 @@ mod build_parity_tests {
 }
 
 #[cfg(test)]
-mod stamp_pool_tests {
+mod visit_set_tests {
   use super::*;
 
   #[test]
-  fn visit_stamps_pool_reuses_buffer_grows_wraps_and_respects_bound() {
-    let pool = VisitStampsPool::with_max_pooled(2);
+  fn visit_set_pool_reuses_grows_resets_shrinks_and_respects_bound() {
+    let pool = VisitSetPool::with_max_pooled(2);
 
-    // 1. Reuse across sequential checkouts (same heap backing pointer, zero realloc).
+    // 1. Reuse across sequential checkouts (same heap backing pointer, zero realloc) and
+    //    sparse large node IDs stay inside the 16 KiB initial table without O(n) memory.
     let first_ptr = {
-      let mut s = pool.checkout(64);
+      let mut s = pool.checkout(8_482_685);
+      assert_eq!(s.table.len(), VisitSet::INITIAL_CAP);
       s.begin();
-      assert!(!s.seen(5));
-      assert!(s.seen(5));
-      s.mark.as_ptr()
+      assert!(!s.seen(8_482_684));
+      assert!(s.seen(8_482_684));
+      s.table.as_ptr()
     };
     {
-      let mut s = pool.checkout(64);
-      assert_eq!(s.mark.as_ptr(), first_ptr, "warm checkout must reuse pooled allocation");
+      let mut s = pool.checkout(8_482_685);
+      assert_eq!(s.table.as_ptr(), first_ptr, "warm checkout must reuse pooled allocation");
       s.begin();
-      assert!(!s.seen(5), "bumped epoch must treat prior query's marks as unseen");
-      assert!(s.seen(5));
+      assert!(!s.seen(8_482_684), "begin must clear prior query's entries");
+      assert!(s.seen(8_482_684));
     }
 
-    // 2. Resizing when `n` grows preserves epoch validity without stale hits.
+    // 2. Dynamic grow past 50% load factor preserves every previously inserted ID and
+    //    retains exact membership, then shrinks back to L1d size after an oversized query.
     {
-      let mut s = pool.checkout(128);
+      let mut s = pool.checkout(8_482_685);
       s.begin();
-      assert_eq!(s.mark.len(), 128);
-      assert!(!s.seen(127));
-      assert!(s.seen(127));
-    }
-
-    // 3. u16 wrap-around clears marks cleanly every 65,535 generations.
-    {
-      let mut s = pool.checkout(16);
-      s.epoch = u16::MAX - 1;
+      let count = VisitSet::RETAIN_MAX_CAP;
+      for id in 0..count as u32 {
+        assert!(!s.seen(id * 17 + 3), "fresh id {id} reported seen");
+      }
+      assert!(s.table.len() > VisitSet::RETAIN_MAX_CAP);
+      for id in 0..count as u32 {
+        assert!(s.seen(id * 17 + 3), "inserted id {id} lost across grow");
+      }
+      // Next begin shrinks oversized table back to INITIAL_CAP.
       s.begin();
-      assert_eq!(s.epoch, u16::MAX);
+      assert_eq!(s.table.len(), VisitSet::INITIAL_CAP);
       assert!(!s.seen(3));
-      assert!(s.seen(3));
-      // Next begin wraps u16::MAX -> 0 -> fills 0 -> epoch = 1!
-      s.begin();
-      assert_eq!(s.epoch, 1);
-      assert!(!s.seen(3), "wrap-around must clear prior marks");
-      assert!(s.seen(3));
     }
 
-    // 4. Bounded retention: 4 simultaneous checkouts drop down to max_pooled = 2.
+    // 3. Bounded retention: 4 simultaneous checkouts drop down to max_pooled = 2.
     {
-      let _a = pool.checkout(32);
-      let _b = pool.checkout(32);
-      let _c = pool.checkout(32);
-      let _d = pool.checkout(32);
+      let _a = pool.checkout(8_482_685);
+      let _b = pool.checkout(8_482_685);
+      let _c = pool.checkout(8_482_685);
+      let _d = pool.checkout(8_482_685);
     }
     assert_eq!(pool.pool.lock().unwrap().len(), 2);
   }

@@ -211,14 +211,17 @@ impl QuantMatrix {
       .zip(snorm.par_iter_mut())
       .zip(suffix_norm.par_iter_mut())
       .enumerate()
-      .for_each(|(i, (((row_codes, scale), self_term), suf))| {
-        let mut row = vec![0.0f32; dim];
-        fill(i, &mut row);
-        let (s, sn) = quantize_row(&row, &mut row_codes[..dim]);
-        *scale = s;
-        *self_term = sn;
-        *suf = suffix_norm_of(row_codes, s, prefix);
-      });
+      .for_each_init(
+        || vec![0.0f32; dim],
+        |row, (i, (((row_codes, scale), self_term), suf))| {
+          row.fill(0.0);
+          fill(i, row);
+          let (s, sn) = quantize_row(row, &mut row_codes[..dim]);
+          *scale = s;
+          *self_term = sn;
+          *suf = suffix_norm_of(row_codes, s, prefix);
+        },
+      );
     Self {
       dim,
       padded,
@@ -567,14 +570,17 @@ impl QuantMatrixQ4 {
       .zip(scales.par_iter_mut())
       .zip(snorm.par_iter_mut())
       .enumerate()
-      .for_each(|(i, ((row_codes, scale), self_term))| {
-        let mut row = vec![0.0f32; padded];
-        fill(i, &mut row[..dim]);
-        rotate_row(&mut row);
-        let (s, sn) = quantize_rotated_row_q4(&row, row_codes);
-        *scale = s;
-        *self_term = sn;
-      });
+      .for_each_init(
+        || vec![0.0f32; padded],
+        |row, (i, ((row_codes, scale), self_term))| {
+          row.fill(0.0);
+          fill(i, &mut row[..dim]);
+          rotate_row(row);
+          let (s, sn) = quantize_rotated_row_q4(row, row_codes);
+          *scale = s;
+          *self_term = sn;
+        },
+      );
     Self {
       dim,
       padded,
@@ -994,15 +1000,18 @@ impl QuantMatrixRBQ2 {
       .zip(inv_y_norm.par_iter_mut())
       .zip(err_norm.par_iter_mut())
       .enumerate()
-      .for_each(|(i, (((row_codes, ody), iyn), err))| {
-        let mut row = vec![0.0f32; padded];
-        fill(i, &mut row[..dim]);
-        rotate_row(&mut row);
-        let (c, inv, e) = quantize_rotated_row_rbq2(&row, row_codes);
-        *ody = c;
-        *iyn = inv;
-        *err = e;
-      });
+      .for_each_init(
+        || vec![0.0f32; padded],
+        |row, (i, (((row_codes, ody), iyn), err))| {
+          row.fill(0.0);
+          fill(i, &mut row[..dim]);
+          rotate_row(row);
+          let (c, inv, e) = quantize_rotated_row_rbq2(row, row_codes);
+          *ody = c;
+          *iyn = inv;
+          *err = e;
+        },
+      );
     Self {
       dim,
       padded,
