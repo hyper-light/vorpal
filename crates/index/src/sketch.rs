@@ -806,32 +806,118 @@ pub(crate) fn extract_string_tokens(bytes: &[u8], span: (usize, usize)) -> Vec<S
   out
 }
 
-/// Top non-hub callees of `id`: outgoing `CALLS` targets with referential in-degree ≤
-/// `hub_cutoff`, sorted by `(in_degree_referential asc, target_id asc)`, deduped by name.
+/// Every node's referential in-degree (the [`Kg::in_degree_referential`] edge families),
+/// saturated at `hub_cutoff + 1`: exact for every non-hub and `> hub_cutoff` exactly for
+/// hubs. One pass over the CSC type tags, so per-edge hub checks never rescan a hub's row.
+fn bounded_referential_in_degrees(kg: &Kg, hub_cutoff: usize) -> Vec<u32> {
+  let cap = (hub_cutoff.min(u32::MAX as usize - 1) as u32) + 1;
+  (0..kg.node_count())
+    .into_par_iter()
+    .map(|id| {
+      let mut count = 0u32;
+      for &tag in kg.in_edge_types_of(NodeId::new(id as u64)) {
+        if matches!(
+          EdgeType(tag).base(),
+          EdgeType::CALLS
+            | EdgeType::REFERENCES
+            | EdgeType::IMPORTS
+            | EdgeType::IMPLEMENTS
+            | EdgeType::OF_TYPE
+            | EdgeType::OVERRIDES
+            | EdgeType::REQUESTS
+            | EdgeType::NOTIFIES
+        ) {
+          count += 1;
+          if count >= cap {
+            break;
+          }
+        }
+      }
+      count
+    })
+    .collect()
+}
+
+/// `(key, node_id)`: the sort key a sketch neighbour list is ranked by, ascending.
+type NeighbourRank = (usize, u64);
+
+/// The `K` best distinct names under a [`NeighbourRank`], kept in one streaming pass. Equal
+/// to sorting every candidate by rank, keeping each name's first occurrence and truncating
+/// to `K` — a rank names one node, so distinct names never tie and each name's entry
+/// holds its best rank.
+struct TopDistinctNames<'kg, const K: usize> {
+  ranked: Vec<(NeighbourRank, &'kg str)>,
+}
+
+impl<'kg, const K: usize> TopDistinctNames<'kg, K> {
+  fn new() -> Self {
+    Self {
+      ranked: Vec::with_capacity(K + 1),
+    }
+  }
+
+  fn clear(&mut self) {
+    self.ranked.clear();
+  }
+
+  fn is_empty(&self) -> bool {
+    self.ranked.is_empty()
+  }
+
+  fn names(&self) -> impl Iterator<Item = &'kg str> + '_ {
+    self.ranked.iter().map(|&(_, name)| name)
+  }
+
+  /// Whether a candidate at `rank` can change the result. Once `K` names are held, a rank
+  /// no better than the K-th can neither displace it nor improve a held name's rank, so
+  /// callers skip such candidates before resolving their names.
+  fn admits(&self, rank: NeighbourRank) -> bool {
+    self.ranked.len() < K || self.ranked.last().is_some_and(|&(worst, _)| rank < worst)
+  }
+
+  fn offer(&mut self, rank: NeighbourRank, name: &'kg str) {
+    match self.ranked.iter().position(|&(_, held)| held == name) {
+      Some(at) if rank < self.ranked[at].0 => {
+        self.ranked.remove(at);
+      }
+      Some(_) => return,
+      None if !self.admits(rank) => return,
+      None => {}
+    }
+    let at = self.ranked.partition_point(|&(held, _)| held < rank);
+    self.ranked.insert(at, (rank, name));
+    self.ranked.truncate(K);
+  }
+}
+
+/// Top non-hub callees of `id`: outgoing `CALLS` targets whose referential in-degree (read
+/// from `ref_in_deg`, built by [`bounded_referential_in_degrees`] for this `hub_cutoff`) is
+/// ≤ `hub_cutoff`, ranked by `(in_degree_referential asc, target_id asc)`, deduped by name.
 fn non_hub_callees_into<'kg>(
   kg: &'kg Kg,
+  ref_in_deg: &[u32],
   id: NodeId,
   hub_cutoff: usize,
-  targets: &mut Vec<(usize, u64, &'kg str)>,
-  out: &mut Vec<&'kg str>,
+  top: &mut TopDistinctNames<'kg, MAX_CALLEES>,
 ) {
-  out.clear();
-  if !kg
-    .graph_out_edge_types(id.raw() as u32)
+  top.clear();
+  let u = id.raw() as u32;
+  for (&target, &tag) in kg
+    .graph_out_targets(u)
     .iter()
-    .any(|&t| EdgeType(t).base() == EdgeType::CALLS)
+    .zip(kg.graph_out_edge_types(u))
   {
-    return;
-  }
-  targets.clear();
-  for (target, kind) in kg.out_neighbors(id) {
-    if kind.base() != EdgeType::CALLS || target == id {
+    if EdgeType(tag).base() != EdgeType::CALLS || target == u {
       continue;
     }
-    let deg = kg.in_degree_referential(target);
-    if deg > hub_cutoff {
+    let Some(&deg) = ref_in_deg.get(target as usize) else {
+      continue;
+    };
+    let rank = (deg as usize, u64::from(target));
+    if rank.0 > hub_cutoff || !top.admits(rank) {
       continue;
     }
+    let target = NodeId::new(rank.1);
     let Some(t_kind) = kg.node_kind(target) else {
       continue;
     };
@@ -844,49 +930,40 @@ fn non_hub_callees_into<'kg>(
     if name.is_empty() {
       continue;
     }
-    targets.push((deg, target.raw(), name));
-  }
-  targets.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
-  for &(_, _, name) in targets.iter() {
-    if !out.contains(&name) {
-      out.push(name);
-      if out.len() >= MAX_CALLEES {
-        break;
-      }
-    }
+    top.offer(rank, name);
   }
 }
 
 /// Top specific non-hub callers of `id`: incoming `CALLS` sources with `out_degree <=
-/// MAX_CALLER_OUT_DEGREE` and `in_degree <= hub_cutoff`, providing reverse domain context.
+/// MAX_CALLER_OUT_DEGREE` and referential in-degree (from `ref_in_deg`, as for
+/// [`non_hub_callees_into`]) ≤ `hub_cutoff`, ranked by `(out_degree asc, caller_id asc)`,
+/// deduped by name and excluding `self_name` — reverse domain context.
 fn non_hub_callers_into<'kg>(
   kg: &'kg Kg,
+  ref_in_deg: &[u32],
   id: NodeId,
   self_name: &str,
   hub_cutoff: usize,
-  callers: &mut Vec<(usize, u64, &'kg str)>,
-  out: &mut Vec<&'kg str>,
+  top: &mut TopDistinctNames<'kg, MAX_CALLERS>,
 ) {
-  out.clear();
-  if !kg
-    .in_edge_types_of(id)
-    .iter()
-    .any(|&t| EdgeType(t).base() == EdgeType::CALLS)
-  {
-    return;
-  }
-  callers.clear();
-  for (caller, kind) in kg.in_neighbors(id) {
-    if kind.base() != EdgeType::CALLS || caller == id {
+  top.clear();
+  let graph = kg.graph();
+  let u = id.raw() as u32;
+  for (&caller, &tag) in graph.in_targets(u).iter().zip(graph.in_edge_types(u)) {
+    if EdgeType(tag).base() != EdgeType::CALLS || caller == u {
       continue;
     }
-    let out_deg = kg.out_degree(caller);
-    if out_deg > MAX_CALLER_OUT_DEGREE {
+    let rank = (graph.out_degree(caller), u64::from(caller));
+    if rank.0 > MAX_CALLER_OUT_DEGREE || !top.admits(rank) {
       continue;
     }
-    if kg.in_degree_referential(caller) > hub_cutoff {
+    let Some(&deg) = ref_in_deg.get(caller as usize) else {
+      continue;
+    };
+    if deg as usize > hub_cutoff {
       continue;
     }
+    let caller = NodeId::new(rank.1);
     let Some(c_kind) = kg.node_kind(caller) else {
       continue;
     };
@@ -899,16 +976,7 @@ fn non_hub_callers_into<'kg>(
     if name.is_empty() || name == self_name {
       continue;
     }
-    callers.push((out_deg, caller.raw(), name));
-  }
-  callers.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
-  for &(_, _, name) in callers.iter() {
-    if !out.contains(&name) {
-      out.push(name);
-      if out.len() >= MAX_CALLERS {
-        break;
-      }
-    }
+    top.offer(rank, name);
   }
 }
 
@@ -1372,6 +1440,7 @@ impl SketchSidecar {
     let import_tag = SymbolKind::Import.tag();
     let macro_tag = SymbolKind::Macro.tag();
 
+    let ref_in_deg = bounded_referential_in_degrees(kg, hub_cutoff);
     // Pass 1: read each source file ONCE in parallel (extracting header/PyDoc external docs
     // and per-node sketches into compact per-run arenas) alongside `.rst` doc collection.
     type DocFilePairs = (String, Vec<(String, String)>);
@@ -1386,25 +1455,13 @@ impl SketchSidecar {
                 (
                   Vec::<u8>::with_capacity(16 * 1024),
                   String::with_capacity(64),
-                  Vec::<(usize, u64, &str)>::with_capacity(32),
-                  Vec::<&str>::with_capacity(MAX_CALLEES),
-                  Vec::<(usize, u64, &str)>::with_capacity(32),
-                  Vec::<&str>::with_capacity(MAX_CALLERS),
+                  TopDistinctNames::<MAX_CALLEES>::new(),
+                  TopDistinctNames::<MAX_CALLERS>::new(),
                   Vec::<String>::with_capacity(MAX_STRING_TOKENS),
                   String::with_capacity(128),
                 )
               },
-              |(
-                buf,
-                tok_scratch,
-                callee_scratch,
-                callees,
-                caller_scratch,
-                callers,
-                str_tokens,
-                tail_buf,
-              ),
-               run| {
+              |(buf, tok_scratch, callees, callers, str_tokens, tail_buf), run| {
                 let file_too_big = pack
                   .as_deref()
                   .and_then(|p| p.get(&run.path))
@@ -1519,8 +1576,8 @@ impl SketchSidecar {
                     String::new()
                   };
 
-                  non_hub_callees_into(kg, node, hub_cutoff, callee_scratch, callees);
-                  non_hub_callers_into(kg, node, self_name, hub_cutoff, caller_scratch, callers);
+                  non_hub_callees_into(kg, &ref_in_deg, node, hub_cutoff, callees);
+                  non_hub_callers_into(kg, &ref_in_deg, node, self_name, hub_cutoff, callers);
                   if let Some(b) = bytes
                     && end > start
                   {
@@ -1585,13 +1642,13 @@ impl SketchSidecar {
                   }
 
                   tail_buf.clear();
-                  for &callee in callees.iter() {
+                  for callee in callees.names() {
                     if !tail_buf.is_empty() {
                       tail_buf.push(' ');
                     }
                     tail_buf.push_str(callee);
                   }
-                  for &caller in callers.iter() {
+                  for caller in callers.names() {
                     if !tail_buf.is_empty() {
                       tail_buf.push(' ');
                     }
@@ -1655,6 +1712,7 @@ impl SketchSidecar {
             .collect()
         },
       );
+    drop(ref_in_deg);
 
     // Pass 2: deterministic merge of external docs (header/PyDoc first, then `.rst`), sorted by path.
     let mut code_groups: Vec<(&str, Vec<(String, String)>)> = runs
@@ -2270,6 +2328,457 @@ mod tests {
     let undoc_macro = find_id("UNDOC_MACRO", "api.c");
     assert!(multi.doc_sentence(undoc_macro).is_empty());
     assert_eq!(single.sketch(hdr_fn), multi.sketch(hdr_fn));
+    let _ = fs::remove_dir_all(&base);
+  }
+
+  use vorpal_kg::{KgWriter, NodeDef};
+
+  fn define(w: &mut KgWriter, kind: SymbolKind, name: &str, entity_path: &str) -> NodeId {
+    w.define(NodeDef {
+      kind,
+      name,
+      entity_path,
+      path: "src/graph.c",
+      signature: "",
+      exported: true,
+      content_hash: 1,
+      span: (0, 0),
+    })
+  }
+
+  /// Sort every candidate by `(key, node_id)`, keep each name's first occurrence, take `k`.
+  fn first_distinct_names(mut ranked: Vec<(usize, u64, &str)>, k: usize) -> Vec<&str> {
+    ranked.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    let mut out = Vec::new();
+    for (_, _, name) in ranked {
+      if !out.contains(&name) {
+        out.push(name);
+        if out.len() >= k {
+          break;
+        }
+      }
+    }
+    out
+  }
+
+  /// Reference callees: every qualifying out-neighbour through the allocating adjacency API
+  /// and an unbounded `Kg::in_degree_referential` per neighbour.
+  fn naive_callees(kg: &Kg, id: NodeId, hub_cutoff: usize) -> Vec<&str> {
+    let mut ranked = Vec::new();
+    for (target, kind) in kg.out_neighbors(id) {
+      if kind.base() != EdgeType::CALLS || target == id {
+        continue;
+      }
+      let deg = kg.in_degree_referential(target);
+      if deg > hub_cutoff
+        || matches!(
+          kg.node_kind(target),
+          None | Some(SymbolKind::File | SymbolKind::Import)
+        )
+      {
+        continue;
+      }
+      match kg.node_name(target) {
+        Some(name) if !name.is_empty() => ranked.push((deg, target.raw(), name)),
+        _ => {}
+      }
+    }
+    first_distinct_names(ranked, MAX_CALLEES)
+  }
+
+  /// Reference callers, built the same way as [`naive_callees`].
+  fn naive_callers<'kg>(
+    kg: &'kg Kg,
+    id: NodeId,
+    self_name: &str,
+    hub_cutoff: usize,
+  ) -> Vec<&'kg str> {
+    let mut ranked = Vec::new();
+    for (caller, kind) in kg.in_neighbors(id) {
+      if kind.base() != EdgeType::CALLS || caller == id {
+        continue;
+      }
+      let out_deg = kg.out_degree(caller);
+      if out_deg > MAX_CALLER_OUT_DEGREE
+        || kg.in_degree_referential(caller) > hub_cutoff
+        || matches!(
+          kg.node_kind(caller),
+          None | Some(SymbolKind::File | SymbolKind::Import)
+        )
+      {
+        continue;
+      }
+      match kg.node_name(caller) {
+        Some(name) if !name.is_empty() && name != self_name => {
+          ranked.push((out_deg, caller.raw(), name))
+        }
+        _ => {}
+      }
+    }
+    first_distinct_names(ranked, MAX_CALLERS)
+  }
+
+  /// Runs both streaming selectors over every node with buffers reused across nodes (as the
+  /// build does) and asserts each list equals the reference.
+  fn assert_neighbours_match_reference(kg: &Kg, hub_cutoff: usize) {
+    let ref_in_deg = bounded_referential_in_degrees(kg, hub_cutoff);
+    let mut callees = TopDistinctNames::<MAX_CALLEES>::new();
+    let mut callers = TopDistinctNames::<MAX_CALLERS>::new();
+    for raw in 0..kg.node_count() as u64 {
+      let id = NodeId::new(raw);
+      let self_name = kg.node_name(id).unwrap_or("");
+      non_hub_callees_into(kg, &ref_in_deg, id, hub_cutoff, &mut callees);
+      non_hub_callers_into(kg, &ref_in_deg, id, self_name, hub_cutoff, &mut callers);
+      assert_eq!(
+        callees.names().collect::<Vec<_>>(),
+        naive_callees(kg, id, hub_cutoff),
+        "callees of node {raw} at hub_cutoff {hub_cutoff}"
+      );
+      assert_eq!(
+        callers.names().collect::<Vec<_>>(),
+        naive_callers(kg, id, self_name, hub_cutoff),
+        "callers of node {raw} at hub_cutoff {hub_cutoff}"
+      );
+    }
+  }
+
+  #[test]
+  fn bounded_referential_in_degrees_are_exact_up_to_the_cutoff_and_saturate_past_it() {
+    let mut w = KgWriter::new();
+    let file = define(&mut w, SymbolKind::File, "graph.c", "graph.c");
+    let hub = define(&mut w, SymbolKind::Function, "hub", "hub");
+    let mid = define(&mut w, SymbolKind::Function, "mid", "mid");
+    let quiet = define(&mut w, SymbolKind::Function, "quiet", "quiet");
+    let owner = define(&mut w, SymbolKind::Struct, "owner", "owner");
+    let callers: Vec<NodeId> = (0..70)
+      .map(|i| {
+        let name = format!("caller_{i}");
+        define(&mut w, SymbolKind::Function, &name, &name)
+      })
+      .collect();
+    for &node in [hub, mid, quiet].iter().chain(&callers) {
+      w.add_edge(file, node, EdgeType::DEFINES);
+    }
+    // hub: 70 distinct callers + 2 repeated calls + REFERENCES + confidence-tagged IMPORTS = 74.
+    for &c in &callers {
+      w.add_edge(c, hub, EdgeType::CALLS.with_confidence(100));
+    }
+    w.add_edge(callers[0], hub, EdgeType::CALLS);
+    w.add_edge(callers[0], hub, EdgeType::CALLS);
+    w.add_edge(callers[1], hub, EdgeType::REFERENCES);
+    w.add_edge(callers[2], hub, EdgeType::IMPORTS.with_confidence(90));
+    w.add_edge(callers[1], hub, EdgeType::DATA_FLOWS);
+    w.add_edge(mid, hub, EdgeType::SIMILAR_TO);
+    w.add_edge(mid, hub, EdgeType::CHANGES_WITH);
+    w.add_edge(owner, hub, EdgeType::HAS_METHOD);
+    // mid: one edge from each remaining referential family = 6.
+    w.add_edge(callers[0], mid, EdgeType::CALLS);
+    w.add_edge(callers[1], mid, EdgeType::OF_TYPE);
+    w.add_edge(callers[2], mid, EdgeType::OVERRIDES.with_confidence(50));
+    w.add_edge(callers[3], mid, EdgeType::IMPLEMENTS);
+    w.add_edge(callers[4], mid, EdgeType::REQUESTS);
+    w.add_edge(callers[5], mid, EdgeType::NOTIFIES);
+    // quiet: non-referential in-edges only.
+    w.add_edge(callers[0], quiet, EdgeType::DATA_FLOWS);
+    w.add_edge(mid, quiet, EdgeType::SIMILAR_TO);
+    w.add_edge(mid, quiet, EdgeType::CHANGES_WITH);
+    w.add_edge(owner, quiet, EdgeType::HAS_FIELD);
+    let kg = w.seal();
+
+    assert_eq!(kg.in_degree_referential(hub), 74);
+    assert_eq!(kg.in_degree_referential(mid), 6);
+    assert_eq!(kg.in_degree_referential(quiet), 0);
+    assert_eq!(kg.in_degree(quiet), 5);
+
+    let at = |cutoff: usize, node: NodeId| {
+      bounded_referential_in_degrees(&kg, cutoff)[node.raw() as usize]
+    };
+    assert_eq!(at(64, hub), 65, "a hub saturates at cutoff + 1");
+    assert_eq!(at(73, hub), 74, "one past the cutoff still reads as a hub");
+    assert_eq!(at(74, hub), 74, "at the cutoff the degree is exact");
+    assert_eq!(at(1000, hub), 74);
+    assert_eq!(at(0, hub), 1);
+    assert_eq!(at(5, mid), 6);
+    assert_eq!(at(6, mid), 6);
+    assert_eq!(at(1000, quiet), 0, "non-referential families never count");
+    assert_eq!(at(usize::MAX, hub), 74, "the cap cannot overflow");
+
+    for cutoff in [0, 1, 5, 6, 7, 64, 72, 73, 74, 75, 1000, usize::MAX] {
+      let bounded = bounded_referential_in_degrees(&kg, cutoff);
+      assert_eq!(bounded.len(), kg.node_count());
+      for raw in 0..kg.node_count() as u64 {
+        let exact = kg.in_degree_referential(NodeId::new(raw));
+        assert_eq!(
+          bounded[raw as usize] as usize,
+          exact.min(cutoff.saturating_add(1)),
+          "node {raw} at cutoff {cutoff}"
+        );
+      }
+    }
+  }
+
+  #[test]
+  fn non_hub_neighbours_match_collect_sort_dedup_on_crafted_edges() {
+    let mut w = KgWriter::new();
+    let f = SymbolKind::Function;
+    let main = define(&mut w, f, "main", "main");
+    let t1 = define(&mut w, f, "t1", "t1");
+    let t2a = define(&mut w, f, "t2a", "t2a");
+    let t3 = define(&mut w, f, "t3", "t3");
+    let t4 = define(&mut w, f, "t4", "t4");
+    let dup_a = define(&mut w, f, "dup", "a::dup");
+    let dup_b = define(&mut w, f, "dup", "b::dup");
+    let s: Vec<NodeId> = (0..6)
+      .map(|i| {
+        let name = format!("s{i}");
+        define(&mut w, f, &name, &name)
+      })
+      .collect();
+    let hub = define(&mut w, f, "hub", "hub");
+    let a_file = define(&mut w, SymbolKind::File, "afile", "afile");
+    let an_import = define(&mut w, SymbolKind::Import, "animport", "animport");
+    let unnamed = define(&mut w, f, "", "unnamed");
+    let ref_only = define(&mut w, f, "refonly", "refonly");
+    let s5_b = define(&mut w, f, "s5", "b::s5");
+    let feeders: Vec<NodeId> = (0..12)
+      .map(|i| define(&mut w, f, "feeder", &format!("feeder{i}")))
+      .collect();
+
+    // Worst ranks first so the stream fills, improves a held name (`dup`), evicts (`s5`,
+    // `s4`, `t3`), and readmits an evicted name with a better rank (`s5` via `s5_b`).
+    let calls = EdgeType::CALLS;
+    for target in [
+      s[5], s[4], t3, s[3], s[2], dup_b, t2a, t2a, t1, dup_a, s[0], s[1],
+    ] {
+      w.add_edge(main, target, calls);
+    }
+    for target in [hub, a_file, an_import, unnamed, main, t4] {
+      w.add_edge(main, target, calls.with_confidence(70));
+    }
+    w.add_edge(main, ref_only, EdgeType::REFERENCES);
+    w.add_edge(main, s5_b, calls);
+    let feed = |target: NodeId, count: usize, w: &mut KgWriter| {
+      for &feeder in feeders.iter().take(count) {
+        w.add_edge(feeder, target, EdgeType::REFERENCES);
+      }
+    };
+    feed(t3, 2, &mut w);
+    feed(t4, 3, &mut w);
+    feed(dup_b, 1, &mut w);
+    feed(s[2], 1, &mut w);
+    feed(s[3], 1, &mut w);
+    feed(s[4], 2, &mut w);
+    feed(s[5], 2, &mut w);
+    feed(hub, 10, &mut w);
+
+    let sink = define(&mut w, f, "sink", "sink");
+    let sink2 = define(&mut w, f, "sink2", "sink2");
+    let c_low = define(&mut w, f, "c_low", "c_low");
+    let c_two = define(&mut w, f, "c_two", "c_two");
+    let c_32 = define(&mut w, f, "c_32", "c_32");
+    let c_33 = define(&mut w, f, "c_33", "c_33");
+    let c_pop = define(&mut w, f, "c_pop", "c_pop");
+    let impostor = define(&mut w, f, "sink", "other::sink");
+    let c_dup_a = define(&mut w, f, "c_dup", "a::c_dup");
+    let c_dup_b = define(&mut w, f, "c_dup", "b::c_dup");
+    let c_file = define(&mut w, SymbolKind::File, "cfile", "cfile");
+    let c_import = define(&mut w, SymbolKind::Import, "cimport", "cimport");
+    let c_unnamed = define(&mut w, f, "", "c_unnamed");
+    let r_only = define(&mut w, f, "r_only", "r_only");
+    let c_extra = define(&mut w, f, "c_extra", "c_extra");
+    let pad = define(&mut w, f, "pad", "pad");
+    let pad_out = |from: NodeId, count: usize, w: &mut KgWriter| {
+      for _ in 0..count {
+        w.add_edge(from, pad, EdgeType::DATA_FLOWS);
+      }
+    };
+
+    for caller in [c_32, c_33, c_extra, c_dup_a, c_pop, impostor, sink, c_file] {
+      w.add_edge(caller, sink, calls);
+    }
+    w.add_edge(c_two, sink, calls);
+    w.add_edge(c_two, sink, calls);
+    for caller in [c_import, c_unnamed, c_dup_b, c_low] {
+      w.add_edge(caller, sink, calls);
+    }
+    w.add_edge(r_only, sink, EdgeType::REFERENCES);
+    for caller in [c_32, c_33, c_pop] {
+      w.add_edge(caller, sink2, calls);
+    }
+    pad_out(c_32, 30, &mut w);
+    pad_out(c_33, 31, &mut w);
+    pad_out(c_extra, 2, &mut w);
+    pad_out(c_dup_a, 1, &mut w);
+    feed(c_pop, 4, &mut w);
+
+    // Equal keys: the node id breaks the tie even when the smallest id streams in last.
+    let tie_main = define(&mut w, f, "tie_main", "tie_main");
+    let ties: Vec<NodeId> = (0..9)
+      .map(|i| {
+        let name = format!("q{i}");
+        define(&mut w, f, &name, &name)
+      })
+      .collect();
+    for &q in ties.iter().rev() {
+      w.add_edge(tie_main, q, calls);
+    }
+    let kg = w.seal();
+
+    assert_eq!(kg.out_degree(c_32), MAX_CALLER_OUT_DEGREE);
+    assert_eq!(kg.out_degree(c_33), MAX_CALLER_OUT_DEGREE + 1);
+
+    let hub_cutoff = 3;
+    let ref_in_deg = bounded_referential_in_degrees(&kg, hub_cutoff);
+    let mut callees = TopDistinctNames::<MAX_CALLEES>::new();
+    non_hub_callees_into(&kg, &ref_in_deg, main, hub_cutoff, &mut callees);
+    assert_eq!(
+      callees.names().collect::<Vec<_>>(),
+      ["t1", "dup", "s0", "s1", "s5", "t2a", "s2", "s3"]
+    );
+    non_hub_callees_into(&kg, &ref_in_deg, tie_main, hub_cutoff, &mut callees);
+    assert_eq!(
+      callees.names().collect::<Vec<_>>(),
+      ["q0", "q1", "q2", "q3", "q4", "q5", "q6", "q7"]
+    );
+    let mut callers = TopDistinctNames::<MAX_CALLERS>::new();
+    non_hub_callers_into(&kg, &ref_in_deg, sink, "sink", hub_cutoff, &mut callers);
+    assert_eq!(
+      callers.names().collect::<Vec<_>>(),
+      ["c_low", "c_dup", "c_two", "c_extra"]
+    );
+    non_hub_callers_into(&kg, &ref_in_deg, sink2, "sink2", hub_cutoff, &mut callers);
+    assert_eq!(callers.names().collect::<Vec<_>>(), ["c_32"]);
+
+    for cutoff in [0, 1, 2, 3, 4, 5, 11, 64] {
+      assert_neighbours_match_reference(&kg, cutoff);
+    }
+  }
+
+  #[test]
+  fn non_hub_neighbours_match_collect_sort_dedup_on_seeded_random_graphs() {
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut next = move |bound: u64| {
+      state ^= state << 13;
+      state ^= state >> 7;
+      state ^= state << 17;
+      state % bound
+    };
+    const TYPES: [EdgeType; 8] = [
+      EdgeType::CALLS,
+      EdgeType::CALLS,
+      EdgeType::CALLS,
+      EdgeType::CALLS,
+      EdgeType::REFERENCES,
+      EdgeType::DEFINES,
+      EdgeType::DATA_FLOWS,
+      EdgeType::IMPORTS,
+    ];
+    let names: Vec<String> = (0..12)
+      .map(|i| format!("n{i}"))
+      .chain([String::new()])
+      .collect();
+    for _ in 0..40 {
+      let mut w = KgWriter::new();
+      let node_count = 20 + next(60);
+      let ids: Vec<NodeId> = (0..node_count)
+        .map(|i| {
+          let kind = match next(10) {
+            0 => SymbolKind::File,
+            1 => SymbolKind::Import,
+            _ => SymbolKind::Function,
+          };
+          let name = &names[next(names.len() as u64) as usize];
+          define(&mut w, kind, name, &format!("e{i}"))
+        })
+        .collect();
+      // Skewed endpoints: low ids collect most edges, giving hubs, repeated calls, and
+      // callers on both sides of `MAX_CALLER_OUT_DEGREE`.
+      for _ in 0..node_count * 12 {
+        let src_span = next(node_count) + 1;
+        let src = ids[next(src_span) as usize];
+        let dst_span = next(node_count) + 1;
+        let dst = ids[next(dst_span) as usize];
+        let kind = TYPES[next(TYPES.len() as u64) as usize];
+        w.add_edge(src, dst, kind.with_confidence(next(101) as u8));
+      }
+      let kg = w.seal();
+      for cutoff in [0, 1, 2, 3, 5, 8, 13, 64] {
+        assert_neighbours_match_reference(&kg, cutoff);
+      }
+    }
+  }
+
+  #[test]
+  fn build_is_byte_identical_across_threads_with_a_hub_past_the_cutoff_floor() {
+    let base = std::env::temp_dir().join(format!("vorpal-sketch-hub-{}", std::process::id()));
+    let src = base.join("src");
+    let out = base.join("index");
+    let out_single = base.join("single");
+    let out_multi = base.join("multi");
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&src).unwrap();
+    fs::create_dir_all(&out_single).unwrap();
+    fs::create_dir_all(&out_multi).unwrap();
+
+    let mut code = String::from("int hub_fn(int x) { return x + 1; }\n");
+    for leaf in 0..5 {
+      code.push_str(&format!(
+        "int leaf_{leaf}(int x) {{ return x * {leaf}; }}\n"
+      ));
+    }
+    for caller in 0..70 {
+      code.push_str(&format!(
+        "int caller_{caller}(int x) {{ return hub_fn(x) + hub_fn(x + 1) + leaf_{}(x); }}\n",
+        caller % 5
+      ));
+    }
+    fs::write(src.join("hub.c"), code).unwrap();
+
+    unsafe { std::env::set_var("VORPAL_NO_AUTOWARM", "1") };
+    crate::build_index(&src, &out).unwrap();
+    let gen_dir = vorpal_kg::resolve_index_dir(&out);
+    let kg = Kg::load(&gen_dir).unwrap();
+    let stamp = crate::stamp_of(&kg);
+    let hub_cutoff = callee_hub_cutoff(kg.node_count());
+    let find_id = |name: &str| -> u64 {
+      (0..kg.node_count() as u64)
+        .find(|&id| kg.node_name(NodeId::new(id)) == Some(name))
+        .unwrap_or_else(|| panic!("missing {name}"))
+    };
+    let hub = find_id("hub_fn");
+    assert!(
+      kg.in_degree_referential(NodeId::new(hub)) > hub_cutoff,
+      "hub_fn must cross the {hub_cutoff} hub floor"
+    );
+    assert_neighbours_match_reference(&kg, hub_cutoff);
+
+    let single = rayon::ThreadPoolBuilder::new()
+      .num_threads(1)
+      .build()
+      .unwrap()
+      .install(|| SketchSidecar::build(&kg, &out_single, stamp).unwrap());
+    let multi = SketchSidecar::build(&kg, &out_multi, stamp).unwrap();
+    let single_bytes = fs::read(out_single.join(FILE_NAME)).unwrap();
+    let multi_bytes = fs::read(out_multi.join(FILE_NAME)).unwrap();
+    assert_eq!(
+      single_bytes, multi_bytes,
+      "sketch.bin must be byte-identical across thread counts"
+    );
+
+    let tokens = |id: u64| -> Vec<&str> { multi.sketch(id).split_whitespace().collect() };
+    let caller_7 = tokens(find_id("caller_7"));
+    assert!(caller_7.contains(&"leaf_2"), "{caller_7:?}");
+    assert!(
+      !caller_7.contains(&"hub_fn"),
+      "hubs are never listed as callees: {caller_7:?}"
+    );
+    let hub_tokens = tokens(hub);
+    let listed_callers = hub_tokens
+      .iter()
+      .filter(|t| t.starts_with("caller_"))
+      .count();
+    assert_eq!(listed_callers, MAX_CALLERS, "{hub_tokens:?}");
+    assert_eq!(single.sketch(hub), multi.sketch(hub));
     let _ = fs::remove_dir_all(&base);
   }
 }
