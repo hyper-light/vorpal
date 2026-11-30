@@ -2452,4 +2452,48 @@ mod range_scan_tests {
     });
     assert_eq!(dups.search(&dup_vec, 10).len(), 10);
   }
+
+  /// Queries that sit between two documents' clusters (the shape of short natural-language
+  /// queries) must keep the production `take = 100` result equal to an exhaustive scan of
+  /// the same codes: recall@100 >= 0.997, the zero-loss bar for switching tiers.
+  #[test]
+  fn ivf_i8_production_take_recalls_out_of_distribution_midpoint_queries() {
+    let dim = 32;
+    let n = 40_000usize;
+    let rows: Vec<Vec<f32>> = (0..n as u64)
+      .map(|i| {
+        let mut v = vector_for(i % 97 + 1, dim);
+        let noise = vector_for(i + 1_000_000, dim);
+        for (x, e) in v.iter_mut().zip(&noise) {
+          *x += 0.8 * *e;
+        }
+        normalize(&mut v);
+        v
+      })
+      .collect();
+    let ids: Vec<u64> = (0..n as u64).collect();
+    let index = AnnIndex::build_rows_ivf(dim, ids, false, |i, dst| dst.copy_from_slice(&rows[i]));
+    assert_eq!(index.config(), AnnConfig::IvfI8);
+
+    let (mut hits, mut want) = (0usize, 0usize);
+    for q in 0..24usize {
+      let a = &rows[(q * 7_919 + 3) % n];
+      let b = &rows[(q * 104_729 + 11) % n];
+      let mut mid: Vec<f32> = a.iter().zip(b).map(|(x, y)| x + y).collect();
+      normalize(&mut mid);
+      let truth: std::collections::HashSet<u64> = index
+        .scan_codes(&mid, 100, |_| true)
+        .unwrap()
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+      let got = index.search(&mid, 100);
+      hits += got.iter().filter(|(id, _)| truth.contains(id)).count();
+      want += truth.len();
+    }
+    assert!(
+      hits * 1_000 >= want * 997,
+      "IVF-i8 out-of-distribution recall@100 {hits}/{want} below 0.997"
+    );
+  }
 }

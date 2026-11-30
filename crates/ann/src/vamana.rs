@@ -700,7 +700,7 @@ fn run_round<M: QuantSpace>(
               s.candidates.push((v, matrix.dist_sq(v, p)));
             }
           }
-          let (kept, rt) = robust_prune_into(
+          let (kept, rt) = robust_prune(
             matrix,
             &mut s.candidates,
             spec.alpha,
@@ -851,7 +851,7 @@ fn merge_range<M: QuantSpace>(
       let b = (lo + local) as u32;
       candidates.clear();
       candidates.extend(merged.iter().map(|&v| (v, matrix.dist_sq(b, v))));
-      let (kept, _) = robust_prune_into(
+      let (kept, _) = robust_prune(
         matrix,
         candidates,
         alpha,
@@ -1017,7 +1017,7 @@ impl Vamana {
             .map(|&w| (w, matrix.dist_sq(u, w))),
         );
         pool.push((v, matrix.dist_sq(u, v)));
-        let (kept, _) = robust_prune_into(
+        let (kept, _) = robust_prune(
           matrix,
           &mut pool,
           params.alpha,
@@ -1123,7 +1123,7 @@ impl Vamana {
 /// returns the pre-prune CSLS local-neighborhood mean cosine (`r_T(p)` over the
 /// `CALIBRATION_K` closest distinct candidates before α-pruning discards local neighbors in
 /// favor of long-range highways).
-fn robust_prune_into<M: QuantSpace>(
+fn robust_prune<M: QuantSpace>(
   matrix: &M,
   candidates: &mut Vec<Scored>,
   alpha: f32,
