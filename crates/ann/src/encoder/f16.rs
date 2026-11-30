@@ -73,8 +73,7 @@ pub fn f16_bits_to_f32(bits: u16) -> f32 {
 /// hardware-parallel chunks.
 pub fn decode_f16_le_to_f32(raw: &[u8], out: &mut [f32]) {
   debug_assert_eq!(raw.len(), out.len() * 2);
-  let l2_elems = super::cache::perf_l2_cache_bytes().unwrap_or(8 << 20) / std::mem::size_of::<f32>();
-  if out.len() > l2_elems {
+  if out.len() > serial_decode_elems() {
     use rayon::prelude::*;
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
     let chunk_elems = out.len().div_ceil(workers).next_multiple_of(32);
@@ -85,6 +84,12 @@ pub fn decode_f16_le_to_f32(raw: &[u8], out: &mut [f32]) {
   } else {
     decode_f16_le_chunk(raw, out);
   }
+}
+
+/// Largest output, in `f32`s, [`decode_f16_le_to_f32`] decodes serially: one
+/// performance-cluster L2 (8 MiB when the probe is unavailable).
+fn serial_decode_elems() -> usize {
+  super::cache::perf_l2_cache_bytes().unwrap_or(8 << 20) / std::mem::size_of::<f32>()
 }
 
 #[inline]
@@ -213,7 +218,7 @@ mod tests {
 
   #[test]
   fn bulk_f16_decode_matches_scalar_for_all_65536_bit_patterns_and_tails() {
-    // Include all 65,536 patterns + 5 extra elements to exercise both Rayon chunking and SIMD tail.
+    // All 65,536 patterns + 5 extra elements to exercise the SIMD tail.
     let mut raw = Vec::with_capacity((65_536 + 5) * 2);
     for bits in 0..=u16::MAX {
       raw.extend_from_slice(&bits.to_le_bytes());
@@ -237,6 +242,49 @@ mod tests {
           want.to_bits()
         );
       }
+    }
+  }
+
+  fn assert_widened(actual: f32, bits: u16, at: &str) {
+    let want = f16_bits_to_f32(bits);
+    if want.is_nan() {
+      assert!(actual.is_nan(), "{at} ({bits:#06x}): expected NaN, got {actual}");
+    } else {
+      assert_eq!(actual.to_bits(), want.to_bits(), "{at} ({bits:#06x})");
+    }
+  }
+
+  #[test]
+  fn bulk_f16_decode_past_the_serial_limit_matches_scalar() {
+    // Every half pattern, cycled past the serial limit so the decode splits across Rayon.
+    let n = serial_decode_elems() + 37;
+    let raw: Vec<u8> = (0..n).flat_map(|i| ((i % 65_536) as u16).to_le_bytes()).collect();
+    let mut got = vec![0.0f32; n];
+    decode_f16_le_to_f32(&raw, &mut got);
+    for (idx, (&actual, pair)) in got.iter().zip(raw.chunks_exact(2)).enumerate() {
+      assert_widened(actual, u16::from_le_bytes([pair[0], pair[1]]), &format!("idx {idx}"));
+    }
+  }
+
+  #[test]
+  fn chunk_decode_stops_at_the_shorter_of_raw_and_out() {
+    let halves: Vec<u16> = (0..100u16).map(|i| i.wrapping_mul(653) ^ 0x3c00).collect();
+    let raw: Vec<u8> = halves.iter().flat_map(|h| h.to_le_bytes()).collect();
+    let sentinel = f32::from_bits(0x7fc0_dead);
+
+    // 45 whole pairs plus a dangling byte feeding 80 slots: 32-wide, 8-wide, and scalar
+    // steps decode exactly 45 values and leave every later slot untouched.
+    let mut out = vec![sentinel; 80];
+    decode_f16_le_chunk(&raw[..91], &mut out);
+    for (j, &actual) in out[..45].iter().enumerate() {
+      assert_widened(actual, halves[j], &format!("short raw, slot {j}"));
+    }
+    assert!(out[45..].iter().all(|v| v.to_bits() == sentinel.to_bits()), "wrote past raw");
+
+    let mut out = vec![sentinel; 41];
+    decode_f16_le_chunk(&raw, &mut out);
+    for (j, &actual) in out.iter().enumerate() {
+      assert_widened(actual, halves[j], &format!("short out, slot {j}"));
     }
   }
 }
