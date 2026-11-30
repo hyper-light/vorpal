@@ -34,7 +34,9 @@
 //! on the same stamp / model / recipe pair continues at the recorded coverage. A new
 //! generation rebuilds (cross-generation carry is a recorded lead). An explicit
 //! cap (`--dense-budget-timeout`, `<root>/dense.budget`; human durations) ends a
-//! round early; `<root>/dense.channel = off` turns the channel off.
+//! round early: each window is trimmed to the rows the round's measured wall-clock
+//! rate finishes in the time left, so no embedded row is discarded;
+//! `<root>/dense.channel = off` turns the channel off.
 //!
 //! Batches are [`BATCH_SEQUENCES`] surfaces: the recorded sweep
 //! (examples/sweep_encoder.rs) saturates from 256 sequences on (1369 vs 1444
@@ -1470,6 +1472,7 @@ pub(crate) fn fill(
   let mut round_batches = 0usize;
   let mut round_tokens = 0u64;
   let mut round_embed_secs = 0.0f64;
+  let mut round_wall_secs = 0.0f64;
   let mut fastest_per_token = f64::INFINITY;
   let mut cursor = rows.len();
   let batch_token_budget = target_batch_tokens(dim);
@@ -1485,6 +1488,7 @@ pub(crate) fn fill(
   let out_of_time =
     |started: &std::time::Instant| cap_secs.is_some_and(|cap| started.elapsed().as_secs_f64() >= cap);
   while cursor < referenced {
+    let win_started = std::time::Instant::now();
     let win_limit = if committed == 0 && round_batches < 2 {
       BATCH_SEQUENCES
     } else {
@@ -1520,12 +1524,12 @@ pub(crate) fn fill(
         .collect()
     };
 
-    // Fit the window to the time left at this round's measured embed rate so a capped
-    // fill never starts rows it cannot finish before the cap.
+    // Fit the window to the time left at this round's measured wall-clock rate (prepare +
+    // embed + scatter) so a capped fill never starts rows it cannot finish before the cap.
     let fitted = match cap_secs {
       Some(cap) if round_tokens > 0 => {
         let tokens_left = (cap - round_started.elapsed().as_secs_f64()) * round_tokens as f64
-          / round_embed_secs.max(1e-9);
+          / round_wall_secs.max(1e-9);
         let keep = prefix_within_tokens(&prepared, tokens_left);
         let fitted = keep < prepared.len();
         prepared.truncate(keep);
@@ -1533,7 +1537,7 @@ pub(crate) fn fill(
       }
       _ => false,
     };
-    let mut win_len = prepared.len();
+    let win_len = prepared.len();
     let mut win_scales = vec![0.0f32; win_len];
     let mut win_codes = vec![0i8; win_len * dim];
     let mut win_halves = vec![0u16; win_len * dim];
@@ -1556,15 +1560,9 @@ pub(crate) fn fill(
     // `<= BATCH_SEQUENCES`) so Peak RSS stays bounded and attention has zero straggler skew.
     misses.sort_unstable();
     let batch_ranges = slice_token_batches(&misses, batch_token_budget, BATCH_SEQUENCES);
-    let mut pending: Vec<bool> = prepared.iter().map(|(_, ids, _, _)| ids.is_some()).collect();
     let mut win_embed_secs = 0.0f64;
     let mut win_embedded_tokens = 0u64;
-    let mut stopped = false;
     for range in batch_ranges {
-      if out_of_time(&round_started) {
-        stopped = true;
-        break;
-      }
       let chunk = &misses[range];
       let seq_slices: Vec<&[u32]> = chunk
         .iter()
@@ -1601,7 +1599,6 @@ pub(crate) fn fill(
           .copy_from_slice(&chunk_codes[local * dim..(local + 1) * dim]);
         win_halves[slot * dim..(slot + 1) * dim]
           .copy_from_slice(&chunk_halves[local * dim..(local + 1) * dim]);
-        pending[slot] = false;
       }
       round_batches += 1;
       win_embed_secs += elapsed;
@@ -1610,15 +1607,6 @@ pub(crate) fn fill(
         fastest_per_token = fastest_per_token.min(elapsed / chunk_tokens as f64);
         record.measured_s_per_token = fastest_per_token;
       }
-    }
-    // A cap reached mid-window keeps the longest fully embedded prefix: rows stay an exact
-    // prefix of `coverage_order`.
-    if stopped {
-      win_len = pending.iter().position(|&p| p).unwrap_or(win_len);
-      prepared.truncate(win_len);
-      win_scales.truncate(win_len);
-      win_codes.truncate(win_len * dim);
-      win_halves.truncate(win_len * dim);
     }
     let win_end = cursor + win_len;
 
@@ -1635,10 +1623,11 @@ pub(crate) fn fill(
     record.fill_secs += win_embed_secs;
     round_tokens += win_embedded_tokens;
     round_embed_secs += win_embed_secs;
+    round_wall_secs += win_started.elapsed().as_secs_f64();
     cursor = win_end;
 
     let exhausted = cursor >= referenced;
-    let capped = fitted || stopped || out_of_time(&round_started);
+    let capped = fitted || out_of_time(&round_started);
     let due = rows.len() - committed >= committed.max(2 * BATCH_SEQUENCES);
     if exhausted || capped || due {
       record.complete = exhausted;
