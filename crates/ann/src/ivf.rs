@@ -1407,7 +1407,8 @@ impl IvfI8 {
       let start = at;
       at = at
         .checked_add(len)
-        .ok_or_else(|| invalid("section offset overflow"))?;
+        .filter(|&end| end <= bytes.len())
+        .ok_or_else(|| invalid("section runs past the end of the file"))?;
       Ok((start, len))
     };
     let lists_plus_one = k_fine_total

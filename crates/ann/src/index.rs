@@ -2642,6 +2642,7 @@ mod range_scan_tests {
     let mut trailing = good.clone();
     trailing.extend_from_slice(&[0u8; 8]);
     cases.push(("trailing bytes", trailing));
+    cases.push(("truncated last section", good[..good.len() - 8].to_vec()));
 
     for (what, bytes) in cases {
       fs::write(&path, &bytes).unwrap();
