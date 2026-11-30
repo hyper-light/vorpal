@@ -156,45 +156,83 @@ pub(crate) fn smoothed_mass(marginals: &[u64]) -> Result<f64, String> {
   Ok(mass)
 }
 
-/// The symmetric cds-smoothed PMI of one pair — may be ≤ 0 (PPMI keeps only > 0).
-/// ONE source of the formula for the in-memory and streaming paths, so the two can
-/// never drift: `PMI = ½(ln(P(a,b)/(P(a)·P_α(b))) + ln(P(a,b)/(P(b)·P_α(a))))`,
-/// multiplied when positive by Pantel & Lin's (KDD 2002) small-count discount
-/// `(c/(c+1)) · (min(c_a, c_b)/(min(c_a, c_b)+1))` so single-occurrence pairs never
-/// dominate the singular spectrum while well-supported pairs approach factor 1.
-pub(crate) fn symmetric_pmi(
-  a: u32,
-  b: u32,
-  joint: u64,
-  marginal_a: u64,
-  marginal_b: u64,
+/// Precomputed per-token unigram and CDS-smoothed probabilities for O(1) symmetric PMI
+/// without repeating `powf(CDS_ALPHA)` per co-occurrence pair. ONE source of the formula:
+/// `PMI = ½(ln(P(a,b)/(P(a)·P_α(b))) + ln(P(a,b)/(P(b)·P_α(a))))`, multiplied when
+/// positive by Pantel & Lin's (KDD 2002) small-count discount
+/// `(c/(c+1)) · (min(c_a, c_b)/(min(c_a, c_b)+1))`.
+pub(crate) struct PpmiTables<'a> {
+  marginals: &'a [u64],
+  p_raw: Vec<f64>,
+  p_smooth: Vec<f64>,
   total: f64,
-  mass: f64,
-) -> Result<f64, String> {
-  let joint_p = joint as f64 / total;
-  let p_a = marginal_a as f64 / total;
-  let p_b = marginal_b as f64 / total;
-  let p_a_smooth = (marginal_a as f64).powf(CDS_ALPHA) / mass;
-  let p_b_smooth = (marginal_b as f64).powf(CDS_ALPHA) / mass;
-  if p_a <= 0.0 || p_b <= 0.0 || p_a_smooth <= 0.0 || p_b_smooth <= 0.0 {
-    return Err(format!(
-      "PPMI marginal degenerate for pair ({a}, {b}): joint {joint} without marginals"
-    ));
+}
+
+impl<'a> PpmiTables<'a> {
+  pub(crate) fn new(marginals: &'a [u64], total: f64, mass: f64) -> Self {
+    use rayon::prelude::*;
+    let (p_raw, p_smooth) = if marginals.len() >= 4096 {
+      let mut raw = vec![0.0f64; marginals.len()];
+      let mut smooth = vec![0.0f64; marginals.len()];
+      raw
+        .par_iter_mut()
+        .zip(smooth.par_iter_mut())
+        .zip(marginals.par_iter())
+        .for_each(|((r, s), &m)| {
+          let mf = m as f64;
+          *r = mf / total;
+          *s = mf.powf(CDS_ALPHA) / mass;
+        });
+      (raw, smooth)
+    } else {
+      let mut raw = Vec::with_capacity(marginals.len());
+      let mut smooth = Vec::with_capacity(marginals.len());
+      for &m in marginals {
+        let mf = m as f64;
+        raw.push(mf / total);
+        smooth.push(mf.powf(CDS_ALPHA) / mass);
+      }
+      (raw, smooth)
+    };
+    Self {
+      marginals,
+      p_raw,
+      p_smooth,
+      total,
+    }
   }
-  let pmi_ab = (joint_p / (p_a * p_b_smooth)).ln();
-  let pmi_ba = (joint_p / (p_b * p_a_smooth)).ln();
-  let raw_pmi = 0.5 * (pmi_ab + pmi_ba);
-  let pmi = if raw_pmi > 0.0 {
-    let c = joint as f64;
-    let m = marginal_a.min(marginal_b) as f64;
-    raw_pmi * (c / (c + 1.0)) * (m / (m + 1.0))
-  } else {
-    raw_pmi
-  };
-  if !pmi.is_finite() {
-    return Err(format!("non-finite PMI for pair ({a}, {b})"));
+
+  #[inline]
+  pub(crate) fn symmetric_pmi(&self, a: u32, b: u32, joint: u64) -> Result<f64, String> {
+    let ai = a as usize;
+    let bi = b as usize;
+    let joint_p = joint as f64 / self.total;
+    let p_a = self.p_raw.get(ai).copied().unwrap_or(0.0);
+    let p_b = self.p_raw.get(bi).copied().unwrap_or(0.0);
+    let p_a_smooth = self.p_smooth.get(ai).copied().unwrap_or(0.0);
+    let p_b_smooth = self.p_smooth.get(bi).copied().unwrap_or(0.0);
+    if p_a <= 0.0 || p_b <= 0.0 || p_a_smooth <= 0.0 || p_b_smooth <= 0.0 {
+      return Err(format!(
+        "PPMI marginal degenerate for pair ({a}, {b}): joint {joint} without marginals"
+      ));
+    }
+    let pmi_ab = (joint_p / (p_a * p_b_smooth)).ln();
+    let pmi_ba = (joint_p / (p_b * p_a_smooth)).ln();
+    let raw_pmi = 0.5 * (pmi_ab + pmi_ba);
+    let pmi = if raw_pmi > 0.0 {
+      let c = joint as f64;
+      let marginal_a = self.marginals.get(ai).copied().unwrap_or(0);
+      let marginal_b = self.marginals.get(bi).copied().unwrap_or(0);
+      let m = marginal_a.min(marginal_b) as f64;
+      raw_pmi * (c / (c + 1.0)) * (m / (m + 1.0))
+    } else {
+      raw_pmi
+    };
+    if !pmi.is_finite() {
+      return Err(format!("non-finite PMI for pair ({a}, {b})"));
+    }
+    Ok(pmi)
   }
-  Ok(pmi)
 }
 
 /// Streaming PPMI over ascending aggregated pairs — the external-count path's view of
@@ -202,9 +240,7 @@ pub(crate) fn symmetric_pmi(
 /// zip, size, and fill without materializing the triples.
 pub struct PpmiStream<'a, I> {
   pairs: I,
-  marginals: &'a [u64],
-  total: f64,
-  mass: f64,
+  tables: PpmiTables<'a>,
 }
 
 /// Build a [`PpmiStream`]. Errors if the count set is empty — a model cannot be
@@ -220,11 +256,11 @@ where
   if total_events == 0 {
     return Err("PPMI over zero co-occurrence events (corpus too small to train)".to_string());
   }
+  let total = total_events as f64;
+  let mass = smoothed_mass(marginals)?;
   Ok(PpmiStream {
     pairs,
-    marginals,
-    total: total_events as f64,
-    mass: smoothed_mass(marginals)?,
+    tables: PpmiTables::new(marginals, total, mass),
   })
 }
 
@@ -240,8 +276,7 @@ where
         Ok(record) => record,
         Err(error) => return Some(Err(error)),
       };
-      let marginal = |id: u32| self.marginals.get(id as usize).copied().unwrap_or(0);
-      match symmetric_pmi(a, b, joint, marginal(a), marginal(b), self.total, self.mass) {
+      match self.tables.symmetric_pmi(a, b, joint) {
         Ok(pmi) if pmi > 0.0 => return Some(Ok((a, b, pmi))),
         Ok(_) => continue,
         Err(error) => return Some(Err(error)),

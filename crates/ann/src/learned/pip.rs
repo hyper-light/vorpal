@@ -24,7 +24,9 @@
 //! computed (0·∞ never forms); an empty post-threshold spectrum is a typed error — the
 //! corpus is below its own noise floor and the caller must state the lexical fallback.
 
-use crate::learned::cooc::{smoothed_mass, symmetric_pmi};
+use rayon::prelude::*;
+
+use crate::learned::cooc::{PpmiTables, smoothed_mass};
 
 /// The symmetric eigenvalue-weighting exponent (TACL 2015: Σ^p, p = 0.5 — "using SVD
 /// 'correctly' (p=1) is bad"; design determination D2). PIP's α is the same exponent.
@@ -94,46 +96,75 @@ where
   if vocab == 0 {
     return Err("noise estimate over an empty vocabulary".to_string());
   }
-  let mass_a = if total_a > 0 {
-    Some(smoothed_mass(marginals_a)?)
+  let tables_a = if total_a > 0 {
+    let mass_a = smoothed_mass(marginals_a)?;
+    Some(PpmiTables::new(marginals_a, total_a as f64, mass_a))
   } else {
     None
   };
-  let mass_b = if total_b > 0 {
-    Some(smoothed_mass(marginals_b)?)
+  let tables_b = if total_b > 0 {
+    let mass_b = smoothed_mass(marginals_b)?;
+    Some(PpmiTables::new(marginals_b, total_b as f64, mass_b))
   } else {
     None
   };
-  if mass_a.is_none() && mass_b.is_none() {
+  if tables_a.is_none() && tables_b.is_none() {
     return Err("both thinned σ halves are empty".to_string());
   }
-  let total_a_f = total_a as f64;
-  let total_b_f = total_b as f64;
+  const SIGMA_CHUNK: usize = 65_536;
+  let mut chunk: Vec<(u32, u32, u64)> = Vec::with_capacity(SIGMA_CHUNK);
   let mut frobenius_sq = 0.0f64;
-  for item in pairs {
-    let (a, b, count) = item?;
+  let eval_pair = |a: u32, b: u32, count: u64| -> Result<f64, String> {
     let c0 = binomial_half(count, a, b, seed);
     let c1 = count - c0;
-    let ppmi_a = match (mass_a, c0 > 0) {
-      (Some(ma), true) => {
-        let ma_a = marginals_a.get(a as usize).copied().unwrap_or(0);
-        let ma_b = marginals_a.get(b as usize).copied().unwrap_or(0);
-        symmetric_pmi(a, b, c0, ma_a, ma_b, total_a_f, ma)?.max(0.0)
-      }
+    let ppmi_a = match (&tables_a, c0 > 0) {
+      (Some(ta), true) => ta.symmetric_pmi(a, b, c0)?.max(0.0),
       _ => 0.0,
     };
-    let ppmi_b = match (mass_b, c1 > 0) {
-      (Some(mb), true) => {
-        let mb_a = marginals_b.get(a as usize).copied().unwrap_or(0);
-        let mb_b = marginals_b.get(b as usize).copied().unwrap_or(0);
-        symmetric_pmi(a, b, c1, mb_a, mb_b, total_b_f, mb)?.max(0.0)
-      }
+    let ppmi_b = match (&tables_b, c1 > 0) {
+      (Some(tb), true) => tb.symmetric_pmi(a, b, c1)?.max(0.0),
       _ => 0.0,
     };
     let delta = ppmi_a - ppmi_b;
     if delta != 0.0 {
       let weight = if a == b { 1.0 } else { 2.0 };
-      frobenius_sq += weight * delta * delta;
+      Ok(weight * delta * delta)
+    } else {
+      Ok(0.0)
+    }
+  };
+  let mut iter = pairs;
+  loop {
+    chunk.clear();
+    for _ in 0..SIGMA_CHUNK {
+      match iter.next() {
+        Some(Ok(rec)) => chunk.push(rec),
+        Some(Err(err)) => return Err(err),
+        None => break,
+      }
+    }
+    if chunk.is_empty() {
+      break;
+    }
+    if chunk.len() >= 1024 {
+      let terms: Vec<Result<f64, String>> = chunk
+        .par_iter()
+        .map(|&(a, b, count)| eval_pair(a, b, count))
+        .collect();
+      // Exact ascending pair-order summation guarantees bit-identity with serial stream.
+      for term in terms {
+        let t = term?;
+        if t != 0.0 {
+          frobenius_sq += t;
+        }
+      }
+    } else {
+      for &(a, b, count) in &chunk {
+        let t = eval_pair(a, b, count)?;
+        if t != 0.0 {
+          frobenius_sq += t;
+        }
+      }
     }
   }
   let sigma = frobenius_sq.sqrt() / (2.0 * vocab as f64);
