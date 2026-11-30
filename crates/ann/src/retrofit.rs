@@ -590,6 +590,40 @@ pub fn retrofit_striped(
   retrofit_striped_in(None, dim, width, edges, load, store)
 }
 
+/// Multi-stripe scratch files are named `vorpal-retro-<pid>-<tag>-<role>`.
+const SCRATCH_PREFIX: &str = "vorpal-retro-";
+const SCRATCH_ROLES: [&str; 3] = ["anc.f32", "s0.f32", "s1.f32"];
+
+/// Remove `vorpal-retro-<pid>-<tag>-<role>` files under `temp` whose `<pid>` is no longer
+/// running: a SIGKILL (OOM kill, `kill -9`, CI timeout) skips the solve's scratch guard.
+/// Files of live processes, including this one, are left alone; removal failures are
+/// ignored because the next solve retries them.
+fn reclaim_orphaned_scratch_files(temp: &std::path::Path) {
+  let Ok(entries) = std::fs::read_dir(temp) else {
+    return;
+  };
+  let own = std::process::id();
+  for entry in entries.flatten() {
+    let name = entry.file_name();
+    let owner = name
+      .to_str()
+      .and_then(|name| name.strip_prefix(SCRATCH_PREFIX))
+      .and_then(|rest| rest.split_once('-'))
+      .filter(|(_, rest)| {
+        rest.split_once('-').is_some_and(|(tag, role)| {
+          tag.parse::<u64>().is_ok() && SCRATCH_ROLES.contains(&role)
+        })
+      })
+      .and_then(|(pid, _)| pid.parse::<u32>().ok());
+    if let Some(pid) = owner
+      && pid != own
+      && !crate::vamana::process_alive(pid)
+    {
+      let _ = std::fs::remove_file(entry.path());
+    }
+  }
+}
+
 /// [`retrofit_striped`] placing multi-stripe iterate scratch files inside `scratch_dir`
 /// when provided (falling back to `std::env::temp_dir()`).
 pub fn retrofit_striped_in(
@@ -674,7 +708,8 @@ pub fn retrofit_striped_in(
       .ok_or_else(|| "retrofit: stripe total byte size overflow".to_string())?;
   }
 
-  struct ScratchFilesGuard([std::path::PathBuf; 3]);
+  /// Removes exactly the scratch files this call created.
+  struct ScratchFilesGuard(Vec<std::path::PathBuf>);
   impl Drop for ScratchFilesGuard {
     fn drop(&mut self) {
       for p in &self.0 {
@@ -684,29 +719,40 @@ pub fn retrofit_striped_in(
   }
 
   static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-  let base_dir = scratch_dir
-    .map(std::path::Path::to_path_buf)
-    .unwrap_or_else(std::env::temp_dir);
-  let pid = std::process::id();
-  let tag = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-  let paths = [
-    base_dir.join(format!("vorpal-retro-{pid}-{tag}-anc.f32")),
-    base_dir.join(format!("vorpal-retro-{pid}-{tag}-s0.f32")),
-    base_dir.join(format!("vorpal-retro-{pid}-{tag}-s1.f32")),
-  ];
-  let _guard = ScratchFilesGuard(paths.clone());
-
-  let open_scratch = |path: &std::path::Path| -> Result<std::fs::File, String> {
-    OpenOptions::new()
-      .read(true)
-      .write(true)
-      .create_new(true)
-      .open(path)
-      .map_err(|e| format!("retrofit: creating {}: {e}", path.display()))
+  let base_dir = match scratch_dir {
+    Some(dir) => dir.to_path_buf(),
+    None => {
+      let temp = std::env::temp_dir();
+      reclaim_orphaned_scratch_files(&temp);
+      temp
+    }
   };
-  let mut f_anc = open_scratch(&paths[0])?;
-  let mut f_0 = open_scratch(&paths[1])?;
-  let mut f_1 = open_scratch(&paths[2])?;
+  let pid = std::process::id();
+  let mut guard = ScratchFilesGuard(Vec::with_capacity(SCRATCH_ROLES.len()));
+  let mut open_scratch = |role: &str| -> Result<std::fs::File, String> {
+    loop {
+      let tag = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+      let path = base_dir.join(format!("{SCRATCH_PREFIX}{pid}-{tag}-{role}"));
+      match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+      {
+        Ok(file) => {
+          guard.0.push(path);
+          return Ok(file);
+        }
+        // Left by a crashed process that had this pid: take the next name.
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+        Err(e) => return Err(format!("retrofit: creating {}: {e}", path.display())),
+      }
+    }
+  };
+  let [anc_role, s0_role, s1_role] = SCRATCH_ROLES;
+  let mut f_anc = open_scratch(anc_role)?;
+  let mut f_0 = open_scratch(s0_role)?;
+  let mut f_1 = open_scratch(s1_role)?;
 
   let write_f32s = |file: &mut std::fs::File, data: &[f32]| -> Result<(), String> {
     file
@@ -1502,6 +1548,44 @@ pub fn retrofit_functional_into(
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[cfg(unix)]
+  #[test]
+  fn scratch_files_of_dead_processes_are_reclaimed_and_others_kept() {
+    let temp = std::env::temp_dir().join(format!("vorpal-scratch-reclaim-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp);
+    std::fs::create_dir_all(&temp).unwrap();
+    let mut child = std::process::Command::new("sh")
+      .args(["-c", "exit 0"])
+      .spawn()
+      .unwrap();
+    let dead = child.id();
+    child.wait().unwrap();
+    let own = std::process::id();
+    let reclaimed: Vec<_> = SCRATCH_ROLES
+      .iter()
+      .map(|role| temp.join(format!("{SCRATCH_PREFIX}{dead}-0-{role}")))
+      .collect();
+    let kept = [
+      temp.join(format!("{SCRATCH_PREFIX}{own}-0-anc.f32")),
+      temp.join(format!("{SCRATCH_PREFIX}{dead}-notatag-anc.f32")),
+      temp.join(format!("{SCRATCH_PREFIX}{dead}-0-notes.txt")),
+      temp.join(format!("{SCRATCH_PREFIX}notapid-0-anc.f32")),
+    ];
+    for path in reclaimed.iter().chain(&kept) {
+      std::fs::write(path, [0u8; 16]).unwrap();
+    }
+
+    reclaim_orphaned_scratch_files(&temp);
+
+    for path in &reclaimed {
+      assert!(!path.exists(), "dead process's scratch file {} survived", path.display());
+    }
+    for path in &kept {
+      assert!(path.exists(), "{} was removed", path.display());
+    }
+    std::fs::remove_dir_all(&temp).unwrap();
+  }
 
   /// Symmetric single edge with weight w in both directions.
   fn pair_edges(w: f32) -> RetroEdges {
