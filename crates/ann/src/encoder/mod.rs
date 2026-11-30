@@ -30,6 +30,7 @@ mod forward;
 mod gemm_x86;
 mod gemm_i4;
 mod gemm_i8;
+mod gemm_sme2;
 mod gemm_tmac;
 #[cfg(feature = "encoder-gpu")]
 mod gemm_wgpu;
@@ -41,6 +42,8 @@ mod tokenizer_bpe;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+use rayon::prelude::*;
+
 use forward::{LayerWeights, ModelWeights, WordEmbeddings};
 use gemm_i4::Int4Layer;
 use gemm_i8::Int8Layer;
@@ -49,8 +52,8 @@ pub use f16::{f16_bits_to_f32, f32_to_f16_bits};
 pub use forward::{
   AttentionMask, GemmPath, NormKind, NormPlacement, PartialForward, PoolingKind,
   SequenceClassifierHead, TokenBatch, TransformerSpec, bench_gemm, bench_gemm_i4, bench_gemm_tmac,
-  forward_batch_cached_prefix, forward_batch_general, l2_normalize, rms_norm, score_pairs,
-  score_pairs_cached_prefix, set_throughput_shards, throughput_shards,
+  forward_batch_cached_prefix, forward_batch_general, l2_normalize, release_thread_scratch,
+  rms_norm, score_pairs, score_pairs_cached_prefix, set_throughput_shards, throughput_shards,
 };
 pub use reranker::CrossEncoder;
 pub use tokenizer_bpe::ByteLevelBpe;
@@ -834,6 +837,12 @@ impl CodeEncoder {
     self.tokenizer.encode(text)
   }
 
+  /// Token ids clamped to the trained position budget (keeping `[SEP]`) — lets
+  /// callers tokenize once and pass slices straight into [`Self::embed_token_batch_with`].
+  pub fn clamped_token_ids(&self, text: &str) -> Vec<u32> {
+    self.clamped_ids(text)
+  }
+
   /// Token ids clamped to the trained position budget: tail-truncate but keep
   /// the `[SEP]` terminator the template requires — a safety clamp far above the
   /// reranker's working regime.
@@ -845,6 +854,15 @@ impl CodeEncoder {
       ids.push(sep);
     }
     ids
+  }
+
+  /// Tokenize a batch deterministically, using Rayon when batch size > 4.
+  fn tokenize_batch(&self, texts: &[&str]) -> Vec<Vec<u32>> {
+    if texts.len() <= 4 {
+      texts.iter().map(|text| self.clamped_ids(text)).collect()
+    } else {
+      texts.par_iter().map(|text| self.clamped_ids(text)).collect()
+    }
   }
 
   /// CLS embedding BEFORE normalization — the reference-parity surface.
@@ -903,6 +921,43 @@ impl CodeEncoder {
     self.embed_batch_with(texts, GemmPath::FixedOrder)
   }
 
+  /// [`Self::embed_batch_with`] on pre-tokenized clamped sequences — eliminates redundant
+  /// WordPiece tokenization when callers already tokenized sequences for capping/bucketing.
+  pub fn embed_token_batch_with(
+    &self,
+    sequences: &[&[u32]],
+    path: GemmPath<'_>,
+  ) -> Result<Vec<Vec<f32>>, String> {
+    let weights = self.weights_for_path(path)?;
+    let mut rows = forward::forward_batch_with(&weights, sequences, path)?;
+    for row in &mut rows {
+      l2_normalize(row);
+    }
+    Ok(rows)
+  }
+
+  /// [`Self::embed_batch_checkpoints_and_full`] on pre-tokenized clamped sequences.
+  #[allow(clippy::type_complexity)]
+  pub fn embed_token_batch_checkpoints_and_full(
+    &self,
+    sequences: &[&[u32]],
+    checkpoints: &[usize],
+    path: GemmPath<'_>,
+  ) -> Result<(Vec<Vec<Vec<f32>>>, Vec<Vec<f32>>), String> {
+    let weights = self.weights_for_path(path)?;
+    let (mut snaps, mut full) =
+      forward::forward_batch_checkpoints_and_full(&weights, sequences, checkpoints, path)?;
+    for snap in &mut snaps {
+      for row in snap {
+        l2_normalize(row);
+      }
+    }
+    for row in &mut full {
+      l2_normalize(row);
+    }
+    Ok((snaps, full))
+  }
+
   /// [`Self::embed_batch`] under a selected GEMM path. `Throughput` is the
   /// doc-side sidecar's entry (module doc): same tokenization, same forward,
   /// only the six GEMMs' summation order differs — parity pinned by the gated
@@ -910,14 +965,9 @@ impl CodeEncoder {
   /// `Mixed48` / `Tmac` swap the GEMMs for exact-integer quantized forms (weights
   /// quantized lazily at first use, bit-identical across OSes and thread counts).
   pub fn embed_batch_with(&self, texts: &[&str], path: GemmPath<'_>) -> Result<Vec<Vec<f32>>, String> {
-    let sequences: Vec<Vec<u32>> = texts.iter().map(|text| self.clamped_ids(text)).collect();
+    let sequences = self.tokenize_batch(texts);
     let borrowed: Vec<&[u32]> = sequences.iter().map(Vec::as_slice).collect();
-    let weights = self.weights_for_path(path)?;
-    let mut rows = forward::forward_batch_with(&weights, &borrowed, path)?;
-    for row in &mut rows {
-      l2_normalize(row);
-    }
-    Ok(rows)
+    self.embed_token_batch_with(&borrowed, path)
   }
 
   /// Single-pass multi-checkpoint `(checkpoint_cls_per_layer, full_cls)` normalized embeddings
@@ -930,20 +980,9 @@ impl CodeEncoder {
     checkpoints: &[usize],
     path: GemmPath<'_>,
   ) -> Result<(Vec<Vec<Vec<f32>>>, Vec<Vec<f32>>), String> {
-    let sequences: Vec<Vec<u32>> = texts.iter().map(|text| self.clamped_ids(text)).collect();
+    let sequences = self.tokenize_batch(texts);
     let borrowed: Vec<&[u32]> = sequences.iter().map(Vec::as_slice).collect();
-    let weights = self.weights_for_path(path)?;
-    let (mut snaps, mut full) =
-      forward::forward_batch_checkpoints_and_full(&weights, &borrowed, checkpoints, path)?;
-    for snap in &mut snaps {
-      for row in snap {
-        l2_normalize(row);
-      }
-    }
-    for row in &mut full {
-      l2_normalize(row);
-    }
-    Ok((snaps, full))
+    self.embed_token_batch_checkpoints_and_full(&borrowed, checkpoints, path)
   }
 
   /// Single-pass `(layer_k_cls, full_cls)` normalized embeddings (used at warm time to
@@ -955,7 +994,7 @@ impl CodeEncoder {
     stop_layer: usize,
     path: GemmPath<'_>,
   ) -> Result<(Vec<Vec<f32>>, Vec<Vec<f32>>), String> {
-    let sequences: Vec<Vec<u32>> = texts.iter().map(|text| self.clamped_ids(text)).collect();
+    let sequences = self.tokenize_batch(texts);
     let borrowed: Vec<&[u32]> = sequences.iter().map(Vec::as_slice).collect();
     let weights = self.weights_for_path(path)?;
     let (mut mid, mut full) =
@@ -977,7 +1016,7 @@ impl CodeEncoder {
     stop_layer: usize,
     path: GemmPath<'_>,
   ) -> Result<PartialForward, String> {
-    let sequences: Vec<Vec<u32>> = texts.iter().map(|text| self.clamped_ids(text)).collect();
+    let sequences = self.tokenize_batch(texts);
     let borrowed: Vec<&[u32]> = sequences.iter().map(Vec::as_slice).collect();
     let weights = self.weights_for_path(path)?;
     let mut partial = forward::forward_batch_prefix(&weights, &borrowed, stop_layer, path)?;
@@ -1011,7 +1050,7 @@ impl CodeEncoder {
     texts: &[&str],
     path: GemmPath<'_>,
   ) -> Result<TokenBatch, String> {
-    let sequences: Vec<Vec<u32>> = texts.iter().map(|text| self.clamped_ids(text)).collect();
+    let sequences = self.tokenize_batch(texts);
     let borrowed: Vec<&[u32]> = sequences.iter().map(Vec::as_slice).collect();
     let weights = self.weights_for_path(path)?;
     let (mut cls_rows, token_rows) = forward::forward_batch_with_tokens(&weights, &borrowed, path)?;

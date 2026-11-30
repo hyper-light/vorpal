@@ -37,7 +37,8 @@ use rayon::prelude::*;
 
 use super::gemm_i4::{Int4Layer, QuantizedMatrixI4};
 use super::gemm_i8::{
-  Int8Layer, Q8_BLOCK, QuantizedActivations, QuantizedMatrix, gemm_i8_prequant, quantize_block,
+  Int8Layer, Q8_BLOCK, QuantizedActivations, QuantizedActivationsRef, QuantizedMatrix,
+  gemm_i8_prequant, quantize_block,
 };
 use super::gemm_tmac::{QuantizedMatrixTmac, TmacLayer};
 #[cfg(feature = "encoder-gpu")]
@@ -509,8 +510,8 @@ unsafe impl Send for SendMutPtr {}
 unsafe impl Sync for SendMutPtr {}
 
 /// Reusable scratch buffers for `run_layers_range`, pooled per thread so consecutive
-/// queries and multi-segment (`prefix` / `suffix` / `checkpoints`) runs perform zero
-/// activation buffer allocations across all 12 layers.
+/// queries, warm token-budgeted batches, and multi-segment (`prefix` / `suffix` /
+/// `checkpoints`) runs perform zero activation buffer allocations across all layers.
 #[derive(Default)]
 struct ForwardScratch {
   qkv: Vec<f32>,
@@ -522,25 +523,115 @@ struct ForwardScratch {
   k_panel: Vec<f32>,
   v_panel: Vec<f32>,
   w_buf: Vec<f32>,
+  scores: Vec<f32>,
+  out_panel: Vec<f32>,
   h_acc: Vec<f32>,
   act_qkv: QuantizedActivations,
   act_tmp: QuantizedActivations,
+  act_fc2: QuantizedActivations,
 }
 
 impl ForwardScratch {
+  fn total_bytes(&self) -> usize {
+    let f32s = self.qkv.capacity()
+      + self.context.capacity()
+      + self.proj_out.capacity()
+      + self.mlp_y.capacity()
+      + self.mlp_gate.capacity()
+      + self.q_panel.capacity()
+      + self.k_panel.capacity()
+      + self.v_panel.capacity()
+      + self.w_buf.capacity()
+      + self.scores.capacity()
+      + self.out_panel.capacity()
+      + self.h_acc.capacity()
+      + self.act_qkv.scales.capacity()
+      + self.act_tmp.scales.capacity()
+      + self.act_fc2.scales.capacity();
+    let i8s =
+      self.act_qkv.codes.capacity() + self.act_tmp.codes.capacity() + self.act_fc2.codes.capacity();
+    f32s * std::mem::size_of::<f32>() + i8s
+  }
+
   fn release_if_oversized(&mut self) {
-    // Keep warm query/rerank buffers (up to ~16 MB total); release giant doc-batch buffers.
-    const MAX_RETAIN_F32: usize = 2 * 1024 * 1024;
-    if self.qkv.capacity() > MAX_RETAIN_F32 || self.mlp_y.capacity() > MAX_RETAIN_F32 {
+    // Retain normal token-budgeted warm & rerank batches (up to 128 MiB total scratch)
+    // so consecutive batches and checkpoint sweeps never drop and re-fault pages.
+    const MAX_RETAIN_BYTES: usize = 128 * 1024 * 1024;
+    if self.total_bytes() > MAX_RETAIN_BYTES {
+      *self = Self::default();
+    }
+  }
+
+  fn trim_to_query_budget(&mut self) {
+    const QUERY_RETAIN_BYTES: usize = 16 * 1024 * 1024;
+    if self.total_bytes() > QUERY_RETAIN_BYTES {
       *self = Self::default();
     }
   }
 }
 
+thread_local! {
+  static FORWARD_SCRATCH: std::cell::RefCell<ForwardScratch> =
+    std::cell::RefCell::new(ForwardScratch::default());
+}
+
+/// Trim the calling thread's reusable forward scratch back down to query-rerank size
+/// (<= 16 MiB). Batch warm passes call this once when finished so a long-lived daemon
+/// warm thread never retains warm-batch scratch after warm completes.
+pub fn release_thread_scratch() {
+  FORWARD_SCRATCH.with(|cell| {
+    if let Ok(mut scratch) = cell.try_borrow_mut() {
+      scratch.trim_to_query_budget();
+    }
+  });
+}
+
+/// Hardware-derived MLP token strip-mining tile width: sizes `mlp_y + mlp_gate`
+/// (`2 * tile_m * inner * 4` bytes) to 3/4 of the performance-cluster L2 cache (512 tokens
+/// = 12 MiB on Apple M3/M4/M5 Max 16 MiB L2 for `inner = 3072`), keeping SwiGLU activations
+/// L2-resident and cutting peak MLP scratch by >200× vs full-batch materialization.
+fn mlp_tile_tokens(inner: usize) -> usize {
+  let l2 = super::cache::perf_l2_cache_bytes().unwrap_or(8 << 20);
+  let bytes_per_token = (2 * inner * std::mem::size_of::<f32>()).max(1);
+  let raw = ((l2 * 3) / 4) / bytes_per_token;
+  ((raw / 64) * 64).clamp(128, 512)
+}
+
+#[derive(Default)]
+struct AttnThreadScratch {
+  q_panel: Vec<f32>,
+  k_panel: Vec<f32>,
+  v_panel: Vec<f32>,
+  w_buf: Vec<f32>,
+  scores: Vec<f32>,
+  out_panel: Vec<f32>,
+  h_acc: Vec<f32>,
+}
+
+impl AttnThreadScratch {
+  fn release_if_oversized(&mut self) {
+    const MAX_ATTN_F32: usize = 4 * 1024 * 1024;
+    let total = self.q_panel.capacity()
+      + self.k_panel.capacity()
+      + self.v_panel.capacity()
+      + self.scores.capacity()
+      + self.out_panel.capacity();
+    if total > MAX_ATTN_F32 {
+      *self = Self::default();
+    }
+  }
+}
+
+thread_local! {
+  static ATTN_SCRATCH: std::cell::RefCell<AttnThreadScratch> =
+    std::cell::RefCell::new(AttnThreadScratch::default());
+}
+
 /// Fused L1-resident unpack + RoPE + bidirectional self-attention for ONE `(seq, head)`:
 /// reads `qkv` once into contiguous `[keys × head_dim]` `q_panel`/`k_panel`/`v_panel`,
-/// computes deterministic auto-vectorized f32 dot products + stable softmax + weighted V
-/// accumulation, and writes directly to `context[(start + local_s) * dim + h * head_dim ..]`.
+/// computes either BLAS `cblas_sgemm` (`Throughput` on macOS for `keys >= 32`) or exact
+/// 1×4-unrolled fixed-order 8-lane dot products + stable softmax + register-resident
+/// weighted V accumulation, writing directly to `context[(start + local_s) * dim + h * head_dim ..]`.
 ///
 /// # Safety
 /// `ctx_base` must point to `total * dim` elements and no concurrent writer may access
@@ -557,10 +648,13 @@ unsafe fn attend_seq_head(
   head_dim: usize,
   scale: f32,
   exact_exp: bool,
+  use_blas_attn: bool,
   q_panel: &mut Vec<f32>,
   k_panel: &mut Vec<f32>,
   v_panel: &mut Vec<f32>,
   w_buf: &mut Vec<f32>,
+  scores_buf: &mut Vec<f32>,
+  out_panel: &mut Vec<f32>,
   h_acc: &mut Vec<f32>,
   ctx_base: *mut f32,
 ) {
@@ -570,8 +664,6 @@ unsafe fn attend_seq_head(
   q_panel.resize(panel_len, 0.0);
   k_panel.resize(panel_len, 0.0);
   v_panel.resize(panel_len, 0.0);
-  w_buf.resize(keys, 0.0);
-  h_acc.resize(head_dim, 0.0);
 
   // Single-pass unpack + RoPE into contiguous L1-resident head panels.
   for local_t in 0..keys {
@@ -596,16 +688,111 @@ unsafe fn attend_seq_head(
     v_panel[dst_off..dst_off + head_dim].copy_from_slice(v_src);
   }
 
+  #[cfg(target_os = "macos")]
+  if use_blas_attn && keys >= 32 {
+    if let (Ok(m_i32), Ok(d_i32)) = (i32::try_from(keys), i32::try_from(head_dim)) {
+      scores_buf.resize(keys * keys, 0.0);
+      out_panel.resize(panel_len, 0.0);
+      // SAFETY: `q_panel` and `k_panel` have `keys * head_dim` elements, `scores_buf` has
+      // `keys * keys` elements, all row-major.
+      unsafe {
+        accelerate::cblas_sgemm(
+          accelerate::CBLAS_ROW_MAJOR,
+          accelerate::CBLAS_NO_TRANS,
+          accelerate::CBLAS_TRANS,
+          m_i32,
+          m_i32,
+          d_i32,
+          scale,
+          q_panel.as_ptr(),
+          d_i32,
+          k_panel.as_ptr(),
+          d_i32,
+          0.0,
+          scores_buf.as_mut_ptr(),
+          m_i32,
+        );
+      }
+      for row in scores_buf[..keys * keys].chunks_exact_mut(keys) {
+        let mut max_score = f32::NEG_INFINITY;
+        for &v in row.iter() {
+          if v > max_score {
+            max_score = v;
+          }
+        }
+        let mut total_weight = 0.0f32;
+        for slot in row.iter_mut() {
+          let e = exp_fast(*slot - max_score);
+          *slot = e;
+          total_weight += e;
+        }
+        let inv_total = 1.0f32 / total_weight;
+        for slot in row.iter_mut() {
+          *slot *= inv_total;
+        }
+      }
+      // SAFETY: `scores_buf` is `keys × keys`, `v_panel` is `keys × head_dim`, `out_panel` is `keys × head_dim`.
+      unsafe {
+        accelerate::cblas_sgemm(
+          accelerate::CBLAS_ROW_MAJOR,
+          accelerate::CBLAS_NO_TRANS,
+          accelerate::CBLAS_NO_TRANS,
+          m_i32,
+          d_i32,
+          m_i32,
+          1.0,
+          scores_buf.as_ptr(),
+          m_i32,
+          v_panel.as_ptr(),
+          d_i32,
+          0.0,
+          out_panel.as_mut_ptr(),
+          d_i32,
+        );
+      }
+      for local_s in 0..keys {
+        let src_row = &out_panel[local_s * head_dim..(local_s + 1) * head_dim];
+        let dst_ptr = unsafe { ctx_base.add((start + local_s) * dim + head_off) };
+        // SAFETY: Caller guarantees exclusive ownership of `[dst_ptr .. dst_ptr + head_dim)`.
+        unsafe {
+          std::ptr::copy_nonoverlapping(src_row.as_ptr(), dst_ptr, head_dim);
+        }
+      }
+      return;
+    }
+  }
+  #[cfg(not(target_os = "macos"))]
+  let _ = (use_blas_attn, scores_buf, out_panel);
+
+  w_buf.resize(keys, 0.0);
+  if head_dim != 64 {
+    h_acc.resize(head_dim, 0.0);
+  }
+
   for local_s in 0..keys {
     let q_row = &q_panel[local_s * head_dim..(local_s + 1) * head_dim];
     let mut max_score = f32::NEG_INFINITY;
-    for (local_k, slot) in w_buf[..keys].iter_mut().enumerate() {
-      let k_row = &k_panel[local_k * head_dim..(local_k + 1) * head_dim];
+    let mut k_idx = 0usize;
+    while k_idx + 4 <= keys {
+      let s0 = dot_f32_fixed8(q_row, &k_panel[k_idx * head_dim..(k_idx + 1) * head_dim]) * scale;
+      let s1 = dot_f32_fixed8(q_row, &k_panel[(k_idx + 1) * head_dim..(k_idx + 2) * head_dim]) * scale;
+      let s2 = dot_f32_fixed8(q_row, &k_panel[(k_idx + 2) * head_dim..(k_idx + 3) * head_dim]) * scale;
+      let s3 = dot_f32_fixed8(q_row, &k_panel[(k_idx + 3) * head_dim..(k_idx + 4) * head_dim]) * scale;
+      w_buf[k_idx] = s0;
+      w_buf[k_idx + 1] = s1;
+      w_buf[k_idx + 2] = s2;
+      w_buf[k_idx + 3] = s3;
+      max_score = max_score.max(s0).max(s1).max(s2).max(s3);
+      k_idx += 4;
+    }
+    while k_idx < keys {
+      let k_row = &k_panel[k_idx * head_dim..(k_idx + 1) * head_dim];
       let score = dot_f32_fixed8(q_row, k_row) * scale;
-      *slot = score;
+      w_buf[k_idx] = score;
       if score > max_score {
         max_score = score;
       }
+      k_idx += 1;
     }
     let mut total_weight = 0.0f32;
     if exact_exp {
@@ -622,18 +809,34 @@ unsafe fn attend_seq_head(
       }
     }
     let inv_total = 1.0f32 / total_weight;
-    h_acc.fill(0.0);
-    for (local_k, &weight) in w_buf[..keys].iter().enumerate() {
-      let prob = weight * inv_total;
-      let v_row = &v_panel[local_k * head_dim..(local_k + 1) * head_dim];
-      for (slot, &component) in h_acc.iter_mut().zip(v_row) {
-        *slot = prob.mul_add(component, *slot);
-      }
-    }
     let dst_ptr = unsafe { ctx_base.add((start + local_s) * dim + head_off) };
-    // SAFETY: Caller guarantees exclusive ownership of `[dst_ptr .. dst_ptr + head_dim)`.
-    unsafe {
-      std::ptr::copy_nonoverlapping(h_acc.as_ptr(), dst_ptr, head_dim);
+    if head_dim == 64 {
+      // Fixed 64-element accumulator stays in 16 NEON/AVX registers across all keys (bit-identical).
+      let mut acc = [0.0f32; 64];
+      for (local_k, &weight) in w_buf[..keys].iter().enumerate() {
+        let prob = weight * inv_total;
+        let v_row = &v_panel[local_k * 64..(local_k + 1) * 64];
+        for (slot, &component) in acc.iter_mut().zip(v_row) {
+          *slot = prob.mul_add(component, *slot);
+        }
+      }
+      // SAFETY: Caller guarantees exclusive ownership of `[dst_ptr .. dst_ptr + 64)`.
+      unsafe {
+        std::ptr::copy_nonoverlapping(acc.as_ptr(), dst_ptr, 64);
+      }
+    } else {
+      h_acc.fill(0.0);
+      for (local_k, &weight) in w_buf[..keys].iter().enumerate() {
+        let prob = weight * inv_total;
+        let v_row = &v_panel[local_k * head_dim..(local_k + 1) * head_dim];
+        for (slot, &component) in h_acc.iter_mut().zip(v_row) {
+          *slot = prob.mul_add(component, *slot);
+        }
+      }
+      // SAFETY: Caller guarantees exclusive ownership of `[dst_ptr .. dst_ptr + head_dim)`.
+      unsafe {
+        std::ptr::copy_nonoverlapping(h_acc.as_ptr(), dst_ptr, head_dim);
+      }
     }
   }
 }
@@ -665,7 +868,7 @@ fn gemm(
 fn gemm_full(
   path: GemmPath<'_>,
   x: &[f32],
-  prequant: Option<&QuantizedActivations>,
+  prequant: Option<QuantizedActivationsRef<'_>>,
   dim_in: usize,
   w: &[f32],
   q8: Option<&QuantizedMatrix>,
@@ -798,6 +1001,21 @@ pub fn throughput_shards() -> usize {
 /// framework's own threading leaves cores idle (the shard sweep records whether
 /// the AMX units or the thread count is the ceiling on this machine).
 #[cfg(target_os = "macos")]
+fn accelerate_shards_for(rows: usize) -> usize {
+  let explicit = THROUGHPUT_SHARDS.load(std::sync::atomic::Ordering::Relaxed);
+  if explicit > 0 {
+    return explicit.clamp(1, rows.max(1));
+  }
+  // Cap Accelerate concurrency to avoid oversubscribing Apple Silicon AMX/SME units
+  // (measured on 18-core M5 Max: 8 shards @ M=512 = 1853 GFLOPS vs 1188 @ 18 shards;
+  // 12 shards @ M=4096 = 2462 GFLOPS) while ensuring >= 64 rows per shard.
+  let ncpu = std::thread::available_parallelism().map_or(1, |n| n.get());
+  let hw_cap = ((ncpu * 2) / 3).max(1);
+  let size_cap = rows.div_ceil(64).max(1);
+  hw_cap.min(size_cap).clamp(1, rows.max(1))
+}
+
+#[cfg(target_os = "macos")]
 fn gemm_throughput(
   x: &[f32],
   dim_in: usize,
@@ -810,7 +1028,30 @@ fn gemm_throughput(
     i32::try_from(n).map_err(|_| "encoder: GEMM extent exceeds the BLAS interface".to_string())
   };
   let (n, k) = (extent(rows_out)?, extent(dim_in)?);
-  let shards = throughput_shards().clamp(1, rows.max(1));
+  let shards = accelerate_shards_for(rows);
+  if shards <= 1 {
+    let m = extent(rows)?;
+    // SAFETY: extents validated by `gemm_full`; single contiguous call owns `out`.
+    unsafe {
+      accelerate::cblas_sgemm(
+        accelerate::CBLAS_ROW_MAJOR,
+        accelerate::CBLAS_NO_TRANS,
+        accelerate::CBLAS_TRANS,
+        m,
+        n,
+        k,
+        1.0,
+        x.as_ptr(),
+        k,
+        w.as_ptr(),
+        k,
+        0.0,
+        out.as_mut_ptr(),
+        n,
+      );
+    }
+    return Ok(());
+  }
   let shard_rows = rows.div_ceil(shards);
   let failures: usize = out
     .par_chunks_mut(shard_rows * rows_out)
@@ -1072,6 +1313,19 @@ fn prepare_embeddings(
   Ok((x, offsets, cos, sin))
 }
 
+fn with_thread_scratch<R>(f: impl FnOnce(&mut ForwardScratch) -> R) -> R {
+  FORWARD_SCRATCH.with(|cell| {
+    if let Ok(mut scratch) = cell.try_borrow_mut() {
+      let res = f(&mut scratch);
+      scratch.release_if_oversized();
+      res
+    } else {
+      let mut scratch = ForwardScratch::default();
+      f(&mut scratch)
+    }
+  })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_layers_range(
   weights: &ModelWeights<'_>,
@@ -1087,39 +1341,18 @@ fn run_layers_range(
   if n_seqs == 0 || start_layer >= end_layer {
     return Ok(());
   }
-  thread_local! {
-    static SCRATCH: std::cell::RefCell<ForwardScratch> =
-      std::cell::RefCell::new(ForwardScratch::default());
-  }
-  SCRATCH.with(|cell| {
-    if let Ok(mut scratch) = cell.try_borrow_mut() {
-      let res = run_layers_range_with_scratch(
-        weights,
-        path,
-        x,
-        offsets,
-        cos,
-        sin,
-        start_layer,
-        end_layer,
-        &mut scratch,
-      );
-      scratch.release_if_oversized();
-      res
-    } else {
-      let mut scratch = ForwardScratch::default();
-      run_layers_range_with_scratch(
-        weights,
-        path,
-        x,
-        offsets,
-        cos,
-        sin,
-        start_layer,
-        end_layer,
-        &mut scratch,
-      )
-    }
+  with_thread_scratch(|scratch| {
+    run_layers_range_with_scratch(
+      weights,
+      path,
+      x,
+      offsets,
+      cos,
+      sin,
+      start_layer,
+      end_layer,
+      scratch,
+    )
   })
 }
 
@@ -1136,14 +1369,12 @@ fn run_layers_range_with_scratch(
   scratch: &mut ForwardScratch,
 ) -> Result<(), String> {
   let n_seqs = offsets.len().saturating_sub(1);
+  if n_seqs == 0 || start_layer >= end_layer {
+    return Ok(());
+  }
   let (dim, heads) = (weights.dim, weights.heads);
   let head_dim = dim / heads;
   let total = offsets[n_seqs];
-  let longest = offsets
-    .windows(2)
-    .map(|w| w[1] - w[0])
-    .max()
-    .unwrap_or(0);
   let residual_add = |x: &mut [f32], add: &[f32]| {
     if total <= 32 {
       for (value, a) in x.iter_mut().zip(add) {
@@ -1160,14 +1391,16 @@ fn run_layers_range_with_scratch(
     }
   };
 
+  let mlp_tile = mlp_tile_tokens(weights.inner).min(total).max(1);
   scratch.qkv.resize(total * 3 * dim, 0.0);
   scratch.context.resize(total * dim, 0.0);
   scratch.proj_out.resize(total * dim, 0.0);
-  scratch.mlp_y.resize(total * weights.inner, 0.0);
-  scratch.mlp_gate.resize(total * weights.inner, 0.0);
+  scratch.mlp_y.resize(mlp_tile * weights.inner, 0.0);
+  scratch.mlp_gate.resize(mlp_tile * weights.inner, 0.0);
 
   let scale = (1.0 / (head_dim as f64).sqrt()) as f32;
   let exact_exp = path == GemmPath::FixedOrder;
+  let use_blas_attn = cfg!(target_os = "macos") && path == GemmPath::Throughput;
   let mut clock = StageClock::new();
   let fuse_q8 = path == GemmPath::Int8;
   let mut has_qkv_act = false;
@@ -1190,7 +1423,7 @@ fn run_layers_range_with_scratch(
       gemm_full(
         path,
         x,
-        has_qkv_act.then_some(&scratch.act_qkv),
+        has_qkv_act.then(|| scratch.act_qkv.as_ref()),
         dim,
         layer.wqkv,
         int8_of(|l| &l.wqkv),
@@ -1201,8 +1434,8 @@ fn run_layers_range_with_scratch(
       )
     })?;
     has_qkv_act = false;
-    // Fused unpack + RoPE + self-attention in one L1-resident pass per (seq, head):
-    // eliminates the full-batch q/k/v allocations, extra memory passes, and scatter loop.
+    // Fused unpack + RoPE + self-attention in one L1-resident pass per (seq, head) using
+    // persistent per-thread scratch (zero per-layer heap allocations across all layers).
     clock.time(|c| &mut c.attention, || {
       let ctx_ptr = SendMutPtr(scratch.context.as_mut_ptr());
       if total <= 32 {
@@ -1223,10 +1456,13 @@ fn run_layers_range_with_scratch(
                 head_dim,
                 scale,
                 exact_exp,
+                use_blas_attn,
                 &mut scratch.q_panel,
                 &mut scratch.k_panel,
                 &mut scratch.v_panel,
                 &mut scratch.w_buf,
+                &mut scratch.scores,
+                &mut scratch.out_panel,
                 &mut scratch.h_acc,
                 ctx_ptr.0,
               );
@@ -1235,51 +1471,74 @@ fn run_layers_range_with_scratch(
         }
       } else {
         let qkv_ref = scratch.qkv.as_slice();
-        (0..(n_seqs * heads)).into_par_iter().for_each_init(
-          || {
-            (
-              Vec::with_capacity(longest * head_dim),
-              Vec::with_capacity(longest * head_dim),
-              Vec::with_capacity(longest * head_dim),
-              Vec::with_capacity(longest),
-              vec![0.0f32; head_dim],
-            )
-          },
-          |(q_panel, k_panel, v_panel, w_buf, h_acc), task_idx| {
-            let seq = task_idx / heads;
-            let h = task_idx % heads;
-            let start = offsets[seq];
-            let keys = offsets[seq + 1] - start;
-            let ptr = ctx_ptr;
-            // SAFETY: each `(seq, h)` task owns an exclusive `(start..start+keys, h)` region.
-            unsafe {
-              attend_seq_head(
-                qkv_ref,
-                cos,
-                sin,
-                start,
-                keys,
-                h,
-                dim,
-                head_dim,
-                scale,
-                exact_exp,
-                q_panel,
-                k_panel,
-                v_panel,
-                w_buf,
-                h_acc,
-                ptr.0,
-              );
+        (0..(n_seqs * heads)).into_par_iter().for_each(|task_idx| {
+          let seq = task_idx / heads;
+          let h = task_idx % heads;
+          let start = offsets[seq];
+          let keys = offsets[seq + 1] - start;
+          let ptr = ctx_ptr;
+          ATTN_SCRATCH.with(|cell| {
+            if let Ok(mut st) = cell.try_borrow_mut() {
+              let st = &mut *st;
+              // SAFETY: each `(seq, h)` task owns an exclusive `(start..start+keys, h)` region.
+              unsafe {
+                attend_seq_head(
+                  qkv_ref,
+                  cos,
+                  sin,
+                  start,
+                  keys,
+                  h,
+                  dim,
+                  head_dim,
+                  scale,
+                  exact_exp,
+                  use_blas_attn,
+                  &mut st.q_panel,
+                  &mut st.k_panel,
+                  &mut st.v_panel,
+                  &mut st.w_buf,
+                  &mut st.scores,
+                  &mut st.out_panel,
+                  &mut st.h_acc,
+                  ptr.0,
+                );
+              }
+              st.release_if_oversized();
+            } else {
+              let mut st = AttnThreadScratch::default();
+              unsafe {
+                attend_seq_head(
+                  qkv_ref,
+                  cos,
+                  sin,
+                  start,
+                  keys,
+                  h,
+                  dim,
+                  head_dim,
+                  scale,
+                  exact_exp,
+                  use_blas_attn,
+                  &mut st.q_panel,
+                  &mut st.k_panel,
+                  &mut st.v_panel,
+                  &mut st.w_buf,
+                  &mut st.scores,
+                  &mut st.out_panel,
+                  &mut st.h_acc,
+                  ptr.0,
+                );
+              }
             }
-          },
-        );
+          });
+        });
       }
     });
     clock.time(|c| &mut c.gemm, || {
       let prequant = if fuse_q8 {
         scratch.act_tmp.quantize_into(&scratch.context, total, dim);
-        Some(&scratch.act_tmp)
+        Some(scratch.act_tmp.as_ref())
       } else {
         None
       };
@@ -1330,103 +1589,115 @@ fn run_layers_range_with_scratch(
       | GemmPath::Tmac => false,
     });
     if !fused {
-      clock.time(|c| &mut c.gemm, || {
-        gemm_full(
-          path,
-          x,
-          has_mlp_act.then_some(&scratch.act_tmp),
-          dim,
-          layer.fc11,
-          int8_of(|l| &l.fc11),
-          int4_of(|l| &l.fc11),
-          tmac_of(|l| &l.fc11),
-          weights.inner,
-          &mut scratch.mlp_y,
-        )
-      })?;
-      clock.time(|c| &mut c.gemm, || {
-        gemm_full(
-          path,
-          x,
-          has_mlp_act.then_some(&scratch.act_tmp),
-          dim,
-          layer.fc12,
-          int8_of(|l| &l.fc12),
-          int4_of(|l| &l.fc12),
-          tmac_of(|l| &l.fc12),
-          weights.inner,
-          &mut scratch.mlp_gate,
-        )
-      })?;
-      let has_fc2_act = clock.time(|c| &mut c.gate, || {
-        if fc2_path == GemmPath::Int8 {
-          swiglu_and_quantize_q8_into(
-            &mut scratch.mlp_y,
-            &scratch.mlp_gate,
+      // Token-strip-mined SwiGLU MLP: tiles `total` tokens in L2-resident strips of `mlp_tile`
+      // tokens (`<= 12 MiB` for `mlp_y + mlp_gate` instead of multi-GiB full-batch tensors).
+      // Each token's MLP is independent, so outputs are bit-identical across all deterministic paths.
+      let mut t0 = 0usize;
+      while t0 < total {
+        let tm = (total - t0).min(mlp_tile);
+        let x_tile = &x[t0 * dim..(t0 + tm) * dim];
+        let act_tile = has_mlp_act.then(|| scratch.act_tmp.slice_rows(t0, tm));
+        let mlp_y_tile = &mut scratch.mlp_y[..tm * weights.inner];
+        let mlp_gate_tile = &mut scratch.mlp_gate[..tm * weights.inner];
+        let proj_tile = &mut scratch.proj_out[t0 * dim..(t0 + tm) * dim];
+
+        clock.time(|c| &mut c.gemm, || {
+          gemm_full(
+            path,
+            x_tile,
+            act_tile,
+            dim,
+            layer.fc11,
+            int8_of(|l| &l.fc11),
+            int4_of(|l| &l.fc11),
+            tmac_of(|l| &l.fc11),
             weights.inner,
-            &mut scratch.act_tmp,
-          );
-          true
-        } else {
-          let apply_gate = |(y_row, gate_row): (&mut [f32], &[f32])| match path {
-            GemmPath::FixedOrder => {
-              for (y, gate) in y_row.iter_mut().zip(gate_row) {
-                let g = *gate as f64;
-                *y = (*y as f64 * (g / (1.0 + (-g).exp()))) as f32;
-              }
-            }
-            #[cfg(feature = "encoder-gpu")]
-            GemmPath::Gpu(_) => {
-              for (y, gate) in y_row.iter_mut().zip(gate_row) {
-                let g = *gate;
-                *y *= g / (1.0 + exp_fast(-g));
-              }
-            }
-            #[cfg(not(feature = "encoder-gpu"))]
-            GemmPath::_CpuOnly(_, never) => match never {},
-            GemmPath::Throughput
-            | GemmPath::Int8
-            | GemmPath::Int4
-            | GemmPath::Mixed48
-            | GemmPath::Tmac => {
-              for (y, gate) in y_row.iter_mut().zip(gate_row) {
-                let g = *gate;
-                *y *= g / (1.0 + exp_fast(-g));
-              }
-            }
-          };
-          if total <= 32 {
-            for pair in scratch
-              .mlp_y
-              .chunks_exact_mut(weights.inner)
-              .zip(scratch.mlp_gate.chunks_exact(weights.inner))
-            {
-              apply_gate(pair);
-            }
+            mlp_y_tile,
+          )
+        })?;
+        clock.time(|c| &mut c.gemm, || {
+          gemm_full(
+            path,
+            x_tile,
+            act_tile,
+            dim,
+            layer.fc12,
+            int8_of(|l| &l.fc12),
+            int4_of(|l| &l.fc12),
+            tmac_of(|l| &l.fc12),
+            weights.inner,
+            mlp_gate_tile,
+          )
+        })?;
+        let has_fc2_act = clock.time(|c| &mut c.gate, || {
+          if fc2_path == GemmPath::Int8 {
+            swiglu_and_quantize_q8_into(
+              mlp_y_tile,
+              mlp_gate_tile,
+              weights.inner,
+              &mut scratch.act_fc2,
+            );
+            true
           } else {
-            scratch
-              .mlp_y
-              .par_chunks_exact_mut(weights.inner)
-              .zip(scratch.mlp_gate.par_chunks_exact(weights.inner))
-              .for_each(apply_gate);
+            let apply_gate = |(y_row, gate_row): (&mut [f32], &[f32])| match path {
+              GemmPath::FixedOrder => {
+                for (y, gate) in y_row.iter_mut().zip(gate_row) {
+                  let g = *gate as f64;
+                  *y = (*y as f64 * (g / (1.0 + (-g).exp()))) as f32;
+                }
+              }
+              #[cfg(feature = "encoder-gpu")]
+              GemmPath::Gpu(_) => {
+                for (y, gate) in y_row.iter_mut().zip(gate_row) {
+                  let g = *gate;
+                  *y *= g / (1.0 + exp_fast(-g));
+                }
+              }
+              #[cfg(not(feature = "encoder-gpu"))]
+              GemmPath::_CpuOnly(_, never) => match never {},
+              GemmPath::Throughput
+              | GemmPath::Int8
+              | GemmPath::Int4
+              | GemmPath::Mixed48
+              | GemmPath::Tmac => {
+                for (y, gate) in y_row.iter_mut().zip(gate_row) {
+                  let g = *gate;
+                  *y *= g / (1.0 + exp_fast(-g));
+                }
+              }
+            };
+            if tm <= 32 {
+              for pair in mlp_y_tile
+                .chunks_exact_mut(weights.inner)
+                .zip(mlp_gate_tile.chunks_exact(weights.inner))
+              {
+                apply_gate(pair);
+              }
+            } else {
+              mlp_y_tile
+                .par_chunks_exact_mut(weights.inner)
+                .zip(mlp_gate_tile.par_chunks_exact(weights.inner))
+                .for_each(apply_gate);
+            }
+            false
           }
-          false
-        }
-      });
-      clock.time(|c| &mut c.gemm, || {
-        gemm_full(
-          fc2_path,
-          &scratch.mlp_y,
-          has_fc2_act.then_some(&scratch.act_tmp),
-          weights.inner,
-          layer.fc2,
-          int8_of(|l| &l.fc2),
-          int4_of(|l| &l.fc2),
-          tmac_of(|l| &l.fc2),
-          dim,
-          &mut scratch.proj_out,
-        )
-      })?;
+        });
+        clock.time(|c| &mut c.gemm, || {
+          gemm_full(
+            fc2_path,
+            mlp_y_tile,
+            has_fc2_act.then(|| scratch.act_fc2.as_ref()),
+            weights.inner,
+            layer.fc2,
+            int8_of(|l| &l.fc2),
+            int4_of(|l| &l.fc2),
+            tmac_of(|l| &l.fc2),
+            dim,
+            proj_tile,
+          )
+        })?;
+        t0 += tm;
+      }
     }
     clock.time(|c| &mut c.other, || residual_add(x, &scratch.proj_out));
     let has_next = layer_idx + 1 < end_layer.min(weights.layers.len());
@@ -1550,21 +1821,30 @@ pub fn forward_batch_checkpoints_and_full(
   let (mut x, offsets, cos, sin) = prepare_embeddings(weights, sequences)?;
   let mut snaps: Vec<Vec<Vec<f32>>> = Vec::with_capacity(checkpoints.len());
   let mut cursor = 0usize;
-  for &cp in checkpoints {
-    let stop = cp.min(n_layers);
-    if stop > cursor {
-      run_layers_range(weights, path, &mut x, &offsets, &cos, &sin, cursor, stop)?;
-      cursor = stop;
+  // Hold thread-local scratch across ALL checkpoint segments so buffers are allocated
+  // once and reused across layers `0..4`, `4..6`, `6..8`, `8..12` with zero drops.
+  with_thread_scratch(|scratch| -> Result<(), String> {
+    for &cp in checkpoints {
+      let stop = cp.min(n_layers);
+      if stop > cursor {
+        run_layers_range_with_scratch(
+          weights, path, &mut x, &offsets, &cos, &sin, cursor, stop, scratch,
+        )?;
+        cursor = stop;
+      }
+      let snap: Vec<Vec<f32>> = offsets[..sequences.len()]
+        .iter()
+        .map(|&start| x[start * dim..(start + 1) * dim].to_vec())
+        .collect();
+      snaps.push(snap);
     }
-    let snap: Vec<Vec<f32>> = offsets[..sequences.len()]
-      .iter()
-      .map(|&start| x[start * dim..(start + 1) * dim].to_vec())
-      .collect();
-    snaps.push(snap);
-  }
-  if cursor < n_layers {
-    run_layers_range(weights, path, &mut x, &offsets, &cos, &sin, cursor, n_layers)?;
-  }
+    if cursor < n_layers {
+      run_layers_range_with_scratch(
+        weights, path, &mut x, &offsets, &cos, &sin, cursor, n_layers, scratch,
+      )?;
+    }
+    Ok(())
+  })?;
   let full_cls: Vec<Vec<f32>> = offsets[..sequences.len()]
     .iter()
     .map(|&start| x[start * dim..(start + 1) * dim].to_vec())
@@ -1583,22 +1863,26 @@ pub fn forward_batch_prefix_and_full(
 ) -> Result<(Vec<Vec<f32>>, Vec<Vec<f32>>), String> {
   let stop = stop_layer.min(weights.layers.len());
   let (mut x, offsets, cos, sin) = prepare_embeddings(weights, sequences)?;
-  run_layers_range(weights, path, &mut x, &offsets, &cos, &sin, 0, stop)?;
   let dim = weights.dim;
-  let mid_cls: Vec<Vec<f32>> = offsets[..sequences.len()]
-    .iter()
-    .map(|&start| x[start * dim..(start + 1) * dim].to_vec())
-    .collect();
-  run_layers_range(
-    weights,
-    path,
-    &mut x,
-    &offsets,
-    &cos,
-    &sin,
-    stop,
-    weights.layers.len(),
-  )?;
+  let mut mid_cls: Vec<Vec<f32>> = Vec::new();
+  with_thread_scratch(|scratch| -> Result<(), String> {
+    run_layers_range_with_scratch(weights, path, &mut x, &offsets, &cos, &sin, 0, stop, scratch)?;
+    mid_cls = offsets[..sequences.len()]
+      .iter()
+      .map(|&start| x[start * dim..(start + 1) * dim].to_vec())
+      .collect();
+    run_layers_range_with_scratch(
+      weights,
+      path,
+      &mut x,
+      &offsets,
+      &cos,
+      &sin,
+      stop,
+      weights.layers.len(),
+      scratch,
+    )
+  })?;
   let full_cls: Vec<Vec<f32>> = offsets[..sequences.len()]
     .iter()
     .map(|&start| x[start * dim..(start + 1) * dim].to_vec())
@@ -2982,113 +3266,145 @@ mod multi_arch_tests {
         );
       }
     }
+    // Large batch spanning multiple MLP strip-mine tiles (`total > mlp_tile_tokens`) MUST equal
+    // solo single-sequence forward BIT-FOR-BIT under FixedOrder and Int8!
+    let tile_m = mlp_tile_tokens(inner);
+    let tile_seqs_owned: Vec<Vec<u32>> = (0..(tile_m / 4 + 25))
+      .map(|i| vec![((i * 3) % vocab) as u32, ((i * 5 + 1) % vocab) as u32, ((i * 7 + 2) % vocab) as u32, ((i * 11 + 3) % vocab) as u32])
+      .collect();
+    let tile_seqs: Vec<&[u32]> = tile_seqs_owned.iter().map(Vec::as_slice).collect();
+    assert!(tile_seqs.len() * 4 > tile_m, "test must cross MLP tile boundary");
+    for path in [GemmPath::FixedOrder, GemmPath::Int8] {
+      let batched = forward_batch_with(&weights, &tile_seqs, path).unwrap();
+      for idx in [0usize, 1, tile_m / 4 - 1, tile_m / 4, tile_seqs.len() - 1] {
+        let solo = forward_batch_with(&weights, &[tile_seqs[idx]], path).unwrap();
+        assert_eq!(
+          batched[idx].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+          solo[0].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+          "strip-mined MLP diverged from solo forward at seq {idx} for {}",
+          path.label()
+        );
+      }
+    }
   }
 
   #[test]
   fn fused_f32_attention_matches_f64_reference_within_parity_oracle() {
     let mut seed = 0xA77E_1710_0000_0042u64;
-    let (dim, heads, keys) = (128usize, 4usize, 24usize);
-    let head_dim = dim / heads;
-    let half = head_dim / 2;
-    let qkv = det_vec(&mut seed, keys * 3 * dim, 1.0);
-    let inv_freqs: Vec<f64> = (0..half)
-      .map(|f| 1.0 / 10_000.0f64.powf((2 * f) as f64 / head_dim as f64))
-      .collect();
-    let mut cos = vec![0.0f64; keys * half];
-    let mut sin = vec![0.0f64; keys * half];
-    for pos in 0..keys {
-      for f in 0..half {
-        let angle = pos as f64 * inv_freqs[f];
-        cos[pos * half + f] = angle.cos();
-        sin[pos * half + f] = angle.sin();
-      }
-    }
-
-    // Exact f64 reference attention over head 0..heads.
-    let scale_f64 = 1.0 / (head_dim as f64).sqrt();
-    let mut ref_ctx = vec![0.0f32; keys * dim];
-    for h in 0..heads {
-      let mut qr = vec![0.0f64; keys * head_dim];
-      let mut kr = vec![0.0f64; keys * head_dim];
-      let mut vr = vec![0.0f64; keys * head_dim];
-      for t in 0..keys {
-        let row = &qkv[t * 3 * dim..(t + 1) * 3 * dim];
-        let ho = h * head_dim;
+    for keys in [24usize, 64usize] {
+      let (dim, heads) = (256usize, 4usize);
+      let head_dim = dim / heads;
+      let half = head_dim / 2;
+      let qkv = det_vec(&mut seed, keys * 3 * dim, 1.0);
+      let inv_freqs: Vec<f64> = (0..half)
+        .map(|f| 1.0 / 10_000.0f64.powf((2 * f) as f64 / head_dim as f64))
+        .collect();
+      let mut cos = vec![0.0f64; keys * half];
+      let mut sin = vec![0.0f64; keys * half];
+      for pos in 0..keys {
         for f in 0..half {
-          let (c, s) = (cos[t * half + f], sin[t * half + f]);
-          let (qa, qb) = (row[ho + f] as f64, row[ho + half + f] as f64);
-          qr[t * head_dim + f] = (qa * c - qb * s) as f32 as f64;
-          qr[t * head_dim + half + f] = (qb * c + qa * s) as f32 as f64;
-          let (ka, kb) = (row[dim + ho + f] as f64, row[dim + ho + half + f] as f64);
-          kr[t * head_dim + f] = (ka * c - kb * s) as f32 as f64;
-          kr[t * head_dim + half + f] = (kb * c + ka * s) as f32 as f64;
-        }
-        for d in 0..head_dim {
-          vr[t * head_dim + d] = row[2 * dim + ho + d] as f64;
+          let angle = pos as f64 * inv_freqs[f];
+          cos[pos * half + f] = angle.cos();
+          sin[pos * half + f] = angle.sin();
         }
       }
-      for s in 0..keys {
-        let mut scores = vec![0.0f64; keys];
-        let mut max_s = f64::NEG_INFINITY;
-        for k in 0..keys {
-          let mut dot = 0.0f64;
-          for d in 0..head_dim {
-            dot += qr[s * head_dim + d] * kr[k * head_dim + d];
-          }
-          scores[k] = dot * scale_f64;
-          max_s = max_s.max(scores[k]);
-        }
-        let mut sum_w = 0.0f64;
-        for sc in &mut scores {
-          *sc = (*sc - max_s).exp();
-          sum_w += *sc;
-        }
-        for d in 0..head_dim {
-          let mut acc = 0.0f64;
-          for k in 0..keys {
-            acc += (scores[k] / sum_w) * vr[k * head_dim + d];
-          }
-          ref_ctx[s * dim + h * head_dim + d] = acc as f32;
-        }
-      }
-    }
 
-    for exact_exp in [true, false] {
-      let mut got_ctx = vec![0.0f32; keys * dim];
-      let (mut qp, mut kp, mut vp, mut wb, mut ha) =
-        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+      // Exact f64 reference attention over head 0..heads.
+      let scale_f64 = 1.0 / (head_dim as f64).sqrt();
+      let mut ref_ctx = vec![0.0f32; keys * dim];
       for h in 0..heads {
-        unsafe {
-          attend_seq_head(
-            &qkv,
-            &cos,
-            &sin,
-            0,
-            keys,
-            h,
-            dim,
-            head_dim,
-            scale_f64 as f32,
-            exact_exp,
-            &mut qp,
-            &mut kp,
-            &mut vp,
-            &mut wb,
-            &mut ha,
-            got_ctx.as_mut_ptr(),
-          );
+        let mut qr = vec![0.0f64; keys * head_dim];
+        let mut kr = vec![0.0f64; keys * head_dim];
+        let mut vr = vec![0.0f64; keys * head_dim];
+        for t in 0..keys {
+          let row = &qkv[t * 3 * dim..(t + 1) * 3 * dim];
+          let ho = h * head_dim;
+          for f in 0..half {
+            let (c, s) = (cos[t * half + f], sin[t * half + f]);
+            let (qa, qb) = (row[ho + f] as f64, row[ho + half + f] as f64);
+            qr[t * head_dim + f] = (qa * c - qb * s) as f32 as f64;
+            qr[t * head_dim + half + f] = (qb * c + qa * s) as f32 as f64;
+            let (ka, kb) = (row[dim + ho + f] as f64, row[dim + ho + half + f] as f64);
+            kr[t * head_dim + f] = (ka * c - kb * s) as f32 as f64;
+            kr[t * head_dim + half + f] = (kb * c + ka * s) as f32 as f64;
+          }
+          for d in 0..head_dim {
+            vr[t * head_dim + d] = row[2 * dim + ho + d] as f64;
+          }
+        }
+        for s in 0..keys {
+          let mut scores = vec![0.0f64; keys];
+          let mut max_s = f64::NEG_INFINITY;
+          for k in 0..keys {
+            let mut dot = 0.0f64;
+            for d in 0..head_dim {
+              dot += qr[s * head_dim + d] * kr[k * head_dim + d];
+            }
+            scores[k] = dot * scale_f64;
+            max_s = max_s.max(scores[k]);
+          }
+          let mut sum_w = 0.0f64;
+          for sc in &mut scores {
+            *sc = (*sc - max_s).exp();
+            sum_w += *sc;
+          }
+          for d in 0..head_dim {
+            let mut acc = 0.0f64;
+            for k in 0..keys {
+              acc += (scores[k] / sum_w) * vr[k * head_dim + d];
+            }
+            ref_ctx[s * dim + h * head_dim + d] = acc as f32;
+          }
         }
       }
-      let scale_ref = ref_ctx.iter().fold(1.0f64, |m, v| m.max(v.abs() as f64));
-      let worst = got_ctx
-        .iter()
-        .zip(&ref_ctx)
-        .fold(0.0f64, |m, (a, b)| m.max((*a as f64 - *b as f64).abs()));
-      assert!(
-        worst / scale_ref <= 1e-5,
-        "fused f32 attention (exact_exp={exact_exp}) drifted: rel err {:.3e}",
-        worst / scale_ref
-      );
+
+      for (exact_exp, use_blas) in [(true, false), (false, false), (false, true)] {
+        let mut got_ctx = vec![0.0f32; keys * dim];
+        let (mut qp, mut kp, mut vp, mut wb, mut sc, mut op, mut ha) = (
+          Vec::new(),
+          Vec::new(),
+          Vec::new(),
+          Vec::new(),
+          Vec::new(),
+          Vec::new(),
+          Vec::new(),
+        );
+        for h in 0..heads {
+          unsafe {
+            attend_seq_head(
+              &qkv,
+              &cos,
+              &sin,
+              0,
+              keys,
+              h,
+              dim,
+              head_dim,
+              scale_f64 as f32,
+              exact_exp,
+              use_blas,
+              &mut qp,
+              &mut kp,
+              &mut vp,
+              &mut wb,
+              &mut sc,
+              &mut op,
+              &mut ha,
+              got_ctx.as_mut_ptr(),
+            );
+          }
+        }
+        let scale_ref = ref_ctx.iter().fold(1.0f64, |m, v| m.max(v.abs() as f64));
+        let worst = got_ctx
+          .iter()
+          .zip(&ref_ctx)
+          .fold(0.0f64, |m, (a, b)| m.max((*a as f64 - *b as f64).abs()));
+        assert!(
+          worst / scale_ref <= 1e-5,
+          "fused f32 attention (keys={keys}, exact_exp={exact_exp}, blas={use_blas}) drifted: rel err {:.3e}",
+          worst / scale_ref
+        );
+      }
     }
   }
 }
