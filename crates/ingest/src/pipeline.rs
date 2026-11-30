@@ -1882,35 +1882,40 @@ thread_local! {
     const { std::cell::Cell::new(None) };
 }
 
-/// Stack-scoped guard arming direct-apply on the current worker thread across `work()`.
-struct DirectApplyGuard<'a>(std::marker::PhantomData<(&'a mut (), *const ())>);
+/// Arms direct-apply on the current thread strictly for the dynamic extent of `body`,
+/// clearing or restoring the thread-local hook on return or unwind so `f` cannot outlive
+/// its stack frame and no caller can forget the guard.
+fn with_direct_apply<F, R>(mut f: F, body: impl FnOnce() -> R) -> R
+where
+  F: FnMut(&crate::product::ExtractedParts<'_>, usize, usize),
+{
+  unsafe fn trampoline<F: FnMut(&crate::product::ExtractedParts<'_>, usize, usize)>(
+    ctx: *mut (),
+    parts: &crate::product::ExtractedParts<'_>,
+    buf_ptr: usize,
+    buf_len: usize,
+  ) {
+    // SAFETY: `ctx` points to `f` in `with_direct_apply`'s stack frame, which stays live
+    // until `Guard` drops before `with_direct_apply` returns or unwinds;
+    // `try_direct_apply_encoded` takes the hook before invoking so access is exclusive.
+    unsafe { (&mut *ctx.cast::<F>())(parts, buf_ptr, buf_len) };
+  }
 
-impl<'a> DirectApplyGuard<'a> {
-  fn arm<F: FnMut(&crate::product::ExtractedParts<'_>, usize, usize) + 'a>(f: &'a mut F) -> Self {
-    unsafe fn trampoline<F: FnMut(&crate::product::ExtractedParts<'_>, usize, usize)>(
-      ctx: *mut (),
-      parts: &crate::product::ExtractedParts<'_>,
-      buf_ptr: usize,
-      buf_len: usize,
-    ) {
-      // SAFETY: `ctx` points to the live stack closure `f` for `'a` while
-      // `DirectApplyGuard<'a>` is live, and `try_direct_apply_encoded` takes the hook before invoking.
-      unsafe { (&mut *ctx.cast::<F>())(parts, buf_ptr, buf_len) };
+  struct Guard(Option<DirectApplyHook>);
+  impl Drop for Guard {
+    fn drop(&mut self) {
+      DIRECT_APPLY.with(|slot| slot.set(self.0));
     }
-    DIRECT_APPLY.with(|slot| {
-      slot.set(Some(DirectApplyHook {
-        ctx: (f as *mut F).cast::<()>(),
-        invoke: trampoline::<F>,
-      }));
-    });
-    Self(std::marker::PhantomData)
   }
-}
 
-impl Drop for DirectApplyGuard<'_> {
-  fn drop(&mut self) {
-    DIRECT_APPLY.with(|slot| slot.set(None));
-  }
+  let prev = DIRECT_APPLY.with(|slot| {
+    slot.replace(Some(DirectApplyHook {
+      ctx: (&mut f as *mut F).cast::<()>(),
+      invoke: trampoline::<F>,
+    }))
+  });
+  let _guard = Guard(prev);
+  body()
 }
 
 /// Invoked by `product::encode_parts_into` once `.vpb` encoding succeeds: if a streaming
@@ -1922,8 +1927,8 @@ pub(crate) fn try_direct_apply_encoded(
 ) {
   let hook = DIRECT_APPLY.with(|slot| slot.take());
   if let Some(hook) = hook {
-    // SAFETY: `DirectApplyGuard` guarantees `hook.ctx` is live on this thread's stack and
-    // `slot.take()` guarantees exclusive access with no re-entrancy.
+    // SAFETY: `with_direct_apply` keeps `hook.ctx` live on this thread's stack until its
+    // local `Guard` drops, and `slot.take()` guarantees exclusive access with no re-entrancy.
     unsafe { (hook.invoke)(hook.ctx, parts, buf_ptr, buf_len) };
   }
 }
@@ -3308,22 +3313,20 @@ where
             scratch.set_size_hint(entry.size);
             let mut giant_arena = (entry.size > GIANT_CLEANUP_BYTES).then(GiantArenaGuard::enter);
             let mut direct_applied: Option<(usize, usize, Slot<'i>)> = None;
-            let work_outcome = {
-              let mut apply_direct =
-                |parts: &crate::product::ExtractedParts<'_>, buf_ptr: usize, buf_len: usize| {
-                  let sizes = apply_sizes(&entry.path, &parts.items, parts.refs.len());
-                  let slot = apply_one(
-                    &mut |w, r, f| {
-                      apply_extracted_parts_with_args(interner, &entry.path, parts, w, r, Some(f));
-                    },
-                    true,
-                    sizes,
-                  );
-                  direct_applied = Some((buf_ptr, buf_len, slot));
-                };
-              let _guard = DirectApplyGuard::arm(&mut apply_direct);
-              work(entry, &mut scratch)
-            };
+            let work_outcome = with_direct_apply(
+              |parts: &crate::product::ExtractedParts<'_>, buf_ptr: usize, buf_len: usize| {
+                let sizes = apply_sizes(&entry.path, &parts.items, parts.refs.len());
+                let slot = apply_one(
+                  &mut |w, r, f| {
+                    apply_extracted_parts_with_args(interner, &entry.path, parts, w, r, Some(f));
+                  },
+                  true,
+                  sizes,
+                );
+                direct_applied = Some((buf_ptr, buf_len, slot));
+              },
+              || work(entry, &mut scratch),
+            );
             let was_fresh_parse = matches!(
               &work_outcome,
               Ok(StreamWork::Parsed(..) | StreamWork::ParsedEncoded(..))

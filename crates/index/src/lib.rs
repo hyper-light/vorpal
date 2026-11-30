@@ -2132,7 +2132,7 @@ pub(crate) fn commit_generation(root: &Path, prior: &Path, staging: PathBuf) -> 
     ] {
       let _ = fs::remove_file(root.join(scratch));
     }
-    for scratch_dir in ["train.scratch", "retrofit.scratch"] {
+    for scratch_dir in ["train.scratch", "retrofit.scratch", "distill.scratch"] {
       let _ = fs::remove_dir_all(root.join(scratch_dir));
     }
   }
@@ -4085,7 +4085,7 @@ fn ensure_ann(
       sketch::SketchSidecar::build(&kg, index_dir, current).ok()
     };
     if !abbrev::is_fresh(index_dir, current) {
-      let _ = abbrev::AbbrevTable::build(&kg, index_dir, current, sketch.as_ref());
+      abbrev::AbbrevTable::build(&kg, index_dir, current, sketch.as_ref())?;
     }
     // The vector tier is current, but the lexical tier heals independently (it can be
     // missing on indexes warmed by older builds, or after a partial cleanup).
@@ -4139,19 +4139,27 @@ fn ensure_ann(
     };
     let commit_pairs = miner
       .map(|miner| miner.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+      .transpose()?
       .unwrap_or_default();
     let abbrev = if abbrev_fresh {
       abbrev::AbbrevTable::load(index_dir, current)
     } else {
-      abbrev::AbbrevTable::build_with_commit_pairs(&kg, index_dir, current, sketch.as_ref(), &commit_pairs).ok()
+      abbrev::AbbrevTable::build_with_commit_pairs(
+        &kg,
+        index_dir,
+        current,
+        sketch.as_ref(),
+        &commit_pairs,
+      )
+      .ok()
     };
     let commit_pairs = if selection == SemanticTier::Learned {
       commit_pairs
     } else {
       Vec::new()
     };
-    (sketch, abbrev, commit_pairs)
-  });
+    Ok::<_, Box<dyn Error>>((sketch, abbrev, commit_pairs))
+  })?;
   // Build under the SELECTED tier. A learned selection whose corpus is below the
   // learned tier's floor falls back to lexical with the reason STATED in the persisted
   // record — never a silent zero.
@@ -4265,15 +4273,15 @@ fn ensure_ann(
 /// deterministic pipeline.
 const LEARNED_TRAIN_SEED: u64 = 1;
 
-/// Item 15: commit-subject ↔ symbol-name parallel pairs from git history (silently
-/// empty on non-git trees or shallow clones) — the input of both the abbreviation miner's
-/// PMI bridges and learned training.
-fn repo_commit_pairs(kg: &Kg) -> Vec<(String, String)> {
+/// Item 15: commit-subject ↔ symbol-name parallel pairs from git history (`Ok(empty)` on
+/// non-git trees or repos with no commits; `Err` on real or transient `git` failures so
+/// warms never publish a degraded model as fresh) — shared by `abbrev.bin` and learned training.
+fn repo_commit_pairs(kg: &Kg) -> Result<Vec<(String, String)>, String> {
   let src_root = embedding_root(kg);
   if src_root.is_empty() {
-    return Vec::new();
+    return Ok(Vec::new());
   }
-  cochange::commit_symbol_pairs(Path::new(&src_root), kg)
+  cochange::commit_symbol_pairs_checked(Path::new(&src_root), kg)
 }
 
 /// Token pairs produced for a run of ids, in production order, in one reusable arena.
@@ -5415,8 +5423,9 @@ fn check_scratch_space(scratch_dir: &Path, name: &str, bytes: usize) -> Result<(
 /// Components per retrofit stripe: one 128 B cache line of f32 — the largest line among
 /// supported targets (Apple Silicon 128 B, x86-64 64 B), so every random neighbor read
 /// fetches only components the sweep uses, and the same on every host. The width must
-/// not depend on the machine: each stripe converges to its own floor, so a host-derived
-/// width would make the refined rows (and the tier) differ across machines.
+/// stay host-independent: `retrofit_striped_in` folds per-stripe Ψ terms into the
+/// shared global stopping criterion in stripe order, so a host-derived width would alter
+/// floating-point reduction order across machines.
 const RETROFIT_STRIPE_COMPONENTS: usize = 128 / std::mem::size_of::<f32>();
 
 /// A `rows × dim` f32 matrix held on disk as component stripes: stripe `s` is the file

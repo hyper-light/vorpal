@@ -19,12 +19,12 @@
 //!      `W(B) = |B|·max(B) - Σ(B)` by ≥ 50% (zero arbitrary score cutoffs, zero recursion),
 //!      preserving **100% bit-identical** BM25F ranking vs exhaustive!
 //!
-//! Layout (`postings.bin` v5, little-endian, deterministic, atomic tmp+rename):
-//!   `[VPST][version u32 = 5][stamp u64][node_count u64][doc_count u64]`
+//! Layout (`postings.bin` v8, little-endian, deterministic, atomic tmp+rename):
+//!   `[VPST][version u32 = 8][stamp u64][node_count u64][doc_count u64]`
 //!   `[avgdl_0 f64][avgdl_1 f64][avgdl_2 f64][token_count u64]`
 //!   `doc_lengths_bp: node_count × [u8; 3]` (lengths indexed by `bp_id`)
 //!   `bp_run_count: u64`, `bp_runs: bp_run_count × { orig_start u32, len u32 }` (RLE bijection `bp_id → orig_node_id`)
-//!   `token_table: token_count × { token_len u16, token bytes, df u32, max_tf_score f32, block_start u32, block_count u32 }`
+//!   `token_table: token_count × { token_len u16, token bytes (raw tokens + '\x01'-prefixed canonical stems), df u32, max_tf_score f32, block_start u32, block_count u32 }`
 //!   `blocks_count u64`
 //!   `blocks: blocks_count × { max_doc_id u32, max_block_tf f32, payload_offset u64, count_flags u32 }`
 //!   `payload: adaptive SIMD-BP16 mini-frame bitpacked / LEB128 varint doc_ids + packed [tf0, tf1, tf2] column`.
@@ -2475,7 +2475,7 @@ impl<'a> BmwCursor<'a> {
   }
 }
 
-/// A loaded v6 zero-copy mmap BP + adaptive SIMD-BP16 + VBMW BM25F posting index.
+/// A loaded v8 zero-copy mmap BP + adaptive SIMD-BP16 + VBMW BM25F posting index.
 /// `lengths`, `blocks`, and `payload` stay zero-copy inside `store` (eliminating ~220 MiB
 /// permanent RSS and ~440 MiB open peak at Linux kernel scale).
 pub struct Postings {
@@ -2532,7 +2532,7 @@ impl Postings {
     self.orig_starts[r].wrapping_add(bp.wrapping_sub(self.bp_starts[r]))
   }
 
-  /// Zero-copy mmap load of `dir`'s posting index if present, v6, and structurally sound.
+  /// Zero-copy mmap load of `dir`'s posting index if present, v8, and structurally sound.
   /// `None` is always safe: callers fall back to exhaustive scans.
   pub fn load(dir: &Path) -> Option<Postings> {
     let path = dir.join("postings.bin");

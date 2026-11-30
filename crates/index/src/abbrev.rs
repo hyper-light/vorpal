@@ -590,8 +590,8 @@ impl AbbrevTable {
     Self::build_inner(kg, dir, base_stamp, sketch, None)
   }
 
-  /// Mine `abbrev.bin` using pre-mined `commit_pairs` (`cochange::commit_symbol_pairs` over
-  /// [`crate::embedding_root`]; empty off git) shared with learned training.
+  /// Mine `abbrev.bin` using pre-mined `commit_pairs` (`cochange::commit_symbol_pairs_checked`
+  /// over [`crate::embedding_root`]; empty off git) shared with learned training.
   pub(crate) fn build_with_commit_pairs(
     kg: &Kg,
     dir: &Path,
@@ -641,7 +641,7 @@ impl AbbrevTable {
         let pairs = match commit_pairs {
           Some(pairs) => pairs,
           None => {
-            owned_pairs = crate::repo_commit_pairs(kg);
+            owned_pairs = crate::repo_commit_pairs(kg).map_err(io::Error::other)?;
             &owned_pairs
           }
         };
