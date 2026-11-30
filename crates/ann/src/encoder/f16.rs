@@ -91,13 +91,14 @@ pub fn decode_f16_le_to_f32(raw: &[u8], out: &mut [f32]) {
 fn decode_f16_le_chunk(raw: &[u8], out: &mut [f32]) {
   #[cfg(target_arch = "aarch64")]
   {
-    let n = out.len();
+    let n = out.len().min(raw.len() / 2);
     let vec32_n = n & !31usize;
     let vec8_n = n & !7usize;
     let src_ptr = raw.as_ptr();
     let dst_ptr = out.as_mut_ptr();
     let mut i = 0usize;
     // SAFETY: `aarch64` guarantees base ARMv8.0 AdvSIMD (`ldp`, `ldr`, `fcvtl`, `fcvtl2`, `stp`).
+    // `n <= out.len()` and `2 * n <= raw.len()` for any inputs, so
     // `i + 32 <= n` guarantees 64 readable source bytes and 32 writable destination `f32`s;
     // `i + 8 <= n` guarantees 16 readable source bytes and 8 writable destination `f32`s.
     unsafe {
