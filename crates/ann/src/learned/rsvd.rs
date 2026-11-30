@@ -445,12 +445,27 @@ const GEMM_TILE_ROWS: usize = 128;
 
 #[cfg(target_os = "macos")]
 mod blas_f64 {
+  use std::cell::Cell;
+  use std::ffi::{c_char, c_int, c_void};
+  use std::sync::OnceLock;
+
   pub const CBLAS_ROW_MAJOR: i32 = 101;
   pub const CBLAS_NO_TRANS: i32 = 111;
   pub const CBLAS_TRANS: i32 = 112;
   pub const CBLAS_UPPER: i32 = 121;
   pub const CBLAS_NON_UNIT: i32 = 131;
   pub const CBLAS_RIGHT: i32 = 142;
+
+  /// `RTLD_DEFAULT` from `/usr/include/dlfcn.h` (`((void *) -2)` on macOS).
+  const RTLD_DEFAULT: *mut c_void = (-2isize) as *mut c_void;
+  /// `BLAS_THREADING_SINGLE_THREADED` from `vecLib/thread_api.h` (`= 1`).
+  const BLAS_THREADING_SINGLE_THREADED: u32 = 1;
+
+  type BlasSetThreadingFn = unsafe extern "C" fn(u32) -> c_int;
+
+  unsafe extern "C" {
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+  }
 
   #[link(name = "Accelerate", kind = "framework")]
   unsafe extern "C" {
@@ -500,6 +515,40 @@ mod blas_f64 {
       ldb: i32,
     );
   }
+
+  fn resolve_set_threading() -> Option<BlasSetThreadingFn> {
+    static RESOLVED: OnceLock<Option<BlasSetThreadingFn>> = OnceLock::new();
+    *RESOLVED.get_or_init(|| {
+      // SAFETY: `RTLD_DEFAULT` and NUL-terminated symbol name are valid `dlsym` arguments;
+      // on macOS 15+, `BLASSetThreading` has C ABI `int (unsigned int)`.
+      let ptr = unsafe { dlsym(RTLD_DEFAULT, c"BLASSetThreading".as_ptr()) };
+      if ptr.is_null() {
+        None
+      } else {
+        Some(unsafe { std::mem::transmute::<*mut c_void, BlasSetThreadingFn>(ptr) })
+      }
+    })
+  }
+
+  /// Put the calling Rayon thread into `BLAS_THREADING_SINGLE_THREADED` once (per-thread TLS
+  /// per `vecLib/thread_api.h`) so Accelerate never spawns nested GCD pools inside Rayon loops.
+  #[inline]
+  pub fn ensure_thread_single_threaded() {
+    thread_local! {
+      static DONE: Cell<bool> = const { Cell::new(false) };
+    }
+    DONE.with(|done| {
+      if !done.get() {
+        done.set(true);
+        if let Some(set_fn) = resolve_set_threading() {
+          // SAFETY: `BLASSetThreading(1)` updates the calling thread's TLS Accelerate mode.
+          unsafe {
+            let _ = set_fn(BLAS_THREADING_SINGLE_THREADED);
+          }
+        }
+      }
+    });
+  }
 }
 
 /// Accumulate `acc += tileᵀ * tile` into upper triangle of `acc` (`cols × cols`),
@@ -512,6 +561,7 @@ fn dsyrk_upper_accum(tile: &[f64], rows: usize, cols: usize, acc: &mut [f64]) {
   {
     debug_assert_eq!(tile.len(), rows * cols);
     debug_assert_eq!(acc.len(), cols * cols);
+    blas_f64::ensure_thread_single_threaded();
     // SAFETY: slice bounds match `rows × cols` and `cols × cols` row-major buffers.
     unsafe {
       blas_f64::cblas_dsyrk(
@@ -630,6 +680,7 @@ fn dgemm_at_b_accum(a: &[f64], b: &[f64], rows: usize, ka: usize, kb: usize, acc
     debug_assert_eq!(a.len(), rows * ka);
     debug_assert_eq!(b.len(), rows * kb);
     debug_assert_eq!(acc.len(), ka * kb);
+    blas_f64::ensure_thread_single_threaded();
     // SAFETY: dimensions match row-major buffers `a`, `b`, `acc`.
     unsafe {
       blas_f64::cblas_dgemm(
@@ -756,6 +807,7 @@ fn dgemm_ab_into(a: &[f64], b: &[f64], m: usize, n: usize, k: usize, beta: f64, 
     debug_assert_eq!(a.len(), m * k);
     debug_assert_eq!(b.len(), k * n);
     debug_assert_eq!(c.len(), m * n);
+    blas_f64::ensure_thread_single_threaded();
     // SAFETY: dimensions match row-major slices `a`, `b`, `c`.
     unsafe {
       blas_f64::cblas_dgemm(
@@ -808,6 +860,7 @@ fn dtrsm_right_upper(r_upper: &[f64], rank: usize, tile: &mut [f64], rows: usize
   {
     debug_assert_eq!(r_upper.len(), rank * rank);
     debug_assert_eq!(tile.len(), rows * rank);
+    blas_f64::ensure_thread_single_threaded();
     // SAFETY: dimensions match row-major buffers `r_upper` and `tile`.
     unsafe {
       blas_f64::cblas_dtrsm(
