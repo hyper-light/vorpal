@@ -479,6 +479,10 @@ fn write_via_tmp(
   Ok(())
 }
 
+fn is_ascii_digits(s: &str) -> bool {
+  !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// Remove `write_via_tmp` temps for `name` in `dir` whose writer process has exited.
 fn reclaim_dead_writer_temps(dir: &Path, name: &str, own_pid: u32) {
   let Ok(entries) = fs::read_dir(dir) else {
@@ -492,6 +496,7 @@ fn reclaim_dead_writer_temps(dir: &Path, name: &str, own_pid: u32) {
       .and_then(|n| n.strip_prefix(prefix.as_str()))
       .and_then(|rest| rest.strip_suffix(".tmp"))
       .and_then(|rest| rest.split_once('.'))
+      .filter(|(pid, seq)| is_ascii_digits(pid) && is_ascii_digits(seq))
       .filter(|(_, seq)| seq.parse::<u64>().is_ok())
       .and_then(|(pid, _)| pid.parse::<u32>().ok());
     if let Some(pid) = owner
@@ -1728,10 +1733,14 @@ impl Kg {
         let heap_tmp = dir.join("strings.heap.tmp");
         #[cfg(unix)]
         let can_rename = {
+          use std::os::unix::fs::MetadataExt;
           let _ = staged_path;
           !published.load(Ordering::Acquire)
-            && FileIdentity::of_file(file)
-              .is_some_and(|id| FileIdentity::of_path(&heap_tmp) == Some(id))
+            && FileIdentity::of_file(file).is_some_and(|id| {
+              fs::symlink_metadata(&heap_tmp).ok().is_some_and(|m| {
+                m.file_type().is_file() && m.nlink() == 1 && FileIdentity::from_metadata(&m) == id
+              })
+            })
         };
         #[cfg(not(unix))]
         let can_rename = {
@@ -1746,7 +1755,10 @@ impl Kg {
         };
         if can_rename && !published.swap(true, Ordering::AcqRel) {
           match replace_file(&heap_tmp, &heap_final) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+              reclaim_dead_writer_temps(dir, "strings.heap", std::process::id());
+              Ok(())
+            }
             Err(err) if err.kind() == io::ErrorKind::NotFound => copy_heap(),
             Err(err) => {
               published.store(false, Ordering::Release);
@@ -1760,6 +1772,7 @@ impl Kg {
       #[cfg(unix)]
       (HeapOrigin::Loaded { identity, .. }, _) => {
         if identity.is_some_and(|id| FileIdentity::of_path(&heap_final) == Some(id)) {
+          reclaim_dead_writer_temps(dir, "strings.heap", std::process::id());
           Ok(())
         } else {
           copy_heap()
@@ -3098,5 +3111,100 @@ mod flat_save_tests {
     assert!(!staged.exists(), "the staged tmp must not be orphaned");
     let loaded = Kg::load(dir).expect("reload");
     assert_eq!(loaded.node_name(NodeId::new(1)), Some("alpha"));
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn streamed_flat_save_copies_instead_of_renaming_hardlinked_tmp() {
+    use std::os::unix::fs::MetadataExt;
+    let root = TestDir::new("streamed-hardlink-tmp");
+    let dir_a = root.path().join("a");
+    let dir_b = root.path().join("b");
+    fs::create_dir_all(&dir_a).expect("create a");
+    fs::create_dir_all(&dir_b).expect("create b");
+    let tmp_a = dir_a.join("strings.heap.tmp");
+    let kg = build_streamed(&tmp_a, populate_alpha);
+    fs::hard_link(&tmp_a, dir_b.join("strings.heap.tmp"))
+      .expect("hard_link a/strings.heap.tmp -> b/strings.heap.tmp");
+
+    kg.save(&dir_b).expect("save into b");
+
+    let heap_b_meta = fs::symlink_metadata(dir_b.join("strings.heap")).expect("b heap meta");
+    assert!(heap_b_meta.file_type().is_file());
+    assert_eq!(heap_b_meta.nlink(), 1, "b/strings.heap must not share an inode with a/strings.heap.tmp");
+
+    let mut reuse = KgWriter::new();
+    reuse.stream_heap_to(&tmp_a).expect("restage a's tmp");
+    populate_beta(&mut reuse);
+    reuse.finalize_streamed_heap().expect("finalize restage");
+
+    let reloaded_b = Kg::load(&dir_b).expect("reload b");
+    assert_eq!(reloaded_b.node_name(NodeId::new(1)), Some("alpha"));
+    assert_eq!(reloaded_b.node_path(NodeId::new(1)), Some("/repo/a.c"));
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn flat_save_fast_paths_reclaim_dead_writer_temps_and_reject_signed_grammar() {
+    let mut exited = std::process::Command::new("true").spawn().expect("spawn true");
+    let dead_pid = exited.id();
+    exited.wait().expect("reap true");
+    let live_pid = std::os::unix::process::parent_id();
+
+    // Streamed zero-copy rename fast path
+    {
+      let root = TestDir::new("streamed-fastpath-reclaim");
+      let dir = root.path();
+      let staged = dir.join("strings.heap.tmp");
+      let kg = build_streamed(&staged, populate_alpha);
+      let staged_id = super::FileIdentity::of_path(&staged).expect("staged id");
+      let dead = dir.join(format!(".strings.heap.{dead_pid}.0.tmp"));
+      let signed_pid = dir.join(format!(".strings.heap.+{dead_pid}.0.tmp"));
+      let signed_seq = dir.join(format!(".strings.heap.{dead_pid}.+0.tmp"));
+      let live = dir.join(format!(".strings.heap.{live_pid}.0.tmp"));
+      for planted in [&dead, &signed_pid, &signed_seq, &live] {
+        fs::write(planted, b"PARTIAL").expect("plant temp");
+      }
+
+      kg.save(dir).expect("streamed save");
+
+      assert_eq!(
+        super::FileIdentity::of_path(&dir.join("strings.heap")),
+        Some(staged_id),
+        "precondition: streamed save took the zero-copy rename fast path"
+      );
+      assert!(!dead.exists(), "streamed fast path must reclaim dead writer's heap temp");
+      assert!(signed_pid.exists(), "leading '+' in pid must not match temp grammar");
+      assert!(signed_seq.exists(), "leading '+' in seq must not match temp grammar");
+      assert!(live.exists(), "live writer's temp must survive");
+    }
+
+    // Loaded unchanged-inode skip fast path
+    {
+      let root = TestDir::new("loaded-fastpath-reclaim");
+      let dir = root.path();
+      let mut w = KgWriter::new();
+      populate_alpha(&mut w);
+      w.seal().save(dir).expect("initial save");
+      let orig_id = super::FileIdentity::of_path(&dir.join("strings.heap")).expect("orig id");
+      let loaded = Kg::load(dir).expect("load");
+      let dead = dir.join(format!(".strings.heap.{dead_pid}.0.tmp"));
+      let signed_both = dir.join(format!(".strings.heap.+{dead_pid}.+0.tmp"));
+      let live = dir.join(format!(".strings.heap.{live_pid}.0.tmp"));
+      for planted in [&dead, &signed_both, &live] {
+        fs::write(planted, b"PARTIAL").expect("plant temp");
+      }
+
+      loaded.save(dir).expect("loaded resave");
+
+      assert_eq!(
+        super::FileIdentity::of_path(&dir.join("strings.heap")),
+        Some(orig_id),
+        "precondition: loaded save took the unchanged-inode skip fast path"
+      );
+      assert!(!dead.exists(), "loaded fast path must reclaim dead writer's heap temp");
+      assert!(signed_both.exists(), "signed pid/seq must not match temp grammar");
+      assert!(live.exists(), "live writer's temp must survive");
+    }
   }
 }

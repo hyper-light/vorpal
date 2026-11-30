@@ -2184,11 +2184,14 @@ pub(crate) fn embedding_root(kg: &Kg) -> String {
     match &mut root {
       None => root = Some(path.to_string()),
       Some(prefix) => {
-        let common = prefix
+        let mut common = prefix
           .bytes()
           .zip(path.bytes())
           .take_while(|(a, b)| a == b)
           .count();
+        while common > 0 && !prefix.is_char_boundary(common) {
+          common -= 1;
+        }
         prefix.truncate(common);
       }
     }
@@ -15417,5 +15420,45 @@ pub fn detached_a(x: u32) -> u32 { x + 1 }
     crate::warm_ann(&out).unwrap();
     assert!(crate::abbrev::is_fresh(&gen_dir, stamp));
     let _ = fs::remove_dir_all(&base);
+  }
+
+  #[test]
+  fn embedding_root_handles_shared_multibyte_utf8_prefix() {
+    let mut writer = vorpal_kg::KgWriter::new();
+    for path in [
+      "/repo/src/caf\u{e9}.rs",
+      "/repo/src/caf\u{e8}.rs",
+      "/repo/src/\u{1f600}.rs",
+      "/repo/src/\u{1f601}.rs",
+    ] {
+      writer.define(vorpal_kg::NodeDef {
+        kind: vorpal_kg::SymbolKind::File,
+        name: path,
+        entity_path: "",
+        path,
+        signature: "",
+        exported: true,
+        content_hash: 1,
+        span: (0, 0),
+      });
+    }
+    let kg = writer.seal();
+    assert_eq!(crate::embedding_root(&kg), "/repo/src/");
+
+    let mut dir_writer = vorpal_kg::KgWriter::new();
+    for path in ["/repo/caf\u{e9}/a.rs", "/repo/caf\u{e8}/b.rs"] {
+      dir_writer.define(vorpal_kg::NodeDef {
+        kind: vorpal_kg::SymbolKind::File,
+        name: path,
+        entity_path: "",
+        path,
+        signature: "",
+        exported: true,
+        content_hash: 2,
+        span: (0, 0),
+      });
+    }
+    let dir_kg = dir_writer.seal();
+    assert_eq!(crate::embedding_root(&dir_kg), "/repo/");
   }
 }
