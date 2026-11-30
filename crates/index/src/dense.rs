@@ -68,11 +68,93 @@ const MAGIC: &[u8; 4] = b"VDNS";
 pub(crate) const VERSION: u32 = 2;
 /// Fixed header: magic 4 + version 4 + stamp 8 + n 8 + dim 4 + pad 4.
 const HEADER_BYTES: usize = 32;
-/// Sequences per forward batch (module doc: the recorded sweep's saturation point).
+/// Sequences per forward batch cap (module doc: short-surface saturation point).
 pub(crate) const BATCH_SEQUENCES: usize = 256;
 /// Length-bucketing lookahead window (4 micro-batches = 1024 rows) so equal-length
 /// sequences batch together without straggler skew while keeping budget caps responsive.
 const BUCKET_WINDOW: usize = BATCH_SEQUENCES * 4;
+
+/// Token budget per forward batch derived from a bounded 96 MiB non-MLP activation
+/// working set (`x + qkv + context + proj_out = 6 * dim * 4` bytes/token; MLP is
+/// L2-strip-mined separately to <= 12 MiB). Evaluates to 5,461 tokens at `dim = 768`,
+/// preventing multi-GiB activation spikes on long `HeadDocBody` surfaces while saturating
+/// wide GEMM shards.
+pub(crate) fn target_batch_tokens(dim: usize) -> usize {
+  const TARGET_ACT_BYTES: usize = 96 * 1024 * 1024;
+  let per_token_bytes = (6 * dim.max(1) * std::mem::size_of::<f32>()).max(1);
+  (TARGET_ACT_BYTES / per_token_bytes).clamp(4096, 8192)
+}
+
+/// Partition length-sorted `(token_len, slot)` items into contiguous micro-batch ranges,
+/// each bounded by both `max_tokens` and `max_seqs` (always admitting at least 1 sequence).
+pub(crate) fn slice_token_batches(
+  items: &[(usize, usize)],
+  max_tokens: usize,
+  max_seqs: usize,
+) -> Vec<std::ops::Range<usize>> {
+  let max_seqs = max_seqs.max(1);
+  let max_tokens = max_tokens.max(1);
+  let mut ranges = Vec::new();
+  let mut start = 0usize;
+  while start < items.len() {
+    let mut end = start;
+    let mut tokens = 0usize;
+    while end < items.len() && (end - start) < max_seqs {
+      let next_toks = items[end].0;
+      if end > start && tokens.saturating_add(next_toks) > max_tokens {
+        break;
+      }
+      tokens = tokens.saturating_add(next_toks);
+      end += 1;
+    }
+    ranges.push(start..end);
+    start = end;
+  }
+  ranges
+}
+
+/// Fit `head + extra` to `token_cap`, returning `(fitted_surface, clamped_token_ids, truncated)`
+/// in ONE tokenization flow so callers never re-tokenize the fitted surface.
+pub(crate) fn fit_cap_tokens(
+  encoder: &CodeEncoder,
+  head: String,
+  mut extra: String,
+  token_cap: usize,
+) -> (String, Vec<u32>, bool) {
+  let mut surface = format!("{head} {extra}");
+  let mut ids = encoder.clamped_token_ids(&surface);
+  if ids.len() <= token_cap {
+    return (surface, ids, false);
+  }
+  while ids.len() > token_cap && !extra.is_empty() {
+    let tokens = ids.len();
+    let keep = (extra.len() * token_cap / tokens).min(extra.len().saturating_sub(1));
+    let boundary = extra
+      .char_indices()
+      .map(|(at, _)| at)
+      .take_while(|&at| at <= keep)
+      .last()
+      .unwrap_or(0);
+    extra.truncate(boundary);
+    surface = if extra.is_empty() {
+      head.clone()
+    } else {
+      format!("{head} {extra}")
+    };
+    ids = encoder.clamped_token_ids(&surface);
+  }
+  (surface, ids, true)
+}
+
+/// Drop guard that trims warm-batch thread-local forward scratch back to query size when
+/// a warm pass exits so long-lived daemon threads never retain multi-batch scratch.
+pub(crate) struct ForwardScratchGuard;
+
+impl Drop for ForwardScratchGuard {
+  fn drop(&mut self) {
+    vorpal_ann::encoder::release_thread_scratch();
+  }
+}
 
 /// Content hash of an encoded surface string for cross-generation carry (`VDNS` v2).
 #[inline]
@@ -228,7 +310,7 @@ impl SurfaceRecipe {
     }
   }
 
-  fn reads_source(self) -> bool {
+  pub(crate) fn reads_source(self) -> bool {
     !matches!(self, SurfaceRecipe::Head)
   }
 
@@ -577,10 +659,11 @@ impl<'a> SurfaceBuilder<'a> {
     self.files.get(path).and_then(|bytes| bytes.as_deref())
   }
 
-  /// The surface for node `id`, fitted to [`SURFACE_TOKEN_CAP`] through `encoder`.
-  pub(crate) fn surface(&mut self, kg: &Kg, id: u64, encoder: &CodeEncoder) -> String {
+  /// Extract raw `(head, extra)` strings for node `id` using the cached file map (computing
+  /// `leading_comment` at most once). Callers can then run [`fit_cap_tokens`] in parallel.
+  pub(crate) fn prepare_raw_surface(&mut self, kg: &Kg, id: u64) -> (String, String) {
     let Some(view) = kg.node(NodeId::new(id)) else {
-      return String::new();
+      return (String::new(), String::new());
     };
     let mut head = surface_of(&view);
     if matches!(
@@ -598,16 +681,17 @@ impl<'a> SurfaceBuilder<'a> {
       }
     }
     if !self.recipe.reads_source() {
-      return head;
+      return (head, String::new());
     }
     let (start, end) = (view.span.0 as usize, view.span.1 as usize);
     let (path, recipe) = (view.path.to_string(), self.recipe);
-    let (mut extra, had_source) = if end <= start {
+    let (mut extra, had_local_doc) = if end <= start {
       (String::new(), false)
     } else {
       match self.file_bytes(&path) {
         Some(bytes) => {
           let mut text = leading_comment(bytes, start, &path);
+          let had_local_doc = !text.is_empty();
           if recipe == SurfaceRecipe::HeadDocBody {
             let body = body_head(bytes, (start, end));
             if !body.is_empty() {
@@ -624,7 +708,7 @@ impl<'a> SurfaceBuilder<'a> {
               text.push_str(&tail);
             }
           }
-          (text, true)
+          (text, had_local_doc)
         }
         None => (String::new(), false),
       }
@@ -637,11 +721,6 @@ impl<'a> SurfaceBuilder<'a> {
       && let Some(sketch) = self.sketch
     {
       let full = sketch.sketch(id);
-      let had_local_doc = had_source
-        && end > start
-        && self
-          .file_bytes(&path)
-          .is_some_and(|b| !leading_comment(b, start, &path).is_empty());
       let append = if had_local_doc {
         let doc = sketch.doc_sentence(id);
         full.strip_prefix(doc).unwrap_or(full).trim()
@@ -655,8 +734,21 @@ impl<'a> SurfaceBuilder<'a> {
         extra.push_str(append);
       }
     }
+    (head, extra)
+  }
+
+  /// The surface for node `id`, fitted to [`SURFACE_TOKEN_CAP`] through `encoder`.
+  pub(crate) fn surface(&mut self, kg: &Kg, id: u64, encoder: &CodeEncoder) -> String {
+    let (head, extra) = self.prepare_raw_surface(kg, id);
+    if !self.recipe.reads_source() {
+      return head;
+    }
     if !extra.is_empty() {
-      self.fit_cap(encoder, head, extra, SURFACE_TOKEN_CAP)
+      let (surface, _, truncated) = fit_cap_tokens(encoder, head, extra, SURFACE_TOKEN_CAP);
+      if truncated {
+        self.truncations += 1;
+      }
+      surface
     } else {
       self.fallbacks += 1;
       head
@@ -785,33 +877,16 @@ impl<'a> SurfaceBuilder<'a> {
     out
   }
 
-  /// `head + extra` cut so the whole surface fits `token_cap`: each pass scales the
-  /// extra text by the measured tokens-over-cap ratio (at a char boundary) until it
-  /// fits — converges in a few passes since the ratio strictly shrinks the text.
   fn fit_cap(
     &mut self,
     encoder: &CodeEncoder,
     head: String,
-    mut extra: String,
+    extra: String,
     token_cap: usize,
   ) -> String {
-    let mut surface = format!("{head} {extra}");
-    let mut tokens = encoder.sequence_len(&surface);
-    if tokens <= token_cap {
-      return surface;
-    }
-    self.truncations += 1;
-    while tokens > token_cap && !extra.is_empty() {
-      let keep = (extra.len() * token_cap / tokens).min(extra.len().saturating_sub(1));
-      let boundary = extra
-        .char_indices()
-        .map(|(at, _)| at)
-        .take_while(|&at| at <= keep)
-        .last()
-        .unwrap_or(0);
-      extra.truncate(boundary);
-      surface = if extra.is_empty() { head.clone() } else { format!("{head} {extra}") };
-      tokens = encoder.sequence_len(&surface);
+    let (surface, _, truncated) = fit_cap_tokens(encoder, head, extra, token_cap);
+    if truncated {
+      self.truncations += 1;
     }
     surface
   }
@@ -1315,6 +1390,7 @@ pub(crate) fn fill(
   sketch: Option<&crate::sketch::SketchSidecar>,
   cap_secs: Option<f64>,
 ) -> Result<DenseRecord, String> {
+  let _scratch_guard = ForwardScratchGuard;
   let round_started = std::time::Instant::now();
   let dim = encoder.dim();
   let rung = encoder.doc_side_rung();
@@ -1393,12 +1469,49 @@ pub(crate) fn fill(
   let mut round_embed_secs = 0.0f64;
   let mut fastest_per_token = f64::INFINITY;
   let mut cursor = rows.len();
+  let batch_token_budget = target_batch_tokens(dim);
 
-  // Windowed cross-generation carry + length-bucketed micro-batching:
-  // Each window builds surfaces, copies unchanged rows verbatim from any matching
-  // sibling generation (`VDNS` v2 `hashes`), sorts remaining misses by `(token_len, slot)`
-  // into length-matched `BATCH_SEQUENCES` micro-batches (eliminating Rayon attention
-  // stragglers and shrinking SwiGLU peak RAM), and scatters back into exact `coverage_order`.
+  // Zero-extra-FLOP exit_probe checkpoint capture: when this fresh fill runs on the exact
+  // same GEMM path as query-time rerank (`rung.path() == encoder.query_gemm_path()`), capture
+  // the <= 512 sampled exit_probe anchors' intermediate & final CLS embeddings in-flight so
+  // `exit_probe::ensure_built` pays zero extra transformer forward FLOPs.
+  let exit_checkpoints = crate::exit_probe::candidate_exit_layers(encoder.layers());
+  let mut exit_capture_slots: std::collections::HashMap<usize, usize> =
+    std::collections::HashMap::new();
+  let mut exit_sampled_ids: Vec<u64> = Vec::new();
+  let mut exit_cp_rows: Vec<Vec<Vec<f32>>> = Vec::new();
+  let mut exit_full_rows: Vec<Vec<f32>> = Vec::new();
+  let mut exit_captured_count = 0usize;
+  let capture_exit_in_flight = cursor == 0
+    && referenced >= crate::exit_probe::MIN_EXIT_ANCHORS
+    && !exit_checkpoints.is_empty()
+    && rung.path() == encoder.query_gemm_path();
+  if capture_exit_in_flight {
+    let step = (referenced / crate::exit_probe::MAX_PROBE_ANCHORS).max(1);
+    for (global_idx, &id) in order.iter().enumerate().step_by(step) {
+      if exit_sampled_ids.len() >= crate::exit_probe::MAX_PROBE_ANCHORS {
+        break;
+      }
+      let slot = exit_sampled_ids.len();
+      exit_capture_slots.insert(global_idx, slot);
+      exit_sampled_ids.push(id);
+    }
+    let n_cap = exit_sampled_ids.len();
+    exit_cp_rows = exit_checkpoints
+      .iter()
+      .map(|_| vec![Vec::new(); n_cap])
+      .collect();
+    exit_full_rows = vec![Vec::new(); n_cap];
+  }
+
+  // Windowed cross-generation carry + parallel single-pass tokenization + token-budgeted
+  // length-bucketed streaming micro-batches:
+  // Each window reads raw surfaces once via the cached file map, fits & tokenizes them ONCE
+  // in parallel across CPU cores, copies unchanged rows verbatim from any matching sibling
+  // generation (`VDNS` v2 `hashes`), sorts remaining misses by `(token_len, slot)` into
+  // token-budgeted micro-batches (<= `batch_token_budget` tokens, <= `BATCH_SEQUENCES` seqs),
+  // and scatters back into exact `coverage_order`.
+  let reads_source = builder.recipe().reads_source();
   while cursor < referenced {
     let win_limit = if committed == 0 && round_batches < 2 {
       BATCH_SEQUENCES
@@ -1409,8 +1522,38 @@ pub(crate) fn fill(
     let win_ids = &order[cursor..win_end];
     let win_len = win_ids.len();
 
-    let mut win_surfaces: Vec<String> = Vec::with_capacity(win_len);
+    let raw_pairs: Vec<(String, String)> = win_ids
+      .iter()
+      .map(|&id| builder.prepare_raw_surface(kg, id))
+      .collect();
+
+    let prepared: Vec<(u64, Option<Vec<u32>>, bool, bool)> = {
+      use rayon::prelude::*;
+      let donor_ref = donor.as_ref();
+      raw_pairs
+        .into_par_iter()
+        .map(|(head, extra)| {
+          let (surface, ids_opt, fallback, truncated) = if !reads_source {
+            (head, None, false, false)
+          } else if extra.is_empty() {
+            (head, None, true, false)
+          } else {
+            let (surf, ids, trunc) = fit_cap_tokens(encoder, head, extra, SURFACE_TOKEN_CAP);
+            (surf, Some(ids), false, trunc)
+          };
+          let h = hash_surface(&surface);
+          if donor_ref.and_then(|d| d.copy_by_hash(h)).is_some() {
+            (h, None, fallback, truncated)
+          } else {
+            let ids = ids_opt.unwrap_or_else(|| encoder.clamped_token_ids(&surface));
+            (h, Some(ids), fallback, truncated)
+          }
+        })
+        .collect()
+    };
+
     let mut win_hashes: Vec<u64> = Vec::with_capacity(win_len);
+    let mut win_tokens_vec: Vec<Vec<u32>> = Vec::with_capacity(win_len);
     let mut win_scales = vec![0.0f32; win_len];
     let mut win_codes = vec![0i8; win_len * dim];
     let mut win_halves = vec![0u16; win_len * dim];
@@ -1418,35 +1561,79 @@ pub(crate) fn fill(
     let mut misses: Vec<(usize, usize)> = Vec::new();
     let mut win_carried = 0u64;
     let mut win_tokens = 0u64;
+    let mut fallbacks = 0usize;
+    let mut truncations = 0usize;
 
-    for (slot, &id) in win_ids.iter().enumerate() {
-      let surface = builder.surface(kg, id, encoder);
-      let h = hash_surface(&surface);
+    for (slot, (h, ids_opt, fb, tr)) in prepared.into_iter().enumerate() {
       win_hashes.push(h);
-      if let Some((scale, codes, halves)) = donor.as_ref().and_then(|d| d.copy_by_hash(h)) {
-        win_scales[slot] = scale;
-        win_codes[slot * dim..(slot + 1) * dim].copy_from_slice(codes);
-        win_halves[slot * dim..(slot + 1) * dim].copy_from_slice(halves);
-        win_carried += 1;
-        win_surfaces.push(String::new());
-      } else {
-        let tok_len = encoder.sequence_len(&surface);
-        win_tokens += tok_len as u64;
-        misses.push((tok_len, slot));
-        win_surfaces.push(surface);
+      if fb {
+        fallbacks += 1;
+      }
+      if tr {
+        truncations += 1;
+      }
+      match ids_opt {
+        None => {
+          if let Some((scale, codes, halves)) = donor.as_ref().and_then(|d| d.copy_by_hash(h)) {
+            win_scales[slot] = scale;
+            win_codes[slot * dim..(slot + 1) * dim].copy_from_slice(codes);
+            win_halves[slot * dim..(slot + 1) * dim].copy_from_slice(halves);
+            win_carried += 1;
+          }
+          win_tokens_vec.push(Vec::new());
+        }
+        Some(ids) => {
+          let tok_len = ids.len();
+          win_tokens += tok_len as u64;
+          misses.push((tok_len, slot));
+          win_tokens_vec.push(ids);
+        }
       }
     }
-    let fallbacks = std::mem::take(&mut builder.fallbacks);
-    let truncations = std::mem::take(&mut builder.truncations);
 
-    // Sort misses by `(token_len, slot)` so each micro-batch encodes equal-length sequences.
+    // Sort misses by `(token_len, slot)` and slice by token budget (`<= batch_token_budget`,
+    // `<= BATCH_SEQUENCES`) so Peak RSS stays bounded and attention has zero straggler skew.
     misses.sort_unstable();
+    let batch_ranges = slice_token_batches(&misses, batch_token_budget, BATCH_SEQUENCES);
     let mut win_embed_secs = 0.0f64;
-    for chunk in misses.chunks(BATCH_SEQUENCES) {
-      let texts: Vec<&str> = chunk.iter().map(|&(_, slot)| win_surfaces[slot].as_str()).collect();
+    for range in batch_ranges {
+      let chunk = &misses[range];
+      let seq_slices: Vec<&[u32]> = chunk
+        .iter()
+        .map(|&(_, slot)| win_tokens_vec[slot].as_slice())
+        .collect();
       let chunk_tokens: u64 = chunk.iter().map(|&(t, _)| t as u64).sum();
+      let capture_hits: Vec<(usize, usize)> = if capture_exit_in_flight {
+        chunk
+          .iter()
+          .enumerate()
+          .filter_map(|(local, &(_, slot))| {
+            exit_capture_slots
+              .get(&(cursor + slot))
+              .map(|&cap_slot| (local, cap_slot))
+          })
+          .collect()
+      } else {
+        Vec::new()
+      };
       let batch_started = std::time::Instant::now();
-      let embedded = encoder.embed_batch_with(&texts, rung.path())?;
+      let embedded = if capture_hits.is_empty() {
+        encoder.embed_token_batch_with(&seq_slices, rung.path())?
+      } else {
+        let (snaps, full) = encoder.embed_token_batch_checkpoints_and_full(
+          &seq_slices,
+          &exit_checkpoints,
+          rung.path(),
+        )?;
+        for (local, cap_slot) in capture_hits {
+          for (cp_idx, snap) in snaps.iter().enumerate() {
+            exit_cp_rows[cp_idx][cap_slot] = snap[local].clone();
+          }
+          exit_full_rows[cap_slot] = full[local].clone();
+          exit_captured_count += 1;
+        }
+        full
+      };
       let elapsed = batch_started.elapsed().as_secs_f64();
       if embedded.len() != chunk.len() {
         return Err("dense sidecar: encoder returned a short batch (invariant)".to_string());
@@ -1520,6 +1707,22 @@ pub(crate) fn fill(
         break;
       }
     }
+  }
+  if capture_exit_in_flight
+    && record.complete
+    && exit_captured_count == exit_sampled_ids.len()
+    && exit_sampled_ids.len() >= crate::exit_probe::MIN_EXIT_ANCHORS
+  {
+    crate::exit_probe::stash_captured(
+      dir,
+      stamp,
+      encoder.model_identity(),
+      rung.path().label(),
+      exit_checkpoints,
+      exit_sampled_ids,
+      exit_cp_rows,
+      exit_full_rows,
+    );
   }
   Ok(record)
 }
@@ -2110,5 +2313,35 @@ mod surface_tests {
     assert!(tail.contains("switch (op)"), "missing switch line: {tail}");
     assert!(tail.contains("dispatch_bytecode"), "missing call line: {tail}");
     assert!(tail.contains("finalize_frame_result"), "missing tail return line: {tail}");
+  }
+
+  #[test]
+  fn token_batch_slicing_respects_token_and_sequence_caps() {
+    use super::{BATCH_SEQUENCES, slice_token_batches, target_batch_tokens};
+    let budget = target_batch_tokens(768);
+    assert!((4096..=8192).contains(&budget), "unexpected budget {budget}");
+
+    // 256 max-length (398-tok) surfaces must split into bounded token batches (~13 seqs each).
+    let long_items: Vec<(usize, usize)> = (0..256).map(|i| (398, i)).collect();
+    let long_ranges = slice_token_batches(&long_items, budget, BATCH_SEQUENCES);
+    assert!(long_ranges.len() > 1, "long batch must split under token budget");
+    let mut covered = 0usize;
+    for r in &long_ranges {
+      assert_eq!(r.start, covered);
+      let toks: usize = long_items[r.clone()].iter().map(|&(t, _)| t).sum();
+      assert!(toks <= budget, "batch tokens {toks} exceeded budget {budget}");
+      assert!(r.len() <= BATCH_SEQUENCES);
+      covered = r.end;
+    }
+    assert_eq!(covered, 256);
+
+    // 300 short (12-tok) surfaces hit the BATCH_SEQUENCES (256) sequence cap first.
+    let short_items: Vec<(usize, usize)> = (0..300).map(|i| (12, i)).collect();
+    let short_ranges = slice_token_batches(&short_items, budget, BATCH_SEQUENCES);
+    assert_eq!(short_ranges, vec![0..256, 256..300]);
+
+    // A single oversized item (> budget) still makes progress as a 1-item batch.
+    let huge = vec![(budget + 500, 0), (100, 1)];
+    assert_eq!(slice_token_batches(&huge, budget, BATCH_SEQUENCES), vec![0..1, 1..2]);
   }
 }

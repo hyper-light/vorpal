@@ -39,6 +39,9 @@ pub fn run_if_sentinel() {
   if args.next().as_deref() != Some(std::ffi::OsStr::new(WARM_SENTINEL)) {
     return;
   }
+  // Short-lived `__warm-ann` child exits immediately after warm; retain dirty jemalloc
+  // pages across phases so macOS does not purge and re-fault multi-GiB working sets.
+  crate::retain_dirty_pages_for_batch_run();
   // `__warm-ann <dir> [--dense-budget-timeout <duration>]`: an explicit cap on
   // this round of the dense fill (crate::dense; `1h`, `5m30s`, `90s`, or plain
   // seconds); `VORPAL_DENSE_BUDGET_TIMEOUT` is the environment form for harness

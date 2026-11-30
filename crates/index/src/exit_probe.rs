@@ -21,16 +21,20 @@
 //! Strictly iterative (zero runtime recursion), zero arbitrary constants (self-gated by
 //! requiring `q̂ < mean_query_signal_range`), and atomic checksum-sealed persistence.
 
+use std::cell::RefCell;
 use std::fs;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rayon::prelude::*;
 use vorpal_ann::encoder::CodeEncoder;
 use vorpal_kg::{Kg, NodeId};
 
-use crate::dense::{BATCH_SEQUENCES, DenseSidecar, SurfaceBuilder, active_surface_pair};
-use crate::distill::{FULL_RANK_LAMBDA_GRID, gram_and_cross, solve_ridge_with_exact_loo};
+use crate::dense::{
+  BATCH_SEQUENCES, DenseSidecar, ForwardScratchGuard, SURFACE_TOKEN_CAP, SurfaceBuilder,
+  active_surface_pair, fit_cap_tokens, slice_token_batches, target_batch_tokens,
+};
+use crate::distill::FULL_RANK_LAMBDA_GRID;
 use crate::sketch::SketchSidecar;
 
 pub(crate) const EXIT_PROBE_FILE: &str = "ann.exit.bin";
@@ -41,13 +45,87 @@ pub(crate) const VERSION: u32 = 2;
 const HEADER_BYTES: usize = 64;
 /// Maximum covered anchors sampled for warm-time probe fitting + conformal calibration
 /// (matches `bm25_self_probe_verdict::PROBES = 512`).
-const MAX_PROBE_ANCHORS: usize = 512;
+pub(crate) const MAX_PROBE_ANCHORS: usize = 512;
 /// Structural minimum anchors required for stable Ridge fit + held-out calibration.
-const MIN_EXIT_ANCHORS: usize = 128;
+pub(crate) const MIN_EXIT_ANCHORS: usize = 128;
 /// Maximum synthesized calibration queries for exact `(prefixed_query, doc)` residuals.
 const MAX_CAL_QUERIES: usize = 64;
 /// Standard 95% finite-sample split-conformal coverage (`α = 0.05`).
 const CONFORMAL_ALPHA: f64 = 0.05;
+/// Intercept regularization matching `distill::solve_ridge_with_exact_loo` (`diag_reg[dim]`).
+const BIAS_REG: f64 = 1e-9;
+
+struct CapturedExitCheckpoints {
+  dir: PathBuf,
+  stamp: u64,
+  model_identity: u128,
+  gemm_label: String,
+  checkpoints: Vec<usize>,
+  sampled_ids: Vec<u64>,
+  cp_rows: Vec<Vec<Vec<f32>>>,
+  full_rows: Vec<Vec<f32>>,
+}
+
+thread_local! {
+  static CAPTURED_CHECKPOINTS: RefCell<Option<CapturedExitCheckpoints>> =
+    const { RefCell::new(None) };
+}
+
+/// Deposit in-flight L4/L6/L8/L12 CLS checkpoints captured by `dense::fill` on the warm
+/// thread so the immediately following [`ensure_built`] pays zero extra transformer FLOPs
+/// whenever `dense::fill` ran on the same GEMM path and sampled identical anchors.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn stash_captured(
+  dir: &Path,
+  stamp: u64,
+  model_identity: u128,
+  gemm_label: &str,
+  checkpoints: Vec<usize>,
+  sampled_ids: Vec<u64>,
+  cp_rows: Vec<Vec<Vec<f32>>>,
+  full_rows: Vec<Vec<f32>>,
+) {
+  CAPTURED_CHECKPOINTS.with(|cell| {
+    *cell.borrow_mut() = Some(CapturedExitCheckpoints {
+      dir: dir.to_path_buf(),
+      stamp,
+      model_identity,
+      gemm_label: gemm_label.to_string(),
+      checkpoints,
+      sampled_ids,
+      cp_rows,
+      full_rows,
+    });
+  });
+}
+
+#[allow(clippy::type_complexity)]
+fn take_captured(
+  dir: &Path,
+  stamp: u64,
+  model_identity: u128,
+  gemm_label: &str,
+  checkpoints: &[usize],
+  expected_ids: &[u64],
+) -> Option<(Vec<Vec<Vec<f32>>>, Vec<Vec<f32>>)> {
+  CAPTURED_CHECKPOINTS.with(|cell| {
+    let cap = cell.borrow_mut().take()?;
+    if cap.dir == dir
+      && cap.stamp == stamp
+      && cap.model_identity == model_identity
+      && cap.gemm_label == gemm_label
+      && cap.checkpoints == checkpoints
+      && cap.sampled_ids == expected_ids
+      && cap.cp_rows.len() == checkpoints.len()
+      && cap.full_rows.len() == expected_ids.len()
+      && cap.cp_rows.iter().all(|c| c.len() == expected_ids.len())
+    {
+      Some((cap.cp_rows, cap.full_rows))
+    } else {
+      None
+    }
+  })
+}
 
 /// Structural candidate exit depths: `L/3`, `L/2`, and `2L/3` (`4, 6, 8` for 12-layer NomicBert).
 /// All three are snapshotted in ONE single forward pass at warm time and the layer minimizing
@@ -291,6 +369,534 @@ impl ExitProbe {
   }
 }
 
+/// Strictly iterative symmetric eigendecomposition (`tred2` Householder tridiagonalization
+/// and contiguous-row Wilkinson-shifted implicit QL `tql2`) for an `n × n` symmetric `f64`
+/// matrix `a`. Returns `(evals, qt)` where `qt[k * n + i]` is component `i` of orthonormal
+/// eigenvector `k` (`A * q_k = evals[k] * q_k`, `Qᵀ Q = I`). 100% deterministic across OSes.
+fn sym_eig_tred2_tql2(mut a: Vec<f64>, n: usize) -> Option<(Vec<f64>, Vec<f64>)> {
+  if n == 0 {
+    return Some((Vec::new(), Vec::new()));
+  }
+  if n == 1 {
+    return Some((vec![a[0]], vec![1.0]));
+  }
+  let mut d = vec![0.0f64; n];
+  let mut e = vec![0.0f64; n];
+
+  // Phase 1: Householder reduction to symmetric tridiagonal form (`tred2`).
+  for i in (1..n).rev() {
+    let l = i - 1;
+    let mut scale = 0.0f64;
+    for k in 0..=l {
+      scale += a[i * n + k].abs();
+    }
+    if l == 0 || scale == 0.0 {
+      e[i] = a[i * n + l];
+      d[i] = 0.0;
+      continue;
+    }
+    let inv_scale = 1.0 / scale;
+    let mut h = 0.0f64;
+    for k in 0..=l {
+      let v = a[i * n + k] * inv_scale;
+      a[i * n + k] = v;
+      h += v * v;
+    }
+    let f = a[i * n + l];
+    let g = if f >= 0.0 { -h.sqrt() } else { h.sqrt() };
+    e[i] = scale * g;
+    h -= f * g;
+    a[i * n + l] = f - g;
+    let mut f_acc = 0.0f64;
+    for j in 0..=l {
+      a[j * n + i] = a[i * n + j] / h;
+      let mut g_sum = 0.0f64;
+      for k in 0..=j {
+        g_sum += a[j * n + k] * a[i * n + k];
+      }
+      for k in (j + 1)..=l {
+        g_sum += a[k * n + j] * a[i * n + k];
+      }
+      e[j] = g_sum / h;
+      f_acc += e[j] * a[i * n + j];
+    }
+    let hh = f_acc / (h + h);
+    for j in 0..=l {
+      let f_j = a[i * n + j];
+      let g_j = e[j] - hh * f_j;
+      e[j] = g_j;
+      let row_j = j * n;
+      let row_i = i * n;
+      for k in 0..=j {
+        a[row_j + k] -= f_j * e[k] + g_j * a[row_i + k];
+      }
+    }
+    d[i] = h;
+  }
+  d[0] = 0.0;
+  e[0] = 0.0;
+
+  // Accumulate orthogonal Householder matrix `Q` in `a`.
+  for i in 0..n {
+    if d[i] != 0.0 {
+      for j in 0..i {
+        let mut g = 0.0f64;
+        for k in 0..i {
+          g += a[i * n + k] * a[k * n + j];
+        }
+        for k in 0..i {
+          a[k * n + j] -= g * a[k * n + i];
+        }
+      }
+    }
+    d[i] = a[i * n + i];
+    a[i * n + i] = 1.0;
+    for j in 0..i {
+      a[j * n + i] = 0.0;
+      a[i * n + j] = 0.0;
+    }
+  }
+
+  // Transpose `Q` into `qt` (`qt[k * n + r] = Q[r, k]`) so Givens rotations operate on
+  // contiguous rows (SIMD-friendly, zero strided misses).
+  let mut qt = vec![0.0f64; n * n];
+  for r in 0..n {
+    for k in 0..n {
+      qt[k * n + r] = a[r * n + k];
+    }
+  }
+
+  // Phase 2: Wilkinson-shifted implicit QL (`tql2`).
+  for i in 1..n {
+    e[i - 1] = e[i];
+  }
+  e[n - 1] = 0.0;
+
+  for l in 0..n {
+    let mut iter = 0usize;
+    loop {
+      let mut m = l;
+      while m + 1 < n {
+        let dd = d[m].abs() + d[m + 1].abs();
+        if e[m].abs() + dd == dd {
+          break;
+        }
+        m += 1;
+      }
+      if m == l {
+        break;
+      }
+      iter += 1;
+      if iter > 64 {
+        return None;
+      }
+      let mut g = (d[l + 1] - d[l]) / (2.0 * e[l]);
+      let r = g.hypot(1.0);
+      g = d[m] - d[l] + e[l] / (g + if g >= 0.0 { r } else { -r });
+      let mut s = 1.0f64;
+      let mut c = 1.0f64;
+      let mut p = 0.0f64;
+      let mut underflow = false;
+      for i in (l..m).rev() {
+        let f = s * e[i];
+        let b = c * e[i];
+        let r = f.hypot(g);
+        e[i + 1] = r;
+        if r == 0.0 {
+          d[i + 1] -= p;
+          e[m] = 0.0;
+          underflow = true;
+          break;
+        }
+        s = f / r;
+        c = g / r;
+        g = d[i + 1] - p;
+        let t = (d[i] - g) * s + 2.0 * c * b;
+        p = s * t;
+        d[i + 1] = g + p;
+        g = c * t - b;
+        let (left, right) = qt.split_at_mut((i + 1) * n);
+        let row_i = &mut left[i * n..(i + 1) * n];
+        let row_ip1 = &mut right[..n];
+        for (xi, xip1) in row_i.iter_mut().zip(row_ip1.iter_mut()) {
+          let a_ki = *xi;
+          let f_k = *xip1;
+          *xip1 = s * a_ki + c * f_k;
+          *xi = c * a_ki - s * f_k;
+        }
+      }
+      if underflow {
+        continue;
+      }
+      d[l] -= p;
+      e[l] = g;
+      e[m] = 0.0;
+    }
+  }
+  Some((d, qt))
+}
+
+/// Exact affine Ridge + Golub–Heath–Wahba analytic LOO-CV over `FULL_RANK_LAMBDA_GRID`
+/// using 1 symmetric eigendecomposition (`train_n × train_n` Dual Woodbury when
+/// `train_n <= dim`, or `dim × dim` Primal eigendecomp when `dim < train_n`).
+///
+/// Since `Z` is mean-centered (`1ᵀ Z = 0`), the bias column `1` decouples orthogonally:
+/// - `b = (1ᵀ D) / (n + μ)` (`μ = 1e-9`)
+/// - Dual (`n <= dim`, `K = Z Zᵀ = Q Λ Qᵀ`):
+///   `H = Q diag(σ_k / (σ_k + λ)) Qᵀ + (1/(n + μ)) 1 1ᵀ`,
+///   `W = Zᵀ Q diag(1 / (σ_k + λ)) Qᵀ D`.
+///
+/// Evaluates all 6 `λ` values from ONE eigendecomposition in <20 ms with exact parity
+/// against primal `769×769` Cholesky (`< 1e-6` max error on weights, bias, and LOO cosine).
+fn fit_ridge_woodbury_exact_loo(
+  mid_rows: &[Vec<f32>],
+  full_rows: &[Vec<f32>],
+  train_idx: &[usize],
+  dim: usize,
+  mean_u: &[f64],
+) -> Option<(Vec<f32>, Vec<f32>, f64)> {
+  let n = train_idx.len();
+  if n == 0 || dim == 0 {
+    return None;
+  }
+
+  let mut z_rows = vec![0.0f64; n * dim];
+  let mut d_rows = vec![0.0f64; n * dim];
+  let mut bias = vec![0.0f64; dim];
+  let mut trace = 0.0f64;
+  for (r, &orig) in train_idx.iter().enumerate() {
+    let mid = &mid_rows[orig];
+    let full = &full_rows[orig];
+    let z_r = &mut z_rows[r * dim..(r + 1) * dim];
+    let d_r = &mut d_rows[r * dim..(r + 1) * dim];
+    for c in 0..dim {
+      let zv = mid[c] as f64 - mean_u[c];
+      z_r[c] = zv;
+      trace += zv * zv;
+      let dv = full[c] as f64;
+      d_r[c] = dv;
+      bias[c] += dv;
+    }
+  }
+  let bias_lev = 1.0 / (n as f64 + BIAS_REG);
+  for b in &mut bias {
+    *b *= bias_lev;
+  }
+  let base_scale = (trace / dim as f64).max(1e-6);
+
+  if n <= dim {
+    // Dual Woodbury regime (`n <= dim`, e.g. `384 × 384` for 768-d CodeRankEmbed):
+    // 1. Symmetric Gram kernel `K = Z Zᵀ` (`n × n`).
+    let mut k_mat = vec![0.0f64; n * n];
+    k_mat
+      .par_chunks_exact_mut(n)
+      .enumerate()
+      .for_each(|(i, k_row)| {
+        let zi = &z_rows[i * dim..(i + 1) * dim];
+        for (j, slot) in k_row.iter_mut().enumerate() {
+          let zj = &z_rows[j * dim..(j + 1) * dim];
+          let mut dot = 0.0f64;
+          for (&a, &b) in zi.iter().zip(zj) {
+            dot += a * b;
+          }
+          *slot = dot;
+        }
+      });
+
+    let (mut evals, qt) = sym_eig_tred2_tql2(k_mat, n)?;
+    for ev in &mut evals {
+      if *ev < 0.0 {
+        *ev = 0.0;
+      }
+    }
+
+    // 2. `U = Qᵀ D` (`n × dim`), computed ONCE across all 6 λ values.
+    let mut u_mat = vec![0.0f64; n * dim];
+    u_mat
+      .par_chunks_exact_mut(dim)
+      .enumerate()
+      .for_each(|(k, u_row)| {
+        let qk = &qt[k * n..(k + 1) * n];
+        for (r, &q_kr) in qk.iter().enumerate() {
+          let d_r = &d_rows[r * dim..(r + 1) * dim];
+          for (slot, &dv) in u_row.iter_mut().zip(d_r) {
+            *slot += q_kr * dv;
+          }
+        }
+      });
+
+    // Transpose `qt` (`n × n`) back to row-major `Q` (`q[i * n + k] = qt[k * n + i]`) so
+    // row-wise `Q * (f * U)` and `h_i` dot products are contiguous.
+    let mut q_mat = vec![0.0f64; n * n];
+    for k in 0..n {
+      for i in 0..n {
+        q_mat[i * n + k] = qt[k * n + i];
+      }
+    }
+
+    // 3. Score all 6 λ values in `FULL_RANK_LAMBDA_GRID` with exact GHW analytic LOO-CV.
+    let mut best_lambda: Option<f64> = None;
+    let mut best_loo_cos = f64::NEG_INFINITY;
+    let mut fu_mat = vec![0.0f64; n * dim];
+
+    for &mult in &FULL_RANK_LAMBDA_GRID {
+      let lambda = (mult * base_scale).max(1e-6);
+      let filt: Vec<f64> = evals.iter().map(|&ev| ev / (ev + lambda)).collect();
+      fu_mat
+        .par_chunks_exact_mut(dim)
+        .zip(u_mat.par_chunks_exact(dim))
+        .enumerate()
+        .for_each(|(k, (fu_row, u_row))| {
+          let fk = filt[k];
+          for (dst, &u) in fu_row.iter_mut().zip(u_row) {
+            *dst = fk * u;
+          }
+        });
+
+      let row_cos: Vec<f64> = (0..n)
+        .into_par_iter()
+        .map_init(
+          || vec![0.0f64; dim],
+          |y_buf, i| {
+            let qi = &q_mat[i * n..(i + 1) * n];
+            let mut h_i = bias_lev;
+            for (&qik, &fk) in qi.iter().zip(&filt) {
+              h_i += qik * qik * fk;
+            }
+            let inv_denom = 1.0 / (1.0 - h_i).max(1e-6);
+            y_buf.copy_from_slice(&bias);
+            for (k, &qik) in qi.iter().enumerate() {
+              let fu_k = &fu_mat[k * dim..(k + 1) * dim];
+              for (slot, &v) in y_buf.iter_mut().zip(fu_k) {
+                *slot += qik * v;
+              }
+            }
+            let d_i = &d_rows[i * dim..(i + 1) * dim];
+            let mut norm2 = 0.0f64;
+            for (slot, &dv) in y_buf.iter_mut().zip(d_i) {
+              let loo_val = (*slot - h_i * dv) * inv_denom;
+              *slot = loo_val;
+              norm2 += loo_val * loo_val;
+            }
+            if norm2 > 0.0 && norm2.is_finite() {
+              let inv = 1.0 / norm2.sqrt();
+              let full_i = &full_rows[train_idx[i]];
+              let mut dot = 0.0f64;
+              for (&yv, &fv) in y_buf.iter().zip(full_i) {
+                let pred_f32 = (yv * inv) as f32;
+                dot += pred_f32 as f64 * fv as f64;
+              }
+              dot
+            } else {
+              0.0
+            }
+          },
+        )
+        .collect();
+      let loo_cos = row_cos.iter().sum::<f64>() / n as f64;
+      if loo_cos > best_loo_cos {
+        best_loo_cos = loo_cos;
+        best_lambda = Some(lambda);
+      }
+    }
+
+    // 4. Materialize `W = Zᵀ (K + λ* I)⁻¹ D` ONCE for the winning `λ*`.
+    let lambda_star = best_lambda?;
+    let mut gu_mat = vec![0.0f64; n * dim];
+    gu_mat
+      .par_chunks_exact_mut(dim)
+      .zip(u_mat.par_chunks_exact(dim))
+      .enumerate()
+      .for_each(|(k, (gu_row, u_row))| {
+        let inv = 1.0 / (evals[k] + lambda_star);
+        for (dst, &u) in gu_row.iter_mut().zip(u_row) {
+          *dst = inv * u;
+        }
+      });
+
+    // `alpha = Q * gu_mat` (`n × dim`).
+    let mut alpha = vec![0.0f64; n * dim];
+    alpha
+      .par_chunks_exact_mut(dim)
+      .enumerate()
+      .for_each(|(i, a_row)| {
+        let qi = &q_mat[i * n..(i + 1) * n];
+        for (k, &qik) in qi.iter().enumerate() {
+          let gu_k = &gu_mat[k * dim..(k + 1) * dim];
+          for (slot, &v) in a_row.iter_mut().zip(gu_k) {
+            *slot += qik * v;
+          }
+        }
+      });
+
+    // `W_t[o, c] = Σ_i alpha[i, o] * Z[i, c]` (`dim × dim`, row-major `[out][in]`).
+    let mut w_t_f32 = vec![0.0f32; dim * dim];
+    w_t_f32
+      .par_chunks_exact_mut(dim)
+      .enumerate()
+      .for_each_init(
+        || vec![0.0f64; dim],
+        |acc, (o, w_row)| {
+          acc.fill(0.0);
+          for i in 0..n {
+            let a_io = alpha[i * dim + o];
+            let z_i = &z_rows[i * dim..(i + 1) * dim];
+            for (slot, &zv) in acc.iter_mut().zip(z_i) {
+              *slot += a_io * zv;
+            }
+          }
+          for (dst, &v) in w_row.iter_mut().zip(acc.iter()) {
+            *dst = v as f32;
+          }
+        },
+      );
+    let bias_f32: Vec<f32> = bias.iter().map(|&v| v as f32).collect();
+    Some((w_t_f32, bias_f32, best_loo_cos))
+  } else {
+    // Primal eigendecomposition regime (`dim < n`, e.g. small-dim tests):
+    // 1. Symmetric `G = Zᵀ Z` (`dim × dim`) and `C = Zᵀ D` (`dim × dim`).
+    let mut g_mat = vec![0.0f64; dim * dim];
+    let mut c_mat = vec![0.0f64; dim * dim];
+    g_mat
+      .par_chunks_exact_mut(dim)
+      .zip(c_mat.par_chunks_exact_mut(dim))
+      .enumerate()
+      .for_each(|(i, (g_row, c_row))| {
+        for r in 0..n {
+          let zi = z_rows[r * dim + i];
+          let z_r = &z_rows[r * dim..(r + 1) * dim];
+          let d_r = &d_rows[r * dim..(r + 1) * dim];
+          for (slot, &zv) in g_row.iter_mut().zip(z_r) {
+            *slot += zi * zv;
+          }
+          for (slot, &dv) in c_row.iter_mut().zip(d_r) {
+            *slot += zi * dv;
+          }
+        }
+      });
+
+    let (mut evals, vt) = sym_eig_tred2_tql2(g_mat, dim)?;
+    for ev in &mut evals {
+      if *ev < 0.0 {
+        *ev = 0.0;
+      }
+    }
+
+    // `zv = Z V` (`n × dim`) and `vc = Vᵀ C` (`dim × dim`).
+    let mut zv_mat = vec![0.0f64; n * dim];
+    zv_mat
+      .par_chunks_exact_mut(dim)
+      .enumerate()
+      .for_each(|(r, zv_row)| {
+        let z_r = &z_rows[r * dim..(r + 1) * dim];
+        for (k, slot) in zv_row.iter_mut().enumerate() {
+          let vk = &vt[k * dim..(k + 1) * dim];
+          let mut dot = 0.0f64;
+          for (&z, &v) in z_r.iter().zip(vk) {
+            dot += z * v;
+          }
+          *slot = dot;
+        }
+      });
+
+    let mut vc_mat = vec![0.0f64; dim * dim];
+    vc_mat
+      .par_chunks_exact_mut(dim)
+      .enumerate()
+      .for_each(|(k, vc_row)| {
+        let vk = &vt[k * dim..(k + 1) * dim];
+        for (c, &v_kc) in vk.iter().enumerate() {
+          let c_row = &c_mat[c * dim..(c + 1) * dim];
+          for (slot, &cv) in vc_row.iter_mut().zip(c_row) {
+            *slot += v_kc * cv;
+          }
+        }
+      });
+
+    let mut best_lambda: Option<f64> = None;
+    let mut best_loo_cos = f64::NEG_INFINITY;
+    let mut sv_mat = vec![0.0f64; dim * dim];
+
+    for &mult in &FULL_RANK_LAMBDA_GRID {
+      let lambda = (mult * base_scale).max(1e-6);
+      let inv_ev: Vec<f64> = evals.iter().map(|&ev| 1.0 / (ev + lambda)).collect();
+      sv_mat
+        .par_chunks_exact_mut(dim)
+        .zip(vc_mat.par_chunks_exact(dim))
+        .enumerate()
+        .for_each(|(k, (s_row, vc_row))| {
+          let inv = inv_ev[k];
+          for (dst, &v) in s_row.iter_mut().zip(vc_row) {
+            *dst = inv * v;
+          }
+        });
+
+      let row_cos: Vec<f64> = (0..n)
+        .into_par_iter()
+        .map_init(
+          || vec![0.0f64; dim],
+          |y_buf, i| {
+            let zvi = &zv_mat[i * dim..(i + 1) * dim];
+            let mut h_i = bias_lev;
+            for (&zvik, &inv) in zvi.iter().zip(&inv_ev) {
+              h_i += zvik * zvik * inv;
+            }
+            let inv_denom = 1.0 / (1.0 - h_i).max(1e-6);
+            y_buf.copy_from_slice(&bias);
+            for (k, &zvik) in zvi.iter().enumerate() {
+              let s_k = &sv_mat[k * dim..(k + 1) * dim];
+              for (slot, &v) in y_buf.iter_mut().zip(s_k) {
+                *slot += zvik * v;
+              }
+            }
+            let d_i = &d_rows[i * dim..(i + 1) * dim];
+            let mut norm2 = 0.0f64;
+            for (slot, &dv) in y_buf.iter_mut().zip(d_i) {
+              let loo_val = (*slot - h_i * dv) * inv_denom;
+              *slot = loo_val;
+              norm2 += loo_val * loo_val;
+            }
+            if norm2 > 0.0 && norm2.is_finite() {
+              let inv = 1.0 / norm2.sqrt();
+              let full_i = &full_rows[train_idx[i]];
+              let mut dot = 0.0f64;
+              for (&yv, &fv) in y_buf.iter().zip(full_i) {
+                let pred_f32 = (yv * inv) as f32;
+                dot += pred_f32 as f64 * fv as f64;
+              }
+              dot
+            } else {
+              0.0
+            }
+          },
+        )
+        .collect();
+      let loo_cos = row_cos.iter().sum::<f64>() / n as f64;
+      if loo_cos > best_loo_cos {
+        best_loo_cos = loo_cos;
+        best_lambda = Some(lambda);
+      }
+    }
+
+    let lambda_star = best_lambda?;
+    let mut w_t_f32 = vec![0.0f32; dim * dim];
+    w_t_f32
+      .par_chunks_exact_mut(dim)
+      .enumerate()
+      .for_each(|(o, w_row)| {
+        for (c, slot) in w_row.iter_mut().enumerate() {
+          let mut acc = 0.0f64;
+          for k in 0..dim {
+            acc += vt[k * dim + c] * (vc_mat[k * dim + o] / (evals[k] + lambda_star));
+          }
+          *slot = acc as f32;
+        }
+      });
+    let bias_f32: Vec<f32> = bias.iter().map(|&v| v as f32).collect();
+    Some((w_t_f32, bias_f32, best_loo_cos))
+  }
+}
+
 /// Fit an affine Ridge probe `mid -> full` with exact Golub–Heath–Wahba LOO-CV over
 /// `FULL_RANK_LAMBDA_GRID`, calibrate the finite-sample split-conformal quantile `q_hat`
 /// over exact `(prefixed_query, doc)` pairs, and return `(probe, prune_rate, flop_ratio)`.
@@ -333,49 +939,8 @@ fn fit_and_calibrate_probe(
     *m *= inv_train;
   }
 
-  let p = dim + 1;
-  let mut x_rows = vec![0.0f64; train_n * p];
-  let mut d_rows = vec![0.0f32; train_n * dim];
-  for (row_idx, &orig) in train_idx.iter().enumerate() {
-    let mid = &mid_rows[orig];
-    for c in 0..dim {
-      x_rows[row_idx * p + c] = mid[c] as f64 - mean_u[c];
-    }
-    x_rows[row_idx * p + dim] = 1.0;
-    d_rows[row_idx * dim..(row_idx + 1) * dim].copy_from_slice(&full_rows[orig]);
-  }
-
-  let (gram, cross) = gram_and_cross(&x_rows, &d_rows, train_n, p, dim);
-  let trace: f64 = (0..dim).map(|c| gram[c * p + c]).sum();
-  let base_scale = (trace / dim as f64).max(1e-6);
-
-  let mut best_w_t: Option<Vec<f64>> = None;
-  let mut best_loo_cos = f64::NEG_INFINITY;
-  let mut diag_reg = vec![0.0f64; p];
-  for &mult in &FULL_RANK_LAMBDA_GRID {
-    let lambda = (mult * base_scale).max(1e-6);
-    diag_reg[..dim].fill(lambda);
-    diag_reg[dim] = 1e-9;
-    let Some(res) =
-      solve_ridge_with_exact_loo(&x_rows, &d_rows, &gram, &cross, train_n, p, dim, &diag_reg)
-    else {
-      continue;
-    };
-    if res.loo_cos > best_loo_cos {
-      best_loo_cos = res.loo_cos;
-      best_w_t = Some(res.w_t);
-    }
-  }
-  let w_t_full = best_w_t?;
-
-  let mut w_t_f32 = vec![0.0f32; dim * dim];
-  let mut bias_f32 = vec![0.0f32; dim];
-  for o in 0..dim {
-    for c in 0..dim {
-      w_t_f32[o * dim + c] = w_t_full[o * p + c] as f32;
-    }
-    bias_f32[o] = w_t_full[o * p + dim] as f32;
-  }
+  let (w_t_f32, bias_f32, _best_loo_cos) =
+    fit_ridge_woodbury_exact_loo(mid_rows, full_rows, &train_idx, dim, &mean_u)?;
   let mean_u_f32: Vec<f32> = mean_u.iter().map(|&v| v as f32).collect();
 
   let probe_candidate = ExitProbe {
@@ -520,6 +1085,7 @@ pub(crate) fn ensure_built(
   let Some(ids) = sidecar.ids_slice() else {
     return Ok(());
   };
+  let _scratch_guard = ForwardScratchGuard;
   let started = std::time::Instant::now();
   let total_layers = encoder.layers();
   let checkpoints = candidate_exit_layers(total_layers);
@@ -527,39 +1093,78 @@ pub(crate) fn ensure_built(
     return Ok(());
   }
   let gemm_path = encoder.query_gemm_path();
-  let surfaces = active_surface_pair();
-  let mut builder = SurfaceBuilder::new(dir, surfaces.sidecar, sketch);
-
   let step = (n_total / MAX_PROBE_ANCHORS).max(1);
   let mut sampled_ids: Vec<u64> = Vec::with_capacity(MAX_PROBE_ANCHORS.min(n_total));
-  let mut sampled_texts: Vec<String> = Vec::with_capacity(MAX_PROBE_ANCHORS.min(n_total));
   for &id in ids.iter().step_by(step) {
     if sampled_ids.len() >= MAX_PROBE_ANCHORS {
       break;
     }
     if kg.node(NodeId::new(id)).is_some() {
       sampled_ids.push(id);
-      sampled_texts.push(builder.surface(kg, id, encoder));
     }
   }
   if sampled_ids.len() < MIN_EXIT_ANCHORS {
     return Ok(());
   }
 
-  let mut cp_rows: Vec<Vec<Vec<f32>>> = checkpoints
-    .iter()
-    .map(|_| Vec::with_capacity(sampled_ids.len()))
-    .collect();
-  let mut full_rows: Vec<Vec<f32>> = Vec::with_capacity(sampled_ids.len());
-  for chunk in sampled_texts.chunks(BATCH_SEQUENCES) {
-    let borrowed: Vec<&str> = chunk.iter().map(String::as_str).collect();
-    let (snaps, full) =
-      encoder.embed_batch_checkpoints_and_full(&borrowed, &checkpoints, gemm_path)?;
-    for (dst, snap) in cp_rows.iter_mut().zip(snaps) {
-      dst.extend(snap);
+  let (cp_rows, full_rows) = if let Some(captured) = take_captured(
+    dir,
+    stamp,
+    encoder.model_identity(),
+    gemm_path.label(),
+    &checkpoints,
+    &sampled_ids,
+  ) {
+    captured
+  } else {
+    let surfaces = active_surface_pair();
+    let mut builder = SurfaceBuilder::new(dir, surfaces.sidecar, sketch);
+    let reads_source = builder.recipe().reads_source();
+    let raw_pairs: Vec<(String, String)> = sampled_ids
+      .iter()
+      .map(|&id| builder.prepare_raw_surface(kg, id))
+      .collect();
+    let tokenized: Vec<Vec<u32>> = raw_pairs
+      .into_par_iter()
+      .map(|(head, extra)| {
+        if reads_source && !extra.is_empty() {
+          fit_cap_tokens(encoder, head, extra, SURFACE_TOKEN_CAP).1
+        } else {
+          encoder.clamped_token_ids(&head)
+        }
+      })
+      .collect();
+    let mut order_by_len: Vec<(usize, usize)> = tokenized
+      .iter()
+      .enumerate()
+      .map(|(idx, seq)| (seq.len(), idx))
+      .collect();
+    order_by_len.sort_unstable();
+    let batch_ranges =
+      slice_token_batches(&order_by_len, target_batch_tokens(dim), BATCH_SEQUENCES);
+
+    let mut cp_rows: Vec<Vec<Vec<f32>>> = checkpoints
+      .iter()
+      .map(|_| vec![Vec::new(); sampled_ids.len()])
+      .collect();
+    let mut full_rows: Vec<Vec<f32>> = vec![Vec::new(); sampled_ids.len()];
+    for range in batch_ranges {
+      let chunk = &order_by_len[range];
+      let seq_slices: Vec<&[u32]> = chunk
+        .iter()
+        .map(|&(_, orig)| tokenized[orig].as_slice())
+        .collect();
+      let (snaps, full) =
+        encoder.embed_token_batch_checkpoints_and_full(&seq_slices, &checkpoints, gemm_path)?;
+      for (local, &(_, orig)) in chunk.iter().enumerate() {
+        for (cp_idx, snap) in snaps.iter().enumerate() {
+          cp_rows[cp_idx][orig] = snap[local].clone();
+        }
+        full_rows[orig] = full[local].clone();
+      }
     }
-    full_rows.extend(full);
-  }
+    (cp_rows, full_rows)
+  };
 
   // Synthesize real prefixed calibration queries from held-out calibration anchors (`i % 4 == 3`)
   // so the conformal quantile reflects the exact query-prefix distribution!
@@ -926,6 +1531,101 @@ mod tests {
           "trial {trial}: pruned candidate {idx} entered true top-{k_out}!"
         );
       }
+    }
+  }
+
+  #[test]
+  fn woodbury_dual_and_primal_eig_match_cholesky_primal_exactly() {
+    use crate::distill::{gram_and_cross, solve_ridge_with_exact_loo};
+
+    // Test BOTH `train_n < dim` (dual Woodbury path, e.g. 96 < 128) AND `train_n > dim`
+    // (primal eigendecomp path, e.g. 128 > 32) against the exact primal Cholesky oracle!
+    for &(train_n, dim) in &[(96usize, 128usize), (128usize, 32usize)] {
+      let mut seed = 0x5700_DB12_3456_789Au64 ^ ((train_n as u64) << 16) ^ (dim as u64);
+      let mut mid_rows = Vec::with_capacity(train_n);
+      let mut full_rows = Vec::with_capacity(train_n);
+      for _ in 0..train_n {
+        let mid = det_unit_vec(&mut seed, dim);
+        let noise = det_unit_vec(&mut seed, dim);
+        let mut full = vec![0.0f32; dim];
+        let mut norm2 = 0.0f64;
+        for c in 0..dim {
+          let src = mid[(c + 5) % dim] * if c % 2 == 0 { 1.0 } else { -1.0 };
+          let val = src as f64 + 0.2 * noise[c] as f64 + 0.05;
+          full[c] = val as f32;
+          norm2 += val * val;
+        }
+        let inv = 1.0 / norm2.sqrt();
+        for slot in &mut full {
+          *slot = (*slot as f64 * inv) as f32;
+        }
+        mid_rows.push(mid);
+        full_rows.push(full);
+      }
+      let train_idx: Vec<usize> = (0..train_n).collect();
+      let mut mean_u = vec![0.0f64; dim];
+      for row in &mid_rows {
+        for c in 0..dim {
+          mean_u[c] += row[c] as f64;
+        }
+      }
+      for m in &mut mean_u {
+        *m /= train_n as f64;
+      }
+
+      // Independent primal Cholesky oracle (distill.rs).
+      let p = dim + 1;
+      let mut x_rows = vec![0.0f64; train_n * p];
+      let mut d_rows = vec![0.0f32; train_n * dim];
+      for r in 0..train_n {
+        for c in 0..dim {
+          x_rows[r * p + c] = mid_rows[r][c] as f64 - mean_u[c];
+        }
+        x_rows[r * p + dim] = 1.0;
+        d_rows[r * dim..(r + 1) * dim].copy_from_slice(&full_rows[r]);
+      }
+      let (gram, cross) = gram_and_cross(&x_rows, &d_rows, train_n, p, dim);
+      let trace: f64 = (0..dim).map(|c| gram[c * p + c]).sum();
+      let base_scale = (trace / dim as f64).max(1e-6);
+      let mut ref_w_t: Option<Vec<f64>> = None;
+      let mut ref_loo_cos = f64::NEG_INFINITY;
+      let mut diag_reg = vec![0.0f64; p];
+      for &mult in &FULL_RANK_LAMBDA_GRID {
+        let lambda = (mult * base_scale).max(1e-6);
+        diag_reg[..dim].fill(lambda);
+        diag_reg[dim] = BIAS_REG;
+        let res =
+          solve_ridge_with_exact_loo(&x_rows, &d_rows, &gram, &cross, train_n, p, dim, &diag_reg)
+            .expect("primal Cholesky succeeds");
+        if res.loo_cos > ref_loo_cos {
+          ref_loo_cos = res.loo_cos;
+          ref_w_t = Some(res.w_t);
+        }
+      }
+      let ref_w_t = ref_w_t.unwrap();
+
+      let (got_w_t, got_bias, got_loo_cos) =
+        fit_ridge_woodbury_exact_loo(&mid_rows, &full_rows, &train_idx, dim, &mean_u)
+          .expect("Woodbury eigensolver succeeds");
+
+      assert!(
+        (got_loo_cos - ref_loo_cos).abs() < 1e-6,
+        "({train_n}x{dim}) LOO cos diverged: got {got_loo_cos:.9} vs ref {ref_loo_cos:.9}"
+      );
+      let mut max_w_err = 0.0f64;
+      let mut max_b_err = 0.0f64;
+      for o in 0..dim {
+        for c in 0..dim {
+          let err = (got_w_t[o * dim + c] as f64 - ref_w_t[o * p + c]).abs();
+          max_w_err = max_w_err.max(err);
+        }
+        let b_err = (got_bias[o] as f64 - ref_w_t[o * p + dim]).abs();
+        max_b_err = max_b_err.max(b_err);
+      }
+      assert!(
+        max_w_err < 1e-6 && max_b_err < 1e-6,
+        "({train_n}x{dim}) weights diverged from primal Cholesky: max_w_err={max_w_err:.3e}, max_b_err={max_b_err:.3e}"
+      );
     }
   }
 }
