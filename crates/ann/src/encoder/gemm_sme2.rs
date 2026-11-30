@@ -72,8 +72,9 @@ pub fn is_available() -> bool {
 }
 
 /// Whether runtime CPU supports SME2 FP16×FP16 → FP32 outer-product (`FMOPA` `za32_f16`).
-/// Compiled where `forward.rs` dispatches the SME2 F16 path (SME2 builds off macOS) and in tests.
-#[cfg(any(test, all(vorpal_has_sme2, not(target_os = "macos"))))]
+/// Compiled where `forward.rs` dispatches the SME2 F16 path (SME2 builds off macOS) and in
+/// SME2 test builds.
+#[cfg(all(vorpal_has_sme2, any(test, not(target_os = "macos"))))]
 pub fn is_f16f32_available() -> bool {
   static AVAILABLE: OnceLock<bool> = OnceLock::new();
   *AVAILABLE.get_or_init(detect_f16f32_runtime)
@@ -85,8 +86,9 @@ fn detect_f16f32_runtime() -> bool {
 }
 
 #[cfg(all(
-  any(test, all(vorpal_has_sme2, not(target_os = "macos"))),
-  not(all(vorpal_has_sme2, target_os = "macos", target_arch = "aarch64"))
+  vorpal_has_sme2,
+  any(test, not(target_os = "macos")),
+  not(all(test, target_os = "macos", target_arch = "aarch64"))
 ))]
 fn detect_f16f32_runtime() -> bool {
   false
@@ -510,6 +512,7 @@ pub(super) fn gemm_f16f32_sme2_packed(
 
 #[cfg(test)]
 mod tests {
+  #[cfg(vorpal_has_sme2)]
   use super::*;
 
   /// Exact IEEE binary16 bits for a nonzero normal `f32` that binary16 represents exactly.
@@ -526,11 +529,11 @@ mod tests {
 
   #[test]
   fn sme2_f16_sharded_gemm_is_exact_and_thread_count_invariant_when_present() {
-    if !is_f16f32_available() {
-      return;
-    }
     #[cfg(vorpal_has_sme2)]
     {
+      if !is_f16f32_available() {
+        return;
+      }
       // 209 rows = 6 full strips + a 17-row tail across several shards; 72 output columns
       // end in a ragged 8-column tile. Operands are n/64 (exact in binary16) and every
       // partial sum is a multiple of 2^-12 below 2^6, so f32 accumulation is exact in any
@@ -592,11 +595,11 @@ mod tests {
 
   #[test]
   fn sme2_w8a8_matches_exact_scalar_i64_reference_when_present() {
-    if !is_available() {
-      return;
-    }
     #[cfg(vorpal_has_sme2)]
     {
+      if !is_available() {
+        return;
+      }
       let (rows, cols, k) = (64usize, 64usize, 128usize);
       let mut seed = 0x5AE2_1234_ABCD_9999u64;
       let next_i8 = |s: &mut u64| -> i8 {
