@@ -131,6 +131,8 @@ impl VisitSet {
   const RETAIN_MAX_CAP: usize = 16_384;
 
   pub fn new(n: usize) -> Self {
+    #[cfg(test)]
+    TABLES_ALLOCATED.with(|count| count.set(count.get() + 1));
     let cap = n.saturating_mul(2).clamp(64, Self::INITIAL_CAP).next_power_of_two();
     Self {
       table: vec![Self::EMPTY; cap],
@@ -212,6 +214,12 @@ impl Default for VisitSet {
 #[cfg(test)]
 pub(crate) type VisitStamps = VisitSet;
 
+#[cfg(test)]
+thread_local! {
+  /// `VisitSet` tables allocated on this thread, for tests that count allocations.
+  static TABLES_ALLOCATED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Bounded thread-safe pool of reusable [`VisitSet`] tables for concurrent `AnnIndex::search`
 /// queries. Starts empty (0 bytes at open) and retains at most `max_pooled` L1d-sized tables.
 pub(crate) struct VisitSetPool {
@@ -274,7 +282,7 @@ impl Drop for VisitSetGuard<'_> {
         .pool
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-      if guard.len() < self.pool.max_pooled {
+      if guard.len() < self.pool.max_pooled && set.table.len() <= VisitSet::RETAIN_MAX_CAP {
         guard.push(set);
       }
     }
@@ -549,7 +557,7 @@ impl ScratchPool {
       .unwrap_or_default();
     ScratchGuard {
       pool: self,
-      scratch,
+      scratch: Some(scratch),
     }
   }
 }
@@ -558,18 +566,26 @@ impl ScratchPool {
 /// flows back for the next round.
 struct ScratchGuard<'a> {
   pool: &'a ScratchPool,
-  scratch: BuildScratch,
+  /// `Some` from checkout until drop moves it back to the pool.
+  scratch: Option<BuildScratch>,
+}
+
+impl ScratchGuard<'_> {
+  fn scratch(&mut self) -> &mut BuildScratch {
+    self.scratch.get_or_insert_with(BuildScratch::default)
+  }
 }
 
 impl Drop for ScratchGuard<'_> {
   fn drop(&mut self) {
-    let scratch = std::mem::take(&mut self.scratch);
-    self
-      .pool
-      .free
-      .lock()
-      .unwrap_or_else(|poisoned| poisoned.into_inner())
-      .push(scratch);
+    if let Some(scratch) = self.scratch.take() {
+      self
+        .pool
+        .free
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push(scratch);
+    }
   }
 }
 
@@ -774,6 +790,7 @@ struct SpillDir {
 
 impl SpillDir {
   fn create() -> io::Result<Self> {
+    reclaim_orphaned_spill_dirs(&std::env::temp_dir());
     loop {
       let seq = SPILL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
       let path = std::env::temp_dir().join(format!("{SPILL_DIR_PREFIX}{}-{seq}", std::process::id()));
@@ -792,6 +809,57 @@ impl Drop for SpillDir {
     // Drop cannot report; a failed removal leaves only a stale temp dir.
     let _ = fs::remove_dir_all(&self.path);
   }
+}
+
+/// Remove `vorpal-vamana-round-<pid>-<seq>` dirs under `temp` whose `<pid>` is no longer
+/// running: a SIGKILL (OOM kill, `kill -9`, CI timeout) skips [`SpillDir`]'s drop. Dirs of
+/// live processes, including this one, are left alone; removal failures are ignored because
+/// the next round retries them.
+fn reclaim_orphaned_spill_dirs(temp: &Path) {
+  let Ok(entries) = fs::read_dir(temp) else {
+    return;
+  };
+  let own = std::process::id();
+  for entry in entries.flatten() {
+    let name = entry.file_name();
+    let owner = name
+      .to_str()
+      .and_then(|name| name.strip_prefix(SPILL_DIR_PREFIX))
+      .and_then(|rest| rest.split_once('-'))
+      .and_then(|(pid, _)| pid.parse::<u32>().ok());
+    if let Some(pid) = owner
+      && pid != own
+      && !process_alive(pid)
+    {
+      let _ = fs::remove_dir_all(entry.path());
+    }
+  }
+}
+
+/// Whether `pid` names a running process. `kill(pid, 0)` delivers no signal and fails with
+/// `ESRCH` only when no such process exists (POSIX `kill(2)`); `EPERM` means it exists under
+/// another user. Unknown platforms report every pid alive, so nothing is reclaimed.
+#[cfg(unix)]
+fn process_alive(pid: u32) -> bool {
+  /// `ESRCH` from `<sys/errno.h>` (macOS) and `<asm-generic/errno-base.h>` (Linux).
+  const ESRCH: i32 = 3;
+  unsafe extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+  }
+  let Ok(pid) = i32::try_from(pid) else {
+    return true;
+  };
+  if pid <= 0 {
+    return true;
+  }
+  // SAFETY: signal 0 performs only the existence and permission check.
+  let rc = unsafe { kill(pid, 0) };
+  rc == 0 || io::Error::last_os_error().raw_os_error() != Some(ESRCH)
+}
+
+#[cfg(not(unix))]
+fn process_alive(_pid: u32) -> bool {
+  true
 }
 
 /// One target partition's spill files and how many words each holds.
@@ -966,7 +1034,7 @@ fn propose_rows<M: QuantSpace>(
     .for_each_init(
       || pool.checkout(),
       |guard, (((row, len), hub), &p)| {
-        let s = &mut guard.scratch;
+        let s = guard.scratch();
         greedy_search_into(
           graph,
           BeamParams {
@@ -1376,7 +1444,7 @@ fn merge_range<M: QuantSpace>(
   let mut guard = pool.checkout();
   let BuildScratch {
     candidates, merged, ..
-  } = &mut guard.scratch;
+  } = guard.scratch();
   for local in 0..span {
     let count = counts[local] as usize;
     if count == 0 {
@@ -1958,6 +2026,82 @@ mod build_parity_tests {
 #[cfg(test)]
 mod visit_set_tests {
   use super::*;
+
+  fn pooled_table_lens(pool: &VisitSetPool) -> Vec<usize> {
+    pool
+      .pool
+      .lock()
+      .unwrap()
+      .iter()
+      .map(|set| set.table.len())
+      .collect()
+  }
+
+  #[test]
+  fn pool_never_keeps_a_table_grown_past_the_retain_cap() {
+    let pool = VisitSetPool::new();
+    {
+      let mut set = pool.checkout(1 << 20);
+      set.begin();
+      for id in 0..VisitSet::RETAIN_MAX_CAP as u32 {
+        set.seen(id);
+      }
+      assert!(set.table.len() > VisitSet::RETAIN_MAX_CAP);
+    }
+    assert!(
+      pooled_table_lens(&pool)
+        .iter()
+        .all(|&len| len <= VisitSet::RETAIN_MAX_CAP),
+      "idle pool holds {:?} slots",
+      pooled_table_lens(&pool)
+    );
+    drop(pool.checkout(16));
+    assert_eq!(
+      pooled_table_lens(&pool).len(),
+      1,
+      "small tables still return to the pool"
+    );
+  }
+
+  #[test]
+  fn returning_build_scratch_allocates_nothing() {
+    let pool = ScratchPool::new();
+    drop(pool.checkout());
+    let before = TABLES_ALLOCATED.with(std::cell::Cell::get);
+    for _ in 0..3 {
+      let mut guard = pool.checkout();
+      guard.scratch().visited.begin();
+    }
+    assert_eq!(TABLES_ALLOCATED.with(std::cell::Cell::get), before);
+    assert_eq!(pool.free.lock().unwrap().len(), 1);
+  }
+
+  #[test]
+  fn spill_dirs_of_dead_processes_are_reclaimed_and_live_ones_kept() {
+    let temp = std::env::temp_dir().join(format!("vorpal-spill-reclaim-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp);
+    fs::create_dir_all(&temp).unwrap();
+    let mut child = std::process::Command::new("sh")
+      .args(["-c", "exit 0"])
+      .spawn()
+      .unwrap();
+    let dead = child.id();
+    child.wait().unwrap();
+    let dead_dir = temp.join(format!("{SPILL_DIR_PREFIX}{dead}-0"));
+    let live_dir = temp.join(format!("{SPILL_DIR_PREFIX}{}-0", std::process::id()));
+    let other = temp.join("vorpal-vamana-round-notapid-0");
+    for dir in [&dead_dir, &live_dir, &other] {
+      fs::create_dir(dir).unwrap();
+    }
+    fs::write(dead_dir.join("forward-0.bin"), [0u8; 64]).unwrap();
+
+    reclaim_orphaned_spill_dirs(&temp);
+
+    assert!(!dead_dir.exists(), "dead process's spill dir survived");
+    assert!(live_dir.exists(), "live process's spill dir was removed");
+    assert!(other.exists(), "unparseable name was removed");
+    fs::remove_dir_all(&temp).unwrap();
+  }
 
   #[test]
   fn visit_set_pool_reuses_grows_resets_shrinks_and_respects_bound() {

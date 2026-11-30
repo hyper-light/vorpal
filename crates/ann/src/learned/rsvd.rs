@@ -445,7 +445,6 @@ const GEMM_TILE_ROWS: usize = 128;
 
 #[cfg(target_os = "macos")]
 mod blas_f64 {
-  use std::cell::Cell;
   use std::ffi::{c_char, c_int, c_void};
   use std::sync::OnceLock;
 
@@ -462,6 +461,7 @@ mod blas_f64 {
   const BLAS_THREADING_SINGLE_THREADED: u32 = 1;
 
   type BlasSetThreadingFn = unsafe extern "C" fn(u32) -> c_int;
+  type BlasGetThreadingFn = unsafe extern "C" fn() -> u32;
 
   unsafe extern "C" {
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
@@ -530,24 +530,59 @@ mod blas_f64 {
     })
   }
 
-  /// Put the calling Rayon thread into `BLAS_THREADING_SINGLE_THREADED` once (per-thread TLS
-  /// per `vecLib/thread_api.h`) so Accelerate never spawns nested GCD pools inside Rayon loops.
-  #[inline]
-  pub fn ensure_thread_single_threaded() {
-    thread_local! {
-      static DONE: Cell<bool> = const { Cell::new(false) };
+  pub(super) fn resolve_get_threading() -> Option<BlasGetThreadingFn> {
+    static RESOLVED: OnceLock<Option<BlasGetThreadingFn>> = OnceLock::new();
+    *RESOLVED.get_or_init(|| {
+      // SAFETY: `RTLD_DEFAULT` and NUL-terminated symbol name are valid `dlsym` arguments;
+      // on macOS 15+, `BLASGetThreading` has C ABI `enum BLAS_THREADING (void)`.
+      let ptr = unsafe { dlsym(RTLD_DEFAULT, c"BLASGetThreading".as_ptr()) };
+      if ptr.is_null() {
+        None
+      } else {
+        Some(unsafe { std::mem::transmute::<*mut c_void, BlasGetThreadingFn>(ptr) })
+      }
+    })
+  }
+
+  /// Holds the calling thread in `BLAS_THREADING_SINGLE_THREADED` (per-thread TLS per
+  /// `vecLib/thread_api.h`, macOS 15+) so Accelerate never spawns nested GCD pools inside
+  /// Rayon loops, and restores the thread's previous mode on drop: Rayon workers are shared
+  /// with callers whose own BLAS calls expect their mode untouched.
+  pub struct SingleThreaded {
+    restore: Option<(BlasSetThreadingFn, u32)>,
+  }
+
+  impl SingleThreaded {
+    pub fn enter() -> Self {
+      let restore = match (resolve_get_threading(), resolve_set_threading()) {
+        (Some(get_fn), Some(set_fn)) => {
+          // SAFETY: both symbols resolved with their documented C ABIs and only read or
+          // write the calling thread's Accelerate threading mode.
+          let previous = unsafe { get_fn() };
+          (previous != BLAS_THREADING_SINGLE_THREADED).then(|| {
+            // SAFETY: as above.
+            unsafe {
+              let _ = set_fn(BLAS_THREADING_SINGLE_THREADED);
+            }
+            (set_fn, previous)
+          })
+        }
+        _ => None,
+      };
+      Self { restore }
     }
-    DONE.with(|done| {
-      if !done.get() {
-        done.set(true);
-        if let Some(set_fn) = resolve_set_threading() {
-          // SAFETY: `BLASSetThreading(1)` updates the calling thread's TLS Accelerate mode.
-          unsafe {
-            let _ = set_fn(BLAS_THREADING_SINGLE_THREADED);
-          }
+  }
+
+  impl Drop for SingleThreaded {
+    fn drop(&mut self) {
+      if let Some((set_fn, previous)) = self.restore {
+        // SAFETY: `set_fn` is the resolved `BLASSetThreading`; `previous` came from
+        // `BLASGetThreading` on this same thread.
+        unsafe {
+          let _ = set_fn(previous);
         }
       }
-    });
+    }
   }
 }
 
@@ -561,7 +596,7 @@ fn dsyrk_upper_accum(tile: &[f64], rows: usize, cols: usize, acc: &mut [f64]) {
   {
     debug_assert_eq!(tile.len(), rows * cols);
     debug_assert_eq!(acc.len(), cols * cols);
-    blas_f64::ensure_thread_single_threaded();
+    let _single_threaded = blas_f64::SingleThreaded::enter();
     // SAFETY: slice bounds match `rows × cols` and `cols × cols` row-major buffers.
     unsafe {
       blas_f64::cblas_dsyrk(
@@ -680,7 +715,7 @@ fn dgemm_at_b_accum(a: &[f64], b: &[f64], rows: usize, ka: usize, kb: usize, acc
     debug_assert_eq!(a.len(), rows * ka);
     debug_assert_eq!(b.len(), rows * kb);
     debug_assert_eq!(acc.len(), ka * kb);
-    blas_f64::ensure_thread_single_threaded();
+    let _single_threaded = blas_f64::SingleThreaded::enter();
     // SAFETY: dimensions match row-major buffers `a`, `b`, `acc`.
     unsafe {
       blas_f64::cblas_dgemm(
@@ -807,7 +842,7 @@ fn dgemm_ab_into(a: &[f64], b: &[f64], m: usize, n: usize, k: usize, beta: f64, 
     debug_assert_eq!(a.len(), m * k);
     debug_assert_eq!(b.len(), k * n);
     debug_assert_eq!(c.len(), m * n);
-    blas_f64::ensure_thread_single_threaded();
+    let _single_threaded = blas_f64::SingleThreaded::enter();
     // SAFETY: dimensions match row-major slices `a`, `b`, `c`.
     unsafe {
       blas_f64::cblas_dgemm(
@@ -860,7 +895,7 @@ fn dtrsm_right_upper(r_upper: &[f64], rank: usize, tile: &mut [f64], rows: usize
   {
     debug_assert_eq!(r_upper.len(), rank * rank);
     debug_assert_eq!(tile.len(), rows * rank);
-    blas_f64::ensure_thread_single_threaded();
+    let _single_threaded = blas_f64::SingleThreaded::enter();
     // SAFETY: dimensions match row-major buffers `r_upper` and `tile`.
     unsafe {
       blas_f64::cblas_dtrsm(
@@ -1790,6 +1825,41 @@ pub fn top_symmetric_eigen(
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  /// A thread's Accelerate threading mode survives a BLAS kernel call: the kernel holds the
+  /// thread single-threaded only for its own duration.
+  #[cfg(target_os = "macos")]
+  #[test]
+  fn blas_kernels_restore_the_calling_threads_accelerate_mode() {
+    const MULTI_THREADED: u32 = 0;
+    std::thread::spawn(|| {
+      let Some(get_fn) = blas_f64::resolve_get_threading() else {
+        return;
+      };
+      // SAFETY: resolved `BLASGetThreading`; reads this thread's mode only.
+      let before = unsafe { get_fn() };
+      assert_eq!(before, MULTI_THREADED, "fresh threads start multi-threaded");
+      let (rows, cols) = (4, 3);
+      let tile: Vec<f64> = (0..rows * cols).map(|i| i as f64).collect();
+      let mut acc = vec![0.0f64; cols * cols];
+      dsyrk_upper_accum(&tile, rows, cols, &mut acc);
+      assert_eq!(
+        acc[0],
+        (0..rows)
+          .map(|r| (r * cols) as f64)
+          .map(|x| x * x)
+          .sum::<f64>()
+      );
+      // SAFETY: as above.
+      assert_eq!(
+        unsafe { get_fn() },
+        before,
+        "BLAS call left the thread's mode changed"
+      );
+    })
+    .join()
+    .expect("probe thread");
+  }
 
   /// Dense reference: full Jacobi on the dense symmetric matrix.
   fn dense_reference(dense: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
