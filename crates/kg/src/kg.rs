@@ -1489,9 +1489,9 @@ impl Kg {
       .as_ref()
       .is_some_and(|toc| toc.rows.len() as u32 == buckets);
 
-    // Build and land bucket slabs in bounded parallel waves (16 at a time) so we never
-    // materialize all 256 encoded `.vseg` buffers in RAM simultaneously, while retaining
-    // only the tiny per-bucket TOC metadata across waves.
+    // Build and land bucket slabs in bounded parallel waves (one bucket per pool thread) so
+    // we never materialize every encoded `.vseg` buffer in RAM simultaneously, while
+    // retaining only the tiny per-bucket TOC metadata across waves.
     struct BuiltBucketMeta {
       rows: u32,
       vseg_len: u64,
@@ -1499,11 +1499,11 @@ impl Kg {
       heap_len: usize,
       heap_digest: u64,
     }
-    const SLAB_WAVE: usize = 16;
+    let slab_wave = rayon::current_num_threads().max(1);
     let total_buckets = buckets as usize;
     let mut metas: Vec<BuiltBucketMeta> = Vec::with_capacity(total_buckets);
-    for wave_start in (0..total_buckets).step_by(SLAB_WAVE) {
-      let wave_end = (wave_start + SLAB_WAVE).min(total_buckets);
+    for wave_start in (0..total_buckets).step_by(slab_wave) {
+      let wave_end = (wave_start + slab_wave).min(total_buckets);
       let wave: io::Result<Vec<BuiltBucketMeta>> = (wave_start..wave_end)
         .into_par_iter()
         .map(|k| -> io::Result<BuiltBucketMeta> {
