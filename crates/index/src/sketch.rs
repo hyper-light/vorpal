@@ -24,16 +24,176 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::hash::{BuildHasher, Hasher};
 use std::io::{Read as _, Write as _};
 use std::path::Path;
 
 use rayon::prelude::*;
-use vorpal_ann::tokenize;
 use vorpal_kg::{EdgeType, Kg, NodeId, SymbolKind};
 
-use crate::annfiles::FileRun;
 use crate::dense::leading_comment;
 use crate::trigrams;
+
+#[derive(Clone, Default)]
+pub(crate) struct FastBuildHasher;
+
+pub(crate) struct FastHasher(u64);
+
+const FX_K: u64 = 0x517c_c1b7_2722_0a95;
+
+impl BuildHasher for FastBuildHasher {
+  type Hasher = FastHasher;
+  #[inline]
+  fn build_hasher(&self) -> FastHasher {
+    FastHasher(0)
+  }
+}
+
+impl Hasher for FastHasher {
+  #[inline]
+  fn write(&mut self, mut bytes: &[u8]) {
+    let mut h = self.0;
+    while bytes.len() >= 8 {
+      let w = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
+      h = (h.rotate_left(5) ^ w).wrapping_mul(FX_K);
+      bytes = &bytes[8..];
+    }
+    if bytes.len() >= 4 {
+      let w = u32::from_ne_bytes(bytes[..4].try_into().unwrap()) as u64;
+      h = (h.rotate_left(5) ^ w).wrapping_mul(FX_K);
+      bytes = &bytes[4..];
+    }
+    if bytes.len() >= 2 {
+      let w = u16::from_ne_bytes(bytes[..2].try_into().unwrap()) as u64;
+      h = (h.rotate_left(5) ^ w).wrapping_mul(FX_K);
+      bytes = &bytes[2..];
+    }
+    if let Some(&b) = bytes.first() {
+      h = (h.rotate_left(5) ^ b as u64).wrapping_mul(FX_K);
+    }
+    self.0 = h;
+  }
+
+  #[inline]
+  fn write_u8(&mut self, i: u8) {
+    self.0 = (self.0.rotate_left(5) ^ i as u64).wrapping_mul(FX_K);
+  }
+
+  #[inline]
+  fn write_u32(&mut self, i: u32) {
+    self.0 = (self.0.rotate_left(5) ^ i as u64).wrapping_mul(FX_K);
+  }
+
+  #[inline]
+  fn write_u64(&mut self, i: u64) {
+    self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(FX_K);
+  }
+
+  #[inline]
+  fn write_usize(&mut self, i: usize) {
+    self.0 = (self.0.rotate_left(5) ^ i as u64).wrapping_mul(FX_K);
+  }
+
+  #[inline]
+  fn finish(&self) -> u64 {
+    let mut h = self.0;
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h ^= h >> 33;
+    h
+  }
+}
+
+pub(crate) type FastMap<K, V> = HashMap<K, V, FastBuildHasher>;
+pub(crate) type FastSet<K> = HashSet<K, FastBuildHasher>;
+
+/// Streaming tokenizer matching `vorpal_ann::tokenize` byte-for-byte without per-token heap
+/// allocation (borrows lowercase ASCII slices directly; reuses `scratch` only when lowercasing).
+#[inline]
+pub(crate) fn for_each_token(text: &str, scratch: &mut String, mut emit: impl FnMut(&str)) {
+  if text.is_ascii() {
+    let bytes = text.as_bytes();
+    let mut start: Option<usize> = None;
+    let mut has_upper = false;
+    let mut prev_lower = false;
+    for (i, &b) in bytes.iter().enumerate() {
+      if b.is_ascii_alphanumeric() {
+        let is_upper = b.is_ascii_uppercase();
+        if is_upper && prev_lower && let Some(s) = start {
+          if has_upper {
+            scratch.clear();
+            for &ch in &bytes[s..i] {
+              scratch.push(ch.to_ascii_lowercase() as char);
+            }
+            emit(scratch.as_str());
+          } else {
+            emit(&text[s..i]);
+          }
+          start = Some(i);
+          has_upper = true;
+          prev_lower = false;
+          continue;
+        }
+        if start.is_none() {
+          start = Some(i);
+          has_upper = is_upper;
+        } else if is_upper {
+          has_upper = true;
+        }
+        prev_lower = b.is_ascii_lowercase() || b.is_ascii_digit();
+      } else {
+        if let Some(s) = start.take() {
+          if has_upper {
+            scratch.clear();
+            for &ch in &bytes[s..i] {
+              scratch.push(ch.to_ascii_lowercase() as char);
+            }
+            emit(scratch.as_str());
+          } else {
+            emit(&text[s..i]);
+          }
+          has_upper = false;
+        }
+        prev_lower = false;
+      }
+    }
+    if let Some(s) = start {
+      if has_upper {
+        scratch.clear();
+        for &ch in &bytes[s..] {
+          scratch.push(ch.to_ascii_lowercase() as char);
+        }
+        emit(scratch.as_str());
+      } else {
+        emit(&text[s..]);
+      }
+    }
+    return;
+  }
+
+  scratch.clear();
+  let mut prev_lower = false;
+  for c in text.chars() {
+    if c.is_alphanumeric() {
+      if c.is_uppercase() && prev_lower && !scratch.is_empty() {
+        emit(scratch.as_str());
+        scratch.clear();
+      }
+      scratch.extend(c.to_lowercase());
+      prev_lower = c.is_lowercase() || c.is_numeric();
+    } else {
+      if !scratch.is_empty() {
+        emit(scratch.as_str());
+        scratch.clear();
+      }
+      prev_lower = false;
+    }
+  }
+  if !scratch.is_empty() {
+    emit(scratch.as_str());
+    scratch.clear();
+  }
+}
 
 const MAGIC: &[u8; 4] = b"VSKT";
 pub(crate) const VERSION: u32 = 3;
@@ -66,28 +226,47 @@ const MAX_BODY_SCAN_BYTES: usize = 4096;
 /// Maximum bytes scanned at the top of a file for its module/file-header comment.
 const MAX_FILE_HEADER_BYTES: usize = 4096;
 
-/// Whether `path` looks like a test file across common repository layouts.
+#[inline]
+fn starts_with_ascii_ci(haystack: &str, prefix: &str) -> bool {
+  haystack.len() >= prefix.len()
+    && haystack.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+}
+
+#[inline]
+fn ends_with_ascii_ci(haystack: &str, suffix: &str) -> bool {
+  haystack.len() >= suffix.len()
+    && haystack.as_bytes()[haystack.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+}
+
+/// Whether `path` looks like a test file across common repository layouts (zero allocation).
 pub(crate) fn is_test_path(path: &str) -> bool {
-  let lower = path.to_ascii_lowercase();
-  let mut segments = lower.split('/');
-  let last = lower.rsplit('/').next().unwrap_or(&lower);
-  if segments.any(|seg| matches!(seg, "test" | "tests" | "__tests__" | "spec" | "specs" | "selftests")) {
-    return true;
+  let mut last = path;
+  for seg in path.split('/') {
+    last = seg;
+    if seg.eq_ignore_ascii_case("test")
+      || seg.eq_ignore_ascii_case("tests")
+      || seg.eq_ignore_ascii_case("__tests__")
+      || seg.eq_ignore_ascii_case("spec")
+      || seg.eq_ignore_ascii_case("specs")
+      || seg.eq_ignore_ascii_case("selftests")
+    {
+      return true;
+    }
   }
-  last.starts_with("test_")
-    || last.ends_with("_test.rs")
-    || last.ends_with("_test.go")
-    || last.ends_with("_test.py")
-    || last.ends_with("_test.c")
-    || last.ends_with("_test.cc")
-    || last.ends_with("_test.cpp")
-    || last.ends_with(".test.ts")
-    || last.ends_with(".test.tsx")
-    || last.ends_with(".test.js")
-    || last.ends_with(".test.jsx")
-    || last.ends_with(".spec.ts")
-    || last.ends_with(".spec.js")
-    || last.ends_with("test.java")
+  starts_with_ascii_ci(last, "test_")
+    || ends_with_ascii_ci(last, "_test.rs")
+    || ends_with_ascii_ci(last, "_test.go")
+    || ends_with_ascii_ci(last, "_test.py")
+    || ends_with_ascii_ci(last, "_test.c")
+    || ends_with_ascii_ci(last, "_test.cc")
+    || ends_with_ascii_ci(last, "_test.cpp")
+    || ends_with_ascii_ci(last, ".test.ts")
+    || ends_with_ascii_ci(last, ".test.tsx")
+    || ends_with_ascii_ci(last, ".test.js")
+    || ends_with_ascii_ci(last, ".test.jsx")
+    || ends_with_ascii_ci(last, ".spec.ts")
+    || ends_with_ascii_ci(last, ".spec.js")
+    || ends_with_ascii_ci(last, "test.java")
 }
 
 /// Extract the first docstring or leading inline body comment inside a definition span:
@@ -529,25 +708,26 @@ pub(crate) fn file_header_doc(bytes: &[u8], path: &str) -> String {
     .join(" ")
 }
 
-/// Extract up to [`MAX_STRING_TOKENS`] distinct alphabetic tokens (len ≥ 3) from quoted
-/// string literals inside `bytes[span.0..span.1]` (bounded to [`MAX_BODY_SCAN_BYTES`]).
-pub(crate) fn extract_string_tokens(bytes: &[u8], span: (usize, usize)) -> Vec<String> {
+fn extract_string_tokens_into(
+  bytes: &[u8],
+  span: (usize, usize),
+  tok_scratch: &mut String,
+  out: &mut Vec<String>,
+) {
+  out.clear();
   let end = span.1.min(bytes.len());
   let start = span.0.min(end);
   if end <= start {
-    return Vec::new();
+    return;
   }
   let slice = &bytes[start..end.min(start + MAX_BODY_SCAN_BYTES)];
-  let mut out: Vec<String> = Vec::new();
-  let mut seen: HashSet<String> = HashSet::new();
   let mut i = 0usize;
   while i < slice.len() && out.len() < MAX_STRING_TOKENS {
+    let Some(rel_q) = memchr::memchr2(b'"', b'\'', &slice[i..]) else {
+      break;
+    };
+    i += rel_q;
     let quote = slice[i];
-    if quote != b'"' && quote != b'\'' {
-      i += 1;
-      continue;
-    }
-    // Skip triple-quoted docstrings here (already captured by `body_docstring`).
     if i + 2 < slice.len() && slice[i + 1] == quote && slice[i + 2] == quote {
       i += 3;
       while i + 2 < slice.len() {
@@ -583,7 +763,6 @@ pub(crate) fn extract_string_tokens(bytes: &[u8], span: (usize, usize)) -> Vec<S
     if i < slice.len() && slice[i] == quote {
       i += 1;
     }
-    // Single-quoted literals shorter than 4 bytes are usually C/Rust char literals ('a').
     if quote == b'\'' && lit_end.saturating_sub(lit_start) < 4 {
       continue;
     }
@@ -593,71 +772,112 @@ pub(crate) fn extract_string_tokens(bytes: &[u8], span: (usize, usize)) -> Vec<S
     let Ok(lit) = std::str::from_utf8(&slice[lit_start..lit_end]) else {
       continue;
     };
-    // Strip simple printf/format placeholders (%s, %d, %lld, \n, \t) before tokenizing.
-    let cleaned = lit.replace("\\n", " ").replace("\\t", " ");
-    for tok in tokenize(&cleaned) {
+    let cleaned_owned;
+    let src_text = if memchr::memchr(b'\\', lit.as_bytes()).is_some() {
+      cleaned_owned = lit.replace("\\n", " ").replace("\\t", " ");
+      cleaned_owned.as_str()
+    } else {
+      lit
+    };
+    for_each_token(src_text, tok_scratch, |tok| {
+      if out.len() >= MAX_STRING_TOKENS {
+        return;
+      }
       if tok.len() < 3 || tok.len() > 32 {
-        continue;
+        return;
       }
-      if !tok.bytes().any(|b| b.is_ascii_alphabetic()) {
-        continue;
+      if !tok.bytes().any(|b| b.is_ascii_alphabetic()) || tok.starts_with("0x") {
+        return;
       }
-      // Skip pure hex strings or format specifiers like "0x1f" / "llu".
-      if tok.starts_with("0x") {
-        continue;
+      if !out.iter().any(|existing| existing == tok) {
+        out.push(tok.to_string());
       }
-      if seen.insert(tok.clone()) {
-        out.push(tok);
-        if out.len() >= MAX_STRING_TOKENS {
-          break;
-        }
-      }
-    }
+    });
   }
+}
+
+/// Extract up to [`MAX_STRING_TOKENS`] distinct alphabetic tokens (len ≥ 3) from quoted
+/// string literals inside `bytes[span.0..span.1]` (bounded to [`MAX_BODY_SCAN_BYTES`]).
+#[cfg(test)]
+pub(crate) fn extract_string_tokens(bytes: &[u8], span: (usize, usize)) -> Vec<String> {
+  let mut out = Vec::new();
+  let mut scratch = String::new();
+  extract_string_tokens_into(bytes, span, &mut scratch, &mut out);
   out
 }
 
 /// Top non-hub callees of `id`: outgoing `CALLS` targets with referential in-degree ≤
 /// `hub_cutoff`, sorted by `(in_degree_referential asc, target_id asc)`, deduped by name.
-fn non_hub_callees(kg: &Kg, id: NodeId, hub_cutoff: usize) -> Vec<String> {
-  let mut targets: Vec<(usize, u64, String)> = Vec::new();
-  for (target, _) in kg.outgoing_with_confidence(id, EdgeType::CALLS) {
-    if target == id {
+fn non_hub_callees_into<'kg>(
+  kg: &'kg Kg,
+  id: NodeId,
+  hub_cutoff: usize,
+  targets: &mut Vec<(usize, u64, &'kg str)>,
+  out: &mut Vec<&'kg str>,
+) {
+  out.clear();
+  if !kg
+    .graph_out_edge_types(id.raw() as u32)
+    .iter()
+    .any(|&t| EdgeType(t).base() == EdgeType::CALLS)
+  {
+    return;
+  }
+  targets.clear();
+  for (target, kind) in kg.out_neighbors(id) {
+    if kind.base() != EdgeType::CALLS || target == id {
       continue;
     }
     let deg = kg.in_degree_referential(target);
     if deg > hub_cutoff {
       continue;
     }
-    let Some(view) = kg.node(target) else {
+    let Some(t_kind) = kg.node_kind(target) else {
       continue;
     };
-    if matches!(view.kind, SymbolKind::File | SymbolKind::Import) || view.name.is_empty() {
+    if matches!(t_kind, SymbolKind::File | SymbolKind::Import) {
       continue;
     }
-    targets.push((deg, target.raw(), view.name.to_string()));
+    let Some(name) = kg.node_name(target) else {
+      continue;
+    };
+    if name.is_empty() {
+      continue;
+    }
+    targets.push((deg, target.raw(), name));
   }
   targets.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
-  let mut out = Vec::with_capacity(MAX_CALLEES);
-  let mut seen: HashSet<String> = HashSet::new();
-  for (_, _, name) in targets {
-    if seen.insert(name.clone()) {
+  for &(_, _, name) in targets.iter() {
+    if !out.contains(&name) {
       out.push(name);
       if out.len() >= MAX_CALLEES {
         break;
       }
     }
   }
-  out
 }
 
 /// Top specific non-hub callers of `id`: incoming `CALLS` sources with `out_degree <=
-/// MAX_CALLER_OUT_DEGREE` and `in_degree <= hub_cutoff`, providing reverse domain context
-/// for low-level helpers (`mro_internal`, `rb_erase`, `ingest_folded_stacks`).
-fn non_hub_callers(kg: &Kg, id: NodeId, self_name: &str, hub_cutoff: usize) -> Vec<String> {
-  let mut callers: Vec<(usize, u64, String)> = Vec::new();
-  for caller in kg.incoming_of(id, EdgeType::CALLS) {
-    if caller == id {
+/// MAX_CALLER_OUT_DEGREE` and `in_degree <= hub_cutoff`, providing reverse domain context.
+fn non_hub_callers_into<'kg>(
+  kg: &'kg Kg,
+  id: NodeId,
+  self_name: &str,
+  hub_cutoff: usize,
+  callers: &mut Vec<(usize, u64, &'kg str)>,
+  out: &mut Vec<&'kg str>,
+) {
+  out.clear();
+  if !kg
+    .in_edge_types_of(id)
+    .iter()
+    .any(|&t| EdgeType(t).base() == EdgeType::CALLS)
+  {
+    return;
+  }
+  callers.clear();
+  for (caller, kind) in kg.in_neighbors(id) {
+    if kind.base() != EdgeType::CALLS || caller == id {
       continue;
     }
     let out_deg = kg.out_degree(caller);
@@ -667,29 +887,29 @@ fn non_hub_callers(kg: &Kg, id: NodeId, self_name: &str, hub_cutoff: usize) -> V
     if kg.in_degree_referential(caller) > hub_cutoff {
       continue;
     }
-    let Some(view) = kg.node(caller) else {
+    let Some(c_kind) = kg.node_kind(caller) else {
       continue;
     };
-    if matches!(view.kind, SymbolKind::File | SymbolKind::Import)
-      || view.name.is_empty()
-      || view.name == self_name
-    {
+    if matches!(c_kind, SymbolKind::File | SymbolKind::Import) {
       continue;
     }
-    callers.push((out_deg, caller.raw(), view.name.to_string()));
+    let Some(name) = kg.node_name(caller) else {
+      continue;
+    };
+    if name.is_empty() || name == self_name {
+      continue;
+    }
+    callers.push((out_deg, caller.raw(), name));
   }
   callers.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
-  let mut out = Vec::with_capacity(MAX_CALLERS);
-  let mut seen: HashSet<String> = HashSet::new();
-  for (_, _, name) in callers {
-    if seen.insert(name.clone()) {
+  for &(_, _, name) in callers.iter() {
+    if !out.contains(&name) {
       out.push(name);
       if out.len() >= MAX_CALLERS {
         break;
       }
     }
   }
-  out
 }
 
 /// Corpus-derived hub cutoff for callees: `max(64, ⌈√node_count⌉)` — filters ubiquitous
@@ -990,17 +1210,9 @@ pub(crate) fn extract_header_doc_prototypes(text: &str) -> Vec<(String, String)>
   out
 }
 
-/// Deterministically collect external symbol docs from:
-/// 1. `Doc/**/*.rst` and `Documentation/**/*.rst` (if present under the corpus root),
-/// 2. `.h`/`.hpp` header prototype doc comments (`/** ... */`), and
-/// 3. `PyDoc_STRVAR(...)` blocks in `.c` files.
-///
-/// Tie-breaking is deterministic by lexicographically smallest source path.
-fn collect_external_docs(
-  kg: &Kg,
-  runs: &[FileRun],
-  pack: Option<&crate::PackReader>,
-) -> HashMap<String, String> {
+/// Collect Sphinx `.rst` symbol docs from `Doc/**/*.rst` and `Documentation/**/*.rst` under
+/// the corpus root, sorted by path for deterministic tie-breaking.
+fn collect_rst_docs(kg: &Kg) -> Vec<(String, Vec<(String, String)>)> {
   let mut rst_files: Vec<std::path::PathBuf> = Vec::new();
   let root = crate::embedding_root(kg);
   if !root.is_empty() {
@@ -1026,10 +1238,9 @@ fn collect_external_docs(
     }
   }
   rst_files.sort();
-  // Cap to 4,000 .rst files so warm time stays tiny even on huge doc trees.
   rst_files.truncate(4000);
 
-  let rst_groups: Vec<(String, Vec<(String, String)>)> = rst_files
+  let mut rst_groups: Vec<(String, Vec<(String, String)>)> = rst_files
     .par_iter()
     .filter_map(|p| {
       let meta = fs::metadata(p).ok()?;
@@ -1045,89 +1256,54 @@ fn collect_external_docs(
       }
     })
     .collect();
-
-  // Header prototype kerneldoc/doxygen & PyDoc_STRVAR from indexed .h/.hpp/.c files.
-  let code_groups: Vec<(String, Vec<(String, String)>)> = runs
-    .par_iter()
-    .filter(|run| {
-      run.path.ends_with(".h")
-        || run.path.ends_with(".hpp")
-        || run.path.ends_with(".c")
-    })
-    .filter(|run| !is_test_path(&run.path))
-    .map_init(
-      || Vec::<u8>::with_capacity(16 * 1024),
-      |buf, run| {
-        let file_too_big = pack
-          .and_then(|p| p.get(&run.path))
-          .and_then(vorpal_ingest::peek_product_stamps)
-          .is_some_and(|(size, _)| size > trigrams::MAX_INDEXED_FILE_BYTES);
-        if file_too_big {
-          return None;
-        }
-        if !matches!(
-          crate::read_indexed_source_into(pack, &run.path, buf),
-          Ok(crate::IndexedReadVerdict::Verified) | Ok(crate::IndexedReadVerdict::Unverified)
-        ) {
-          return None;
-        }
-        let text = String::from_utf8_lossy(buf);
-        let mut pairs = Vec::new();
-        if run.path.ends_with(".h") || run.path.ends_with(".hpp") {
-          if text.contains("/**") {
-            pairs.extend(extract_header_doc_prototypes(&text));
-          }
-        } else if text.contains("PyDoc_STRVAR(") {
-          pairs.extend(extract_pydoc_strvars(&text));
-        }
-        if pairs.is_empty() {
-          None
-        } else {
-          Some((run.path.clone(), pairs))
-        }
-      },
-    )
-    .flatten()
-    .collect();
-
-  // Deterministic merge: prefer header/PyDoc docs first, then .rst docs (filling any gap
-  // or replacing shorter summaries), sorted by source path.
-  let mut map: HashMap<String, String> = HashMap::new();
-  let mut code_groups = code_groups;
-  code_groups.sort_by(|a, b| a.0.cmp(&b.0));
-  for (_, pairs) in code_groups {
-    for (sym, doc) in pairs {
-      map.entry(sym).or_insert(doc);
-    }
-  }
-  let mut rst_groups = rst_groups;
   rst_groups.sort_by(|a, b| a.0.cmp(&b.0));
-  for (_, pairs) in rst_groups {
-    for (sym, doc) in pairs {
-      map.entry(sym).or_insert(doc);
-    }
-  }
-  map
+  rst_groups
 }
 
-/// Backing storage for [`SketchSidecar`]: owned buffers immediately after `build()`, or
-/// zero-copy `vorpal_mem::MappedStore` after `load()` (eliminating ~294 MiB permanent heap
-/// copies and ~588 MiB open peak on the Linux kernel).
-enum SketchStorage {
-  Owned {
-    doc_offsets: Vec<u32>,
-    sketch_offsets: Vec<u32>,
-    doc_blob: Vec<u8>,
-    sketch_blob: Vec<u8>,
-  },
-  Mapped {
-    store: vorpal_mem::MappedStore,
-    doc_off_start: usize,
-    sketch_off_start: usize,
-    doc_blob_start: usize,
-    sketch_blob_start: usize,
-    end: usize,
-  },
+#[derive(Clone, Copy)]
+struct RunEntry {
+  rel_id: u32,
+  doc_off: u32,
+  doc_len: u32,
+  sk_off: u32,
+  sk_len: u32,
+}
+
+#[derive(Clone, Copy)]
+struct ExtCandidate {
+  rel_id: u32,
+  entry_pos: u32,
+  own_doc_off: u32,
+  own_doc_len: u32,
+  tail_off: u32,
+  tail_len: u32,
+}
+
+struct RunChunk {
+  path_is_test: bool,
+  has_undoc_macros: bool,
+  file_doc: String,
+  short_file_doc: String,
+  doc_arena: Vec<u8>,
+  sketch_arena: Vec<u8>,
+  entries: Vec<RunEntry>,
+  ext_candidates: Vec<ExtCandidate>,
+  code_ext_pairs: Vec<(String, String)>,
+}
+
+#[inline]
+fn write_u32_slice_le(out: &mut impl std::io::Write, slice: &[u32]) -> std::io::Result<()> {
+  #[cfg(target_endian = "little")]
+  {
+    out.write_all(bytemuck::cast_slice(slice))
+  }
+  #[cfg(not(target_endian = "little"))]
+  {
+    for &v in slice {
+      out.write_all(&v.to_le_bytes())?;
+    }
+    Ok(())
+  }
 }
 
 #[inline]
@@ -1135,11 +1311,16 @@ fn read_u32_le(bytes: &[u8], off: usize) -> u32 {
   u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
 }
 
-/// Persisted per-definition behaviour sketches and doc sentences.
+/// Persisted per-definition behaviour sketches and doc sentences (always zero-copy mmap).
 pub struct SketchSidecar {
   stamp: u64,
   node_count: usize,
-  storage: SketchStorage,
+  store: vorpal_mem::MappedStore,
+  doc_off_start: usize,
+  sketch_off_start: usize,
+  doc_blob_start: usize,
+  sketch_blob_start: usize,
+  end: usize,
 }
 
 impl SketchSidecar {
@@ -1153,32 +1334,14 @@ impl SketchSidecar {
     if i >= self.node_count {
       return "";
     }
-    match &self.storage {
-      SketchStorage::Owned {
-        doc_offsets,
-        doc_blob,
-        ..
-      } => {
-        let start = doc_offsets[i] as usize;
-        let end = doc_offsets[i + 1] as usize;
-        std::str::from_utf8(&doc_blob[start..end]).unwrap_or("")
-      }
-      SketchStorage::Mapped {
-        store,
-        doc_off_start,
-        doc_blob_start,
-        sketch_blob_start,
-        ..
-      } => {
-        let mmap = store.as_bytes();
-        let start = read_u32_le(mmap, doc_off_start + i * 4) as usize;
-        let end = read_u32_le(mmap, doc_off_start + (i + 1) * 4) as usize;
-        if end < start || doc_blob_start + end > *sketch_blob_start {
-          return "";
-        }
-        std::str::from_utf8(&mmap[doc_blob_start + start..doc_blob_start + end]).unwrap_or("")
-      }
+    let mmap = self.store.as_bytes();
+    let start = read_u32_le(mmap, self.doc_off_start + i * 4) as usize;
+    let end = read_u32_le(mmap, self.doc_off_start + (i + 1) * 4) as usize;
+    if end < start || self.doc_blob_start + end > self.sketch_blob_start {
+      return "";
     }
+    std::str::from_utf8(&mmap[self.doc_blob_start + start..self.doc_blob_start + end])
+      .unwrap_or("")
   }
 
   /// Full behaviour sketch for `id` (doc sentence + non-hub callees + string literals).
@@ -1187,33 +1350,14 @@ impl SketchSidecar {
     if i >= self.node_count {
       return "";
     }
-    match &self.storage {
-      SketchStorage::Owned {
-        sketch_offsets,
-        sketch_blob,
-        ..
-      } => {
-        let start = sketch_offsets[i] as usize;
-        let end = sketch_offsets[i + 1] as usize;
-        std::str::from_utf8(&sketch_blob[start..end]).unwrap_or("")
-      }
-      SketchStorage::Mapped {
-        store,
-        sketch_off_start,
-        sketch_blob_start,
-        end: file_end,
-        ..
-      } => {
-        let mmap = store.as_bytes();
-        let start = read_u32_le(mmap, sketch_off_start + i * 4) as usize;
-        let end = read_u32_le(mmap, sketch_off_start + (i + 1) * 4) as usize;
-        if end < start || sketch_blob_start + end > *file_end {
-          return "";
-        }
-        std::str::from_utf8(&mmap[sketch_blob_start + start..sketch_blob_start + end])
-          .unwrap_or("")
-      }
+    let mmap = self.store.as_bytes();
+    let start = read_u32_le(mmap, self.sketch_off_start + i * 4) as usize;
+    let end = read_u32_le(mmap, self.sketch_off_start + (i + 1) * 4) as usize;
+    if end < start || self.sketch_blob_start + end > self.end {
+      return "";
     }
+    std::str::from_utf8(&mmap[self.sketch_blob_start + start..self.sketch_blob_start + end])
+      .unwrap_or("")
   }
 
   /// Build and atomically persist `sketch.bin` for `kg` in `dir`, stamped with `base_stamp`.
@@ -1223,247 +1367,571 @@ impl SketchSidecar {
     let hub_cutoff = callee_hub_cutoff(node_count);
     let runs = crate::cached_runs(kg, Some(dir));
     let pack = crate::cached_pack(dir);
-    let ext_docs = collect_external_docs(kg, &runs, pack.as_deref());
+    let kind_lookup = kg.kind_tag_lookup();
+    let file_tag = SymbolKind::File.tag();
+    let import_tag = SymbolKind::Import.tag();
+    let macro_tag = SymbolKind::Macro.tag();
 
-    // Parallel per-file extraction (each file read once, verified against the pack,
-    // deterministic per-node output regardless of scheduling).
-    let per_run: Vec<Vec<(u32, String, String)>> = runs
-      .par_iter()
-      .map_init(
-        || Vec::<u8>::with_capacity(16 * 1024),
-        |buf, run| {
-          let mut rows = Vec::new();
-          let file_too_big = pack
-            .as_deref()
-            .and_then(|p| p.get(&run.path))
-            .and_then(vorpal_ingest::peek_product_stamps)
-            .is_some_and(|(size, _)| size > trigrams::MAX_INDEXED_FILE_BYTES);
-          let has_bytes = !file_too_big
-            && matches!(
-              crate::read_indexed_source_into(pack.as_deref(), &run.path, buf),
-              Ok(crate::IndexedReadVerdict::Verified) | Ok(crate::IndexedReadVerdict::Unverified)
-            );
-          let bytes: Option<&[u8]> = has_bytes.then_some(buf.as_slice());
-          let path_is_test = is_test_path(&run.path);
-          // Extract file/module-level header summary ONCE per file — inherited into
-          // `sketch` (never `doc_sentence`) by non-test definitions in this file.
-          let file_doc = bytes
-            .map(|b| file_header_doc(b, &run.path))
-            .unwrap_or_default();
-          let short_file_doc: String = file_doc
-            .split_whitespace()
-            .take(MAX_INHERITED_FILE_DOC_TOKENS)
-            .collect::<Vec<_>>()
-            .join(" ");
+    // Pass 1: read each source file ONCE in parallel (extracting header/PyDoc external docs
+    // and per-node sketches into compact per-run arenas) alongside `.rst` doc collection.
+    type DocFilePairs = (String, Vec<(String, String)>);
+    let (rst_groups, mut run_chunks): (Vec<DocFilePairs>, Vec<RunChunk>) =
+      rayon::join(
+        || collect_rst_docs(kg),
+        || {
+          runs
+            .par_iter()
+            .map_init(
+              || {
+                (
+                  Vec::<u8>::with_capacity(16 * 1024),
+                  String::with_capacity(64),
+                  Vec::<(usize, u64, &str)>::with_capacity(32),
+                  Vec::<&str>::with_capacity(MAX_CALLEES),
+                  Vec::<(usize, u64, &str)>::with_capacity(32),
+                  Vec::<&str>::with_capacity(MAX_CALLERS),
+                  Vec::<String>::with_capacity(MAX_STRING_TOKENS),
+                  String::with_capacity(128),
+                )
+              },
+              |(
+                buf,
+                tok_scratch,
+                callee_scratch,
+                callees,
+                caller_scratch,
+                callers,
+                str_tokens,
+                tail_buf,
+              ),
+               run| {
+                let file_too_big = pack
+                  .as_deref()
+                  .and_then(|p| p.get(&run.path))
+                  .and_then(vorpal_ingest::peek_product_stamps)
+                  .is_some_and(|(size, _)| size > trigrams::MAX_INDEXED_FILE_BYTES);
+                let has_bytes = !file_too_big
+                  && matches!(
+                    crate::read_indexed_source_into(pack.as_deref(), &run.path, buf),
+                    Ok(crate::IndexedReadVerdict::Verified)
+                      | Ok(crate::IndexedReadVerdict::Unverified)
+                  );
+                let bytes: Option<&[u8]> = has_bytes.then_some(buf.as_slice());
+                let path_is_test = is_test_path(&run.path);
 
-          for id in run.start..run.start + run.len as u64 {
-            let node = NodeId::new(id);
-            let Some(kind) = kg.node_kind(node) else {
-              continue;
-            };
-            // Always skip File and Import. For Macro (6.1M `#define`s at kernel scale),
-            // keep only DOCUMENTED macros (e.g. `kzalloc` with leading kerneldoc or
-            // external `.rst`/header doc) so build time stays fast while documented API
-            // macros become fully searchable!
-            if matches!(kind, SymbolKind::File | SymbolKind::Import) {
-              continue;
-            }
-            let span = kg.node_span(node).unwrap_or((0, 0));
-            let (start, end) = (span.0 as usize, span.1 as usize);
-            let self_name = kg.node_name(node).unwrap_or("");
+                let mut code_ext_pairs = Vec::new();
+                if let Some(b) = bytes
+                  && !path_is_test
+                {
+                  if run.path.ends_with(".h") || run.path.ends_with(".hpp") {
+                    if memchr::memmem::find(b, b"/**").is_some() {
+                      let text = String::from_utf8_lossy(b);
+                      code_ext_pairs = extract_header_doc_prototypes(&text);
+                    }
+                  } else if run.path.ends_with(".c")
+                    && memchr::memmem::find(b, b"PyDoc_STRVAR(").is_some()
+                  {
+                    let text = String::from_utf8_lossy(b);
+                    code_ext_pairs = extract_pydoc_strvars(&text);
+                  }
+                }
 
-            if kind == SymbolKind::Macro {
-              let own_doc = if let Some(b) = bytes
-                && end > start
-              {
-                clean_doc_sentence(&leading_comment(b, start, &run.path))
-              } else {
-                String::new()
-              };
-              let doc = if !own_doc.is_empty() {
-                own_doc
-              } else if !path_is_test
-                && let Some(ext) = ext_docs.get(self_name)
-              {
-                ext.clone()
-              } else {
-                continue;
-              };
-              if doc.is_empty() {
-                continue;
-              }
-              let sketch = doc.clone();
-              rows.push((id as u32, doc, sketch));
-              continue;
-            }
-
-            let own_doc = if let Some(b) = bytes {
-              if end > start {
-                let raw = leading_comment(b, start, &run.path);
-                let raw = if raw.is_empty() {
-                  body_docstring(b, (start, end))
+                let file_doc = bytes
+                  .map(|b| file_header_doc(b, &run.path))
+                  .unwrap_or_default();
+                let short_file_doc: String = if file_doc.is_empty() {
+                  String::new()
                 } else {
-                  raw
+                  file_doc
+                    .split_whitespace()
+                    .take(MAX_INHERITED_FILE_DOC_TOKENS)
+                    .collect::<Vec<_>>()
+                    .join(" ")
                 };
-                clean_doc_sentence(&raw)
-              } else {
-                String::new()
-              }
-            } else {
-              String::new()
-            };
 
-            // Attach external docs (`.rst`, sibling `.h` prototype docs, `PyDoc_STRVAR`)
-            // when a non-test primary definition has no own doc (or terse < 5 words).
-            let doc = if own_doc.split_whitespace().count() < 5
-              && !path_is_test
-              && matches!(
-                kind,
-                SymbolKind::Function
-                  | SymbolKind::Method
-                  | SymbolKind::Class
-                  | SymbolKind::Struct
-                  | SymbolKind::Interface
-              )
-              && let Some(ext) = ext_docs.get(self_name)
-            {
-              if own_doc.is_empty() {
-                ext.clone()
-              } else {
-                format!("{own_doc} {ext}")
-              }
-            } else {
-              own_doc
-            };
+                let mut doc_arena: Vec<u8> = Vec::new();
+                let mut sketch_arena: Vec<u8> = Vec::new();
+                let mut entries: Vec<RunEntry> = Vec::new();
+                let mut ext_candidates: Vec<ExtCandidate> = Vec::new();
+                let mut has_undoc_macros = false;
 
-            let callees = non_hub_callees(kg, node, hub_cutoff);
-            let callers = non_hub_callers(kg, node, self_name, hub_cutoff);
-            let str_tokens = if let Some(b) = bytes {
-              if end > start {
-                extract_string_tokens(b, (start, end))
-              } else {
-                Vec::new()
-              }
-            } else {
-              Vec::new()
-            };
+                for rel_id in 0..run.len {
+                  let id = run.start + rel_id as u64;
+                  let node = NodeId::new(id);
+                  let kind = match &kind_lookup {
+                    Some(kl) => match kl.get(id) {
+                      Some(tag) if tag == file_tag || tag == import_tag => continue,
+                      Some(tag) if tag == macro_tag => SymbolKind::Macro,
+                      Some(_) => match kg.node_kind(node) {
+                        Some(k) => k,
+                        None => continue,
+                      },
+                      None => continue,
+                    },
+                    None => match kg.node_kind(node) {
+                      Some(SymbolKind::File | SymbolKind::Import) => continue,
+                      Some(k) => k,
+                      None => continue,
+                    },
+                  };
 
-            // Inherit full file/module header when own doc has < 5 words, and a concise
-            // 18-word module summary for every non-test definition so module-level intent
-            // (e.g. `//! Observed calls from runtime traces...`) reaches its primary types.
-            let own_words = doc.split_whitespace().count();
-            let inherited_file: &str = if file_doc.is_empty() {
-              ""
-            } else if own_words < 5 {
-              &file_doc
-            } else if !path_is_test {
-              &short_file_doc
-            } else {
-              ""
-            };
+                  let span = kg.node_span(node).unwrap_or((0, 0));
+                  let (start, end) = (span.0 as usize, span.1 as usize);
 
-            if doc.is_empty()
-              && inherited_file.is_empty()
-              && callees.is_empty()
-              && callers.is_empty()
-              && str_tokens.is_empty()
-            {
-              continue;
-            }
-            let mut sketch = String::new();
-            if !doc.is_empty() {
-              sketch.push_str(&doc);
-            }
-            if !inherited_file.is_empty() {
-              if !sketch.is_empty() {
-                sketch.push(' ');
-              }
-              sketch.push_str(inherited_file);
-            }
-            for callee in &callees {
-              if !sketch.is_empty() {
-                sketch.push(' ');
-              }
-              sketch.push_str(callee);
-            }
-            for caller in &callers {
-              if !sketch.is_empty() {
-                sketch.push(' ');
-              }
-              sketch.push_str(caller);
-            }
-            for tok in &str_tokens {
-              if !sketch.is_empty() {
-                sketch.push(' ');
-              }
-              sketch.push_str(tok);
-            }
-            rows.push((id as u32, doc, sketch));
-          }
-          rows
+                  if kind == SymbolKind::Macro {
+                    let own_doc = if let Some(b) = bytes
+                      && end > start
+                    {
+                      clean_doc_sentence(&leading_comment(b, start, &run.path))
+                    } else {
+                      String::new()
+                    };
+                    if !own_doc.is_empty() {
+                      let doc_off = doc_arena.len() as u32;
+                      doc_arena.extend_from_slice(own_doc.as_bytes());
+                      let sk_off = sketch_arena.len() as u32;
+                      sketch_arena.extend_from_slice(own_doc.as_bytes());
+                      entries.push(RunEntry {
+                        rel_id,
+                        doc_off,
+                        doc_len: own_doc.len() as u32,
+                        sk_off,
+                        sk_len: own_doc.len() as u32,
+                      });
+                    } else if !path_is_test {
+                      has_undoc_macros = true;
+                    }
+                    continue;
+                  }
+
+                  let self_name = kg.node_name(node).unwrap_or("");
+                  let own_doc = if let Some(b) = bytes
+                    && end > start
+                  {
+                    let raw = leading_comment(b, start, &run.path);
+                    let raw = if raw.is_empty() {
+                      body_docstring(b, (start, end))
+                    } else {
+                      raw
+                    };
+                    clean_doc_sentence(&raw)
+                  } else {
+                    String::new()
+                  };
+
+                  non_hub_callees_into(kg, node, hub_cutoff, callee_scratch, callees);
+                  non_hub_callers_into(kg, node, self_name, hub_cutoff, caller_scratch, callers);
+                  if let Some(b) = bytes
+                    && end > start
+                  {
+                    extract_string_tokens_into(b, (start, end), tok_scratch, str_tokens);
+                  } else {
+                    str_tokens.clear();
+                  }
+
+                  let own_words = own_doc.split_whitespace().count();
+                  let ext_eligible = own_words < 5
+                    && !path_is_test
+                    && matches!(
+                      kind,
+                      SymbolKind::Function
+                        | SymbolKind::Method
+                        | SymbolKind::Class
+                        | SymbolKind::Struct
+                        | SymbolKind::Interface
+                    );
+
+                  let inherited_file: &str = if file_doc.is_empty() {
+                    ""
+                  } else if own_words < 5 {
+                    &file_doc
+                  } else if !path_is_test {
+                    &short_file_doc
+                  } else {
+                    ""
+                  };
+
+                  if own_doc.is_empty()
+                    && inherited_file.is_empty()
+                    && callees.is_empty()
+                    && callers.is_empty()
+                    && str_tokens.is_empty()
+                  {
+                    if ext_eligible {
+                      ext_candidates.push(ExtCandidate {
+                        rel_id,
+                        entry_pos: u32::MAX,
+                        own_doc_off: 0,
+                        own_doc_len: 0,
+                        tail_off: 0,
+                        tail_len: 0,
+                      });
+                    }
+                    continue;
+                  }
+
+                  let doc_off = doc_arena.len() as u32;
+                  doc_arena.extend_from_slice(own_doc.as_bytes());
+
+                  let sk_off = sketch_arena.len() as u32;
+                  if !own_doc.is_empty() {
+                    sketch_arena.extend_from_slice(own_doc.as_bytes());
+                  }
+                  if !inherited_file.is_empty() {
+                    if sketch_arena.len() > sk_off as usize {
+                      sketch_arena.push(b' ');
+                    }
+                    sketch_arena.extend_from_slice(inherited_file.as_bytes());
+                  }
+
+                  tail_buf.clear();
+                  for &callee in callees.iter() {
+                    if !tail_buf.is_empty() {
+                      tail_buf.push(' ');
+                    }
+                    tail_buf.push_str(callee);
+                  }
+                  for &caller in callers.iter() {
+                    if !tail_buf.is_empty() {
+                      tail_buf.push(' ');
+                    }
+                    tail_buf.push_str(caller);
+                  }
+                  for tok in str_tokens.iter() {
+                    if !tail_buf.is_empty() {
+                      tail_buf.push(' ');
+                    }
+                    tail_buf.push_str(tok);
+                  }
+                  let tail_off = if !tail_buf.is_empty() {
+                    if sketch_arena.len() > sk_off as usize {
+                      sketch_arena.push(b' ');
+                    }
+                    let off = sketch_arena.len() as u32;
+                    sketch_arena.extend_from_slice(tail_buf.as_bytes());
+                    off
+                  } else {
+                    0
+                  };
+                  let sk_len = (sketch_arena.len() - sk_off as usize) as u32;
+                  let entry_pos = entries.len() as u32;
+                  entries.push(RunEntry {
+                    rel_id,
+                    doc_off,
+                    doc_len: own_doc.len() as u32,
+                    sk_off,
+                    sk_len,
+                  });
+                  if ext_eligible {
+                    ext_candidates.push(ExtCandidate {
+                      rel_id,
+                      entry_pos,
+                      own_doc_off: doc_off,
+                      own_doc_len: own_doc.len() as u32,
+                      tail_off,
+                      tail_len: tail_buf.len() as u32,
+                    });
+                  }
+                }
+
+                let keep_file_doc = !ext_candidates.is_empty();
+                RunChunk {
+                  path_is_test,
+                  has_undoc_macros,
+                  file_doc: if keep_file_doc { file_doc } else { String::new() },
+                  short_file_doc: if keep_file_doc {
+                    short_file_doc
+                  } else {
+                    String::new()
+                  },
+                  doc_arena,
+                  sketch_arena,
+                  entries,
+                  ext_candidates,
+                  code_ext_pairs,
+                }
+              },
+            )
+            .collect()
         },
-      )
-      .collect();
+      );
 
-    // Assemble dense per-node tables in deterministic ascending node-id order.
-    let mut per_node: Vec<(String, String)> = vec![(String::new(), String::new()); node_count];
-    for group in per_run {
-      for (id, doc, sketch) in group {
-        if let Some(slot) = per_node.get_mut(id as usize) {
-          *slot = (doc, sketch);
-        }
+    // Pass 2: deterministic merge of external docs (header/PyDoc first, then `.rst`), sorted by path.
+    let mut code_groups: Vec<(&str, Vec<(String, String)>)> = runs
+      .iter()
+      .zip(run_chunks.iter_mut())
+      .filter_map(|(run, chunk)| {
+        let pairs = std::mem::take(&mut chunk.code_ext_pairs);
+        (!pairs.is_empty()).then_some((run.path.as_str(), pairs))
+      })
+      .collect();
+    code_groups.sort_by(|a, b| a.0.cmp(b.0));
+
+    let mut ext_docs: FastMap<String, String> = FastMap::default();
+    for (_, pairs) in code_groups {
+      for (sym, doc) in pairs {
+        ext_docs.entry(sym).or_insert(doc);
       }
     }
+    for (_, pairs) in rst_groups {
+      for (sym, doc) in pairs {
+        ext_docs.entry(sym).or_insert(doc);
+      }
+    }
+
+    // Pass 3: attach external docs in parallel without re-reading source files.
+    if !ext_docs.is_empty() {
+      run_chunks
+        .par_iter_mut()
+        .zip(runs.par_iter())
+        .for_each(|(chunk, run)| {
+          if chunk.path_is_test || (!chunk.has_undoc_macros && chunk.ext_candidates.is_empty()) {
+            chunk.file_doc = String::new();
+            chunk.short_file_doc = String::new();
+            chunk.ext_candidates = Vec::new();
+            return;
+          }
+          let mut new_entries: Vec<RunEntry> = Vec::new();
+          if chunk.has_undoc_macros {
+            let mut ep = 0usize;
+            for rel_id in 0..run.len {
+              while ep < chunk.entries.len() && chunk.entries[ep].rel_id < rel_id {
+                ep += 1;
+              }
+              if ep < chunk.entries.len() && chunk.entries[ep].rel_id == rel_id {
+                continue;
+              }
+              let id = run.start + rel_id as u64;
+              let is_macro = match &kind_lookup {
+                Some(kl) => kl.get(id) == Some(macro_tag),
+                None => kg.node_kind(NodeId::new(id)) == Some(SymbolKind::Macro),
+              };
+              if !is_macro {
+                continue;
+              }
+              let name = kg.node_name(NodeId::new(id)).unwrap_or("");
+              if let Some(ext) = ext_docs.get(name)
+                && !ext.is_empty()
+              {
+                let doc_off = chunk.doc_arena.len() as u32;
+                chunk.doc_arena.extend_from_slice(ext.as_bytes());
+                let sk_off = chunk.sketch_arena.len() as u32;
+                chunk.sketch_arena.extend_from_slice(ext.as_bytes());
+                new_entries.push(RunEntry {
+                  rel_id,
+                  doc_off,
+                  doc_len: ext.len() as u32,
+                  sk_off,
+                  sk_len: ext.len() as u32,
+                });
+              }
+            }
+          }
+
+          let candidates = std::mem::take(&mut chunk.ext_candidates);
+          for cand in candidates {
+            let id = run.start + cand.rel_id as u64;
+            let name = kg.node_name(NodeId::new(id)).unwrap_or("");
+            let Some(ext) = ext_docs.get(name) else {
+              continue;
+            };
+            let doc_off = chunk.doc_arena.len() as u32;
+            if cand.own_doc_len == 0 {
+              chunk.doc_arena.extend_from_slice(ext.as_bytes());
+            } else {
+              let o0 = cand.own_doc_off as usize;
+              let o1 = o0 + cand.own_doc_len as usize;
+              chunk.doc_arena.extend_from_within(o0..o1);
+              chunk.doc_arena.push(b' ');
+              chunk.doc_arena.extend_from_slice(ext.as_bytes());
+            }
+            let doc_len = (chunk.doc_arena.len() - doc_off as usize) as u32;
+            let new_doc = std::str::from_utf8(
+              &chunk.doc_arena[doc_off as usize..doc_off as usize + doc_len as usize],
+            )
+            .unwrap_or("");
+            let own_words = new_doc.split_whitespace().count();
+            let inherited_file: &str = if chunk.file_doc.is_empty() {
+              ""
+            } else if own_words < 5 {
+              &chunk.file_doc
+            } else {
+              &chunk.short_file_doc
+            };
+            if doc_len == 0 && inherited_file.is_empty() && cand.tail_len == 0 {
+              continue;
+            }
+            let sk_off = chunk.sketch_arena.len() as u32;
+            if doc_len > 0 {
+              chunk
+                .sketch_arena
+                .extend_from_slice(&chunk.doc_arena[doc_off as usize..doc_off as usize + doc_len as usize]);
+            }
+            if !inherited_file.is_empty() {
+              if chunk.sketch_arena.len() > sk_off as usize {
+                chunk.sketch_arena.push(b' ');
+              }
+              chunk.sketch_arena.extend_from_slice(inherited_file.as_bytes());
+            }
+            if cand.tail_len > 0 {
+              if chunk.sketch_arena.len() > sk_off as usize {
+                chunk.sketch_arena.push(b' ');
+              }
+              let t0 = cand.tail_off as usize;
+              let t1 = t0 + cand.tail_len as usize;
+              chunk.sketch_arena.extend_from_within(t0..t1);
+            }
+            let sk_len = (chunk.sketch_arena.len() - sk_off as usize) as u32;
+            let entry = RunEntry {
+              rel_id: cand.rel_id,
+              doc_off,
+              doc_len,
+              sk_off,
+              sk_len,
+            };
+            if cand.entry_pos != u32::MAX {
+              chunk.entries[cand.entry_pos as usize] = entry;
+            } else {
+              new_entries.push(entry);
+            }
+          }
+
+          if !new_entries.is_empty() {
+            chunk.entries.extend(new_entries);
+            chunk.entries.sort_unstable_by_key(|e| e.rel_id);
+          }
+          chunk.file_doc = String::new();
+          chunk.short_file_doc = String::new();
+        });
+    } else {
+      for chunk in &mut run_chunks {
+        chunk.file_doc = String::new();
+        chunk.short_file_doc = String::new();
+        chunk.ext_candidates = Vec::new();
+      }
+    }
+    drop(ext_docs);
+
+    // Pass 4: compute dense offset tables and stream `sketch.bin` directly from per-run
+    // arenas (no dense `per_node` String table, no duplicate full-corpus blob copies).
+    let contiguous = runs
+      .iter()
+      .try_fold(0u64, |acc, r| (r.start == acc).then_some(acc + r.len as u64))
+      == Some(node_count as u64);
 
     let mut doc_offsets = Vec::with_capacity(node_count + 1);
     let mut sketch_offsets = Vec::with_capacity(node_count + 1);
-    let mut doc_blob = Vec::new();
-    let mut sketch_blob = Vec::new();
     doc_offsets.push(0u32);
     sketch_offsets.push(0u32);
-    for (doc, sketch) in &per_node {
-      // Guard against u32 overflow on absurdly large corpora (>4 GB of sketches).
-      if doc_blob.len().saturating_add(doc.len()) <= u32::MAX as usize {
-        doc_blob.extend_from_slice(doc.as_bytes());
-      }
-      if sketch_blob.len().saturating_add(sketch.len()) <= u32::MAX as usize {
-        sketch_blob.extend_from_slice(sketch.as_bytes());
-      }
-      doc_offsets.push(doc_blob.len() as u32);
-      sketch_offsets.push(sketch_blob.len() as u32);
-    }
 
     let tmp = dir.join(format!("{FILE_NAME}.tmp"));
     let path = dir.join(FILE_NAME);
-    {
+    if contiguous {
+      let mut doc_total = 0usize;
+      let mut sk_total = 0usize;
+      for (run, chunk) in runs.iter().zip(&run_chunks) {
+        let mut ep = 0usize;
+        for rel_id in 0..run.len {
+          if ep < chunk.entries.len() && chunk.entries[ep].rel_id == rel_id {
+            let e = chunk.entries[ep];
+            ep += 1;
+            if doc_total.saturating_add(e.doc_len as usize) <= u32::MAX as usize {
+              doc_total += e.doc_len as usize;
+            }
+            if sk_total.saturating_add(e.sk_len as usize) <= u32::MAX as usize {
+              sk_total += e.sk_len as usize;
+            }
+          }
+          doc_offsets.push(doc_total as u32);
+          sketch_offsets.push(sk_total as u32);
+        }
+      }
+
       let mut out = std::io::BufWriter::with_capacity(1 << 20, fs::File::create(&tmp)?);
       out.write_all(MAGIC)?;
       out.write_all(&VERSION.to_le_bytes())?;
       out.write_all(&base_stamp.to_le_bytes())?;
       out.write_all(&(node_count as u64).to_le_bytes())?;
-      for &off in &doc_offsets {
-        out.write_all(&off.to_le_bytes())?;
+      write_u32_slice_le(&mut out, &doc_offsets)?;
+      write_u32_slice_le(&mut out, &sketch_offsets)?;
+      for (run, chunk) in runs.iter().zip(&run_chunks) {
+        for e in &chunk.entries {
+          let id = (run.start + e.rel_id as u64) as usize;
+          if doc_offsets[id + 1] > doc_offsets[id] {
+            let s = e.doc_off as usize;
+            out.write_all(&chunk.doc_arena[s..s + e.doc_len as usize])?;
+          }
+        }
       }
-      for &off in &sketch_offsets {
-        out.write_all(&off.to_le_bytes())?;
+      for (run, chunk) in runs.iter().zip(&run_chunks) {
+        for e in &chunk.entries {
+          let id = (run.start + e.rel_id as u64) as usize;
+          if sketch_offsets[id + 1] > sketch_offsets[id] {
+            let s = e.sk_off as usize;
+            out.write_all(&chunk.sketch_arena[s..s + e.sk_len as usize])?;
+          }
+        }
       }
-      out.write_all(&doc_blob)?;
-      out.write_all(&sketch_blob)?;
+      out.flush()?;
+    } else {
+      let mut slot_of: Vec<(u32, u32)> = vec![(u32::MAX, 0); node_count];
+      for (ri, (run, chunk)) in runs.iter().zip(&run_chunks).enumerate() {
+        for (ei, e) in chunk.entries.iter().enumerate() {
+          let id = (run.start + e.rel_id as u64) as usize;
+          if let Some(slot) = slot_of.get_mut(id) {
+            *slot = (ri as u32, ei as u32);
+          }
+        }
+      }
+      let mut doc_total = 0usize;
+      let mut sk_total = 0usize;
+      for &(ri, ei) in &slot_of {
+        if ri != u32::MAX {
+          let e = run_chunks[ri as usize].entries[ei as usize];
+          if doc_total.saturating_add(e.doc_len as usize) <= u32::MAX as usize {
+            doc_total += e.doc_len as usize;
+          }
+          if sk_total.saturating_add(e.sk_len as usize) <= u32::MAX as usize {
+            sk_total += e.sk_len as usize;
+          }
+        }
+        doc_offsets.push(doc_total as u32);
+        sketch_offsets.push(sk_total as u32);
+      }
+
+      let mut out = std::io::BufWriter::with_capacity(1 << 20, fs::File::create(&tmp)?);
+      out.write_all(MAGIC)?;
+      out.write_all(&VERSION.to_le_bytes())?;
+      out.write_all(&base_stamp.to_le_bytes())?;
+      out.write_all(&(node_count as u64).to_le_bytes())?;
+      write_u32_slice_le(&mut out, &doc_offsets)?;
+      write_u32_slice_le(&mut out, &sketch_offsets)?;
+      for (id, &(ri, ei)) in slot_of.iter().enumerate() {
+        if ri != u32::MAX && doc_offsets[id + 1] > doc_offsets[id] {
+          let chunk = &run_chunks[ri as usize];
+          let e = chunk.entries[ei as usize];
+          let s = e.doc_off as usize;
+          out.write_all(&chunk.doc_arena[s..s + e.doc_len as usize])?;
+        }
+      }
+      for (id, &(ri, ei)) in slot_of.iter().enumerate() {
+        if ri != u32::MAX && sketch_offsets[id + 1] > sketch_offsets[id] {
+          let chunk = &run_chunks[ri as usize];
+          let e = chunk.entries[ei as usize];
+          let s = e.sk_off as usize;
+          out.write_all(&chunk.sketch_arena[s..s + e.sk_len as usize])?;
+        }
+      }
       out.flush()?;
     }
+    drop(run_chunks);
+    drop(doc_offsets);
+    drop(sketch_offsets);
     fs::rename(&tmp, &path)?;
     vorpal_kg::phase_stamp("sketch: build done");
 
-    Ok(SketchSidecar {
-      stamp: base_stamp,
-      node_count,
-      storage: SketchStorage::Owned {
-        doc_offsets,
-        sketch_offsets,
-        doc_blob,
-        sketch_blob,
-      },
-    })
+    Self::load(dir, base_stamp)
+      .ok_or_else(|| std::io::Error::other("failed to mmap freshly persisted sketch.bin"))
   }
 
   /// Zero-copy mmap load of `sketch.bin` if present, version-matched, stamp-matched,
@@ -1539,14 +2007,12 @@ impl SketchSidecar {
     Some(SketchSidecar {
       stamp,
       node_count,
-      storage: SketchStorage::Mapped {
-        store,
-        doc_off_start,
-        sketch_off_start,
-        doc_blob_start,
-        sketch_blob_start,
-        end,
-      },
+      store,
+      doc_off_start,
+      sketch_off_start,
+      doc_blob_start,
+      sketch_blob_start,
+      end,
     })
   }
 }
@@ -1674,6 +2140,136 @@ mod tests {
     bytes.truncate(bytes.len() - 3);
     fs::write(&path, &bytes).unwrap();
     assert!(SketchSidecar::load(&gen_dir, stamp).is_none());
+    let _ = fs::remove_dir_all(&base);
+  }
+
+  #[test]
+  fn is_test_path_zero_alloc_matches_lowercase_reference() {
+    let reference = |path: &str| -> bool {
+      let lower = path.to_ascii_lowercase();
+      let last = lower.rsplit('/').next().unwrap_or(&lower);
+      lower
+        .split('/')
+        .any(|seg| matches!(seg, "test" | "tests" | "__tests__" | "spec" | "specs" | "selftests"))
+        || last.starts_with("test_")
+        || last.ends_with("_test.rs")
+        || last.ends_with("_test.go")
+        || last.ends_with("_test.py")
+        || last.ends_with("_test.c")
+        || last.ends_with("_test.cc")
+        || last.ends_with("_test.cpp")
+        || last.ends_with(".test.ts")
+        || last.ends_with(".test.tsx")
+        || last.ends_with(".test.js")
+        || last.ends_with(".test.jsx")
+        || last.ends_with(".spec.ts")
+        || last.ends_with(".spec.js")
+        || last.ends_with("test.java")
+    };
+    for p in [
+      "",
+      "src/lib.rs",
+      "src/TESTS/foo.rs",
+      "src/SelfTests/bar.c",
+      "pkg/Test_Helper.py",
+      "pkg/Foo_Test.RS",
+      "pkg/Bar.Spec.TS",
+      "pkg/MyTest.JAVA",
+      "pkg/testing/not_a_test.rs",
+      "pkg/my_test_helper.c",
+    ] {
+      assert_eq!(is_test_path(p), reference(p), "path: {p:?}");
+    }
+  }
+
+  #[test]
+  fn build_is_byte_identical_across_threads_and_exercises_external_docs_and_macros() {
+    let base = std::env::temp_dir().join(format!("vorpal-sketch-parity-{}", std::process::id()));
+    let src = base.join("src");
+    let out = base.join("index");
+    let out_single = base.join("single");
+    let out_multi = base.join("multi");
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(src.join("Doc")).unwrap();
+    fs::create_dir_all(&out_single).unwrap();
+    fs::create_dir_all(&out_multi).unwrap();
+
+    fs::write(
+      src.join("Doc").join("api.rst"),
+      ".. c:function:: int rst_only_fn(int x)\n\n   Compute hash digest over incoming packet payload.\n",
+    )
+    .unwrap();
+    fs::write(
+      src.join("api.h"),
+      "/* Header declarations for packet subsystem. */\n\
+       /**\n * hdr_documented_fn() - Allocate and initialize a zeroed packet ring.\n */\n\
+       int hdr_documented_fn(int n);\n\
+       /**\n * HDR_DOC_MACRO() - Compute aligned packet header length.\n */\n\
+       #define HDR_DOC_MACRO(x) ((x) + 8)\n",
+    )
+    .unwrap();
+    fs::write(
+      src.join("api.c"),
+      "/* Packet ring implementation module. */\n\n\
+       #define UNDOC_MACRO(x) ((x) + 1)\n\
+       /* Inline documented macro for ring slots. */\n\
+       #define INLINE_DOC_MACRO(x) ((x) * 2)\n\n\
+       #define HDR_DOC_MACRO(x) ((x) + 8)\n\
+       PyDoc_STRVAR(pydoc_fn__doc__, \"pydoc_fn(x)\\n--\\n\\nFlush queued packets to output socket.\");\n\
+       int helper_leaf(int x) { const char *msg = \"packet_ring_overflow\"; return x + 1; }\n\
+       /* Short doc. */\n\
+       int hdr_documented_fn(int n) { return helper_leaf(n); }\n\
+       int rst_only_fn(int x) { return helper_leaf(x); }\n\
+       int pydoc_fn(int x) { return x; }\n",
+    )
+    .unwrap();
+    fs::write(
+      src.join("api_test.c"),
+      "int test_case(void) { return hdr_documented_fn(4); }\n",
+    )
+    .unwrap();
+
+    unsafe { std::env::set_var("VORPAL_NO_AUTOWARM", "1") };
+    crate::build_index(&src, &out).unwrap();
+    let gen_dir = vorpal_kg::resolve_index_dir(&out);
+    let kg = Kg::load(&gen_dir).unwrap();
+    let stamp = crate::stamp_of(&kg);
+
+    let single = rayon::ThreadPoolBuilder::new()
+      .num_threads(1)
+      .build()
+      .unwrap()
+      .install(|| SketchSidecar::build(&kg, &out_single, stamp).unwrap());
+    let multi = SketchSidecar::build(&kg, &out_multi, stamp).unwrap();
+
+    let single_bytes = fs::read(out_single.join(FILE_NAME)).unwrap();
+    let multi_bytes = fs::read(out_multi.join(FILE_NAME)).unwrap();
+    assert_eq!(single_bytes, multi_bytes, "sketch.bin must be byte-identical across thread counts");
+
+    // Verify all external-doc attachment paths fired cleanly.
+    let find_id = |name: &str, path_suffix: &str| -> u64 {
+      (0..kg.node_count() as u64)
+        .find(|&id| {
+          kg.node_name(NodeId::new(id)) == Some(name)
+            && kg.node_path(NodeId::new(id)).is_some_and(|p| p.ends_with(path_suffix))
+        })
+        .unwrap_or_else(|| panic!("missing {name} in {path_suffix}"))
+    };
+    let hdr_fn = find_id("hdr_documented_fn", "api.c");
+    assert!(multi.doc_sentence(hdr_fn).contains("Short doc."));
+    assert!(multi.doc_sentence(hdr_fn).contains("zeroed packet ring"));
+    assert!(multi.sketch(hdr_fn).contains("helper_leaf"));
+    let rst_fn = find_id("rst_only_fn", "api.c");
+    assert!(multi.doc_sentence(rst_fn).contains("incoming packet payload"));
+    let pydoc_fn = find_id("pydoc_fn", "api.c");
+    assert!(multi.doc_sentence(pydoc_fn).contains("Flush queued packets"));
+    let hdr_macro = find_id("HDR_DOC_MACRO", "api.c");
+    assert!(multi.doc_sentence(hdr_macro).contains("aligned packet header length"));
+    let inline_macro = find_id("INLINE_DOC_MACRO", "api.c");
+    assert!(multi.doc_sentence(inline_macro).contains("Inline documented macro"));
+    let undoc_macro = find_id("UNDOC_MACRO", "api.c");
+    assert!(multi.doc_sentence(undoc_macro).is_empty());
+    assert_eq!(single.sketch(hdr_fn), multi.sketch(hdr_fn));
     let _ = fs::remove_dir_all(&base);
   }
 }

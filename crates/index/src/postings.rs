@@ -39,7 +39,7 @@ use rayon::prelude::*;
 use vorpal_ann::tokenize;
 use vorpal_kg::{EdgeType, Kg, NodeId, SymbolKind};
 
-use crate::sketch::{SketchSidecar, is_test_path};
+use crate::sketch::{FastMap, SketchSidecar, for_each_token, is_test_path};
 
 const MAGIC: &[u8; 4] = b"VPST";
 const VERSION: u32 = 6;
@@ -666,58 +666,30 @@ fn bp_bisect_iterative(groups: &mut [usize], terms_of: &[Vec<u32>], num_terms: u
 }
 
 /// Compute a deterministic BP document permutation `bp_to_orig` (`len == node_count`) from
-/// `(file_groups, lists)` so documents sharing informative subsystem tokens receive adjacent
-/// `bp_id`s. Returns `(bp_to_orig, orig_to_bp)`.
-fn compute_bp_order(
+/// `(groups, bp_terms)` where `bp_terms` holds `(token, unique_group_ids)` for all informative
+/// tokens (`4 <= group_df <= groups.len() / 2`). Returns `(bp_to_orig, orig_to_bp)`.
+fn compute_bp_order_from_terms(
   node_count: usize,
   groups: &[Vec<u32>],
-  lists: &HashMap<String, Vec<(u32, [u8; 3])>>,
+  has_tokens: bool,
+  mut bp_terms: Vec<(String, Vec<u32>)>,
 ) -> (Vec<u32>, Vec<u32>) {
   let num_groups = groups.len();
-  if num_groups <= 64 || lists.is_empty() {
+  if num_groups <= 64 || !has_tokens {
     let identity: Vec<u32> = (0..node_count as u32).collect();
     return (identity.clone(), identity);
   }
-  let mut node_to_group = vec![u32::MAX; node_count];
-  for (gi, nodes) in groups.iter().enumerate() {
-    for &id in nodes {
-      if (id as usize) < node_count {
-        node_to_group[id as usize] = gi as u32;
-      }
-    }
-  }
-  // Select informative terms (`4 <= group_df <= num_groups / 2`) in deterministic token order.
-  let mut sorted_tokens: Vec<&String> = lists.keys().collect();
-  sorted_tokens.sort_unstable();
+  bp_terms.sort_unstable_by(|a, b| a.0.cmp(&b.0));
   let mut group_terms: Vec<Vec<(u32, u32)>> = vec![Vec::new(); num_groups];
   let mut term_id = 0u32;
-  let max_gdf = num_groups / 2;
-  let mut seen_groups: Vec<u32> = Vec::new();
-  for tok in sorted_tokens {
-    let postings = &lists[tok];
-    if postings.len() < 4 {
-      continue;
-    }
-    seen_groups.clear();
-    for &(id, _) in postings {
-      let g = node_to_group.get(id as usize).copied().unwrap_or(u32::MAX);
-      if g != u32::MAX {
-        seen_groups.push(g);
-      }
-    }
-    seen_groups.sort_unstable();
-    seen_groups.dedup();
-    let gdf = seen_groups.len();
-    if gdf < 4 || gdf > max_gdf {
-      continue;
-    }
+  for (_, seen_groups) in bp_terms {
+    let gdf = seen_groups.len() as u32;
     let tid = term_id;
     term_id += 1;
-    for &g in &seen_groups {
-      group_terms[g as usize].push((gdf as u32, tid));
+    for g in seen_groups {
+      group_terms[g as usize].push((gdf, tid));
     }
   }
-  // Keep up to 32 rarest informative terms per group (bounded O(F log F) work, zero hubs).
   let terms_of: Vec<Vec<u32>> = group_terms
     .into_iter()
     .map(|mut ts| {
@@ -741,7 +713,6 @@ fn compute_bp_order(
       orig_to_bp[orig as usize] = bp;
     }
   }
-  // Append any remaining non-participating nodes deterministically so `bp_to_orig` is a bijection.
   for (orig, slot) in orig_to_bp.iter_mut().enumerate() {
     if *slot == u32::MAX {
       let bp = bp_to_orig.len() as u32;
@@ -755,125 +726,450 @@ fn compute_bp_order(
 /// Enclosing non-File container name(s) of `node` (e.g. struct/class/module for a method
 /// or field), in deterministic ascending parent-id order.
 pub(crate) fn enclosing_container_names(kg: &Kg, node: NodeId) -> Vec<String> {
+  if !kg.in_edge_types_of(node).iter().any(|&tag| {
+    matches!(
+      EdgeType(tag).base(),
+      EdgeType::HAS_METHOD | EdgeType::HAS_FIELD | EdgeType::DEFINES
+    )
+  }) {
+    return Vec::new();
+  }
   let mut parents: Vec<u64> = Vec::new();
-  for edge in [EdgeType::HAS_METHOD, EdgeType::HAS_FIELD, EdgeType::DEFINES] {
-    for parent in kg.incoming_of(node, edge) {
-      if parent != node {
-        parents.push(parent.raw());
-      }
+  for (parent, edge) in kg.in_neighbors(node) {
+    if parent != node
+      && matches!(
+        edge.base(),
+        EdgeType::HAS_METHOD | EdgeType::HAS_FIELD | EdgeType::DEFINES
+      )
+    {
+      parents.push(parent.raw());
     }
   }
   parents.sort_unstable();
   parents.dedup();
-  let mut out = Vec::new();
+  let mut out = Vec::with_capacity(parents.len());
   for raw in parents {
-    if let Some(view) = kg.node(NodeId::new(raw))
-      && !matches!(view.kind, SymbolKind::File | SymbolKind::Import)
-      && !view.name.is_empty()
+    let p = NodeId::new(raw);
+    if let Some(kind) = kg.node_kind(p)
+      && !matches!(kind, SymbolKind::File | SymbolKind::Import)
+      && let Some(name) = kg.node_name(p)
+      && !name.is_empty()
     {
-      out.push(view.name.to_string());
+      out.push(name.to_string());
     }
   }
   out
 }
 
-/// Up to [`MAX_TEST_CALLERS`] specific test callers of `node` (callers in test paths with
-/// out-degree ≤ [`MAX_TEST_CALLER_OUT_DEGREE`]), sorted by `(out_degree asc, id asc)`.
-fn specific_test_callers(kg: &Kg, node: NodeId) -> Vec<String> {
-  let mut callers: Vec<(usize, u64, String)> = Vec::new();
-  for caller in kg.incoming_of(node, EdgeType::CALLS) {
-    if caller == node {
-      continue;
-    }
-    let out_deg = kg.out_degree(caller);
-    if out_deg > MAX_TEST_CALLER_OUT_DEGREE {
-      continue;
-    }
-    let Some(view) = kg.node(caller) else {
-      continue;
-    };
-    if matches!(view.kind, SymbolKind::File | SymbolKind::Import) || view.name.is_empty() {
-      continue;
-    }
-    if is_test_path(view.path) {
-      callers.push((out_deg, caller.raw(), view.name.to_string()));
+struct NodeTokenScratch<'kg> {
+  tok_buf: String,
+  containers: Vec<u64>,
+  callers: Vec<(usize, u64, &'kg str)>,
+  emitted_callers: Vec<&'kg str>,
+}
+
+impl<'kg> NodeTokenScratch<'kg> {
+  fn new() -> Self {
+    Self {
+      tok_buf: String::with_capacity(64),
+      containers: Vec::with_capacity(8),
+      callers: Vec::with_capacity(8),
+      emitted_callers: Vec::with_capacity(MAX_TEST_CALLERS),
     }
   }
-  callers.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
-  let mut out = Vec::with_capacity(MAX_TEST_CALLERS);
-  for (_, _, name) in callers {
-    if !out.contains(&name) {
-      out.push(name);
-      if out.len() >= MAX_TEST_CALLERS {
-        break;
+}
+
+/// Stream the three BM25F token fields `[name, context, sketch]` for node `id` without
+/// per-node `Vec<String>` allocations — ONE canonical source of truth shared by
+/// [`build_postings`] and [`bm25_exhaustive`]. Returns `(node_path, [len0, len1, len2])`.
+fn for_each_node_field_token<'kg>(
+  kg: &'kg Kg,
+  id: u64,
+  sketch: Option<&SketchSidecar>,
+  scratch: &mut NodeTokenScratch<'kg>,
+  mut emit: impl FnMut(usize, &str),
+) -> Option<(&'kg str, [u8; 3])> {
+  let node = NodeId::new(id);
+  let kind = kg.node_kind(node)?;
+  let mut lens = [0usize; 3];
+
+  if matches!(kind, SymbolKind::File | SymbolKind::Import) {
+    let name = kg.node_name(node)?;
+    let path = kg.node_path(node)?;
+    for_each_token(name, &mut scratch.tok_buf, |tok| {
+      lens[0] += 1;
+      emit(0, tok);
+    });
+    return Some((path, [lens[0].min(u8::MAX as usize) as u8, 0, 0]));
+  }
+
+  if kind == SymbolKind::Macro {
+    let name = kg.node_name(node)?;
+    let path = kg.node_path(node)?;
+    for_each_token(name, &mut scratch.tok_buf, |tok| {
+      lens[0] += 1;
+      emit(0, tok);
+    });
+    let sk = sketch.map(|s| s.sketch(id)).unwrap_or("");
+    if sk.is_empty() {
+      return Some((path, [lens[0].min(u8::MAX as usize) as u8, 0, 0]));
+    }
+    let mut path_parts = path.rsplit('/');
+    if let Some(basename) = path_parts.next() {
+      for_each_token(basename, &mut scratch.tok_buf, |tok| {
+        lens[1] += 1;
+        emit(1, tok);
+      });
+    }
+    if let Some(parent_dir) = path_parts.next()
+      && !parent_dir.is_empty()
+    {
+      for_each_token(parent_dir, &mut scratch.tok_buf, |tok| {
+        lens[1] += 1;
+        emit(1, tok);
+      });
+    }
+    for_each_token(sk, &mut scratch.tok_buf, |tok| {
+      lens[2] += 1;
+      emit(2, tok);
+    });
+    return Some((
+      path,
+      [
+        lens[0].min(u8::MAX as usize) as u8,
+        lens[1].min(u8::MAX as usize) as u8,
+        lens[2].min(u8::MAX as usize) as u8,
+      ],
+    ));
+  }
+
+  let view = kg.node(node)?;
+  for_each_token(view.name, &mut scratch.tok_buf, |tok| {
+    lens[0] += 1;
+    emit(0, tok);
+  });
+
+  // Single zero-copy scan of incoming edge tags gates ONE `in_neighbors` call for both
+  // enclosing containers (Field 1) and specific test callers (Field 2).
+  let mut has_container = false;
+  let mut has_calls = false;
+  for &raw_tag in kg.in_edge_types_of(node) {
+    match EdgeType(raw_tag).base() {
+      EdgeType::HAS_METHOD | EdgeType::HAS_FIELD | EdgeType::DEFINES => has_container = true,
+      EdgeType::CALLS => has_calls = true,
+      _ => {}
+    }
+  }
+  scratch.containers.clear();
+  scratch.callers.clear();
+  if has_container || has_calls {
+    for (src, edge) in kg.in_neighbors(node) {
+      if src == node {
+        continue;
+      }
+      match edge.base() {
+        EdgeType::HAS_METHOD | EdgeType::HAS_FIELD | EdgeType::DEFINES if has_container => {
+          scratch.containers.push(src.raw());
+        }
+        EdgeType::CALLS if has_calls => {
+          let out_deg = kg.out_degree(src);
+          if out_deg <= MAX_TEST_CALLER_OUT_DEGREE
+            && let Some(cpath) = kg.node_path(src)
+            && is_test_path(cpath)
+            && let Some(ckind) = kg.node_kind(src)
+            && !matches!(ckind, SymbolKind::File | SymbolKind::Import)
+            && let Some(cname) = kg.node_name(src)
+            && !cname.is_empty()
+          {
+            scratch.callers.push((out_deg, src.raw(), cname));
+          }
+        }
+        _ => {}
       }
     }
   }
-  out
+
+  // Field 1: enclosing type/container + basename + parent dir + signature.
+  if !scratch.containers.is_empty() {
+    scratch.containers.sort_unstable();
+    scratch.containers.dedup();
+    for ci in 0..scratch.containers.len() {
+      let p = NodeId::new(scratch.containers[ci]);
+      if let Some(pkind) = kg.node_kind(p)
+        && !matches!(pkind, SymbolKind::File | SymbolKind::Import)
+        && let Some(pname) = kg.node_name(p)
+        && !pname.is_empty()
+      {
+        for_each_token(pname, &mut scratch.tok_buf, |tok| {
+          lens[1] += 1;
+          emit(1, tok);
+        });
+      }
+    }
+  }
+  let mut path_parts = view.path.rsplit('/');
+  if let Some(basename) = path_parts.next() {
+    for_each_token(basename, &mut scratch.tok_buf, |tok| {
+      lens[1] += 1;
+      emit(1, tok);
+    });
+  }
+  if let Some(parent_dir) = path_parts.next()
+    && !parent_dir.is_empty()
+  {
+    for_each_token(parent_dir, &mut scratch.tok_buf, |tok| {
+      lens[1] += 1;
+      emit(1, tok);
+    });
+  }
+  for_each_token(view.signature, &mut scratch.tok_buf, |tok| {
+    lens[1] += 1;
+    emit(1, tok);
+  });
+
+  // Field 2: behaviour sketch + specific test callers.
+  if let Some(sidecar) = sketch {
+    let text = sidecar.sketch(id);
+    if !text.is_empty() {
+      for_each_token(text, &mut scratch.tok_buf, |tok| {
+        lens[2] += 1;
+        emit(2, tok);
+      });
+    }
+  }
+  if !scratch.callers.is_empty() {
+    scratch
+      .callers
+      .sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    scratch.emitted_callers.clear();
+    for ci in 0..scratch.callers.len() {
+      let cname = scratch.callers[ci].2;
+      if !scratch.emitted_callers.contains(&cname) {
+        scratch.emitted_callers.push(cname);
+        for_each_token(cname, &mut scratch.tok_buf, |tok| {
+          lens[2] += 1;
+          emit(2, tok);
+        });
+        if scratch.emitted_callers.len() >= MAX_TEST_CALLERS {
+          break;
+        }
+      }
+    }
+  }
+
+  Some((
+    view.path,
+    [
+      lens[0].min(u8::MAX as usize) as u8,
+      lens[1].min(u8::MAX as usize) as u8,
+      lens[2].min(u8::MAX as usize) as u8,
+    ],
+  ))
 }
 
-/// Extract the three BM25F token lists `[name, context, sketch]` for node `id` — ONE
-/// source of truth shared by [`build_postings`] and [`bm25_exhaustive`], guaranteeing
-/// bit-identical parity between the persisted tier and exhaustive fallback.
+/// Materialized `[name, context, sketch]` token lists for [`bm25_exhaustive_masked`],
+/// delegating to [`for_each_node_field_token`] so persisted and exhaustive paths share one
+/// source of truth.
 fn node_field_tokens(
   kg: &Kg,
   id: u64,
   sketch: Option<&SketchSidecar>,
 ) -> Option<[Vec<String>; 3]> {
-  let node = NodeId::new(id);
-  let view = kg.node(node)?;
-  let f0 = tokenize(view.name);
-  if matches!(view.kind, SymbolKind::File | SymbolKind::Import) {
-    return Some([f0, Vec::new(), Vec::new()]);
-  }
-  if view.kind == SymbolKind::Macro {
-    // Undocumented `#define`s (6M+ at kernel scale) stay name-only; documented API
-    // macros (e.g. `kzalloc` with kerneldoc) participate in Field 1 + Field 2!
-    let sk = sketch.map(|s| s.sketch(id)).unwrap_or("");
-    if sk.is_empty() {
-      return Some([f0, Vec::new(), Vec::new()]);
-    }
-    let mut f1 = Vec::new();
-    let mut path_parts = view.path.rsplit('/');
-    if let Some(basename) = path_parts.next() {
-      f1.extend(tokenize(basename));
-    }
-    if let Some(parent_dir) = path_parts.next()
-      && !parent_dir.is_empty()
-    {
-      f1.extend(tokenize(parent_dir));
-    }
-    let f2 = tokenize(sk);
-    return Some([f0, f1, f2]);
-  }
-  // Field 1: enclosing type/container + basename + parent dir + signature.
-  let mut f1 = Vec::new();
-  for container in enclosing_container_names(kg, node) {
-    f1.extend(tokenize(&container));
-  }
-  let mut path_parts = view.path.rsplit('/');
-  if let Some(basename) = path_parts.next() {
-    f1.extend(tokenize(basename));
-  }
-  if let Some(parent_dir) = path_parts.next()
-    && !parent_dir.is_empty()
-  {
-    f1.extend(tokenize(parent_dir));
-  }
-  f1.extend(tokenize(view.signature));
+  let mut scratch = NodeTokenScratch::new();
+  let mut fields: [Vec<String>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+  for_each_node_field_token(kg, id, sketch, &mut scratch, |f, tok| {
+    fields[f].push(tok.to_string());
+  })?;
+  Some(fields)
+}
 
-  // Field 2: behaviour sketch (doc summary + callees + callers + strings) + specific test callers.
-  let mut f2 = Vec::new();
-  if let Some(sidecar) = sketch {
-    let text = sidecar.sketch(id);
-    if !text.is_empty() {
-      f2.extend(tokenize(text));
+#[inline]
+fn write_packed_tf(tf: [u8; 3], out: &mut Vec<u8>) {
+  let c0 = tf[0].min(3);
+  let c1 = tf[1].min(3);
+  let c2 = tf[2].min(3);
+  out.push(c0 | (c1 << 2) | (c2 << 4));
+  if c0 == 3 {
+    out.push(tf[0]);
+  }
+  if c1 == 3 {
+    out.push(tf[1]);
+  }
+  if c2 == 3 {
+    out.push(tf[2]);
+  }
+}
+
+#[inline]
+fn read_packed_tf(buf: &[u8], pos: &mut usize) -> Option<[u8; 3]> {
+  let &flags = buf.get(*pos)?;
+  *pos += 1;
+  let mut tf = [flags & 3, (flags >> 2) & 3, (flags >> 4) & 3];
+  for slot in &mut tf {
+    if *slot == 3 {
+      let &raw = buf.get(*pos)?;
+      *pos += 1;
+      *slot = raw;
     }
   }
-  for caller_name in specific_test_callers(kg, node) {
-    f2.extend(tokenize(&caller_name));
+  Some(tf)
+}
+
+/// Flat arena-backed string interner with open-addressed hashing (`xxh3_64` used for both
+/// lookup and deterministic radix shard routing) — zero per-token heap allocations.
+struct ChunkInterner {
+  arena: Vec<u8>,
+  /// `(byte_off, byte_len, shard_idx)` per interned token.
+  spans: Vec<(u32, u32, u16)>,
+  /// `(id_plus_1, hash_hi32)`; `0` = empty slot.
+  slots: Vec<(u32, u32)>,
+  mask: usize,
+  shard_mask: usize,
+}
+
+impl ChunkInterner {
+  fn with_capacity(initial_slots: usize, shard_mask: usize) -> Self {
+    let cap = initial_slots.next_power_of_two().max(16);
+    Self {
+      arena: Vec::with_capacity(cap * 8),
+      spans: Vec::with_capacity(cap / 2),
+      slots: vec![(0, 0); cap],
+      mask: cap - 1,
+      shard_mask,
+    }
   }
-  Some([f0, f1, f2])
+
+  fn clear(&mut self) {
+    self.arena.clear();
+    self.spans.clear();
+    self.slots.fill((0, 0));
+  }
+
+  fn grow(&mut self) {
+    let new_cap = self.slots.len() * 2;
+    let new_mask = new_cap - 1;
+    let mut new_slots = vec![(0u32, 0u32); new_cap];
+    for (id, &(off, len, _)) in self.spans.iter().enumerate() {
+      let bytes = &self.arena[off as usize..(off + len) as usize];
+      let h = xxhash_rust::xxh3::xxh3_64(bytes);
+      let tag = (h >> 32) as u32;
+      let mut idx = (h as usize) & new_mask;
+      while new_slots[idx].0 != 0 {
+        idx = (idx + 1) & new_mask;
+      }
+      new_slots[idx] = (id as u32 + 1, tag);
+    }
+    self.slots = new_slots;
+    self.mask = new_mask;
+  }
+
+  #[inline]
+  fn intern_bytes(&mut self, bytes: &[u8]) -> u32 {
+    if (self.spans.len() + 1) * 10 >= self.slots.len() * 7 {
+      self.grow();
+    }
+    let h = xxhash_rust::xxh3::xxh3_64(bytes);
+    let tag = (h >> 32) as u32;
+    let mut idx = (h as usize) & self.mask;
+    loop {
+      let (id1, stag) = self.slots[idx];
+      if id1 == 0 {
+        let off = self.arena.len() as u32;
+        let len = bytes.len() as u32;
+        let shard = ((h as usize) & self.shard_mask) as u16;
+        let id = self.spans.len() as u32;
+        self.arena.extend_from_slice(bytes);
+        self.spans.push((off, len, shard));
+        self.slots[idx] = (id + 1, tag);
+        return id;
+      }
+      if stag == tag {
+        let id = id1 - 1;
+        let (off, len, _) = self.spans[id as usize];
+        if &self.arena[off as usize..(off + len) as usize] == bytes {
+          return id;
+        }
+      }
+      idx = (idx + 1) & self.mask;
+    }
+  }
+
+  #[inline]
+  fn bytes(&self, id: u32) -> &[u8] {
+    let (off, len, _) = self.spans[id as usize];
+    &self.arena[off as usize..(off + len) as usize]
+  }
+}
+
+#[derive(Clone, Copy)]
+struct MergedToken {
+  tok_off: u32,
+  tok_len: u32,
+  df: u32,
+  data_off: usize,
+}
+
+struct MergedShard {
+  tok_arena: Vec<u8>,
+  entries: Vec<MergedToken>,
+  merged_bytes: Vec<u8>,
+}
+
+#[derive(Clone, Copy)]
+struct EncodedToken {
+  tok_off: u32,
+  tok_len: u32,
+  df: u32,
+  max_tf_score: f32,
+  block_start: u32,
+  block_count: u32,
+  payload_start: u64,
+  payload_len: usize,
+}
+
+struct EncodedShard {
+  tok_arena: Vec<u8>,
+  tokens: Vec<EncodedToken>,
+  blocks: Vec<BlockMeta>,
+  payload: Vec<u8>,
+}
+
+impl EncodedShard {
+  #[inline]
+  fn tok_bytes(&self, idx: u32) -> &[u8] {
+    let t = self.tokens[idx as usize];
+    &self.tok_arena[t.tok_off as usize..(t.tok_off + t.tok_len) as usize]
+  }
+}
+
+struct MergeCursor<'a> {
+  tok: &'a [u8],
+  shard: u16,
+  idx: u32,
+}
+
+impl PartialEq for MergeCursor<'_> {
+  fn eq(&self, other: &Self) -> bool {
+    self.tok == other.tok && self.shard == other.shard && self.idx == other.idx
+  }
+}
+impl Eq for MergeCursor<'_> {}
+
+impl PartialOrd for MergeCursor<'_> {
+  fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+    Some(self.cmp(other))
+  }
+}
+
+impl Ord for MergeCursor<'_> {
+  fn cmp(&self, other: &Self) -> Ordering {
+    // Min-heap over lexicographical UTF-8 token order.
+    other
+      .tok
+      .cmp(self.tok)
+      .then_with(|| other.shard.cmp(&self.shard))
+      .then_with(|| other.idx.cmp(&self.idx))
+  }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -899,8 +1195,9 @@ impl BlockMeta {
   }
 }
 
-/// Build and atomically persist the v5 BP + SIMD-BP128 + VBMW posting index for `kg` into
-/// `dir`, stamped with `base_stamp`.
+/// Build and atomically persist the v6 BP + SIMD-BP16 + VBMW posting index for `kg` into
+/// `dir`, stamped with `base_stamp` using streaming sharded parallel passes (100%
+/// byte-identical across thread counts).
 pub fn build_postings(
   kg: &Kg,
   dir: &Path,
@@ -909,58 +1206,224 @@ pub fn build_postings(
 ) -> std::io::Result<()> {
   vorpal_kg::phase_stamp("postings: build start");
   let node_count = kg.node_count();
-  let mut lists: HashMap<String, Vec<(u32, [u8; 3])>> = HashMap::new();
+  let nthreads = rayon::current_num_threads().max(1);
+  let num_shards = (nthreads * 4).next_power_of_two().clamp(16, 128);
+  let shard_mask = num_shards - 1;
+  // Exact `u16` relative-id domain (`65_536`) bounds per-chunk transient posting RAM.
+  let max_u16_chunk = (u16::MAX as usize) + 1;
+  let chunk_nodes = node_count.div_ceil(nthreads * 4).clamp(1, max_u16_chunk);
+
   let mut lengths = vec![[0u8; 3]; node_count];
+
+  struct ChunkOutput<'kg> {
+    doc_count: u64,
+    field_docs: [u64; 3],
+    field_len_sums: [u64; 3],
+    file_runs: Vec<(&'kg str, Vec<u32>)>,
+    shard_bufs: Vec<Vec<u8>>,
+  }
+
+  // Pass 1: parallel chunked zero-alloc tokenization -> delta-compressed per-shard chunk runs.
+  let chunk_outputs: Vec<ChunkOutput<'_>> = lengths
+    .par_chunks_mut(chunk_nodes)
+    .enumerate()
+    .map_init(
+      || {
+        (
+          NodeTokenScratch::new(),
+          ChunkInterner::with_capacity(4096, shard_mask),
+          Vec::<(u32, u8)>::with_capacity(64),
+          Vec::<u32>::with_capacity(65_536),
+          Vec::<u64>::with_capacity(65_536),
+          Vec::<u32>::with_capacity(4096),
+          Vec::<u32>::with_capacity(4096),
+          Vec::<u64>::with_capacity(65_536),
+          Vec::<u8>::with_capacity(256),
+        )
+      },
+      |(
+        tok_scratch,
+        interner,
+        doc_toks,
+        p_tok,
+        p_val,
+        tok_counts,
+        offsets,
+        grouped,
+        tmp_postings,
+      ),
+       (chunk_idx, lengths_chunk)| {
+        let chunk_lo = chunk_idx * chunk_nodes;
+        interner.clear();
+        p_tok.clear();
+        p_val.clear();
+        tok_counts.clear();
+
+        let mut doc_count = 0u64;
+        let mut field_docs = [0u64; 3];
+        let mut field_len_sums = [0u64; 3];
+        let mut file_runs: Vec<(&str, Vec<u32>)> = Vec::new();
+
+        for (rel_idx, len_slot) in lengths_chunk.iter_mut().enumerate() {
+          let id = (chunk_lo + rel_idx) as u64;
+          doc_toks.clear();
+          let Some((path, lens)) =
+            for_each_node_field_token(kg, id, sketch, tok_scratch, |f, tok| {
+              let tid = interner.intern_bytes(tok.as_bytes());
+              if tid as usize == tok_counts.len() {
+                tok_counts.push(0);
+              }
+              doc_toks.push((tid, f as u8));
+            })
+          else {
+            continue;
+          };
+          if lens == [0, 0, 0] {
+            continue;
+          }
+          doc_count += 1;
+          *len_slot = lens;
+          if let Some((last_path, ids)) = file_runs.last_mut()
+            && *last_path == path
+          {
+            ids.push(id as u32);
+          } else {
+            file_runs.push((path, vec![id as u32]));
+          }
+          for f in 0..3 {
+            if lens[f] > 0 {
+              field_docs[f] += 1;
+              field_len_sums[f] += lens[f] as u64;
+            }
+          }
+
+          let rel_hi = (rel_idx as u64) << 24;
+          if doc_toks.len() == 1 {
+            let (tid, f) = doc_toks[0];
+            let tf_bits = match f {
+              0 => 1u64 << 16,
+              1 => 1u64 << 8,
+              _ => 1u64,
+            };
+            p_tok.push(tid);
+            p_val.push(rel_hi | tf_bits);
+            tok_counts[tid as usize] += 1;
+          } else if !doc_toks.is_empty() {
+            doc_toks.sort_unstable_by_key(|&(tid, _)| tid);
+            let mut cur_tid = doc_toks[0].0;
+            let mut tf = [0u8; 3];
+            for &(tid, f) in doc_toks.iter() {
+              if tid != cur_tid {
+                p_tok.push(cur_tid);
+                p_val.push(
+                  rel_hi | ((tf[0] as u64) << 16) | ((tf[1] as u64) << 8) | (tf[2] as u64),
+                );
+                tok_counts[cur_tid as usize] += 1;
+                cur_tid = tid;
+                tf = [0u8; 3];
+              }
+              tf[f as usize] = tf[f as usize].saturating_add(1);
+            }
+            p_tok.push(cur_tid);
+            p_val.push(rel_hi | ((tf[0] as u64) << 16) | ((tf[1] as u64) << 8) | (tf[2] as u64));
+            tok_counts[cur_tid as usize] += 1;
+          }
+        }
+
+        // O(N) counting sort by `local_tok_id` preserves exact ascending `rel_id` order.
+        let n_toks = tok_counts.len();
+        offsets.clear();
+        offsets.reserve(n_toks);
+        let mut total_p = 0u32;
+        for &c in tok_counts.iter() {
+          offsets.push(total_p);
+          total_p += c;
+        }
+        grouped.resize(total_p as usize, 0);
+        for (&tid, &val) in p_tok.iter().zip(p_val.iter()) {
+          let dst = offsets[tid as usize] as usize;
+          grouped[dst] = val;
+          offsets[tid as usize] = (dst + 1) as u32;
+        }
+
+        let mut shard_bufs: Vec<Vec<u8>> = (0..num_shards).map(|_| Vec::new()).collect();
+        let mut start = 0usize;
+        for (tid, &cnt_u32) in tok_counts.iter().enumerate() {
+          let cnt = cnt_u32 as usize;
+          if cnt == 0 {
+            continue;
+          }
+          let slice = &grouped[start..start + cnt];
+          start += cnt;
+          let (off, len, shard) = interner.spans[tid];
+          let tok_bytes = &interner.arena[off as usize..(off + len) as usize];
+
+          tmp_postings.clear();
+          let first = slice[0];
+          let mut prev_rel = (first >> 24) as u32;
+          write_varint(chunk_lo as u32 + prev_rel, tmp_postings);
+          write_packed_tf(
+            [(first >> 16) as u8, (first >> 8) as u8, first as u8],
+            tmp_postings,
+          );
+          for &val in &slice[1..] {
+            let cur_rel = (val >> 24) as u32;
+            write_varint(cur_rel - prev_rel - 1, tmp_postings);
+            write_packed_tf(
+              [(val >> 16) as u8, (val >> 8) as u8, val as u8],
+              tmp_postings,
+            );
+            prev_rel = cur_rel;
+          }
+
+          let dst = &mut shard_bufs[shard as usize];
+          write_varint(len, dst);
+          dst.extend_from_slice(tok_bytes);
+          write_varint(cnt as u32, dst);
+          write_varint(tmp_postings.len() as u32, dst);
+          dst.extend_from_slice(tmp_postings);
+        }
+
+        ChunkOutput {
+          doc_count,
+          field_docs,
+          field_len_sums,
+          file_runs,
+          shard_bufs,
+        }
+      },
+    )
+    .collect();
+
+  // Merge scalar totals, exact first-appearance `file_groups`, and transpose chunk buffers
+  // into per-shard chunk lists in exact ascending chunk order.
   let mut doc_count = 0u64;
   let mut field_docs = [0u64; 3];
   let mut field_len_sums = [0u64; 3];
-
-  // Group participating nodes by source file path (preserving ascending orig_id within each
-  // file) for O(F log F) deterministic BP bipartite graph bisection.
-  let mut file_map: HashMap<&str, usize> = HashMap::new();
+  let mut file_map: FastMap<&str, usize> = FastMap::default();
   let mut file_groups: Vec<Vec<u32>> = Vec::new();
-  let mut per_doc: HashMap<String, [u8; 3]> = HashMap::new();
-  for id in 0..node_count as u64 {
-    let Some(fields) = node_field_tokens(kg, id, sketch) else {
-      continue;
-    };
-    let lens = [
-      fields[0].len().min(u8::MAX as usize) as u8,
-      fields[1].len().min(u8::MAX as usize) as u8,
-      fields[2].len().min(u8::MAX as usize) as u8,
-    ];
-    if lens == [0, 0, 0] {
-      continue;
-    }
-    doc_count += 1;
-    lengths[id as usize] = lens;
-    if let Some(view) = kg.node(NodeId::new(id)) {
-      let gi = match file_map.get(view.path) {
-        Some(&g) => g,
-        None => {
-          let g = file_groups.len();
-          file_map.insert(view.path, g);
-          file_groups.push(Vec::new());
-          g
-        }
-      };
-      file_groups[gi].push(id as u32);
-    }
+  let mut shard_chunks: Vec<Vec<Vec<u8>>> = (0..num_shards).map(|_| Vec::new()).collect();
+
+  for chunk in chunk_outputs {
+    doc_count += chunk.doc_count;
     for f in 0..3 {
-      if lens[f] > 0 {
-        field_docs[f] += 1;
-        field_len_sums[f] += lens[f] as u64;
+      field_docs[f] += chunk.field_docs[f];
+      field_len_sums[f] += chunk.field_len_sums[f];
+    }
+    for (path, ids) in chunk.file_runs {
+      match file_map.get(path) {
+        Some(&gi) => file_groups[gi].extend_from_slice(&ids),
+        None => {
+          let gi = file_groups.len();
+          file_map.insert(path, gi);
+          file_groups.push(ids);
+        }
       }
     }
-    per_doc.clear();
-    for (f, tokens) in fields.into_iter().enumerate() {
-      for tok in tokens {
-        let entry = per_doc.entry(tok).or_insert([0; 3]);
-        entry[f] = entry[f].saturating_add(1);
+    for (s, buf) in chunk.shard_bufs.into_iter().enumerate() {
+      if !buf.is_empty() {
+        shard_chunks[s].push(buf);
       }
-    }
-    for (tok, tfs) in per_doc.drain() {
-      lists.entry(tok).or_default().push((id as u32, tfs));
     }
   }
   drop(file_map);
@@ -972,45 +1435,213 @@ pub fn build_postings(
   ];
   let avgdl_f32 = [avgdl_f64[0] as f32, avgdl_f64[1] as f32, avgdl_f64[2] as f32];
 
-  write_v5_postings(
+  // Pass 2A: parallel per-shard merge (consuming and freeing chunk buffers per shard) +
+  // exact BP informative-term extraction.
+  let compute_bp = file_groups.len() > 64;
+  let max_gdf = file_groups.len() / 2;
+  let node_to_group: Vec<u32> = if compute_bp {
+    let mut map = vec![u32::MAX; node_count];
+    for (gi, nodes) in file_groups.iter().enumerate() {
+      for &id in nodes {
+        if (id as usize) < node_count {
+          map[id as usize] = gi as u32;
+        }
+      }
+    }
+    map
+  } else {
+    Vec::new()
+  };
+
+  struct RunRec {
+    chunk_idx: u32,
+    byte_off: usize,
+    count: u32,
+    next: u32,
+  }
+
+  type BpTermGroups = Vec<(String, Vec<u32>)>;
+  let merged_and_bp: Vec<(MergedShard, BpTermGroups)> = shard_chunks
+    .into_par_iter()
+    .map(|chunks| {
+      if chunks.is_empty() {
+        return (
+          MergedShard {
+            tok_arena: Vec::new(),
+            entries: Vec::new(),
+            merged_bytes: Vec::new(),
+          },
+          Vec::new(),
+        );
+      }
+      let total_in_bytes: usize = chunks.iter().map(Vec::len).sum();
+      let mut interner = ChunkInterner::with_capacity(1024, 0);
+      let mut total_df: Vec<u32> = Vec::new();
+      let mut heads: Vec<u32> = Vec::new();
+      let mut tails: Vec<u32> = Vec::new();
+      let mut runs: Vec<RunRec> = Vec::new();
+
+      for (ci, buf) in chunks.iter().enumerate() {
+        let mut pos = 0usize;
+        while pos < buf.len() {
+          let tok_len = read_varint(buf, &mut pos).unwrap_or(0) as usize;
+          let tok_bytes = &buf[pos..pos + tok_len];
+          pos += tok_len;
+          let df = read_varint(buf, &mut pos).unwrap_or(0);
+          let pay_len = read_varint(buf, &mut pos).unwrap_or(0) as usize;
+          let pay_off = pos;
+          pos += pay_len;
+
+          let tid = interner.intern_bytes(tok_bytes);
+          if tid as usize == total_df.len() {
+            total_df.push(0);
+            heads.push(u32::MAX);
+            tails.push(u32::MAX);
+          }
+          total_df[tid as usize] += df;
+          let rec_idx = runs.len() as u32;
+          runs.push(RunRec {
+            chunk_idx: ci as u32,
+            byte_off: pay_off,
+            count: df,
+            next: u32::MAX,
+          });
+          let t = tails[tid as usize];
+          if t == u32::MAX {
+            heads[tid as usize] = rec_idx;
+          } else {
+            runs[t as usize].next = rec_idx;
+          }
+          tails[tid as usize] = rec_idx;
+        }
+      }
+
+      let n_toks = total_df.len();
+      let mut sorted_tids: Vec<u32> = (0..n_toks as u32).collect();
+      sorted_tids.sort_unstable_by(|&a, &b| interner.bytes(a).cmp(interner.bytes(b)));
+
+      let mut entries: Vec<MergedToken> = Vec::with_capacity(n_toks);
+      let mut merged_bytes: Vec<u8> = Vec::with_capacity(total_in_bytes);
+      let mut bp_terms: Vec<(String, Vec<u32>)> = Vec::new();
+      let mut seen_groups: Vec<u32> = Vec::new();
+
+      for tid in sorted_tids {
+        let df = total_df[tid as usize];
+        let want_bp = compute_bp && df >= 4;
+        if want_bp {
+          seen_groups.clear();
+        }
+        let data_off = merged_bytes.len();
+        let mut first_overall = true;
+        let mut prev_doc = 0u32;
+        let mut cur_rec = heads[tid as usize];
+        while cur_rec != u32::MAX {
+          let rec = &runs[cur_rec as usize];
+          let buf = &chunks[rec.chunk_idx as usize];
+          let mut pos = rec.byte_off;
+          let mut local_doc = 0u32;
+          for k in 0..rec.count {
+            let v = read_varint(buf, &mut pos).unwrap_or(0);
+            local_doc = if k == 0 {
+              v
+            } else {
+              local_doc + v + 1
+            };
+            let tf = read_packed_tf(buf, &mut pos).unwrap_or([0; 3]);
+            if first_overall {
+              write_varint(local_doc, &mut merged_bytes);
+              first_overall = false;
+            } else {
+              write_varint(local_doc - prev_doc - 1, &mut merged_bytes);
+            }
+            write_packed_tf(tf, &mut merged_bytes);
+            prev_doc = local_doc;
+            if want_bp {
+              let g = node_to_group.get(local_doc as usize).copied().unwrap_or(u32::MAX);
+              if g != u32::MAX {
+                seen_groups.push(g);
+              }
+            }
+          }
+          cur_rec = rec.next;
+        }
+        let (tok_off, tok_len, _) = interner.spans[tid as usize];
+        entries.push(MergedToken {
+          tok_off,
+          tok_len,
+          df,
+          data_off,
+        });
+        if want_bp {
+          seen_groups.sort_unstable();
+          seen_groups.dedup();
+          let gdf = seen_groups.len();
+          if gdf >= 4 && gdf <= max_gdf {
+            let tok_str = std::str::from_utf8(interner.bytes(tid)).unwrap_or("");
+            bp_terms.push((tok_str.to_string(), seen_groups.clone()));
+          }
+        }
+      }
+      drop(chunks);
+      (
+        MergedShard {
+          tok_arena: interner.arena,
+          entries,
+          merged_bytes,
+        },
+        bp_terms,
+      )
+    })
+    .collect();
+  drop(node_to_group);
+
+  let mut merged_shards: Vec<MergedShard> = Vec::with_capacity(merged_and_bp.len());
+  let mut all_bp_terms: Vec<(String, Vec<u32>)> = Vec::new();
+  for (shard, terms) in merged_and_bp {
+    merged_shards.push(shard);
+    all_bp_terms.extend(terms);
+  }
+
+  write_postings_from_shards(
     dir,
     base_stamp,
     node_count,
     doc_count,
     avgdl_f64,
     avgdl_f32,
-    &lengths,
-    &file_groups,
-    lists,
+    lengths,
+    file_groups,
+    merged_shards,
+    all_bp_terms,
   )?;
   vorpal_kg::phase_stamp("postings: build done");
   Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
-fn write_v5_postings(
+fn write_postings_from_shards(
   dir: &Path,
   base_stamp: u64,
   node_count: usize,
   doc_count: u64,
   avgdl_f64: [f64; 3],
   avgdl_f32: [f32; 3],
-  lengths: &[[u8; 3]],
-  groups: &[Vec<u32>],
-  lists: HashMap<String, Vec<(u32, [u8; 3])>>,
+  lengths: Vec<[u8; 3]>,
+  groups: Vec<Vec<u32>>,
+  merged_shards: Vec<MergedShard>,
+  bp_terms: Vec<(String, Vec<u32>)>,
 ) -> std::io::Result<()> {
-  let (bp_to_orig, orig_to_bp) = compute_bp_order(node_count, groups, &lists);
+  let written_tokens: u64 = merged_shards.iter().map(|s| s.entries.len() as u64).sum();
+  let (bp_to_orig, orig_to_bp) =
+    compute_bp_order_from_terms(node_count, &groups, written_tokens > 0, bp_terms);
+  drop(groups);
+
   let mut lengths_bp = vec![[0u8; 3]; node_count];
   for (bp, &orig) in bp_to_orig.iter().enumerate() {
     lengths_bp[bp] = lengths[orig as usize];
   }
+  drop(lengths);
 
-  type TokenPostings = (String, Vec<(u32, [u8; 3])>);
-  let mut tokens: Vec<TokenPostings> = lists.into_iter().filter(|(_, p)| !p.is_empty()).collect();
-  tokens.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-
-  // RLE-compress `bp_to_orig` into contiguous `(orig_start, len)` runs: shrinks 35.6 MB
-  // uncompressed permutation table on Linux down to ~600 KB (58× smaller on disk & RAM!).
   let mut bp_runs: Vec<(u32, u32)> = Vec::new();
   for &orig in &bp_to_orig {
     if let Some(last) = bp_runs.last_mut()
@@ -1023,58 +1654,91 @@ fn write_v5_postings(
   }
   drop(bp_to_orig);
 
-  // Parallel per-token remap + sort + VBMW block encoding (deterministic sorted merge).
-  type EncodedToken = (String, u32, f32, Vec<BlockMeta>, Vec<u8>);
-  let encoded: Vec<EncodedToken> = tokens
+  // Pass 2C: parallel per-shard remap + sort + VBMW block encoding (drops each MergedShard
+  // as soon as its compact EncodedShard is ready).
+  let encoded_shards: Vec<EncodedShard> = merged_shards
     .into_par_iter()
-    .map(|(token, mut postings)| {
-      for (id, _) in &mut postings {
-        *id = orig_to_bp[*id as usize];
-      }
-      postings.sort_unstable_by_key(|&(bp, _)| bp);
-      let df = postings.len() as u32;
-      let mut local_blocks: Vec<BlockMeta> = Vec::with_capacity(postings.len().div_ceil(BLOCK_DOCS));
-      let mut local_payload: Vec<u8> = Vec::with_capacity(postings.len() * 3);
+    .map(|shard| {
+      let mut tokens = Vec::with_capacity(shard.entries.len());
+      let mut blocks = Vec::new();
+      let mut payload = Vec::with_capacity(shard.merged_bytes.len());
+      let mut postings_buf: Vec<(u32, [u8; 3])> = Vec::new();
       let mut score_buf: Vec<f32> = Vec::with_capacity(BLOCK_DOCS);
-      for chunk in postings.chunks(BLOCK_DOCS) {
-        score_buf.clear();
-        for &(bp_id, tf) in chunk {
-          let dl = lengths_bp[bp_id as usize];
-          score_buf.push(bm25_term(bm25f_pseudo_tf(tf, dl, avgdl_f32)));
+
+      for entry in &shard.entries {
+        postings_buf.clear();
+        postings_buf.reserve(entry.df as usize);
+        let mut pos = entry.data_off;
+        let mut orig_doc = 0u32;
+        for k in 0..entry.df {
+          let v = read_varint(&shard.merged_bytes, &mut pos).unwrap_or(0);
+          orig_doc = if k == 0 { v } else { orig_doc + v + 1 };
+          let tf = read_packed_tf(&shard.merged_bytes, &mut pos).unwrap_or([0; 3]);
+          postings_buf.push((orig_to_bp[orig_doc as usize], tf));
         }
-        emit_vbmw_blocks(chunk, &score_buf, &mut local_blocks, &mut local_payload);
+        postings_buf.sort_unstable_by_key(|&(bp, _)| bp);
+
+        let block_start = blocks.len() as u32;
+        let payload_start = payload.len() as u64;
+        for chunk in postings_buf.chunks(BLOCK_DOCS) {
+          score_buf.clear();
+          for &(bp_id, tf) in chunk {
+            let dl = lengths_bp[bp_id as usize];
+            score_buf.push(bm25_term(bm25f_pseudo_tf(tf, dl, avgdl_f32)));
+          }
+          emit_vbmw_blocks(chunk, &score_buf, &mut blocks, &mut payload);
+        }
+        let block_count = (blocks.len() as u32) - block_start;
+        let payload_len = payload.len() - payload_start as usize;
+        let max_tf_score = blocks[block_start as usize..blocks.len()]
+          .iter()
+          .fold(0.0f32, |m, b| m.max(b.max_block_tf));
+        tokens.push(EncodedToken {
+          tok_off: entry.tok_off,
+          tok_len: entry.tok_len,
+          df: entry.df,
+          max_tf_score,
+          block_start,
+          block_count,
+          payload_start,
+          payload_len,
+        });
       }
-      let max_tf_score = local_blocks
-        .iter()
-        .fold(0.0f32, |m, b| m.max(b.max_block_tf));
-      (token, df, max_tf_score, local_blocks, local_payload)
+      EncodedShard {
+        tok_arena: shard.tok_arena,
+        tokens,
+        blocks,
+        payload,
+      }
     })
     .collect();
   drop(orig_to_bp);
 
-  let written_tokens = encoded.len() as u64;
-  let total_blocks: usize = encoded.iter().map(|e| e.3.len()).sum();
-  let total_payload: usize = encoded.iter().map(|e| e.4.len()).sum();
-  let mut token_table = Vec::with_capacity(encoded.len() * 24);
-  let mut blocks: Vec<BlockMeta> = Vec::with_capacity(total_blocks);
-  let mut payload: Vec<u8> = Vec::with_capacity(total_payload);
-
-  for (token, df, max_tf_score, local_blocks, local_payload) in encoded {
-    let block_start = blocks.len() as u32;
-    let block_count = local_blocks.len() as u32;
-    let base_off = payload.len() as u64;
-    for mut b in local_blocks {
-      b.payload_offset += base_off;
-      blocks.push(b);
+  // Pass 2D: k-way lexicographical merge index + streaming write directly to `postings.bin.tmp`
+  // (zero duplicate `token_table`, `blocks`, or `payload` copies in RAM).
+  let total_blocks: u64 = encoded_shards.iter().map(|s| s.blocks.len() as u64).sum();
+  let mut merge_order: Vec<(u16, u32)> = Vec::with_capacity(written_tokens as usize);
+  let mut heap: BinaryHeap<MergeCursor<'_>> = BinaryHeap::with_capacity(encoded_shards.len());
+  for (si, shard) in encoded_shards.iter().enumerate() {
+    if !shard.tokens.is_empty() {
+      heap.push(MergeCursor {
+        tok: shard.tok_bytes(0),
+        shard: si as u16,
+        idx: 0,
+      });
     }
-    payload.extend_from_slice(&local_payload);
-    let bytes = token.as_bytes();
-    token_table.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
-    token_table.extend_from_slice(bytes);
-    token_table.extend_from_slice(&df.to_le_bytes());
-    token_table.extend_from_slice(&max_tf_score.to_le_bytes());
-    token_table.extend_from_slice(&block_start.to_le_bytes());
-    token_table.extend_from_slice(&block_count.to_le_bytes());
+  }
+  while let Some(top) = heap.pop() {
+    merge_order.push((top.shard, top.idx));
+    let next = top.idx + 1;
+    let shard = &encoded_shards[top.shard as usize];
+    if (next as usize) < shard.tokens.len() {
+      heap.push(MergeCursor {
+        tok: shard.tok_bytes(next),
+        shard: top.shard,
+        idx: next,
+      });
+    }
   }
 
   let tmp = dir.join("postings.bin.tmp");
@@ -1090,27 +1754,163 @@ fn write_v5_postings(
       out.write_all(&a.to_le_bytes())?;
     }
     out.write_all(&written_tokens.to_le_bytes())?;
-    for lens in &lengths_bp {
-      out.write_all(lens)?;
-    }
+    out.write_all(bytemuck::cast_slice(&lengths_bp))?;
     out.write_all(&(bp_runs.len() as u64).to_le_bytes())?;
     for &(orig_start, len) in &bp_runs {
-      out.write_all(&orig_start.to_le_bytes())?;
-      out.write_all(&len.to_le_bytes())?;
+      let mut rec = [0u8; 8];
+      rec[0..4].copy_from_slice(&orig_start.to_le_bytes());
+      rec[4..8].copy_from_slice(&len.to_le_bytes());
+      out.write_all(&rec)?;
     }
-    out.write_all(&token_table)?;
-    out.write_all(&(blocks.len() as u64).to_le_bytes())?;
-    for b in &blocks {
-      out.write_all(&b.max_doc_id.to_le_bytes())?;
-      out.write_all(&b.max_block_tf.to_le_bytes())?;
-      out.write_all(&b.payload_offset.to_le_bytes())?;
-      out.write_all(&b.count_flags.to_le_bytes())?;
+
+    // Stream `token_table`.
+    let mut running_block_start = 0u32;
+    for &(si, ti) in &merge_order {
+      let shard = &encoded_shards[si as usize];
+      let tok = shard.tokens[ti as usize];
+      let bytes = shard.tok_bytes(ti);
+      out.write_all(&(bytes.len() as u16).to_le_bytes())?;
+      out.write_all(bytes)?;
+      let mut meta = [0u8; 16];
+      meta[0..4].copy_from_slice(&tok.df.to_le_bytes());
+      meta[4..8].copy_from_slice(&tok.max_tf_score.to_le_bytes());
+      meta[8..12].copy_from_slice(&running_block_start.to_le_bytes());
+      meta[12..16].copy_from_slice(&tok.block_count.to_le_bytes());
+      out.write_all(&meta)?;
+      running_block_start += tok.block_count;
     }
-    out.write_all(&payload)?;
+
+    // Stream `blocks`.
+    out.write_all(&total_blocks.to_le_bytes())?;
+    let mut running_payload_off = 0u64;
+    for &(si, ti) in &merge_order {
+      let shard = &encoded_shards[si as usize];
+      let tok = shard.tokens[ti as usize];
+      let b0 = tok.block_start as usize;
+      let b1 = b0 + tok.block_count as usize;
+      for b in &shard.blocks[b0..b1] {
+        let global_off = running_payload_off + (b.payload_offset - tok.payload_start);
+        let mut rec = [0u8; BLOCK_META_BYTES];
+        rec[0..4].copy_from_slice(&b.max_doc_id.to_le_bytes());
+        rec[4..8].copy_from_slice(&b.max_block_tf.to_le_bytes());
+        rec[8..16].copy_from_slice(&global_off.to_le_bytes());
+        rec[16..20].copy_from_slice(&b.count_flags.to_le_bytes());
+        out.write_all(&rec)?;
+      }
+      running_payload_off += tok.payload_len as u64;
+    }
+
+    // Stream `payload`.
+    for &(si, ti) in &merge_order {
+      let shard = &encoded_shards[si as usize];
+      let tok = shard.tokens[ti as usize];
+      let p0 = tok.payload_start as usize;
+      out.write_all(&shard.payload[p0..p0 + tok.payload_len])?;
+    }
     out.flush()?;
   }
   fs::rename(&tmp, &path)?;
   Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn write_v5_postings(
+  dir: &Path,
+  base_stamp: u64,
+  node_count: usize,
+  doc_count: u64,
+  avgdl_f64: [f64; 3],
+  avgdl_f32: [f32; 3],
+  lengths: &[[u8; 3]],
+  groups: &[Vec<u32>],
+  lists: HashMap<String, Vec<(u32, [u8; 3])>>,
+) -> std::io::Result<()> {
+  type TokenPostings = (String, Vec<(u32, [u8; 3])>);
+  let mut sorted: Vec<TokenPostings> =
+    lists.into_iter().filter(|(_, p)| !p.is_empty()).collect();
+  sorted.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+
+  let compute_bp = groups.len() > 64;
+  let max_gdf = groups.len() / 2;
+  let mut node_to_group = if compute_bp {
+    vec![u32::MAX; node_count]
+  } else {
+    Vec::new()
+  };
+  if compute_bp {
+    for (gi, nodes) in groups.iter().enumerate() {
+      for &id in nodes {
+        if (id as usize) < node_count {
+          node_to_group[id as usize] = gi as u32;
+        }
+      }
+    }
+  }
+
+  let mut tok_arena = Vec::new();
+  let mut entries = Vec::with_capacity(sorted.len());
+  let mut merged_bytes = Vec::new();
+  let mut bp_terms = Vec::new();
+  let mut seen_groups = Vec::new();
+
+  for (tok, mut postings) in sorted {
+    postings.sort_unstable_by_key(|&(id, _)| id);
+    let tok_off = tok_arena.len() as u32;
+    let tok_len = tok.len() as u32;
+    tok_arena.extend_from_slice(tok.as_bytes());
+    let data_off = merged_bytes.len();
+    let mut prev_doc = 0u32;
+    let want_bp = compute_bp && postings.len() >= 4;
+    if want_bp {
+      seen_groups.clear();
+    }
+    for (k, &(id, tf)) in postings.iter().enumerate() {
+      if k == 0 {
+        write_varint(id, &mut merged_bytes);
+      } else {
+        write_varint(id - prev_doc - 1, &mut merged_bytes);
+      }
+      write_packed_tf(tf, &mut merged_bytes);
+      prev_doc = id;
+      if want_bp {
+        let g = node_to_group.get(id as usize).copied().unwrap_or(u32::MAX);
+        if g != u32::MAX {
+          seen_groups.push(g);
+        }
+      }
+    }
+    entries.push(MergedToken {
+      tok_off,
+      tok_len,
+      df: postings.len() as u32,
+      data_off,
+    });
+    if want_bp {
+      seen_groups.sort_unstable();
+      seen_groups.dedup();
+      if seen_groups.len() >= 4 && seen_groups.len() <= max_gdf {
+        bp_terms.push((tok, seen_groups.clone()));
+      }
+    }
+  }
+
+  write_postings_from_shards(
+    dir,
+    base_stamp,
+    node_count,
+    doc_count,
+    avgdl_f64,
+    avgdl_f32,
+    lengths.to_vec(),
+    groups.to_vec(),
+    vec![MergedShard {
+      tok_arena,
+      entries,
+      merged_bytes,
+    }],
+    bp_terms,
+  )
 }
 
 /// Min-heap wrapper for top-`k` BM25F survivors: `.peek()` yields the WORST resident doc
@@ -2574,6 +3374,408 @@ mod tests {
         .unwrap()
         .install(|| bm25_exhaustive(&kg, &tokens, 16, |_| true, Some(&sketch)));
       assert_eq!(wide, narrow, "thread-count invariance for {tokens:?}");
+    }
+    let _ = fs::remove_dir_all(&base);
+  }
+
+  /// Independent serial reference builder mirroring the original `build_postings` +
+  /// `compute_bp_order` + `write_v5_postings` byte-for-byte.
+  fn serial_oracle_build_postings(
+    kg: &Kg,
+    dir: &Path,
+    base_stamp: u64,
+    sketch: Option<&SketchSidecar>,
+  ) -> Vec<u8> {
+    let node_count = kg.node_count();
+    let mut lists: HashMap<String, Vec<(u32, [u8; 3])>> = HashMap::new();
+    let mut lengths = vec![[0u8; 3]; node_count];
+    let mut doc_count = 0u64;
+    let mut field_docs = [0u64; 3];
+    let mut field_len_sums = [0u64; 3];
+    let mut file_map: HashMap<&str, usize> = HashMap::new();
+    let mut file_groups: Vec<Vec<u32>> = Vec::new();
+    let mut per_doc: HashMap<String, [u8; 3]> = HashMap::new();
+
+    for id in 0..node_count as u64 {
+      let node = NodeId::new(id);
+      let Some(view) = kg.node(node) else { continue };
+      let f0 = tokenize(view.name);
+      let (f1, f2) = if matches!(view.kind, SymbolKind::File | SymbolKind::Import) {
+        (Vec::new(), Vec::new())
+      } else if view.kind == SymbolKind::Macro {
+        let sk = sketch.map(|s| s.sketch(id)).unwrap_or("");
+        if sk.is_empty() {
+          (Vec::new(), Vec::new())
+        } else {
+          let mut f1 = Vec::new();
+          let mut pp = view.path.rsplit('/');
+          if let Some(b) = pp.next() {
+            f1.extend(tokenize(b));
+          }
+          if let Some(p) = pp.next()
+            && !p.is_empty()
+          {
+            f1.extend(tokenize(p));
+          }
+          (f1, tokenize(sk))
+        }
+      } else {
+        let mut f1 = Vec::new();
+        for c in enclosing_container_names(kg, node) {
+          f1.extend(tokenize(&c));
+        }
+        let mut pp = view.path.rsplit('/');
+        if let Some(b) = pp.next() {
+          f1.extend(tokenize(b));
+        }
+        if let Some(p) = pp.next()
+          && !p.is_empty()
+        {
+          f1.extend(tokenize(p));
+        }
+        f1.extend(tokenize(view.signature));
+        let mut f2 = Vec::new();
+        if let Some(s) = sketch {
+          let text = s.sketch(id);
+          if !text.is_empty() {
+            f2.extend(tokenize(text));
+          }
+        }
+        let mut callers: Vec<(usize, u64, String)> = Vec::new();
+        for caller in kg.incoming_of(node, EdgeType::CALLS) {
+          if caller == node {
+            continue;
+          }
+          let out_deg = kg.out_degree(caller);
+          if out_deg > MAX_TEST_CALLER_OUT_DEGREE {
+            continue;
+          }
+          let Some(cv) = kg.node(caller) else { continue };
+          if matches!(cv.kind, SymbolKind::File | SymbolKind::Import) || cv.name.is_empty() {
+            continue;
+          }
+          if is_test_path(cv.path) {
+            callers.push((out_deg, caller.raw(), cv.name.to_string()));
+          }
+        }
+        callers.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+        let mut emitted: Vec<String> = Vec::new();
+        for (_, _, cname) in callers {
+          if !emitted.contains(&cname) {
+            emitted.push(cname);
+            if emitted.len() >= MAX_TEST_CALLERS {
+              break;
+            }
+          }
+        }
+        for cname in emitted {
+          f2.extend(tokenize(&cname));
+        }
+        (f1, f2)
+      };
+      let lens = [
+        f0.len().min(u8::MAX as usize) as u8,
+        f1.len().min(u8::MAX as usize) as u8,
+        f2.len().min(u8::MAX as usize) as u8,
+      ];
+      if lens == [0, 0, 0] {
+        continue;
+      }
+      doc_count += 1;
+      lengths[id as usize] = lens;
+      let gi = match file_map.get(view.path) {
+        Some(&g) => g,
+        None => {
+          let g = file_groups.len();
+          file_map.insert(view.path, g);
+          file_groups.push(Vec::new());
+          g
+        }
+      };
+      file_groups[gi].push(id as u32);
+      for f in 0..3 {
+        if lens[f] > 0 {
+          field_docs[f] += 1;
+          field_len_sums[f] += lens[f] as u64;
+        }
+      }
+      per_doc.clear();
+      for (f, toks) in [f0, f1, f2].into_iter().enumerate() {
+        for tok in toks {
+          let e = per_doc.entry(tok).or_insert([0; 3]);
+          e[f] = e[f].saturating_add(1);
+        }
+      }
+      for (tok, tfs) in per_doc.drain() {
+        lists.entry(tok).or_default().push((id as u32, tfs));
+      }
+    }
+    let avgdl_f64 = [
+      if field_docs[0] > 0 { field_len_sums[0] as f64 / field_docs[0] as f64 } else { 0.0 },
+      if field_docs[1] > 0 { field_len_sums[1] as f64 / field_docs[1] as f64 } else { 0.0 },
+      if field_docs[2] > 0 { field_len_sums[2] as f64 / field_docs[2] as f64 } else { 0.0 },
+    ];
+    let avgdl_f32 = [avgdl_f64[0] as f32, avgdl_f64[1] as f32, avgdl_f64[2] as f32];
+
+    // Original BP order calculation directly over `lists`.
+    let num_groups = file_groups.len();
+    let (bp_to_orig, orig_to_bp) = if num_groups <= 64 || lists.is_empty() {
+      let id: Vec<u32> = (0..node_count as u32).collect();
+      (id.clone(), id)
+    } else {
+      let mut node_to_group = vec![u32::MAX; node_count];
+      for (gi, nodes) in file_groups.iter().enumerate() {
+        for &id in nodes {
+          node_to_group[id as usize] = gi as u32;
+        }
+      }
+      let mut sorted_tokens: Vec<&String> = lists.keys().collect();
+      sorted_tokens.sort_unstable();
+      let mut group_terms: Vec<Vec<(u32, u32)>> = vec![Vec::new(); num_groups];
+      let mut term_id = 0u32;
+      let max_gdf = num_groups / 2;
+      let mut seen = Vec::new();
+      for tok in sorted_tokens {
+        let p = &lists[tok];
+        if p.len() < 4 {
+          continue;
+        }
+        seen.clear();
+        for &(id, _) in p {
+          let g = node_to_group[id as usize];
+          if g != u32::MAX {
+            seen.push(g);
+          }
+        }
+        seen.sort_unstable();
+        seen.dedup();
+        let gdf = seen.len();
+        if gdf < 4 || gdf > max_gdf {
+          continue;
+        }
+        let tid = term_id;
+        term_id += 1;
+        for &g in &seen {
+          group_terms[g as usize].push((gdf as u32, tid));
+        }
+      }
+      let terms_of: Vec<Vec<u32>> = group_terms
+        .into_iter()
+        .map(|mut ts| {
+          ts.sort_unstable();
+          ts.truncate(32);
+          let mut ids: Vec<u32> = ts.into_iter().map(|(_, t)| t).collect();
+          ids.sort_unstable();
+          ids
+        })
+        .collect();
+      let mut order: Vec<usize> = (0..num_groups).collect();
+      bp_bisect_iterative(&mut order, &terms_of, term_id as usize);
+      let mut b2o = Vec::with_capacity(node_count);
+      let mut o2b = vec![u32::MAX; node_count];
+      for gi in order {
+        for &orig in &file_groups[gi] {
+          let bp = b2o.len() as u32;
+          b2o.push(orig);
+          o2b[orig as usize] = bp;
+        }
+      }
+      for (orig, slot) in o2b.iter_mut().enumerate() {
+        if *slot == u32::MAX {
+          let bp = b2o.len() as u32;
+          b2o.push(orig as u32);
+          *slot = bp;
+        }
+      }
+      (b2o, o2b)
+    };
+    let mut lengths_bp = vec![[0u8; 3]; node_count];
+    for (bp, &orig) in bp_to_orig.iter().enumerate() {
+      lengths_bp[bp] = lengths[orig as usize];
+    }
+    let mut bp_runs: Vec<(u32, u32)> = Vec::new();
+    for &orig in &bp_to_orig {
+      if let Some(last) = bp_runs.last_mut()
+        && last.0.wrapping_add(last.1) == orig
+      {
+        last.1 += 1;
+      } else {
+        bp_runs.push((orig, 1));
+      }
+    }
+    type TokenPostings = (String, Vec<(u32, [u8; 3])>);
+    let mut tokens: Vec<TokenPostings> =
+      lists.into_iter().filter(|(_, p)| !p.is_empty()).collect();
+    tokens.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+
+    let mut token_table = Vec::new();
+    let mut blocks = Vec::new();
+    let mut payload = Vec::new();
+    for (token, mut postings) in tokens {
+      for (id, _) in &mut postings {
+        *id = orig_to_bp[*id as usize];
+      }
+      postings.sort_unstable_by_key(|&(bp, _)| bp);
+      let df = postings.len() as u32;
+      let mut local_blocks = Vec::new();
+      let mut local_payload = Vec::new();
+      let mut score_buf = Vec::new();
+      for chunk in postings.chunks(BLOCK_DOCS) {
+        score_buf.clear();
+        for &(bp_id, tf) in chunk {
+          score_buf.push(bm25_term(bm25f_pseudo_tf(tf, lengths_bp[bp_id as usize], avgdl_f32)));
+        }
+        emit_vbmw_blocks(chunk, &score_buf, &mut local_blocks, &mut local_payload);
+      }
+      let max_tf_score = local_blocks
+        .iter()
+        .fold(0.0f32, |m, b| m.max(b.max_block_tf));
+      let block_start = blocks.len() as u32;
+      let block_count = local_blocks.len() as u32;
+      let base_off = payload.len() as u64;
+      for mut b in local_blocks {
+        b.payload_offset += base_off;
+        blocks.push(b);
+      }
+      payload.extend_from_slice(&local_payload);
+      let bytes = token.as_bytes();
+      token_table.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+      token_table.extend_from_slice(bytes);
+      token_table.extend_from_slice(&df.to_le_bytes());
+      token_table.extend_from_slice(&max_tf_score.to_le_bytes());
+      token_table.extend_from_slice(&block_start.to_le_bytes());
+      token_table.extend_from_slice(&block_count.to_le_bytes());
+    }
+
+    let mut out = Vec::new();
+    out.extend_from_slice(MAGIC);
+    out.extend_from_slice(&VERSION.to_le_bytes());
+    out.extend_from_slice(&base_stamp.to_le_bytes());
+    out.extend_from_slice(&(node_count as u64).to_le_bytes());
+    out.extend_from_slice(&doc_count.to_le_bytes());
+    for a in &avgdl_f64 {
+      out.extend_from_slice(&a.to_le_bytes());
+    }
+    let written_tokens = {
+      let mut c = 0u64;
+      let mut pos = 0usize;
+      while pos < token_table.len() {
+        let len = u16::from_le_bytes([token_table[pos], token_table[pos + 1]]) as usize;
+        pos += 2 + len + 16;
+        c += 1;
+      }
+      c
+    };
+    out.extend_from_slice(&written_tokens.to_le_bytes());
+    for lens in &lengths_bp {
+      out.extend_from_slice(lens);
+    }
+    out.extend_from_slice(&(bp_runs.len() as u64).to_le_bytes());
+    for &(s, l) in &bp_runs {
+      out.extend_from_slice(&s.to_le_bytes());
+      out.extend_from_slice(&l.to_le_bytes());
+    }
+    out.extend_from_slice(&token_table);
+    out.extend_from_slice(&(blocks.len() as u64).to_le_bytes());
+    for b in &blocks {
+      out.extend_from_slice(&b.max_doc_id.to_le_bytes());
+      out.extend_from_slice(&b.max_block_tf.to_le_bytes());
+      out.extend_from_slice(&b.payload_offset.to_le_bytes());
+      out.extend_from_slice(&b.count_flags.to_le_bytes());
+    }
+    out.extend_from_slice(&payload);
+    let _ = dir;
+    out
+  }
+
+  #[test]
+  fn sharded_build_is_byte_identical_across_threads_and_matches_serial_oracle_with_bp() {
+    let base = std::env::temp_dir().join(format!("vorpal-postings-bp-parity-{}", std::process::id()));
+    let src = base.join("src");
+    let out = base.join("index");
+    let out_single = base.join("single");
+    let out_multi = base.join("multi");
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&src).unwrap();
+    fs::create_dir_all(&out_single).unwrap();
+    fs::create_dir_all(&out_multi).unwrap();
+
+    // 72 files (> 64 group threshold) spanning 3 distinct subsystems so BP bisection actively
+    // reorders file groups and exercises multi-chunk + multi-shard k-way merging.
+    let subsystems = [
+      ("net", "socket_ring", "packet_frame"),
+      ("mm", "page_table", "virtual_arena"),
+      ("fs", "inode_cache", "journal_block"),
+    ];
+    for i in 0..70usize {
+      let (sub, t1, t2) = subsystems[i % 3];
+      fs::write(
+        src.join(format!("{sub}_{i:02}.rs")),
+        format!(
+          "pub struct {sub}Box{i} {{ pub slot: u32 }}\n\
+           impl {sub}Box{i} {{\n\
+             /// Manage {t1} entries and flush {t2} queue.\n\
+             pub fn handle_{t1}_{i}(&self, n: u32) -> u32 {{ n + self.slot }}\n\
+           }}\n"
+        ),
+      )
+      .unwrap();
+    }
+    // C file with documented + undocumented macros + test caller file.
+    fs::write(
+      src.join("macros.c"),
+      "#define RAW_UNDOC_FLAG(x) ((x) + 1)\n\n\
+       /* Allocate zeroed socket_ring descriptor. */\n\
+       #define ALLOC_RING_DESC(x) ((x) * 4)\n\
+       int ring_submit_packet(int x) { return x + 1; }\n",
+    )
+    .unwrap();
+    fs::write(
+      src.join("ring_test.c"),
+      "int test_ring_submit_overflow(void) { return ring_submit_packet(7); }\n",
+    )
+    .unwrap();
+
+    unsafe { std::env::set_var("VORPAL_NO_AUTOWARM", "1") };
+    crate::build_index(&src, &out).unwrap();
+    let gen_dir = vorpal_kg::resolve_index_dir(&out);
+    let kg = Kg::load(&gen_dir).unwrap();
+    let stamp = crate::stamp_of(&kg);
+    let sketch = SketchSidecar::build(&kg, &gen_dir, stamp).unwrap();
+
+    rayon::ThreadPoolBuilder::new()
+      .num_threads(1)
+      .build()
+      .unwrap()
+      .install(|| build_postings(&kg, &out_single, stamp, Some(&sketch)).unwrap());
+    build_postings(&kg, &out_multi, stamp, Some(&sketch)).unwrap();
+
+    let single_bytes = fs::read(out_single.join("postings.bin")).unwrap();
+    let multi_bytes = fs::read(out_multi.join("postings.bin")).unwrap();
+    let oracle_bytes = serial_oracle_build_postings(&kg, &out_multi, stamp, Some(&sketch));
+
+    assert_eq!(
+      single_bytes, multi_bytes,
+      "postings.bin must be 100% byte-identical across thread counts"
+    );
+    assert_eq!(
+      multi_bytes, oracle_bytes,
+      "sharded streaming postings.bin must be 100% byte-identical to serial oracle (including active BP)"
+    );
+
+    // Confirm loaded postings agree bit-for-bit with exhaustive BM25F.
+    let loaded = Postings::load(&out_multi).expect("loads freshly written postings.bin");
+    for q in [
+      vec!["socket".to_string(), "ring".to_string()],
+      vec!["page".to_string(), "table".to_string()],
+      vec!["alloc".to_string(), "ring".to_string()],
+      vec!["ring".to_string(), "overflow".to_string()],
+    ] {
+      assert_eq!(
+        loaded.bm25_ranked(&q, 16, |_| true).unwrap(),
+        bm25_exhaustive(&kg, &q, 16, |_| true, Some(&sketch)),
+        "BM25F parity on {q:?}"
+      );
     }
     let _ = fs::remove_dir_all(&base);
   }
