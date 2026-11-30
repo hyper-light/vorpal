@@ -44,6 +44,12 @@ pub(crate) const IVF_FLAG_SOAR: u32 = 1 << 0;
 /// Fixed 32-byte IVF sub-header immediately following the common 48-byte `ANN` header.
 pub(crate) const IVF_SUBHEADER_BYTES: usize = 32;
 
+/// Relative error bound of the f32 score `snorm + q.snorm - 2·scale·q.scale·dot`, plus the
+/// f64-to-f32 cast of a bound on it: at most five roundings of unit `u = 2⁻²⁴` against the sum
+/// of the term magnitudes (Higham, *Accuracy and Stability of Numerical Algorithms*, §3.1),
+/// so `8u` is a strict cover.
+const F32_SCORE_ROUNDING: f64 = 8.0 * (f32::EPSILON as f64 / 2.0);
+
 /// Target vectors per fine posting list (~96 KiB of 256 B i8 codes = L2-resident sequential
 /// stream and 96 4-wide SDOT batches per list).
 const TARGET_LIST_LEN: usize = 384;
@@ -205,6 +211,22 @@ struct Centroids {
 }
 
 impl Centroids {
+  /// Keep only centroids `keep` (strictly ascending), in order.
+  fn retain_rows(&mut self, keep: &[usize]) {
+    let padded = self.padded;
+    for (dst, &src) in keep.iter().enumerate() {
+      self.scales[dst] = self.scales[src];
+      self.snorm[dst] = self.snorm[src];
+      self
+        .codes
+        .copy_within(src * padded..(src + 1) * padded, dst * padded);
+    }
+    self.k = keep.len();
+    self.scales.truncate(self.k);
+    self.snorm.truncate(self.k);
+    self.codes.truncate(self.k * padded);
+  }
+
   #[inline]
   fn row_codes(&self, c: usize) -> &[i8] {
     &self.codes[c * self.padded..(c + 1) * self.padded]
@@ -992,14 +1014,15 @@ impl IvfI8 {
     let mut fine_snorm: Vec<f32> = Vec::new();
     let mut fine_codes: Vec<i8> = Vec::new();
     let mut total_postings = 0u64;
+    let mut nonempty_coarse: Vec<usize> = Vec::with_capacity(k_coarse);
 
     for c in 0..k_coarse {
       let b_len = bucket_counts[c];
       if b_len == 0 {
         let _ = fs::remove_file(&bucket_paths[c]);
-        coarse_fine_offsets.push(fine_scales.len() as u64);
         continue;
       }
+      nonempty_coarse.push(c);
       // Load one coarse bucket (~36 MB on Linux), then unlink immediately.
       let mut entries: Vec<BucketEntry> = Vec::with_capacity(b_len);
       let mut b_codes: Vec<i8> = vec![0i8; b_len * padded];
@@ -1170,8 +1193,19 @@ impl IvfI8 {
     w_codes.flush()?;
     drop((w_rows, w_scales, w_snorm, w_suf, w_codes));
 
+    let mut coarse = coarse;
+    coarse.retain_rows(&nonempty_coarse);
+    let k_coarse = coarse.k;
     let k_fine_total = fine_scales.len();
     let flags = if soar { IVF_FLAG_SOAR } else { 0 };
+    let header = Ann9Header {
+      dim,
+      n,
+      k_coarse,
+      k_fine_total,
+      flags,
+      total_postings: total_postings as usize,
+    };
 
     crate::trace(&format!(
       "ivf: pass3 fine kmeans+stream (k_fine={k_fine_total}, postings={total_postings}) {:?}",
@@ -1248,7 +1282,7 @@ impl IvfI8 {
         Hotness::Hot,
         &ResourcePolicy::probe(CorpusProbe::new(0, 0)),
       )?);
-      let (ivf_probe, _) = Self::from_mapped_store(&store, dim, n, total_postings as usize, None)?;
+      let (ivf_probe, _) = Self::from_mapped_store(&store, header, None)?;
       let max_scan_rows = (n / 4).clamp(24_576, 65_536);
       let avg_list = (total_postings as usize).div_ceil(k_fine_total.max(1)).max(1);
       let max_nprobe = max_scan_rows.div_ceil(avg_list).clamp(1, k_fine_total);
@@ -1302,13 +1336,7 @@ impl IvfI8 {
     )?);
     #[cfg(unix)]
     let _ = final_store.advise_dontneed();
-    let (ivf, _) = Self::from_mapped_store(
-      &final_store,
-      dim,
-      n,
-      total_postings as usize,
-      Some(backing_guard),
-    )?;
+    let (ivf, _) = Self::from_mapped_store(&final_store, header, Some(backing_guard))?;
     crate::trace(&format!(
       "ivf: calibrate nprobe={calibrated_nprobe}/{k_fine_total} (probe_coarse={calibrated_probe_coarse}/{k_coarse}, probes={}) pool_recall={measured_recall:.4} cal={:?} total={:?}",
       probe_set.len(),
@@ -1319,121 +1347,132 @@ impl IvfI8 {
   }
 
   /// Zero-copy load of all `ANN9` columns (and `ids`) from an already-mapped file starting
-  /// at byte offset 48 (right after the common 48-byte `ANN` header).
+  /// at byte offset 48 (right after the common 48-byte `ANN` header, parsed into `header`).
+  /// Every structural invariant the search paths index by is checked here once; a corrupt or
+  /// truncated file is an `InvalidData` error, never a panic or an out-of-bounds read later.
   pub(crate) fn from_mapped_store(
     store: &Arc<MappedStore>,
-    dim: usize,
-    n: usize,
-    total_postings: usize,
+    header: Ann9Header,
     backing_file: Option<TempBackingFile>,
   ) -> io::Result<(Self, PodColumn<u64>)> {
+    let Ann9Header {
+      dim,
+      n,
+      k_coarse,
+      k_fine_total,
+      flags,
+      total_postings,
+    } = header;
+    let invalid = |what: &str| io::Error::new(io::ErrorKind::InvalidData, format!("ann9: {what}"));
     let bytes = store.as_bytes();
     let take32 = |at: usize| -> io::Result<u32> {
       bytes
         .get(at..at + 4)
-        .map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")))
-        .ok_or_else(|| io::Error::other("truncated ann9 sub-header"))
+        .and_then(|b| b.try_into().ok())
+        .map(u32::from_le_bytes)
+        .ok_or_else(|| invalid("truncated sub-header"))
     };
-    let k_coarse = take32(48)? as usize;
-    let k_fine_total = take32(52)? as usize;
+    if take32(48)? as usize != k_coarse
+      || take32(52)? as usize != k_fine_total
+      || take32(68)? != flags
+    {
+      return Err(invalid("sub-header disagrees with the common header"));
+    }
     let default_nprobe = take32(56)? as usize;
     let default_probe_coarse = take32(60)? as usize;
     let padded = take32(64)? as usize;
-    let flags = take32(68)?;
-    if padded != dim.next_multiple_of(16) {
-      return Err(io::Error::other("ann9 padded stride mismatch"));
+    if dim.checked_next_multiple_of(16) != Some(padded) {
+      return Err(invalid("padded stride mismatch"));
+    }
+    if (k_fine_total == 0) != (k_coarse == 0) {
+      return Err(invalid(
+        "coarse and fine centroid counts disagree on emptiness",
+      ));
+    }
+    if n > 0 && (k_fine_total == 0 || total_postings < n) {
+      return Err(invalid("rows without postings"));
+    }
+    if total_postings > u32::MAX as usize {
+      return Err(invalid("posting count exceeds u32 ordinals"));
     }
     let prefix = prefix_len_for(padded);
 
+    let bytes_of = |count: usize, width: usize| {
+      count
+        .checked_mul(width)
+        .ok_or_else(|| invalid("section size overflow"))
+    };
     let mut at = 48 + IVF_SUBHEADER_BYTES;
-    let mut take = |len: usize| -> io::Result<usize> {
+    let mut take = |len: usize| -> io::Result<(usize, usize)> {
       let start = at;
       at = at
         .checked_add(len)
-        .ok_or_else(|| io::Error::other("ann9 section offset overflow"))?;
-      Ok(start)
+        .filter(|&end| end <= bytes.len())
+        .ok_or_else(|| invalid("section runs past the end of the file"))?;
+      Ok((start, len))
     };
+    let lists_plus_one = k_fine_total
+      .checked_add(1)
+      .ok_or_else(|| invalid("section size overflow"))?;
+    let coarse_plus_one = k_coarse
+      .checked_add(1)
+      .ok_or_else(|| invalid("section size overflow"))?;
 
-    let ids = PodColumn::from_mapped_le(store, take(n * 8)?, n * 8, u64::from_le_bytes)?;
-    let list_offsets = PodColumn::from_mapped_le(
-      store,
-      take((k_fine_total + 1) * 8)?,
-      (k_fine_total + 1) * 8,
-      u64::from_le_bytes,
-    )?;
-    let coarse_fine_offsets = PodColumn::from_mapped_le(
-      store,
-      take((k_coarse + 1) * 8)?,
-      (k_coarse + 1) * 8,
-      u64::from_le_bytes,
-    )?;
-    let orig_to_posting =
-      PodColumn::from_mapped_le(store, take(n * 4)?, n * 4, u32::from_le_bytes)?;
-    let posting_rows = PodColumn::from_mapped_le(
-      store,
-      take(total_postings * 4)?,
-      total_postings * 4,
-      u32::from_le_bytes,
-    )?;
-    let scales = PodColumn::from_mapped_le(
-      store,
-      take(total_postings * 4)?,
-      total_postings * 4,
-      f32::from_le_bytes,
-    )?;
-    let snorm = PodColumn::from_mapped_le(
-      store,
-      take(total_postings * 4)?,
-      total_postings * 4,
-      f32::from_le_bytes,
-    )?;
-    let suffix_norm = PodColumn::from_mapped_le(
-      store,
-      take(total_postings * 4)?,
-      total_postings * 4,
-      f32::from_le_bytes,
-    )?;
-    let coarse_scales =
-      PodColumn::from_mapped_le(store, take(k_coarse * 4)?, k_coarse * 4, f32::from_le_bytes)?;
-    let coarse_snorm =
-      PodColumn::from_mapped_le(store, take(k_coarse * 4)?, k_coarse * 4, f32::from_le_bytes)?;
-    let fine_scales = PodColumn::from_mapped_le(
-      store,
-      take(k_fine_total * 4)?,
-      k_fine_total * 4,
-      f32::from_le_bytes,
-    )?;
-    let fine_snorm = PodColumn::from_mapped_le(
-      store,
-      take(k_fine_total * 4)?,
-      k_fine_total * 4,
-      f32::from_le_bytes,
-    )?;
-    let coarse_codes = PodColumn::from_mapped_le(
-      store,
-      take(k_coarse * padded)?,
-      k_coarse * padded,
-      |b: [u8; 1]| b[0] as i8,
-    )?;
-    let fine_codes = PodColumn::from_mapped_le(
-      store,
-      take(k_fine_total * padded)?,
-      k_fine_total * padded,
-      |b: [u8; 1]| b[0] as i8,
-    )?;
-    let codes = PodColumn::from_mapped_le(
-      store,
-      take(total_postings * padded)?,
-      total_postings * padded,
-      |b: [u8; 1]| b[0] as i8,
-    )?;
-
-    // Validate boundary invariants once at load (`check-your-boundaries`).
-    if list_offsets.last().copied().unwrap_or(0) as usize != total_postings {
-      return Err(io::Error::other("ann9 list_offsets tail != total_postings"));
+    let (off, len) = take(bytes_of(n, 8)?)?;
+    let ids = PodColumn::from_mapped_le(store, off, len, u64::from_le_bytes)?;
+    let (off, len) = take(bytes_of(lists_plus_one, 8)?)?;
+    let list_offsets = PodColumn::from_mapped_le(store, off, len, u64::from_le_bytes)?;
+    let (off, len) = take(bytes_of(coarse_plus_one, 8)?)?;
+    let coarse_fine_offsets = PodColumn::from_mapped_le(store, off, len, u64::from_le_bytes)?;
+    let (off, len) = take(bytes_of(n, 4)?)?;
+    let orig_to_posting = PodColumn::from_mapped_le(store, off, len, u32::from_le_bytes)?;
+    let (off, len) = take(bytes_of(total_postings, 4)?)?;
+    let posting_rows = PodColumn::from_mapped_le(store, off, len, u32::from_le_bytes)?;
+    let (off, len) = take(bytes_of(total_postings, 4)?)?;
+    let scales = PodColumn::from_mapped_le(store, off, len, f32::from_le_bytes)?;
+    let (off, len) = take(bytes_of(total_postings, 4)?)?;
+    let snorm = PodColumn::from_mapped_le(store, off, len, f32::from_le_bytes)?;
+    let (off, len) = take(bytes_of(total_postings, 4)?)?;
+    let suffix_norm = PodColumn::from_mapped_le(store, off, len, f32::from_le_bytes)?;
+    let (off, len) = take(bytes_of(k_coarse, 4)?)?;
+    let coarse_scales = PodColumn::from_mapped_le(store, off, len, f32::from_le_bytes)?;
+    let (off, len) = take(bytes_of(k_coarse, 4)?)?;
+    let coarse_snorm = PodColumn::from_mapped_le(store, off, len, f32::from_le_bytes)?;
+    let (off, len) = take(bytes_of(k_fine_total, 4)?)?;
+    let fine_scales = PodColumn::from_mapped_le(store, off, len, f32::from_le_bytes)?;
+    let (off, len) = take(bytes_of(k_fine_total, 4)?)?;
+    let fine_snorm = PodColumn::from_mapped_le(store, off, len, f32::from_le_bytes)?;
+    let (off, len) = take(bytes_of(k_coarse, padded)?)?;
+    let coarse_codes = PodColumn::from_mapped_le(store, off, len, |b: [u8; 1]| b[0] as i8)?;
+    let (off, len) = take(bytes_of(k_fine_total, padded)?)?;
+    let fine_codes = PodColumn::from_mapped_le(store, off, len, |b: [u8; 1]| b[0] as i8)?;
+    let (off, len) = take(bytes_of(total_postings, padded)?)?;
+    let codes = PodColumn::from_mapped_le(store, off, len, |b: [u8; 1]| b[0] as i8)?;
+    if at != bytes.len() {
+      return Err(invalid("trailing bytes after the last section"));
     }
-    if coarse_fine_offsets.last().copied().unwrap_or(0) as usize != k_fine_total {
-      return Err(io::Error::other("ann9 coarse_fine_offsets tail != k_fine_total"));
+
+    let ascends_from_zero_to = |offsets: &[u64], tail: usize| {
+      offsets.first() == Some(&0)
+        && offsets.windows(2).all(|w| w[0] <= w[1])
+        && offsets.last() == Some(&(tail as u64))
+    };
+    if !ascends_from_zero_to(&list_offsets, total_postings) {
+      return Err(invalid("list_offsets must ascend from 0 to total_postings"));
+    }
+    if !ascends_from_zero_to(&coarse_fine_offsets, k_fine_total) {
+      return Err(invalid(
+        "coarse_fine_offsets must ascend from 0 to k_fine_total",
+      ));
+    }
+    if posting_rows.iter().any(|&row| row as usize >= n) {
+      return Err(invalid("posting row out of range"));
+    }
+    if orig_to_posting
+      .iter()
+      .any(|&pos| pos as usize >= total_postings)
+    {
+      return Err(invalid("row posting out of range"));
     }
 
     let ivf = Self {
@@ -1574,16 +1613,9 @@ impl IvfI8 {
       ],
       qp,
     );
-    let qn = query.snorm as f64;
-    let qs = query.scale as f64;
-    let q_suf = query.suffix_norm as f64;
     let mut lbs = [0.0f32; 4];
     for k in 0..4 {
-      let i = rows[k] as usize;
-      let lb = self.snorm[i] as f64 + qn
-        - 2.0 * self.scales[i] as f64 * qs * dots[k] as f64
-        - 2.000_02 * self.suffix_norm[i] as f64 * q_suf;
-      lbs[k] = lb as f32;
+      lbs[k] = self.prefix_lower_bound(rows[k] as usize, dots[k], query);
     }
     (dots, lbs)
   }
@@ -1592,11 +1624,25 @@ impl IvfI8 {
   pub(crate) fn dist_posting_prefix_lb(&self, pos: u32, query: &QuantQuery) -> (i32, f32) {
     let p = self.prefix;
     let dot_pre = dot_i8(&self.posting_codes(pos)[..p], &query.codes[..p]);
-    let i = pos as usize;
-    let lb = self.snorm[i] as f64 + query.snorm as f64
-      - 2.0 * self.scales[i] as f64 * query.scale as f64 * dot_pre as f64
-      - 2.000_02 * self.suffix_norm[i] as f64 * query.suffix_norm as f64;
-    (dot_pre, lb as f32)
+    (
+      dot_pre,
+      self.prefix_lower_bound(pos as usize, dot_pre, query),
+    )
+  }
+
+  /// Lower bound on the f32 score `finish_posting_dist_from_prefix` returns for posting `i`,
+  /// from the prefix dot alone. Cauchy-Schwarz bounds the suffix cross term by
+  /// `suffix_norm[i] · query.suffix_norm` (`2.000_02` absorbs the stored norms' own rounding),
+  /// and [`F32_SCORE_ROUNDING`] keeps the bound at or below the f32 score, so pruning on
+  /// `lb > worst` skips only rows strictly worse than `worst`, never a tie or a closer row.
+  #[inline]
+  fn prefix_lower_bound(&self, i: usize, dot_pre: i32, query: &QuantQuery) -> f32 {
+    let snorm = self.snorm[i] as f64;
+    let q_snorm = query.snorm as f64;
+    let cross_pre = 2.0 * self.scales[i] as f64 * query.scale as f64 * dot_pre as f64;
+    let cross_suf = 2.000_02 * self.suffix_norm[i] as f64 * query.suffix_norm as f64;
+    let magnitude = snorm.abs() + q_snorm.abs() + cross_pre.abs() + cross_suf;
+    (snorm + q_snorm - cross_pre - cross_suf - F32_SCORE_ROUNDING * magnitude) as f32
   }
 
   #[inline]
@@ -1617,48 +1663,49 @@ impl IvfI8 {
     quantize_query_vec(self.dim, self.padded, self.prefix, query)
   }
 
-  /// Find nearest fine centroid ID for a quantized vector (used by `AnnOverlay::insert`).
-  pub(crate) fn assign_fine_centroid(&self, codes: &[i8], scale: f32, snorm: f32) -> usize {
-    if self.k_fine_total == 0 {
-      return 0;
-    }
-    let best_c = if self.k_coarse <= 1 {
-      0
-    } else {
-      let mut bc = 0usize;
-      let mut bd = f32::INFINITY;
-      let mut c = 0usize;
-      while c + 4 <= self.k_coarse {
-        let dots = dot_i8_x4(
-          [
-            &self.coarse_codes[c * self.padded..(c + 1) * self.padded],
-            &self.coarse_codes[(c + 1) * self.padded..(c + 2) * self.padded],
-            &self.coarse_codes[(c + 2) * self.padded..(c + 3) * self.padded],
-            &self.coarse_codes[(c + 3) * self.padded..(c + 4) * self.padded],
-          ],
-          codes,
-        );
-        for (lane, &dot) in dots.iter().enumerate() {
-          let cid = c + lane;
-          let d = self.coarse_snorm[cid] + snorm - 2.0 * self.coarse_scales[cid] * scale * dot as f32;
-          if d.total_cmp(&bd).then(cid.cmp(&bc)) == std::cmp::Ordering::Less {
-            bd = d;
-            bc = cid;
-          }
-        }
-        c += 4;
+  /// Nearest fine centroid for a quantized row (used by `AnnOverlay::insert`), routed through
+  /// the nearest coarse bucket that owns at least one fine list. `None` when the tier has no
+  /// fine lists (an empty base).
+  pub(crate) fn assign_fine_centroid(&self, codes: &[i8], scale: f32, snorm: f32) -> Option<usize> {
+    let owns_lists = |c: usize| self.coarse_fine_offsets[c] < self.coarse_fine_offsets[c + 1];
+    let mut best_c: Option<(f32, usize)> = None;
+    let mut consider = |c: usize, dot: i32| {
+      if !owns_lists(c) {
+        return;
       }
-      while c < self.k_coarse {
-        let dot = dot_i8(&self.coarse_codes[c * self.padded..(c + 1) * self.padded], codes);
-        let d = self.coarse_snorm[c] + snorm - 2.0 * self.coarse_scales[c] * scale * dot as f32;
-        if d.total_cmp(&bd).then(c.cmp(&bc)) == std::cmp::Ordering::Less {
-          bd = d;
-          bc = c;
-        }
-        c += 1;
+      let d = self.coarse_snorm[c] + snorm - 2.0 * self.coarse_scales[c] * scale * dot as f32;
+      if best_c.is_none_or(|(bd, bc)| d.total_cmp(&bd).then(c.cmp(&bc)) == std::cmp::Ordering::Less)
+      {
+        best_c = Some((d, c));
       }
-      bc
     };
+    let mut c = 0usize;
+    while c + 4 <= self.k_coarse {
+      let dots = dot_i8_x4(
+        [
+          &self.coarse_codes[c * self.padded..(c + 1) * self.padded],
+          &self.coarse_codes[(c + 1) * self.padded..(c + 2) * self.padded],
+          &self.coarse_codes[(c + 2) * self.padded..(c + 3) * self.padded],
+          &self.coarse_codes[(c + 3) * self.padded..(c + 4) * self.padded],
+        ],
+        codes,
+      );
+      for (lane, &dot) in dots.iter().enumerate() {
+        consider(c + lane, dot);
+      }
+      c += 4;
+    }
+    while c < self.k_coarse {
+      consider(
+        c,
+        dot_i8(
+          &self.coarse_codes[c * self.padded..(c + 1) * self.padded],
+          codes,
+        ),
+      );
+      c += 1;
+    }
+    let (_, best_c) = best_c?;
     let f_start = self.coarse_fine_offsets[best_c] as usize;
     let f_end = self.coarse_fine_offsets[best_c + 1] as usize;
     let mut bf = f_start;
@@ -1693,7 +1740,7 @@ impl IvfI8 {
       }
       f += 1;
     }
-    bf
+    Some(bf)
   }
 
   /// Select top `nprobe` fine posting list IDs for `query`.
@@ -1739,18 +1786,29 @@ impl IvfI8 {
         coarse_scored.push((d, c));
         c += 1;
       }
-      if probe_coarse < coarse_scored.len() {
-        coarse_scored.select_nth_unstable_by(probe_coarse, |a, b| {
-          a.0.total_cmp(&b.0).then(a.1.cmp(&b.1))
-        });
-        coarse_scored.truncate(probe_coarse);
-      }
-      coarse_scored.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+      let by_distance =
+        |a: &(f32, usize), b: &(f32, usize)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1));
+      coarse_scored.select_nth_unstable_by(probe_coarse, by_distance);
+      let (probed, rest) = coarse_scored.split_at_mut(probe_coarse);
+      probed.sort_unstable_by(by_distance);
       let mut scored = Vec::with_capacity(probe_coarse * (self.k_fine_total / self.k_coarse + 2));
-      for (_, cid) in coarse_scored {
+      for &(_, cid) in probed.iter() {
         let f_start = self.coarse_fine_offsets[cid] as usize;
         let f_end = self.coarse_fine_offsets[cid + 1] as usize;
         self.append_scored_fine_range(f_start, f_end, query, &mut scored);
+      }
+      // The nearest `probe_coarse` buckets can own fewer than `nprobe` fine lists; widen in
+      // coarse-distance order until they do.
+      if scored.len() < nprobe {
+        rest.sort_unstable_by(by_distance);
+        for &(_, cid) in rest.iter() {
+          if scored.len() >= nprobe {
+            break;
+          }
+          let f_start = self.coarse_fine_offsets[cid] as usize;
+          let f_end = self.coarse_fine_offsets[cid + 1] as usize;
+          self.append_scored_fine_range(f_start, f_end, query, &mut scored);
+        }
       }
       scored
     };
@@ -1806,20 +1864,38 @@ impl IvfI8 {
     }
   }
 
-  /// Derive `nprobe` for a requested top-`take` query from the build-calibrated baseline and
-  /// the shared `beam_width` contract: full `default_nprobe` at production `take = 100`
-  /// (`beam_width = 200`), scaling monotonically down for tiny probes (e.g. `take = 1` in
-  /// `calibrate_semantic_cutover`) and up for filtered overfetches (`take = 400`).
-  pub(crate) fn nprobe_for_take(&self, take: usize) -> usize {
+  /// Probe widths for a requested top-`take` query. `nprobe` scales the build-calibrated
+  /// `default_nprobe` with the shared `beam_width` contract: full `default_nprobe` at
+  /// production `take = 100` (`beam_width = 200`), fewer for tiny probes (e.g. `take = 1` in
+  /// `calibrate_semantic_cutover`), more for filtered overfetches (`take = 400`). Above the
+  /// calibrated point the coarse fan-out scales by the same ratio, so the wider `nprobe` is
+  /// drawn from proportionally more coarse buckets.
+  pub(crate) fn probes_for_take(&self, take: usize) -> ProbeWidth {
     if self.k_fine_total == 0 {
-      return 0;
+      return ProbeWidth {
+        nprobe: 0,
+        probe_coarse: 0,
+      };
     }
     let beam = crate::index::beam_width(take, self.n.max(1));
-    let scaled = self
+    let nprobe = self
       .default_nprobe
       .saturating_mul(beam)
-      .div_ceil(CALIBRATION_SEARCH_L);
-    scaled.clamp(1, self.k_fine_total)
+      .div_ceil(CALIBRATION_SEARCH_L)
+      .clamp(1, self.k_fine_total);
+    let probe_coarse = if nprobe <= self.default_nprobe {
+      self.default_probe_coarse
+    } else {
+      self
+        .default_probe_coarse
+        .saturating_mul(nprobe)
+        .div_ceil(self.default_nprobe.max(1))
+        .min(self.k_coarse)
+    };
+    ProbeWidth {
+      nprobe,
+      probe_coarse,
+    }
   }
 
   /// Contiguous `SDOT-x4` search returning top-`take` `(orig_row, dist_sq)` ascending.
@@ -1904,15 +1980,30 @@ impl IvfI8 {
   where
     F: Fn(u32) -> f32,
   {
-    if take == 0 || self.k_fine_total == 0 {
+    if take == 0 {
       return Vec::new();
     }
-    let nprobe = self.nprobe_for_take(take);
-    let lists = self.select_fine_lists(query, nprobe, self.default_probe_coarse);
-    let use_prefix = self.prefix > 0 && query.prefix_energy_dominant;
-    let has_dups = (self.flags & IVF_FLAG_SOAR) != 0;
     let mut heap: std::collections::BinaryHeap<RowHeapEntry> =
       std::collections::BinaryHeap::with_capacity(take + 1);
+    if self.k_fine_total == 0 {
+      // No fine list to route through: every appended row (`n..dead.len()`) is scanned exactly.
+      let mut no_dups = None;
+      for row in self.n as u32..dead.len() as u32 {
+        if !dead[row as usize] {
+          admit_row(&mut heap, &mut no_dups, take, dist_new(row), row);
+        }
+      }
+      let mut out: Vec<RowHeapEntry> = heap.into_iter().collect();
+      out.sort();
+      return out.into_iter().map(|RowHeapEntry(d, r)| (r, d)).collect();
+    }
+    let ProbeWidth {
+      nprobe,
+      probe_coarse,
+    } = self.probes_for_take(take);
+    let lists = self.select_fine_lists(query, nprobe, probe_coarse);
+    let use_prefix = self.prefix > 0 && query.prefix_energy_dominant;
+    let has_dups = (self.flags & IVF_FLAG_SOAR) != 0;
     let mut seen_in_heap = if has_dups {
       Some(VisitSet::new(take.saturating_mul(4)))
     } else {
@@ -2006,6 +2097,25 @@ impl IvfI8 {
   }
 }
 
+/// The `ANN9` fields the common 48-byte `ANN` header carries; the 32-byte IVF sub-header must
+/// repeat `k_coarse`, `k_fine_total`, and `flags` exactly.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Ann9Header {
+  pub(crate) dim: usize,
+  pub(crate) n: usize,
+  pub(crate) k_coarse: usize,
+  pub(crate) k_fine_total: usize,
+  pub(crate) flags: u32,
+  pub(crate) total_postings: usize,
+}
+
+/// How many fine lists (`nprobe`) and coarse buckets (`probe_coarse`) one search probes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ProbeWidth {
+  pub(crate) nprobe: usize,
+  pub(crate) probe_coarse: usize,
+}
+
 /// Oracle neighbours a calibration search recovered (`hits`) out of all it should (`want`).
 #[derive(Clone, Copy)]
 struct PoolRecall {
@@ -2039,5 +2149,307 @@ fn quantize_query_vec(dim: usize, padded: usize, prefix: usize, query: &[f32]) -
     snorm,
     suffix_norm,
     prefix_energy_dominant,
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::index::AnnIndex;
+
+  const DIM: usize = 16;
+
+  fn unit(axis: usize) -> Vec<f32> {
+    let mut v = vec![0.0f32; DIM];
+    v[axis] = 1.0;
+    v
+  }
+
+  fn mix(parts: &[(usize, f32)]) -> Vec<f32> {
+    let mut v = vec![0.0f32; DIM];
+    for &(axis, w) in parts {
+      v[axis] += w;
+    }
+    crate::normalize(&mut v);
+    v
+  }
+
+  fn quantized(rows: &[Vec<f32>]) -> (Vec<i8>, Vec<f32>, Vec<f32>) {
+    let mut codes = vec![0i8; rows.len() * DIM];
+    let (mut scales, mut snorms) = (Vec::new(), Vec::new());
+    for (row, dst) in rows.iter().zip(codes.chunks_mut(DIM)) {
+      let (scale, snorm) = quantize_row(row, dst);
+      scales.push(scale);
+      snorms.push(snorm);
+    }
+    (codes, scales, snorms)
+  }
+
+  /// A tier laid out by hand (`padded = DIM`, no prefix split): coarse centroid `c` owns the
+  /// next `fine_per_coarse[c]` fine lists (zero allowed, as in pre-compaction files), and fine
+  /// list `f` has centroid `fine[f]` and holds `lists[f]`. Pins layouts k-means won't produce
+  /// on demand.
+  fn handmade(
+    coarse: &[Vec<f32>],
+    fine_per_coarse: &[usize],
+    fine: &[Vec<f32>],
+    lists: &[Vec<Vec<f32>>],
+    default_nprobe: usize,
+    default_probe_coarse: usize,
+  ) -> IvfI8 {
+    let rows: Vec<Vec<f32>> = lists.iter().flatten().cloned().collect();
+    let n = rows.len();
+    let mut list_offsets = vec![0u64];
+    for list in lists {
+      list_offsets.push(list_offsets[list_offsets.len() - 1] + list.len() as u64);
+    }
+    let mut coarse_fine_offsets = vec![0u64];
+    for &owned in fine_per_coarse {
+      coarse_fine_offsets.push(coarse_fine_offsets[coarse_fine_offsets.len() - 1] + owned as u64);
+    }
+    let (codes, scales, snorm) = quantized(&rows);
+    let (coarse_codes, coarse_scales, coarse_snorm) = quantized(coarse);
+    let (fine_codes, fine_scales, fine_snorm) = quantized(fine);
+    IvfI8 {
+      dim: DIM,
+      padded: DIM,
+      prefix: 0,
+      n,
+      total_postings: n,
+      k_coarse: coarse.len(),
+      k_fine_total: fine.len(),
+      default_nprobe,
+      default_probe_coarse,
+      flags: 0,
+      list_offsets: PodColumn::from_vec(list_offsets),
+      coarse_fine_offsets: PodColumn::from_vec(coarse_fine_offsets),
+      orig_to_posting: PodColumn::from_vec((0..n as u32).collect()),
+      posting_rows: PodColumn::from_vec((0..n as u32).collect()),
+      scales: PodColumn::from_vec(scales),
+      snorm: PodColumn::from_vec(snorm),
+      suffix_norm: PodColumn::from_vec(vec![0.0; n]),
+      coarse_scales: PodColumn::from_vec(coarse_scales),
+      coarse_snorm: PodColumn::from_vec(coarse_snorm),
+      fine_scales: PodColumn::from_vec(fine_scales),
+      fine_snorm: PodColumn::from_vec(fine_snorm),
+      coarse_codes: PodColumn::from_vec(coarse_codes),
+      fine_codes: PodColumn::from_vec(fine_codes),
+      codes: PodColumn::from_vec(codes),
+      backing_file: None,
+    }
+  }
+
+  fn assign(ivf: &IvfI8, row: &[f32]) -> Option<usize> {
+    let (codes, scales, snorms) = quantized(&[row.to_vec()]);
+    ivf.assign_fine_centroid(&codes, scales[0], snorms[0])
+  }
+
+  #[test]
+  fn inserts_route_around_coarse_buckets_that_own_no_fine_list() {
+    // Trailing empty bucket: the nearest coarse centroid (e1) owns nothing, so the only
+    // fine list (0) must take the row.
+    let trailing = handmade(
+      &[unit(0), unit(1)],
+      &[1, 0],
+      &[unit(0)],
+      &[vec![unit(0), unit(2)]],
+      1,
+      1,
+    );
+    assert_eq!(assign(&trailing, &unit(1)), Some(0));
+
+    // Middle empty bucket: nearest is e1 (empty), next nearest is e0, whose list is 0 —
+    // not list 1, which belongs to e2.
+    let middle = handmade(
+      &[unit(0), unit(1), unit(2)],
+      &[1, 0, 1],
+      &[unit(0), unit(2)],
+      &[vec![unit(0)], vec![unit(2)]],
+      1,
+      1,
+    );
+    assert_eq!(assign(&middle, &mix(&[(1, 1.0), (0, 0.5)])), Some(0));
+    assert_eq!(assign(&middle, &mix(&[(1, 1.0), (2, 0.5)])), Some(1));
+  }
+
+  #[test]
+  fn fine_list_selection_widens_until_it_holds_nprobe_lists() {
+    let axes = [0usize, 1, 2, 3];
+    let ivf = handmade(
+      &axes.map(unit),
+      &[1, 1, 1, 1],
+      &axes.map(unit),
+      &axes.map(|a| vec![unit(a)]),
+      1,
+      1,
+    );
+    let query = ivf.quantize_query(&mix(&[(0, 1.0), (1, 0.9), (2, 0.8), (3, 0.7)]));
+    assert_eq!(ivf.select_fine_lists(&query, 3, 1), vec![0, 1, 2]);
+    // A probed bucket that owns no list must not eat one of the `nprobe` slots.
+    let gappy = handmade(
+      &[unit(0), unit(1), unit(2)],
+      &[0, 1, 1],
+      &[unit(1), unit(2)],
+      &[vec![unit(1)], vec![unit(2)]],
+      1,
+      1,
+    );
+    let query = gappy.quantize_query(&mix(&[(0, 1.0), (1, 0.6), (2, 0.5)]));
+    assert_eq!(gappy.select_fine_lists(&query, 2, 2), vec![0, 1]);
+  }
+
+  #[test]
+  fn overfetch_probes_scale_the_coarse_fanout_with_nprobe() {
+    // 4 coarse buckets, one 100-row fine list each; calibrated at 1 list from 1 bucket.
+    let axes = [0usize, 1, 2, 3];
+    let lists: Vec<Vec<Vec<f32>>> = axes
+      .iter()
+      .map(|&a| {
+        (0..100)
+          .map(|i| mix(&[(a, 1.0), (4 + i % 12, 0.01)]))
+          .collect()
+      })
+      .collect();
+    let ivf = handmade(
+      &axes.map(unit),
+      &[1, 1, 1, 1],
+      &axes.map(unit),
+      &lists,
+      1,
+      1,
+    );
+    // beam_width(100, 400) = 200 = the calibration beam; beam_width(400, 400) = 400.
+    assert_eq!(
+      ivf.probes_for_take(100),
+      ProbeWidth {
+        nprobe: 1,
+        probe_coarse: 1
+      }
+    );
+    assert_eq!(
+      ivf.probes_for_take(400),
+      ProbeWidth {
+        nprobe: 2,
+        probe_coarse: 2
+      }
+    );
+
+    // The overfetch scans both lists it asked for: every row of the two nearest buckets.
+    let query = ivf.quantize_query(&mix(&[(0, 1.0), (1, 0.5)]));
+    let dead = vec![false; ivf.n];
+    let rows = ivf.search_overlay(&query, 400, &dead, &[], |_| f32::INFINITY);
+    assert_eq!(rows.len(), 200);
+    assert!(
+      rows.iter().all(|&(row, _)| row < 200),
+      "rows outside the two nearest lists"
+    );
+  }
+
+  /// Rows that equal `query` except one coordinate nudged by a few ULPs: every distance sits
+  /// within rounding of every other, the regime where an f64 bound can overshoot an f32 score.
+  fn near_ties(trial: u64, n: usize, dim: usize) -> (Vec<f32>, Vec<Vec<f32>>) {
+    let mut state = trial + 233;
+    let mut query = vec![0.0f32; dim];
+    for x in &mut query[..dim / 2] {
+      state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+      *x = (state >> 40) as f32 / 16_777_216.0 - 0.5;
+    }
+    let rows = (0..n)
+      .map(|i| {
+        let mut v = query.clone();
+        let c = i % (dim / 2);
+        v[c] = f32::from_bits(v[c].to_bits().wrapping_add((i * 197 % 2000) as u32));
+        v
+      })
+      .collect();
+    (query, rows)
+  }
+
+  #[test]
+  fn prefix_bound_never_exceeds_the_f32_score_it_prunes_against() {
+    let (dim, n) = (128, 512);
+    let mut overshoots = Vec::new();
+    for trial in 0..16u64 {
+      let (query, rows) = near_ties(trial, n, dim);
+      let index = AnnIndex::build_rows_ivf(dim, (0..n as u64).collect(), false, |i, dst| {
+        dst.copy_from_slice(&rows[i])
+      });
+      let ivf = index.ivf.as_ref().expect("ivf tier");
+      assert!(ivf.prefix > 0, "dim 128 must split a prefix");
+      let mut q = query.clone();
+      crate::normalize(&mut q);
+      let q = ivf.quantize_query(&q);
+      for pos in 0..ivf.total_postings as u32 {
+        let (dot_pre, lb) = ivf.dist_posting_prefix_lb(pos, &q);
+        let d = ivf.finish_posting_dist_from_prefix(pos, dot_pre, &q);
+        if lb > d {
+          overshoots.push((trial, pos, lb, d));
+        }
+      }
+      for start in (0..ivf.total_postings as u32 / 4 * 4).step_by(4) {
+        let group = [start, start + 1, start + 2, start + 3];
+        let (dots, lbs) = ivf.dist_posting_prefix_lb_x4(group, &q);
+        for k in 0..4 {
+          let d = ivf.finish_posting_dist_from_prefix(group[k], dots[k], &q);
+          if lbs[k] > d {
+            overshoots.push((trial, group[k], lbs[k], d));
+          }
+        }
+      }
+    }
+    assert!(
+      overshoots.is_empty(),
+      "bound above the score it prunes: {:?}",
+      &overshoots[..overshoots.len().min(4)]
+    );
+  }
+
+  #[test]
+  fn exact_scan_top1_matches_the_exhaustive_order_on_near_ties() {
+    let (dim, n) = (128, 512);
+    for trial in 0..32u64 {
+      let (query, rows) = near_ties(trial, n, dim);
+      let rows = rows
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| (i as u64, v))
+        .collect();
+      let index = AnnIndex::build(dim, rows, Some(crate::index::AnnConfig::IvfI8));
+      let all = index
+        .scan_codes(&query, n, |_| true)
+        .expect("ivf scans codes");
+      let one = index
+        .scan_codes(&query, 1, |_| true)
+        .expect("ivf scans codes");
+      assert_eq!(
+        one[..],
+        all[..1],
+        "trial {trial}: top-1 differs from the exhaustive order"
+      );
+    }
+  }
+
+  #[test]
+  fn exact_scan_breaks_identical_distance_ties_by_id_at_every_thread_count() {
+    let (dim, n) = (128usize, 3 * crate::index::SCAN_CHUNK_ROWS as usize + 7);
+    let (query, _) = near_ties(3, 1, dim);
+    let ids: Vec<u64> = (0..n as u64).rev().collect();
+    let index = AnnIndex::build_rows_ivf(dim, ids, false, |_, dst| dst.copy_from_slice(&query));
+    let all = index
+      .scan_codes(&query, n, |_| true)
+      .expect("ivf scans codes");
+    assert_eq!(all[0].0, 0, "identical rows rank by ascending id");
+    for threads in [1, 2, 4, 8] {
+      let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build()
+        .expect("pool");
+      let one = pool.install(|| {
+        index
+          .scan_codes(&query, 1, |_| true)
+          .expect("ivf scans codes")
+      });
+      assert_eq!(one[..], all[..1], "{threads} threads");
+    }
   }
 }

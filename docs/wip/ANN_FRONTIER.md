@@ -273,7 +273,7 @@ already wired). Build-time levers for the vector tier are exhausted at this desi
     `2.67 ms`.
   - Footprint: `+768 MB` RSS on `default` from `2.39×` SOAR posting expansion.
   - Accuracy: failed strict zero-drop accuracy bars on all 4 evaluation suites.
-  `Vamana` remains the sole default in `AnnIndex::build_rows`.
+  `Vamana` remains the sole large-corpus (`n > 65_536`) default in `AnnIndex::build_rows`.
 - **Gauss-Seidel capped Vamana rounds (`64 MiB` / `257,122` rows/round) — REJECTED:**
   cut Linux peak footprint by `-2.2 GB` (`-29–38%`), proving `RoundBuffers`
   (`crates/ann/src/vamana.rs`) is the dominant transient build peak, but broke frozen-round
