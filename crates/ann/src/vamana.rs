@@ -894,8 +894,15 @@ impl SpillBuffers {
     }
   }
 
-  fn clear(&mut self) {
-    self.forward.iter_mut().chain(&mut self.back).for_each(Vec::clear);
+  /// Frees every buffer once its chunk is on disk. Keeping capacity would not stay bounded: a
+  /// refinement chunk's forward records all land in one or two partitions, so per-partition
+  /// capacity retained across chunks would add up to a whole round's records.
+  fn release(&mut self) {
+    self
+      .forward
+      .iter_mut()
+      .chain(&mut self.back)
+      .for_each(|buffer| *buffer = Vec::new());
   }
 }
 
@@ -1240,7 +1247,7 @@ fn run_round_streaming<M: QuantSpace>(
         .par_iter_mut()
         .enumerate()
         .try_for_each(|(q, spill)| spill.append(&tasks, q))?;
-      tasks.par_iter_mut().for_each(SpillBuffers::clear);
+      tasks.par_iter_mut().for_each(SpillBuffers::release);
       start = end;
     }
   }
