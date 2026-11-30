@@ -9,8 +9,17 @@
 //! doubling prefixes keep the early graph dense, so small corpora get the same connectivity a
 //! serial insertion build produced.
 //!
+//! A round whose proposal and transpose slabs would outgrow [`ROUND_RAM_BUDGET`] streams them
+//! through temp files instead (budget-sized proposal chunks, target-partitioned back-edges)
+//! with the same frozen-graph searches and the same batch-order merges, so it builds the same
+//! graph byte for byte.
+//!
 //! All distances run over the i8 [`QuantMatrix`] — exact integer dots, deterministic
 //! everywhere — which is what turned a kernel-scale build from minutes into seconds.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
 
 use rayon::prelude::*;
 
@@ -564,10 +573,11 @@ impl Drop for ScratchGuard<'_> {
   }
 }
 
-/// Round-reused proposal and transpose storage, grown to the largest round and released
-/// before reachability repair. Proposal row `i` (`r` slots, `proposal_lens[i]` live) belongs
-/// to `batch[i]`; `counts`/`cursors` are per-target and split by target range like `flat`;
-/// `incoming[t]` holds target range `t`'s back-edge sources grouped by target, in batch order.
+/// Storage reused across in-RAM rounds, grown to the largest one and released before a
+/// streamed round or reachability repair. Proposal row `i` (`r` slots, `proposal_lens[i]`
+/// live) belongs to `batch[i]`; `counts`/`cursors` are per-target and split by target range
+/// like `flat`; `incoming[t]` holds target range `t`'s back-edge sources grouped by target, in
+/// batch order.
 #[derive(Default)]
 struct RoundBuffers {
   proposals: Vec<u32>,
@@ -576,6 +586,67 @@ struct RoundBuffers {
   counts: Vec<u32>,
   cursors: Vec<u32>,
   incoming: Vec<Vec<u32>>,
+}
+
+/// Transient bytes one round may hold for its proposals and back-edge transpose. A round whose
+/// in-RAM slabs would exceed it streams through spill files instead, holding about this much
+/// per phase. Streamed or not, every round searches the frozen graph and merges back-edges in
+/// batch order, so the budget moves memory and I/O, never the built graph.
+const ROUND_RAM_BUDGET: usize = 64 << 20;
+
+/// Per-row bytes of an in-RAM round: the proposal row, its length and hubness, and the row's
+/// share of the back-edge transpose.
+fn in_ram_row_bytes(r: usize) -> usize {
+  2 * r * size_of::<u32>() + size_of::<u8>() + size_of::<f32>()
+}
+
+/// Per-row bytes a streamed round holds in either phase: a chunk row's proposal slot (`r`
+/// words, length, hubness) plus its spill records (forward `id, len, row, hub` = `r + 3` words,
+/// back-edge pairs = `2r` words), which also covers a partition row's records plus its grouped
+/// back-edge sources.
+fn spill_row_bytes(r: usize) -> usize {
+  (4 * r + 3) * size_of::<u32>() + size_of::<u8>() + size_of::<f32>()
+}
+
+/// The points one round re-searches, in batch order: a slice of the insertion order, or every
+/// row (refinement), which a streamed round never materializes as an `n`-long id list.
+#[derive(Clone, Copy)]
+enum Batch<'a> {
+  Ids(&'a [u32]),
+  AllRows(usize),
+}
+
+impl<'a> Batch<'a> {
+  fn len(self) -> usize {
+    match self {
+      Batch::Ids(ids) => ids.len(),
+      Batch::AllRows(n) => n,
+    }
+  }
+
+  /// The ids at batch positions `range`: borrowed from the order, or written into `buf`.
+  fn ids<'b>(self, range: std::ops::Range<usize>, buf: &'b mut Vec<u32>) -> &'b [u32]
+  where
+    'a: 'b,
+  {
+    match self {
+      Batch::Ids(ids) => &ids[range],
+      Batch::AllRows(_) => {
+        buf.clear();
+        buf.extend(range.start as u32..range.end as u32);
+        buf
+      }
+    }
+  }
+}
+
+/// One round's output as a target range consumes it: the forward rows of the batch points the
+/// range owns, and every back-edge `(target, source)` in batch order.
+trait RoundEdges: Sync {
+  /// Calls `f(local, row, hub)` for each batch point in `[lo, lo + span)`.
+  fn for_each_forward(&self, lo: usize, span: usize, f: impl FnMut(usize, &[u32], f32));
+  /// Calls `f(target, source)` for every back-edge, sources in batch order.
+  fn for_each_back_edge(&self, f: impl FnMut(u32, u32));
 }
 
 /// Read-only view of one round's proposals, in batch order.
@@ -592,6 +663,239 @@ impl Proposals<'_> {
   fn row(&self, i: usize) -> &[u32] {
     let at = i * self.r;
     &self.rows[at..at + self.lens[i] as usize]
+  }
+}
+
+impl RoundEdges for Proposals<'_> {
+  fn for_each_forward(&self, lo: usize, span: usize, mut f: impl FnMut(usize, &[u32], f32)) {
+    for (i, &p) in self.batch.iter().enumerate() {
+      let local = (p as usize).wrapping_sub(lo);
+      if local < span {
+        f(local, self.row(i), self.hub[i]);
+      }
+    }
+  }
+
+  fn for_each_back_edge(&self, mut f: impl FnMut(u32, u32)) {
+    for (i, &p) in self.batch.iter().enumerate() {
+      for &b in self.row(i) {
+        f(b, p);
+      }
+    }
+  }
+}
+
+/// One target partition of a streamed round, read back from its spill files: forward records
+/// `[id, len, row[len], hub?]` of the batch points it owns and back-edge pairs
+/// `[target, source]`, both in batch order.
+struct SpilledEdges<'a> {
+  forward: &'a [u32],
+  back: &'a [u32],
+  hub: bool,
+}
+
+impl<'a> SpilledEdges<'a> {
+  /// Accepts a partition only if every forward record names a row in `rows` and carries at
+  /// most `r` neighbors below `n`, and every back-edge targets `rows` from a source below `n`.
+  fn parse(
+    forward: &'a [u32],
+    back: &'a [u32],
+    hub: bool,
+    rows: std::ops::Range<usize>,
+    r: usize,
+    n: usize,
+  ) -> io::Result<Self> {
+    let corrupt = || io::Error::new(io::ErrorKind::InvalidData, "vamana round spill is corrupt");
+    let mut at = 0usize;
+    while at < forward.len() {
+      let (Some(&p), Some(&len)) = (forward.get(at), forward.get(at + 1)) else {
+        return Err(corrupt());
+      };
+      let len = len as usize;
+      let end = at + 2 + len + usize::from(hub);
+      let Some(row) = forward.get(at + 2..at + 2 + len) else {
+        return Err(corrupt());
+      };
+      if !rows.contains(&(p as usize))
+        || len > r
+        || end > forward.len()
+        || row.iter().any(|&v| v as usize >= n)
+      {
+        return Err(corrupt());
+      }
+      at = end;
+    }
+    if !back.len().is_multiple_of(2)
+      || back
+        .chunks_exact(2)
+        .any(|pair| !rows.contains(&(pair[0] as usize)) || pair[1] as usize >= n)
+    {
+      return Err(corrupt());
+    }
+    Ok(Self { forward, back, hub })
+  }
+}
+
+impl RoundEdges for SpilledEdges<'_> {
+  fn for_each_forward(&self, lo: usize, span: usize, mut f: impl FnMut(usize, &[u32], f32)) {
+    let mut at = 0usize;
+    while at < self.forward.len() {
+      let p = self.forward[at] as usize;
+      let len = self.forward[at + 1] as usize;
+      let row = &self.forward[at + 2..at + 2 + len];
+      let hub = if self.hub {
+        f32::from_bits(self.forward[at + 2 + len])
+      } else {
+        0.0
+      };
+      at += 2 + len + usize::from(self.hub);
+      let local = p.wrapping_sub(lo);
+      if local < span {
+        f(local, row, hub);
+      }
+    }
+  }
+
+  fn for_each_back_edge(&self, mut f: impl FnMut(u32, u32)) {
+    for pair in self.back.chunks_exact(2) {
+      f(pair[0], pair[1]);
+    }
+  }
+}
+
+const SPILL_DIR_PREFIX: &str = "vorpal-vamana-round-";
+static SPILL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A streamed round's spill directory under the system temp dir, removed with its contents on
+/// drop: after the round, on an I/O error, or on unwind.
+struct SpillDir {
+  path: PathBuf,
+}
+
+impl SpillDir {
+  fn create() -> io::Result<Self> {
+    loop {
+      let seq = SPILL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+      let path = std::env::temp_dir().join(format!("{SPILL_DIR_PREFIX}{}-{seq}", std::process::id()));
+      match fs::create_dir(&path) {
+        Ok(()) => return Ok(Self { path }),
+        // Left by a crashed process that had this pid: take the next name.
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+        Err(err) => return Err(err),
+      }
+    }
+  }
+}
+
+impl Drop for SpillDir {
+  fn drop(&mut self) {
+    // Drop cannot report; a failed removal leaves only a stale temp dir.
+    let _ = fs::remove_dir_all(&self.path);
+  }
+}
+
+/// One target partition's spill files and how many words each holds.
+struct PartitionSpill {
+  forward: PathBuf,
+  back: PathBuf,
+  forward_words: usize,
+  back_words: usize,
+}
+
+impl PartitionSpill {
+  fn new(dir: &Path, q: usize) -> Self {
+    Self {
+      forward: dir.join(format!("forward-{q}.bin")),
+      back: dir.join(format!("back-{q}.bin")),
+      forward_words: 0,
+      back_words: 0,
+    }
+  }
+
+  /// Appends partition `q`'s buffer from every task, in task order (= batch order).
+  fn append(&mut self, tasks: &[SpillBuffers], q: usize) -> io::Result<()> {
+    self.forward_words += append_words(&self.forward, tasks.iter().map(|t| t.forward[q].as_slice()))?;
+    self.back_words += append_words(&self.back, tasks.iter().map(|t| t.back[q].as_slice()))?;
+    Ok(())
+  }
+
+  /// Reads both files back into `forward` / `back` and unlinks them.
+  fn take(&self, forward: &mut Vec<u32>, back: &mut Vec<u32>) -> io::Result<()> {
+    read_words(&self.forward, self.forward_words, forward)?;
+    read_words(&self.back, self.back_words, back)
+  }
+}
+
+/// Appends the non-empty `parts` to the file at `path`, creating it on the first one; returns
+/// the words written. The file stays closed between chunks, so open descriptors never exceed
+/// the writing threads.
+fn append_words<'w>(path: &Path, parts: impl Iterator<Item = &'w [u32]>) -> io::Result<usize> {
+  let mut parts = parts.filter(|words| !words.is_empty()).peekable();
+  if parts.peek().is_none() {
+    return Ok(0);
+  }
+  let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+  let mut written = 0usize;
+  for words in parts {
+    file.write_all(bytemuck::cast_slice(words))?;
+    written += words.len();
+  }
+  Ok(written)
+}
+
+/// Reads the `words`-long file at `path` into `out` and unlinks it; a file never written
+/// (`words == 0`) leaves `out` empty.
+fn read_words(path: &Path, words: usize, out: &mut Vec<u32>) -> io::Result<()> {
+  out.clear();
+  if words == 0 {
+    return Ok(());
+  }
+  let mut file = File::open(path)?;
+  if file.metadata()?.len() != (words * size_of::<u32>()) as u64 {
+    return Err(io::Error::new(
+      io::ErrorKind::InvalidData,
+      "vamana round spill has the wrong length",
+    ));
+  }
+  out.resize(words, 0);
+  file.read_exact(bytemuck::cast_slice_mut(out.as_mut_slice()))?;
+  drop(file);
+  fs::remove_file(path)
+}
+
+/// One distribution task's spill records for the current chunk, per target partition.
+struct SpillBuffers {
+  forward: Vec<Vec<u32>>,
+  back: Vec<Vec<u32>>,
+}
+
+impl SpillBuffers {
+  fn new(partitions: usize) -> Self {
+    Self {
+      forward: vec![Vec::new(); partitions],
+      back: vec![Vec::new(); partitions],
+    }
+  }
+
+  /// Files `round`'s forward rows under their own rows' partitions and its back-edges under
+  /// their targets' partitions, in batch order.
+  fn distribute(&mut self, round: &Proposals<'_>, part_width: usize, capture_hubness: bool) {
+    for (i, &p) in round.batch.iter().enumerate() {
+      let row = round.row(i);
+      let forward = &mut self.forward[p as usize / part_width];
+      forward.extend_from_slice(&[p, row.len() as u32]);
+      forward.extend_from_slice(row);
+      if capture_hubness {
+        forward.push(round.hub[i].to_bits());
+      }
+      for &b in row {
+        self.back[b as usize / part_width].extend_from_slice(&[b, p]);
+      }
+    }
+  }
+
+  fn clear(&mut self) {
+    self.forward.iter_mut().chain(&mut self.back).for_each(Vec::clear);
   }
 }
 
@@ -616,6 +920,129 @@ struct RangeTranspose<'a> {
   counts: &'a mut [u32],
   cursors: &'a mut [u32],
   incoming: &'a mut Vec<u32>,
+}
+
+/// Transpose scratch for a span of target rows: per-target counts and cursors (at least the
+/// span long), and one incoming-source buffer per merge range.
+struct TransposeBuffers<'a> {
+  counts: &'a mut [u32],
+  cursors: &'a mut [u32],
+  incoming: &'a mut [Vec<u32>],
+}
+
+/// One round's proposal slots, in batch order: row `i` (`r` slots, `lens[i]` live) and
+/// `hub[i]` belong to batch point `i`.
+struct ProposalSlab<'a> {
+  rows: &'a mut [u32],
+  lens: &'a mut [u8],
+  hub: &'a mut [f32],
+}
+
+/// Every point of `ids` beam-searches the frozen `graph` in parallel and robust-prunes what it
+/// visited (plus its current out-edges when refining) into its slab row.
+fn propose_rows<M: QuantSpace>(
+  matrix: &M,
+  spec: &RoundSpec<'_>,
+  graph: &Adjacency<'_>,
+  pool: &ScratchPool,
+  ids: &[u32],
+  capture_hubness: bool,
+  slab: ProposalSlab<'_>,
+) {
+  let params = spec.params;
+  slab
+    .rows
+    .par_chunks_mut(params.r)
+    .zip(slab.lens.par_iter_mut())
+    .zip(slab.hub.par_iter_mut())
+    .zip(ids.par_iter())
+    .for_each_init(
+      || pool.checkout(),
+      |guard, (((row, len), hub), &p)| {
+        let s = &mut guard.scratch;
+        greedy_search_into(
+          graph,
+          BeamParams {
+            medoid: spec.medoid,
+            l: spec.l_search,
+            stop_k: None,
+          },
+          &mut s.visited,
+          &mut s.beam,
+          |x| matrix.dist_sq(x, p),
+          |xs| matrix.dist_sq_x4(xs, p),
+          |x| matrix.prefetch_row(x),
+        );
+        s.candidates.clear();
+        s.candidates
+          .extend(s.beam.visited.iter().copied().filter(|&(v, _)| v != p));
+        if spec.include_existing {
+          for &v in graph.row(p) {
+            s.candidates.push((v, matrix.dist_sq(v, p)));
+          }
+        }
+        let (kept, rt) = robust_prune(
+          matrix,
+          &mut s.candidates,
+          spec.alpha,
+          params.l_build,
+          capture_hubness,
+          row,
+        );
+        *len = kept as u8;
+        *hub = rt;
+      },
+    );
+}
+
+/// Merges one round into `rows`, split into `width`-row target ranges merged in parallel.
+fn merge_ranges<M: QuantSpace>(
+  matrix: &M,
+  spec: &RoundSpec<'_>,
+  rows: RangeRows<'_>,
+  width: usize,
+  bufs: TransposeBuffers<'_>,
+  round: &impl RoundEdges,
+  pool: &ScratchPool,
+) {
+  let RangeRows {
+    lo,
+    flat,
+    lens,
+    hubness,
+  } = rows;
+  let span = lens.len();
+  let hub_ranges: Vec<Option<&mut [f32]>> = match hubness {
+    Some(hubs) => hubs.chunks_mut(width).map(Some).collect(),
+    None => (0..span.div_ceil(width)).map(|_| None).collect(),
+  };
+  flat
+    .par_chunks_mut(width * spec.params.r)
+    .zip(lens.par_chunks_mut(width))
+    .zip(bufs.counts[..span].par_chunks_mut(width))
+    .zip(bufs.cursors[..span].par_chunks_mut(width))
+    .zip(bufs.incoming.par_iter_mut())
+    .zip(hub_ranges.into_par_iter())
+    .enumerate()
+    .for_each(|(t, (((((flat, lens), counts), cursors), incoming), hubness))| {
+      merge_range(
+        matrix,
+        spec,
+        RangeRows {
+          lo: lo + t * width,
+          flat,
+          lens,
+          hubness,
+        },
+        RangeTranspose {
+          counts,
+          cursors,
+          incoming,
+        },
+        round,
+        pool,
+      );
+    });
 }
 
 /// One bulk-synchronous insertion round: every point in `batch` searches the FROZEN graph
@@ -662,56 +1089,24 @@ fn run_round<M: QuantSpace>(
   proposal_hub.clear();
   proposal_hub.resize(batch.len(), 0.0);
   {
-    let flat_now: &[u32] = flat;
-    let lens_now: &[u8] = lens;
     let graph = Adjacency::FlatCap {
-      flat: flat_now,
-      lens: lens_now,
+      flat: &*flat,
+      lens: &*lens,
       cap: r,
     };
-    proposals
-      .par_chunks_mut(r)
-      .zip(proposal_lens.par_iter_mut())
-      .zip(proposal_hub.par_iter_mut())
-      .zip(batch.par_iter())
-      .for_each_init(
-        || pool.checkout(),
-        |guard, (((row, len), hub), &p)| {
-          let s = &mut guard.scratch;
-          greedy_search_into(
-            &graph,
-            BeamParams {
-              medoid: spec.medoid,
-              l: spec.l_search,
-              stop_k: None,
-            },
-            &mut s.visited,
-            &mut s.beam,
-            |x| matrix.dist_sq(x, p),
-            |xs| matrix.dist_sq_x4(xs, p),
-            |x| matrix.prefetch_row(x),
-          );
-          s.candidates.clear();
-          s.candidates
-            .extend(s.beam.visited.iter().copied().filter(|&(v, _)| v != p));
-          if spec.include_existing {
-            let at = p as usize * r;
-            for &v in &flat_now[at..at + lens_now[p as usize] as usize] {
-              s.candidates.push((v, matrix.dist_sq(v, p)));
-            }
-          }
-          let (kept, rt) = robust_prune(
-            matrix,
-            &mut s.candidates,
-            spec.alpha,
-            params.l_build,
-            capture_hubness,
-            row,
-          );
-          *len = kept as u8;
-          *hub = rt;
-        },
-      );
+    propose_rows(
+      matrix,
+      spec,
+      &graph,
+      pool,
+      batch,
+      capture_hubness,
+      ProposalSlab {
+        rows: proposals,
+        lens: proposal_lens,
+        hub: proposal_hub,
+      },
+    );
   }
   let round = Proposals {
     batch,
@@ -721,64 +1116,215 @@ fn run_round<M: QuantSpace>(
     r,
   };
   let width = n.div_ceil(rayon::current_num_threads().max(1));
-  let ranges = n.div_ceil(width);
   counts.resize(n, 0);
   cursors.resize(n, 0);
-  incoming.resize_with(ranges, Vec::new);
-  let hub_ranges: Vec<Option<&mut [f32]>> = match hubness_out {
-    Some(hubs) => hubs.chunks_mut(width).map(Some).collect(),
-    None => (0..ranges).map(|_| None).collect(),
-  };
-  flat
-    .par_chunks_mut(width * r)
-    .zip(lens.par_chunks_mut(width))
-    .zip(counts.par_chunks_mut(width))
-    .zip(cursors.par_chunks_mut(width))
-    .zip(incoming.par_iter_mut())
-    .zip(hub_ranges.into_par_iter())
-    .enumerate()
-    .for_each(|(t, (((((flat_t, lens_t), counts_t), cursors_t), incoming_t), hub_t))| {
-      merge_range(
+  incoming.resize_with(n.div_ceil(width), Vec::new);
+  merge_ranges(
+    matrix,
+    spec,
+    RangeRows {
+      lo: 0,
+      flat,
+      lens,
+      hubness: hubness_out,
+    },
+    width,
+    TransposeBuffers {
+      counts,
+      cursors,
+      incoming,
+    },
+    &round,
+    pool,
+  );
+}
+
+/// [`run_round`] for a round too large to hold in RAM: the same frozen-graph proposals and the
+/// same row writes in the same order, with its transient state bounded by `budget`.
+///
+/// Pass A proposes the batch in `budget`-sized chunks and spills every proposal twice,
+/// appending in batch order: as a forward record into its own row's target partition, and as
+/// back-edge pairs into each target's partition. Pass B then reads the partitions back in
+/// ascending order (unlinking each), and merges each through the same range merge as the
+/// in-RAM round, so every row receives the same forward row and the same back-edge sources in
+/// the same order.
+fn run_round_streaming<M: QuantSpace>(
+  matrix: &M,
+  spec: &RoundSpec<'_>,
+  slab: GraphSlab<'_>,
+  pool: &ScratchPool,
+  batch: Batch<'_>,
+  budget: usize,
+) -> io::Result<()> {
+  let GraphSlab {
+    flat,
+    lens,
+    hubness_out,
+  } = slab;
+  let r = spec.params.r;
+  let n = lens.len();
+  if n == 0 || r == 0 || batch.len() == 0 {
+    return Ok(());
+  }
+  let phase_t0 = std::time::Instant::now();
+  let capture_hubness = hubness_out.is_some();
+  let threads = rayon::current_num_threads().max(1);
+  let row_bytes = spill_row_bytes(r);
+  let chunk_rows = (budget / row_bytes).max(1);
+  let partitions = batch
+    .len()
+    .saturating_mul(row_bytes)
+    .div_ceil(budget.max(1))
+    .clamp(1, n);
+  let part_width = n.div_ceil(partitions);
+  let dir = SpillDir::create()?;
+  let mut spills: Vec<PartitionSpill> = (0..n.div_ceil(part_width))
+    .map(|q| PartitionSpill::new(&dir.path, q))
+    .collect();
+
+  {
+    let graph = Adjacency::FlatCap {
+      flat: &*flat,
+      lens: &*lens,
+      cap: r,
+    };
+    let mut rows: Vec<u32> = Vec::new();
+    let mut row_lens: Vec<u8> = Vec::new();
+    let mut hubs: Vec<f32> = Vec::new();
+    let mut ids_buf: Vec<u32> = Vec::new();
+    let mut tasks: Vec<SpillBuffers> = (0..threads).map(|_| SpillBuffers::new(spills.len())).collect();
+    let mut start = 0usize;
+    while start < batch.len() {
+      let end = (start + chunk_rows).min(batch.len());
+      let ids = batch.ids(start..end, &mut ids_buf);
+      rows.clear();
+      rows.resize(ids.len() * r, 0);
+      row_lens.clear();
+      row_lens.resize(ids.len(), 0);
+      hubs.clear();
+      hubs.resize(ids.len(), 0.0);
+      propose_rows(
         matrix,
         spec,
-        t * width,
-        RangeRows {
-          flat: flat_t,
-          lens: lens_t,
-          hubness: hub_t,
-        },
-        RangeTranspose {
-          counts: counts_t,
-          cursors: cursors_t,
-          incoming: incoming_t,
-        },
-        &round,
+        &graph,
         pool,
+        ids,
+        capture_hubness,
+        ProposalSlab {
+          rows: &mut rows,
+          lens: &mut row_lens,
+          hub: &mut hubs,
+        },
       );
-    });
+      let per_task = ids.len().div_ceil(tasks.len());
+      ids
+        .par_chunks(per_task)
+        .zip(rows.par_chunks(per_task * r))
+        .zip(row_lens.par_chunks(per_task))
+        .zip(hubs.par_chunks(per_task))
+        .zip(tasks.par_iter_mut())
+        .for_each(|((((ids, rows), lens), hub), out)| {
+          out.distribute(
+            &Proposals {
+              batch: ids,
+              rows,
+              lens,
+              hub,
+              r,
+            },
+            part_width,
+            capture_hubness,
+          );
+        });
+      spills
+        .par_iter_mut()
+        .enumerate()
+        .try_for_each(|(q, spill)| spill.append(&tasks, q))?;
+      tasks.par_iter_mut().for_each(SpillBuffers::clear);
+      start = end;
+    }
+  }
+
+  let spilled_words: usize = spills.iter().map(|s| s.forward_words + s.back_words).sum();
+  let sub_width = part_width.div_ceil(threads);
+  let mut counts = vec![0u32; part_width];
+  let mut cursors = vec![0u32; part_width];
+  let mut incoming: Vec<Vec<u32>> = (0..part_width.div_ceil(sub_width)).map(|_| Vec::new()).collect();
+  let mut forward: Vec<u32> = Vec::new();
+  let mut back: Vec<u32> = Vec::new();
+  let mut flat_rest: &mut [u32] = flat;
+  let mut lens_rest: &mut [u8] = lens;
+  let mut hub_rest = hubness_out;
+  for (q, spill) in spills.iter().enumerate() {
+    let lo = q * part_width;
+    let span = part_width.min(n - lo);
+    spill.take(&mut forward, &mut back)?;
+    let edges = SpilledEdges::parse(&forward, &back, capture_hubness, lo..lo + span, r, n)?;
+    let (flat_q, rest) = std::mem::take(&mut flat_rest).split_at_mut(span * r);
+    flat_rest = rest;
+    let (lens_q, rest) = std::mem::take(&mut lens_rest).split_at_mut(span);
+    lens_rest = rest;
+    let hub_q = match hub_rest.take() {
+      Some(hubs) => {
+        let (hub_q, rest) = hubs.split_at_mut(span);
+        hub_rest = Some(rest);
+        Some(hub_q)
+      }
+      None => None,
+    };
+    merge_ranges(
+      matrix,
+      spec,
+      RangeRows {
+        lo,
+        flat: flat_q,
+        lens: lens_q,
+        hubness: hub_q,
+      },
+      sub_width,
+      TransposeBuffers {
+        counts: &mut counts,
+        cursors: &mut cursors,
+        incoming: &mut incoming,
+      },
+      &edges,
+      pool,
+    );
+  }
+  if counters_enabled() {
+    crate::trace(&format!(
+      "vamana: streamed round of {} rows: {} partitions, {} MiB spilled, {:?}",
+      batch.len(),
+      spills.len(),
+      (spilled_words * size_of::<u32>()) >> 20,
+      phase_t0.elapsed(),
+    ));
+  }
+  Ok(())
 }
 
 /// The rows `[lo, lo + lens.len())` of the graph, owned by one merge task.
 struct RangeRows<'a> {
+  lo: usize,
   flat: &'a mut [u32],
   lens: &'a mut [u8],
   hubness: Option<&'a mut [f32]>,
 }
 
-/// Apply one round to the target range starting at `lo`: forward edges of the batch points
-/// it owns, then every back-edge aimed into it (sources in batch order, exactly the serial
-/// transpose's order), merged into each touched row and α-pruned when it overflows `r`.
-/// Reads only its own rows plus the immutable proposals and matrix.
+/// Apply one round to the target range `rows`: forward edges of the batch points it owns,
+/// then every back-edge aimed into it (sources in batch order, exactly the serial transpose's
+/// order), merged into each touched row and α-pruned when it overflows `r`. Reads only its own
+/// rows plus the immutable round output and matrix.
 fn merge_range<M: QuantSpace>(
   matrix: &M,
   spec: &RoundSpec<'_>,
-  lo: usize,
   rows: RangeRows<'_>,
   transpose: RangeTranspose<'_>,
-  round: &Proposals<'_>,
+  round: &impl RoundEdges,
   pool: &ScratchPool,
 ) {
   let RangeRows {
+    lo,
     flat,
     lens,
     mut hubness,
@@ -792,24 +1338,20 @@ fn merge_range<M: QuantSpace>(
   let alpha = spec.alpha;
   let r = params.r;
   let span = lens.len();
+  round.for_each_forward(lo, span, |local, proposal, hub| {
+    flat[local * r..local * r + proposal.len()].copy_from_slice(proposal);
+    lens[local] = proposal.len() as u8;
+    if let Some(hubs) = hubness.as_deref_mut() {
+      hubs[local] = hub;
+    }
+  });
   counts.fill(0);
-  for (i, &p) in round.batch.iter().enumerate() {
-    let proposal = round.row(i);
-    let local = (p as usize).wrapping_sub(lo);
+  round.for_each_back_edge(|b, _| {
+    let local = (b as usize).wrapping_sub(lo);
     if local < span {
-      flat[local * r..local * r + proposal.len()].copy_from_slice(proposal);
-      lens[local] = proposal.len() as u8;
-      if let Some(hubs) = hubness.as_deref_mut() {
-        hubs[local] = round.hub[i];
-      }
+      counts[local] += 1;
     }
-    for &b in proposal {
-      let local = (b as usize).wrapping_sub(lo);
-      if local < span {
-        counts[local] += 1;
-      }
-    }
-  }
+  });
   let mut total = 0u32;
   for (cursor, &count) in cursors.iter_mut().zip(counts.iter()) {
     *cursor = total;
@@ -817,15 +1359,13 @@ fn merge_range<M: QuantSpace>(
   }
   incoming.clear();
   incoming.resize(total as usize, 0);
-  for (i, &p) in round.batch.iter().enumerate() {
-    for &b in round.row(i) {
-      let local = (b as usize).wrapping_sub(lo);
-      if local < span {
-        incoming[cursors[local] as usize] = p;
-        cursors[local] += 1;
-      }
+  round.for_each_back_edge(|b, p| {
+    let local = (b as usize).wrapping_sub(lo);
+    if local < span {
+      incoming[cursors[local] as usize] = p;
+      cursors[local] += 1;
     }
-  }
+  });
   let mut guard = pool.checkout();
   let BuildScratch {
     candidates, merged, ..
@@ -868,16 +1408,70 @@ fn merge_range<M: QuantSpace>(
 }
 
 impl Vamana {
+  /// Builds the graph, streaming rounds above [`ROUND_RAM_BUDGET`] through temp files. If a
+  /// spill fails (temp dir unwritable, disk full, I/O error) the build reruns with every round
+  /// in RAM, which yields the same graph.
   pub fn build<M: QuantSpace>(matrix: &M, params: &BuildParams) -> Self {
+    match Self::build_with_round_budget(matrix, params, ROUND_RAM_BUDGET) {
+      Ok((vamana, _)) => vamana,
+      Err(err) => {
+        crate::trace(&format!(
+          "vamana: round spill failed ({err}); rebuilding with every round in RAM"
+        ));
+        let Ok(vamana) = Self::build_rounds(matrix, params, |spec, slab, batch, pool, bufs| {
+          let mut ids = Vec::new();
+          run_round(matrix, spec, slab, bufs, pool, batch.ids(0..batch.len(), &mut ids));
+          Ok::<(), std::convert::Infallible>(())
+        });
+        vamana
+      }
+    }
+  }
+
+  /// [`Vamana::build`] with rounds whose in-RAM state would exceed `budget` bytes streamed
+  /// through temp files; also returns how many rounds streamed.
+  fn build_with_round_budget<M: QuantSpace>(
+    matrix: &M,
+    params: &BuildParams,
+    budget: usize,
+  ) -> io::Result<(Self, usize)> {
+    let stream_rows = budget / in_ram_row_bytes(params.r);
+    let mut streamed = 0usize;
+    let vamana = Self::build_rounds(matrix, params, |spec, slab, batch, pool, bufs| {
+      if batch.len() > stream_rows {
+        *bufs = RoundBuffers::default();
+        streamed += 1;
+        run_round_streaming(matrix, spec, slab, pool, batch, budget)
+      } else {
+        let mut ids = Vec::new();
+        run_round(matrix, spec, slab, bufs, pool, batch.ids(0..batch.len(), &mut ids));
+        Ok(())
+      }
+    })?;
+    Ok((vamana, streamed))
+  }
+
+  /// The build proper; `run` executes each insertion and refinement round.
+  fn build_rounds<M: QuantSpace, E>(
+    matrix: &M,
+    params: &BuildParams,
+    mut run: impl FnMut(
+      &RoundSpec<'_>,
+      GraphSlab<'_>,
+      Batch<'_>,
+      &ScratchPool,
+      &mut RoundBuffers,
+    ) -> Result<(), E>,
+  ) -> Result<Self, E> {
     let n = matrix.len();
     if n == 0 {
-      return Self {
+      return Ok(Self {
         flat: Vec::new(),
         lens: Vec::new(),
         cap: params.r,
         medoid: 0,
         hubness: Vec::new(),
-      };
+      });
     }
 
     // Approximate medoid: the point closest to the (dequantized) centroid.
@@ -923,21 +1517,21 @@ impl Vamana {
       };
       let phase_t0 = std::time::Instant::now();
       while start < n {
-        run_round(
-          matrix,
+        run(
           &insert_spec,
           GraphSlab {
             flat: &mut flat,
             lens: &mut lens,
             hubness_out: None,
           },
-          &mut bufs,
+          Batch::Ids(&order[start..(start + round).min(n)]),
           &pool,
-          &order[start..(start + round).min(n)],
-        );
+          &mut bufs,
+        )?;
         start += round;
         round *= 2;
       }
+      drop(order);
       if counters_enabled() {
         crate::trace(&format!("vamana: insertion rounds {:?}", phase_t0.elapsed()));
       }
@@ -949,7 +1543,6 @@ impl Vamana {
         medoid,
         include_existing: true,
       };
-      let refine: Vec<u32> = (0..n as u32).collect();
       for pass in 0..REFINEMENT_PASSES {
         let pass_t0 = std::time::Instant::now();
         let capture = if pass + 1 == REFINEMENT_PASSES {
@@ -957,18 +1550,17 @@ impl Vamana {
         } else {
           None
         };
-        run_round(
-          matrix,
+        run(
           &refine_spec,
           GraphSlab {
             flat: &mut flat,
             lens: &mut lens,
             hubness_out: capture,
           },
-          &mut bufs,
+          Batch::AllRows(n),
           &pool,
-          &refine,
-        );
+          &mut bufs,
+        )?;
         if counters_enabled() {
           crate::trace(&format!("vamana: refine pass {} {:?}", pass + 1, pass_t0.elapsed()));
         }
@@ -983,16 +1575,17 @@ impl Vamana {
     // so v displaces an edge only when α-domination says it should. In-degree 0 is a
     // structural condition, not a tuned threshold.
     {
-      let mut indegree: Vec<u32> = vec![0; n];
+      let mut pointed_at: Vec<bool> = vec![false; n];
       for u in 0..n {
         let at = u * params.r;
         for &nb in &flat[at..at + lens[u] as usize] {
-          indegree[nb as usize] += 1;
+          pointed_at[nb as usize] = true;
         }
       }
       let starved: Vec<u32> = (0..n as u32)
-        .filter(|&v| indegree[v as usize] == 0 && v != medoid && lens[v as usize] > 0)
+        .filter(|&v| !pointed_at[v as usize] && v != medoid && lens[v as usize] > 0)
         .collect();
+      drop(pointed_at);
       if counters_enabled() {
         crate::trace(&format!("vamana: {} unreachable nodes repaired", starved.len()));
       }
@@ -1037,13 +1630,13 @@ impl Vamana {
         duplicate_rows(matrix),
       ));
     }
-    Self {
+    Ok(Self {
       flat,
       lens,
       cap: params.r,
       medoid,
       hubness,
-    }
+    })
   }
 
   /// Deterministic BFS + optional community-affinity node permutation starting at `medoid`
@@ -1286,22 +1879,58 @@ mod build_parity_tests {
     h
   }
 
-  fn build_on(threads: usize, m: &QuantMatrix) -> Vamana {
+  const PARAMS: BuildParams = BuildParams {
+    r: 32,
+    l_build: 48,
+    alpha: 1.2,
+    seed: 7,
+  };
+
+  fn on_threads<T: Send>(threads: usize, f: impl FnOnce() -> T + Send) -> T {
     rayon::ThreadPoolBuilder::new()
       .num_threads(threads)
       .build()
       .unwrap()
-      .install(|| {
-        Vamana::build(
-          m,
-          &BuildParams {
-            r: 32,
-            l_build: 48,
-            alpha: 1.2,
-            seed: 7,
-          },
-        )
-      })
+      .install(f)
+  }
+
+  fn build_on(threads: usize, m: &QuantMatrix) -> Vamana {
+    on_threads(threads, || Vamana::build(m, &PARAMS))
+  }
+
+  /// Every round streams the moment it outgrows this budget's in-RAM rows
+  /// (16 KiB / 261 B = 62 rows at r = 32), in 30-row chunks over up to 97 target partitions.
+  const TINY_BUDGET: usize = 16 << 10;
+
+  #[test]
+  fn streamed_rounds_build_the_in_ram_graph_bit_for_bit_and_clean_up() {
+    let m = synthetic(3000, 32);
+    let in_ram = build_on(1, &m);
+    let hub_bits = |v: &Vamana| v.hubness.iter().map(|h| h.to_bits()).collect::<Vec<_>>();
+    for threads in [1, 7] {
+      let (streamed, rounds) =
+        on_threads(threads, || Vamana::build_with_round_budget(&m, &PARAMS, TINY_BUDGET)).unwrap();
+      // Insertion rounds of 64, 128, 256, 512, 1024 and 953 rows, then two 3000-row
+      // refinement passes.
+      assert_eq!(rounds, 8, "{threads} threads: rounds above 62 rows must stream");
+      assert_eq!(
+        fingerprint(&streamed),
+        PRE_REWRITE_GOLDEN,
+        "{threads} threads: streamed build drifted from the pre-rewrite build"
+      );
+      assert_eq!(streamed.flat, in_ram.flat, "{threads} threads: slab differs");
+      assert_eq!(streamed.lens, in_ram.lens, "{threads} threads: row lengths differ");
+      assert_eq!(streamed.medoid, in_ram.medoid);
+      assert_eq!(hub_bits(&streamed), hub_bits(&in_ram), "{threads} threads: hubness differs");
+    }
+    let ours = format!("{SPILL_DIR_PREFIX}{}-", std::process::id());
+    let leftovers: Vec<_> = fs::read_dir(std::env::temp_dir())
+      .unwrap()
+      .filter_map(Result::ok)
+      .map(|entry| entry.file_name().to_string_lossy().into_owned())
+      .filter(|name| name.starts_with(&ours))
+      .collect();
+    assert!(leftovers.is_empty(), "spill dirs left behind: {leftovers:?}");
   }
 
   #[test]
