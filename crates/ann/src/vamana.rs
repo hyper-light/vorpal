@@ -2,8 +2,9 @@
 //!
 //! Construction is the ParlayANN-style **deterministic batch-parallel** build (§5): insertion
 //! order is a seeded shuffle processed in doubling-prefix rounds — within a round every point
-//! beam-searches the *frozen* graph in parallel and proposes its pruned neighborhood, then a
-//! sequential merge applies proposals and back-edges in batch order. Same inputs yield the
+//! beam-searches the *frozen* graph in parallel and proposes its pruned neighborhood, then
+//! each target range (a disjoint slice of rows per task) applies its forward edges and its
+//! back-edges in batch order — the same rows a sequential merge writes. Same inputs yield the
 //! same graph at any thread count (bit-identical rebuild stays part of the acceptance bar);
 //! doubling prefixes keep the early graph dense, so small corpora get the same connectivity a
 //! serial insertion build produced.
@@ -103,6 +104,7 @@ pub(crate) type Scored = (u32, f32);
 /// (bump the epoch instead of clearing 11 MB of marks per query). The linear beam/visited
 /// scans this replaces were O(beam × degree × visited) id compares per search — at kernel
 /// scale, a second quadratic cost rivaling the distance work itself.
+#[derive(Default)]
 pub(crate) struct VisitStamps {
   epoch: u16,
   mark: Vec<u16>,
@@ -251,6 +253,18 @@ pub(crate) fn counters_enabled() -> bool {
   *ON.get_or_init(|| std::env::var_os("VORPAL_PHASE_TRACE").is_some())
 }
 
+/// Every buffer one beam search touches: the sorted beam and its merge target (swapped per
+/// expansion), the visited pool (the search's output), and the per-expansion admission
+/// buffers. Reusing one across searches removes all heap traffic from the expansion loop.
+#[derive(Default)]
+pub(crate) struct BeamScratch {
+  beam: Vec<(f32, u32, bool)>,
+  beam_next: Vec<(f32, u32, bool)>,
+  visited: Vec<Scored>,
+  cand: Vec<(f32, u32)>,
+  fresh: Vec<u32>,
+}
+
 pub(crate) fn greedy_search(
   graph: &Adjacency<'_>,
   medoid: u32,
@@ -260,7 +274,9 @@ pub(crate) fn greedy_search(
   dist4: impl Fn([u32; 4]) -> [f32; 4],
   prefetch: impl Fn(u32),
 ) -> Vec<Scored> {
-  greedy_search_inner(graph, medoid, l, None, stamps, dist, dist4, prefetch)
+  let mut scratch = BeamScratch::default();
+  greedy_search_into(graph, medoid, l, None, stamps, &mut scratch, dist, dist4, prefetch);
+  scratch.visited
 }
 
 /// Adaptive patience early-stopping Vamana beam search (Wave C2): once the entire top-`stop_k`
@@ -279,42 +295,54 @@ pub(crate) fn greedy_search_converged(
   dist4: impl Fn([u32; 4]) -> [f32; 4],
   prefetch: impl Fn(u32),
 ) -> Vec<Scored> {
-  greedy_search_inner(
+  let mut scratch = BeamScratch::default();
+  greedy_search_into(
     graph,
     medoid,
     l,
     Some(stop_k.clamp(1, l.max(1))),
     stamps,
+    &mut scratch,
     dist,
     dist4,
     prefetch,
-  )
+  );
+  scratch.visited
 }
 
+/// The beam search proper; leaves every visited node with its distance in
+/// `scratch.visited` (cleared on entry, so pooled scratch never leaks a prior search).
 #[allow(clippy::too_many_arguments)]
-fn greedy_search_inner(
+fn greedy_search_into(
   graph: &Adjacency<'_>,
   medoid: u32,
   l: usize,
   stop_k: Option<usize>,
   stamps: &mut VisitStamps,
+  scratch: &mut BeamScratch,
   dist: impl Fn(u32) -> f32,
   dist4: impl Fn([u32; 4]) -> [f32; 4],
   prefetch: impl Fn(u32),
-) -> Vec<Scored> {
+) {
+  let BeamScratch {
+    beam,
+    beam_next,
+    visited,
+    cand,
+    fresh,
+  } = scratch;
+  beam.clear();
+  visited.clear();
   if graph.is_empty() {
-    return Vec::new();
+    return;
   }
   stamps.begin();
   stamps.seen(medoid);
   // (distance, id, expanded) — kept sorted ascending by (distance, id).
-  let mut beam: Vec<(f32, u32, bool)> = Vec::with_capacity(l + 1);
+  beam.reserve(l + 1);
+  beam_next.reserve(l + 1);
+  visited.reserve(l * 3);
   beam.push((dist(medoid), medoid, false));
-  let mut visited: Vec<Scored> = Vec::with_capacity(l * 3);
-  // Per-expansion admission buffer (see below) — one allocation per search, reused.
-  let mut cand: Vec<(f32, u32)> = Vec::with_capacity(64);
-  // Survivor ids staged between the filter pass and the distance pass, reused.
-  let mut fresh: Vec<u32> = Vec::with_capacity(64);
 
   // Structural small-world patience: floor(log2(l)) + 1 consecutive stale tail expansions.
   let patience = (l.max(2).ilog2() as usize) + 1;
@@ -343,6 +371,8 @@ fn greedy_search_inner(
     let row = graph.row(next);
     cand.clear();
     fresh.clear();
+    cand.reserve(row.len());
+    fresh.reserve(row.len());
     for (i, &nb) in row.iter().enumerate() {
       if let Some(&ahead) = row.get(i + 1) {
         stamps.prefetch(ahead);
@@ -389,29 +419,30 @@ fn greedy_search_inner(
     // insert kept the running l-minimum; admission or eviction order cannot change the
     // final set, and ties cannot exist — ids are unique).
     cand.sort_unstable_by(|a, b| (a.0, a.1).partial_cmp(&(b.0, b.1)).unwrap());
-    let old = std::mem::replace(&mut beam, Vec::with_capacity(l + 1));
+    beam_next.clear();
     let mut oi = 0usize;
     let mut ci = 0usize;
     let mut first_new: Option<usize> = None;
-    while beam.len() < l && (oi < old.len() || ci < cand.len()) {
-      let take_new = match (old.get(oi), cand.get(ci)) {
+    while beam_next.len() < l {
+      let take_new = match (beam.get(oi), cand.get(ci)) {
         (Some(&(od, ov, _)), Some(&(cd, cv))) => (cd, cv) < (od, ov),
         (None, Some(_)) => true,
         (Some(_), None) => false,
-        (None, None) => unreachable!(),
+        (None, None) => break,
       };
       if take_new {
         if first_new.is_none() {
-          first_new = Some(beam.len());
+          first_new = Some(beam_next.len());
         }
         let (cd, cv) = cand[ci];
-        beam.push((cd, cv, false));
+        beam_next.push((cd, cv, false));
         ci += 1;
       } else {
-        beam.push(old[oi]);
+        beam_next.push(beam[oi]);
         oi += 1;
       }
     }
+    std::mem::swap(beam, beam_next);
     // A new entry landing before the cursor reopens the expanded prefix at its position.
     if let Some(at) = first_new
       && at < frontier
@@ -429,15 +460,109 @@ fn greedy_search_inner(
       }
     }
   }
-  visited
+}
+
+/// Per-task build working set: the visit stamps plus every buffer the search → prune →
+/// merge pipeline touches, so steady-state rounds allocate nothing per point.
+#[derive(Default)]
+struct BuildScratch {
+  stamps: VisitStamps,
+  beam: BeamScratch,
+  candidates: Vec<Scored>,
+  merged: Vec<u32>,
+}
+
+/// Build scratch reused across tasks and rounds, bounded by in-flight task count and dropped
+/// with the build. A fresh zero-filled ~9 MB stamp array per task per round re-faulted its
+/// pages on every allocation under immediate-decay jemalloc — ~700k minor faults per
+/// kernel-scale build.
+struct ScratchPool {
+  n: usize,
+  free: std::sync::Mutex<Vec<BuildScratch>>,
+}
+
+impl ScratchPool {
+  fn new(n: usize) -> Self {
+    Self {
+      n,
+      free: std::sync::Mutex::new(Vec::new()),
+    }
+  }
+
+  fn checkout(&self) -> ScratchGuard<'_> {
+    let mut scratch = self
+      .free
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner())
+      .pop()
+      .unwrap_or_default();
+    scratch.stamps.ensure_len(self.n);
+    ScratchGuard {
+      pool: self,
+      scratch,
+    }
+  }
+}
+
+/// Returns its scratch to the pool on drop, so rayon's per-split `for_each_init` state
+/// flows back for the next round.
+struct ScratchGuard<'a> {
+  pool: &'a ScratchPool,
+  scratch: BuildScratch,
+}
+
+impl Drop for ScratchGuard<'_> {
+  fn drop(&mut self) {
+    let scratch = std::mem::take(&mut self.scratch);
+    self
+      .pool
+      .free
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner())
+      .push(scratch);
+  }
+}
+
+/// Round-reused proposal and transpose storage, grown to the largest round and released
+/// before reachability repair. Proposal row `i` (`r` slots, `proposal_lens[i]` live) belongs
+/// to `batch[i]`; `counts`/`cursors` are per-target and split by target range like `flat`;
+/// `incoming[t]` holds target range `t`'s back-edge sources grouped by target, in batch order.
+#[derive(Default)]
+struct RoundBuffers {
+  proposals: Vec<u32>,
+  proposal_lens: Vec<u8>,
+  proposal_hub: Vec<f32>,
+  counts: Vec<u32>,
+  cursors: Vec<u32>,
+  incoming: Vec<Vec<u32>>,
+}
+
+/// Read-only view of one round's proposals, in batch order.
+struct Proposals<'a> {
+  batch: &'a [u32],
+  rows: &'a [u32],
+  lens: &'a [u8],
+  hub: &'a [f32],
+  r: usize,
+}
+
+impl Proposals<'_> {
+  #[inline]
+  fn row(&self, i: usize) -> &[u32] {
+    let at = i * self.r;
+    &self.rows[at..at + self.lens[i] as usize]
+  }
 }
 
 /// One bulk-synchronous insertion round: every point in `batch` searches the FROZEN graph
-/// and proposes its pruned out-neighborhood; forward edges swap in; back-edges transpose by
-/// counting scatter; each touched target merge-prunes once. Proposals are a pure function
-/// of the graph state at round start, so thread count cannot change the outcome. With
-/// `include_existing`, a point's current out-edges join its candidate pool — the refinement
-/// pass's guarantee that re-pruning never silently drops an edge the fresh search missed.
+/// and proposes its pruned out-neighborhood into a batch-order slab; then each target range
+/// (one disjoint slice of rows per task) swaps in its points' forward edges, transposes the
+/// back-edges aimed at it by counting scatter in batch order, and merge-prunes each touched
+/// target once. Proposals are a pure function of the graph state at round start and every
+/// row is written by exactly one range in the serial order, so thread count cannot change
+/// the outcome. With `include_existing`, a point's current out-edges join its candidate
+/// pool — the refinement pass's guarantee that re-pruning never silently drops an edge the
+/// fresh search missed.
 #[allow(clippy::too_many_arguments)]
 fn run_round<M: QuantSpace>(
   matrix: &M,
@@ -445,123 +570,233 @@ fn run_round<M: QuantSpace>(
   l_search: usize,
   alpha: f32,
   medoid: u32,
-  flat: &mut Vec<u32>,
-  lens: &mut Vec<u8>,
-  counts: &mut [u32],
-  offsets: &mut [u32],
-  cursors: &mut [u32],
-  stamp_pool: &std::sync::Mutex<Vec<VisitStamps>>,
+  flat: &mut [u32],
+  lens: &mut [u8],
+  bufs: &mut RoundBuffers,
+  pool: &ScratchPool,
   batch: &[u32],
   include_existing: bool,
-  mut hubness_out: Option<&mut [f32]>,
+  hubness_out: Option<&mut [f32]>,
 ) {
   let n = lens.len();
-  let threads = rayon::current_num_threads().max(1);
-  let chunk = batch.len().div_ceil(threads * 4).max(1);
-  let capture_hubness = hubness_out.is_some();
-  let proposals: Vec<(u32, Vec<u32>, f32)> = batch
-    .par_chunks(chunk)
-    .flat_map_iter(|points| {
-      let mut stamps = stamp_pool
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .pop()
-        .unwrap_or_else(|| VisitStamps::new(n));
-      let mut out = Vec::with_capacity(points.len());
-      for &p in points {
-        let visited = greedy_search(
-          &Adjacency::FlatCap {
-            flat,
-            lens,
-            cap: params.r,
-          },
-          medoid,
-          l_search,
-          &mut stamps,
-          |x| matrix.dist_sq(x, p),
-          |xs| matrix.dist_sq_x4(xs, p),
-          |x| matrix.prefetch_row(x),
-        );
-        let mut candidates: Vec<Scored> = visited.into_iter().filter(|&(v, _)| v != p).collect();
-        if include_existing {
-          let at = p as usize * params.r;
-          for &v in &flat[at..at + lens[p as usize] as usize] {
-            candidates.push((v, matrix.dist_sq(v, p)));
-          }
-        }
-        let (pruned, rt) = robust_prune_with_hubness(
-          matrix,
-          p,
-          candidates,
-          alpha,
-          params.r,
-          params.l_build,
-          capture_hubness,
-        );
-        out.push((p, pruned, rt));
-      }
-      stamp_pool
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .push(stamps);
-      out
-    })
-    .collect();
-  for (p, pruned, rt) in &proposals {
-    let at = *p as usize * params.r;
-    flat[at..at + pruned.len()].copy_from_slice(pruned);
-    lens[*p as usize] = pruned.len() as u8;
-    if let Some(hubs) = hubness_out.as_deref_mut() {
-      hubs[*p as usize] = *rt;
-    }
+  let r = params.r;
+  if n == 0 || r == 0 || batch.is_empty() {
+    return;
   }
-  counts[..].fill(0);
-  for (_, pruned, _) in &proposals {
-    for &b in pruned {
-      counts[b as usize] += 1;
+  let capture_hubness = hubness_out.is_some();
+  let RoundBuffers {
+    proposals,
+    proposal_lens,
+    proposal_hub,
+    counts,
+    cursors,
+    incoming,
+  } = bufs;
+  proposals.clear();
+  proposals.resize(batch.len() * r, 0);
+  proposal_lens.clear();
+  proposal_lens.resize(batch.len(), 0);
+  proposal_hub.clear();
+  proposal_hub.resize(batch.len(), 0.0);
+  {
+    let flat_now: &[u32] = flat;
+    let lens_now: &[u8] = lens;
+    let graph = Adjacency::FlatCap {
+      flat: flat_now,
+      lens: lens_now,
+      cap: r,
+    };
+    // Rayon's adaptive splitting balances the per-point searches across heterogeneous cores
+    // by work stealing; each split checks one scratch out of the pool.
+    proposals
+      .par_chunks_mut(r)
+      .zip(proposal_lens.par_iter_mut())
+      .zip(proposal_hub.par_iter_mut())
+      .zip(batch.par_iter())
+      .for_each_init(
+        || pool.checkout(),
+        |guard, (((row, len), hub), &p)| {
+          let s = &mut guard.scratch;
+          greedy_search_into(
+            &graph,
+            medoid,
+            l_search,
+            None,
+            &mut s.stamps,
+            &mut s.beam,
+            |x| matrix.dist_sq(x, p),
+            |xs| matrix.dist_sq_x4(xs, p),
+            |x| matrix.prefetch_row(x),
+          );
+          s.candidates.clear();
+          s.candidates
+            .extend(s.beam.visited.iter().copied().filter(|&(v, _)| v != p));
+          if include_existing {
+            let at = p as usize * r;
+            for &v in &flat_now[at..at + lens_now[p as usize] as usize] {
+              s.candidates.push((v, matrix.dist_sq(v, p)));
+            }
+          }
+          let (kept, rt) = robust_prune_into(
+            matrix,
+            &mut s.candidates,
+            alpha,
+            params.l_build,
+            capture_hubness,
+            row,
+          );
+          *len = kept as u8;
+          *hub = rt;
+        },
+      );
+  }
+  let round = Proposals {
+    batch,
+    rows: proposals,
+    lens: proposal_lens,
+    hub: proposal_hub,
+    r,
+  };
+  let width = n.div_ceil(rayon::current_num_threads().max(1));
+  let ranges = n.div_ceil(width);
+  counts.resize(n, 0);
+  cursors.resize(n, 0);
+  incoming.resize_with(ranges, Vec::new);
+  let hub_ranges: Vec<Option<&mut [f32]>> = match hubness_out {
+    Some(hubs) => hubs.chunks_mut(width).map(Some).collect(),
+    None => (0..ranges).map(|_| None).collect(),
+  };
+  flat
+    .par_chunks_mut(width * r)
+    .zip(lens.par_chunks_mut(width))
+    .zip(counts.par_chunks_mut(width))
+    .zip(cursors.par_chunks_mut(width))
+    .zip(incoming.par_iter_mut())
+    .zip(hub_ranges.into_par_iter())
+    .enumerate()
+    .for_each(|(t, (((((flat_t, lens_t), counts_t), cursors_t), incoming_t), hub_t))| {
+      merge_range(
+        matrix,
+        params,
+        alpha,
+        t * width,
+        RangeRows {
+          flat: flat_t,
+          lens: lens_t,
+          hubness: hub_t,
+        },
+        counts_t,
+        cursors_t,
+        incoming_t,
+        &round,
+        pool,
+      );
+    });
+}
+
+/// The rows `[lo, lo + lens.len())` of the graph, owned by one merge task.
+struct RangeRows<'a> {
+  flat: &'a mut [u32],
+  lens: &'a mut [u8],
+  hubness: Option<&'a mut [f32]>,
+}
+
+/// Apply one round to the target range starting at `lo`: forward edges of the batch points
+/// it owns, then every back-edge aimed into it (sources in batch order, exactly the serial
+/// transpose's order), merged into each touched row and α-pruned when it overflows `r`.
+/// Reads only its own rows plus the immutable proposals and matrix.
+#[allow(clippy::too_many_arguments)]
+fn merge_range<M: QuantSpace>(
+  matrix: &M,
+  params: &BuildParams,
+  alpha: f32,
+  lo: usize,
+  rows: RangeRows<'_>,
+  counts: &mut [u32],
+  cursors: &mut [u32],
+  incoming: &mut Vec<u32>,
+  round: &Proposals<'_>,
+  pool: &ScratchPool,
+) {
+  let RangeRows {
+    flat,
+    lens,
+    mut hubness,
+  } = rows;
+  let r = params.r;
+  let span = lens.len();
+  counts.fill(0);
+  for (i, &p) in round.batch.iter().enumerate() {
+    let proposal = round.row(i);
+    let local = (p as usize).wrapping_sub(lo);
+    if local < span {
+      flat[local * r..local * r + proposal.len()].copy_from_slice(proposal);
+      lens[local] = proposal.len() as u8;
+      if let Some(hubs) = hubness.as_deref_mut() {
+        hubs[local] = round.hub[i];
+      }
+    }
+    for &b in proposal {
+      let local = (b as usize).wrapping_sub(lo);
+      if local < span {
+        counts[local] += 1;
+      }
     }
   }
   let mut total = 0u32;
-  for b in 0..n {
-    offsets[b] = total;
-    total += counts[b];
+  for (cursor, &count) in cursors.iter_mut().zip(counts.iter()) {
+    *cursor = total;
+    total += count;
   }
-  offsets[n] = total;
-  let mut incoming_flat: Vec<u32> = vec![0; total as usize];
-  cursors[..n].copy_from_slice(&offsets[..n]);
-  for (p, pruned, _) in &proposals {
-    for &b in pruned {
-      let slot = cursors[b as usize];
-      incoming_flat[slot as usize] = *p;
-      cursors[b as usize] = slot + 1;
+  incoming.clear();
+  incoming.resize(total as usize, 0);
+  for (i, &p) in round.batch.iter().enumerate() {
+    for &b in round.row(i) {
+      let local = (b as usize).wrapping_sub(lo);
+      if local < span {
+        incoming[cursors[local] as usize] = p;
+        cursors[local] += 1;
+      }
     }
   }
-  let touched: Vec<u32> = (0..n as u32).filter(|&b| counts[b as usize] > 0).collect();
-  let merged: Vec<(u32, Vec<u32>)> = touched
-    .into_par_iter()
-    .map(|b| {
-      let incoming = &incoming_flat[offsets[b as usize] as usize..offsets[b as usize + 1] as usize];
-      let at = b as usize * params.r;
-      let mut neighbors: Vec<u32> = flat[at..at + lens[b as usize] as usize].to_vec();
-      for &p in incoming {
-        if !neighbors.contains(&p) {
-          neighbors.push(p);
-        }
+  let mut guard = pool.checkout();
+  let BuildScratch {
+    candidates, merged, ..
+  } = &mut guard.scratch;
+  for local in 0..span {
+    let count = counts[local] as usize;
+    if count == 0 {
+      continue;
+    }
+    let end = cursors[local] as usize;
+    let at = local * r;
+    let row_len = lens[local] as usize;
+    merged.clear();
+    merged.extend_from_slice(&flat[at..at + row_len]);
+    // Sources are distinct (each batch point proposes a row at most once), so membership
+    // only needs checking against the row as it stood.
+    for &p in &incoming[end - count..end] {
+      if !flat[at..at + row_len].contains(&p) {
+        merged.push(p);
       }
-      if neighbors.len() > params.r {
-        let scored: Vec<Scored> = neighbors
-          .iter()
-          .map(|&v| (v, matrix.dist_sq(b, v)))
-          .collect();
-        neighbors = robust_prune(matrix, b, scored, alpha, params.r, params.l_build);
-      }
-      (b, neighbors)
-    })
-    .collect();
-  for (b, neighbors) in merged {
-    let at = b as usize * params.r;
-    flat[at..at + neighbors.len()].copy_from_slice(&neighbors);
-    lens[b as usize] = neighbors.len() as u8;
+    }
+    if merged.len() > r {
+      let b = (lo + local) as u32;
+      candidates.clear();
+      candidates.extend(merged.iter().map(|&v| (v, matrix.dist_sq(b, v))));
+      let (kept, _) = robust_prune_into(
+        matrix,
+        candidates,
+        alpha,
+        params.l_build,
+        false,
+        &mut flat[at..at + r],
+      );
+      lens[local] = kept as u8;
+    } else {
+      flat[at..at + merged.len()].copy_from_slice(merged);
+      lens[local] = merged.len() as u8;
+    }
   }
 }
 
@@ -602,15 +837,11 @@ impl Vamana {
       BUILD_DIST_EVALS.store(0, Ordering::Relaxed);
       BUILD_EXPANSIONS.store(0, Ordering::Relaxed);
     }
-    // Reused stamp arrays, bounded by in-flight task count; dropped with the build. A fresh
-    // zero-filled ~9 MB array per task per round re-faulted its pages on every allocation
-    // under immediate-decay jemalloc — ~700k minor faults per kernel-scale build.
-    let stamp_pool: std::sync::Mutex<Vec<VisitStamps>> = std::sync::Mutex::new(Vec::new());
+    let pool = ScratchPool::new(n);
     {
-      // Round-reused transpose scratch (n-sized; zeroed per round — a memset, not an alloc).
-      let mut counts: Vec<u32> = vec![0; n];
-      let mut offsets: Vec<u32> = vec![0; n + 1];
-      let mut cursors: Vec<u32> = vec![0; n];
+      // Released at the end of this block, before reachability repair, so the proposal and
+      // transpose slabs never stack on the repair or save phases' peak.
+      let mut bufs = RoundBuffers::default();
       let mut start = 0usize;
       let mut round = 1usize;
       // Substrate width experiments (2/3·l_build, with one and two refinement passes)
@@ -619,7 +850,6 @@ impl Vamana {
       let l_substrate = params.l_build;
       let phase_t0 = std::time::Instant::now();
       while start < n {
-        let batch: Vec<u32> = order[start..(start + round).min(n)].to_vec();
         run_round(
           matrix,
           params,
@@ -628,11 +858,9 @@ impl Vamana {
           medoid,
           &mut flat,
           &mut lens,
-          &mut counts,
-          &mut offsets,
-          &mut cursors,
-          &stamp_pool,
-          &batch,
+          &mut bufs,
+          &pool,
+          &order[start..(start + round).min(n)],
           false,
           None,
         );
@@ -659,10 +887,8 @@ impl Vamana {
           medoid,
           &mut flat,
           &mut lens,
-          &mut counts,
-          &mut offsets,
-          &mut cursors,
-          &stamp_pool,
+          &mut bufs,
+          &pool,
           &refine,
           true,
           capture,
@@ -672,6 +898,7 @@ impl Vamana {
         }
       }
     }
+    drop(pool);
     // In-coverage repair: a node no other node points at is unreachable by graph traversal
     // (only the medoid is legitimately entered from outside), so its whole neighborhood can
     // never surface in any beam's visited pool. For each such node v (ascending id —
@@ -693,6 +920,7 @@ impl Vamana {
       if counters_enabled() {
         crate::trace(&format!("vamana: {} unreachable nodes repaired", starved.len()));
       }
+      let mut pool: Vec<Scored> = Vec::with_capacity(params.r + 1);
       for v in starved {
         let vat = v as usize * params.r;
         // Nearest own out-neighbor: v's list is (re)built by robust_prune, whose first
@@ -700,21 +928,38 @@ impl Vamana {
         let mut best: Option<(f32, u32)> = None;
         for &u in &flat[vat..vat + lens[v as usize] as usize] {
           let key = (matrix.dist_sq(u, v), u);
-          if best.is_none() || key < best.expect("checked") {
+          if best.is_none_or(|b| key < b) {
             best = Some(key);
           }
         }
         let Some((_, u)) = best else { continue };
         let uat = u as usize * params.r;
-        let mut pool: Vec<Scored> = flat[uat..uat + lens[u as usize] as usize]
-          .iter()
-          .map(|&w| (w, matrix.dist_sq(u, w)))
-          .collect();
+        pool.clear();
+        pool.extend(
+          flat[uat..uat + lens[u as usize] as usize]
+            .iter()
+            .map(|&w| (w, matrix.dist_sq(u, w))),
+        );
         pool.push((v, matrix.dist_sq(u, v)));
-        let pruned = robust_prune(matrix, u, pool, params.alpha, params.r, params.l_build);
-        flat[uat..uat + pruned.len()].copy_from_slice(&pruned);
-        lens[u as usize] = pruned.len() as u8;
+        let (kept, _) = robust_prune_into(
+          matrix,
+          &mut pool,
+          params.alpha,
+          params.l_build,
+          false,
+          &mut flat[uat..uat + params.r],
+        );
+        lens[u as usize] = kept as u8;
       }
+    }
+    if counters_enabled() {
+      use std::sync::atomic::Ordering;
+      crate::trace(&format!(
+        "vamana: rows {n} dist_evals {} expansions {} exact_duplicate_rows {}",
+        BUILD_DIST_EVALS.load(Ordering::Relaxed),
+        BUILD_EXPANSIONS.load(Ordering::Relaxed),
+        duplicate_rows(matrix),
+      ));
     }
     Self {
       flat,
@@ -796,29 +1041,20 @@ impl Vamana {
   }
 }
 
-fn robust_prune<M: QuantSpace>(
+/// DiskANN's robust prune: sorts and deduplicates `candidates` in place by `(distance, id)`,
+/// keeps at most `pool_cap` of them, and writes the α-surviving neighbors into `out` (whose
+/// length is the degree bound R), returning how many it kept. With `capture_hubness`, also
+/// returns the pre-prune CSLS local-neighborhood mean cosine (`r_T(p)` over the
+/// `CALIBRATION_K` closest distinct candidates before α-pruning discards local neighbors in
+/// favor of long-range highways).
+fn robust_prune_into<M: QuantSpace>(
   matrix: &M,
-  p: u32,
-  candidates: Vec<Scored>,
+  candidates: &mut Vec<Scored>,
   alpha: f32,
-  r: usize,
-  pool_cap: usize,
-) -> Vec<u32> {
-  robust_prune_with_hubness(matrix, p, candidates, alpha, r, pool_cap, false).0
-}
-
-/// DiskANN's robust prune with optional pre-prune CSLS local-neighborhood mean cosine
-/// (`r_T(p)` over the `CALIBRATION_K` closest distinct candidates before α-pruning
-/// discards local neighbors in favor of long-range highways).
-fn robust_prune_with_hubness<M: QuantSpace>(
-  matrix: &M,
-  p: u32,
-  mut candidates: Vec<Scored>,
-  alpha: f32,
-  r: usize,
   pool_cap: usize,
   capture_hubness: bool,
-) -> (Vec<u32>, f32) {
+  out: &mut [u32],
+) -> (usize, f32) {
   candidates.sort_by(|a, b| {
     (a.1, a.0)
       .partial_cmp(&(b.1, b.0))
@@ -843,28 +1079,168 @@ fn robust_prune_with_hubness<M: QuantSpace>(
   // the search beam width (DiskANN prunes from an L-bounded pool) bounds the cost without
   // changing what the loop would have kept in practice.
   candidates.truncate(pool_cap);
-  let mut result: Vec<u32> = Vec::with_capacity(r.min(candidates.len()));
+  let r = out.len();
+  let mut kept = 0usize;
   let mut prune_evals = 0u64;
-  'candidates: for &(v, dist_p) in &candidates {
-    for &s_id in &result {
-      if v == s_id {
-        continue 'candidates;
+  if r > 0 {
+    for (ci, &(v, dist_p)) in candidates.iter().enumerate() {
+      if let Some(&(ahead, _)) = candidates.get(ci + 1) {
+        matrix.prefetch_row(ahead);
       }
-      prune_evals += 1;
-      if alpha * matrix.dist_sq(s_id, v) <= dist_p {
-        continue 'candidates;
+      if dominated(matrix, &out[..kept], v, dist_p, alpha, &mut prune_evals) {
+        continue;
       }
-    }
-    result.push(v);
-    if result.len() >= r {
-      break;
+      out[kept] = v;
+      kept += 1;
+      if kept >= r {
+        break;
+      }
     }
   }
   if counters_enabled() && prune_evals > 0 {
     BUILD_DIST_EVALS.fetch_add(prune_evals, std::sync::atomic::Ordering::Relaxed);
   }
-  let _ = p;
-  (result, rt)
+  (kept, rt)
+}
+
+/// Whether some already-kept neighbor `s` is `v` itself or α-dominates it
+/// (`α·d(s, v) ≤ d(p, v)`). The verdict is an existence test, so evaluating the kept list
+/// four rows at a time through the interleaved kernel (identical per-pair arithmetic)
+/// decides exactly what the one-at-a-time scan decided.
+#[inline]
+fn dominated<M: QuantSpace>(
+  matrix: &M,
+  kept: &[u32],
+  v: u32,
+  dist_p: f32,
+  alpha: f32,
+  evals: &mut u64,
+) -> bool {
+  let mut quads = kept.chunks_exact(4);
+  for quad in &mut quads {
+    if quad.contains(&v) {
+      return true;
+    }
+    *evals += 4;
+    let ds = matrix.dist_sq_x4([quad[0], quad[1], quad[2], quad[3]], v);
+    if ds.iter().any(|&d| alpha * d <= dist_p) {
+      return true;
+    }
+  }
+  for &s in quads.remainder() {
+    if s == v {
+      return true;
+    }
+    *evals += 1;
+    if alpha * matrix.dist_sq(s, v) <= dist_p {
+      return true;
+    }
+  }
+  false
+}
+
+/// Rows whose stored representation exactly equals an earlier row's (trace-only telemetry:
+/// duplicates are the build's zero-information distance work).
+fn duplicate_rows<M: QuantSpace>(matrix: &M) -> usize {
+  let mut keyed: Vec<(u64, u32)> = (0..matrix.len() as u32)
+    .into_par_iter()
+    .map(|i| (matrix.row_hash(i), i))
+    .collect();
+  keyed.par_sort_unstable();
+  keyed
+    .chunk_by(|a, b| a.0 == b.0)
+    .map(|run| {
+      let mut distinct: Vec<u32> = Vec::new();
+      let mut dups = 0usize;
+      for &(_, i) in run {
+        if distinct.iter().any(|&d| matrix.same_row(d, i)) {
+          dups += 1;
+        } else {
+          distinct.push(i);
+        }
+      }
+      dups
+    })
+    .sum()
+}
+
+#[cfg(test)]
+mod build_parity_tests {
+  use super::*;
+  use crate::qmatrix::QuantMatrix;
+
+  /// Clustered unit vectors with an exact duplicate every 97th row (ties in distance and
+  /// identical rows are the shapes most likely to expose an ordering change).
+  fn synthetic(n: usize, dim: usize) -> QuantMatrix {
+    QuantMatrix::from_rows(n, dim, |i, row| {
+      let src = if i % 97 == 0 && i > 0 { i - 1 } else { i };
+      let mut s = (src as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xD1B5_4A32_D192_ED03;
+      for (k, x) in row.iter_mut().enumerate() {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        let noise = ((s >> 40) as f32 / (1u64 << 24) as f32) - 0.5;
+        *x = noise + if k % 23 == src % 23 { 3.0 } else { 0.0 };
+      }
+      let norm = row.iter().map(|v| v * v).sum::<f32>().sqrt();
+      for v in row.iter_mut() {
+        *v /= norm;
+      }
+    })
+  }
+
+  /// FNV-1a over everything the build produces: the whole slab (including slots past each
+  /// row's length), lengths, medoid, and hubness bits.
+  fn fingerprint(v: &Vamana) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut eat = |bytes: &[u8]| {
+      for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+      }
+    };
+    for &x in &v.flat {
+      eat(&x.to_le_bytes());
+    }
+    eat(&v.lens);
+    eat(&v.medoid.to_le_bytes());
+    for &x in &v.hubness {
+      eat(&x.to_bits().to_le_bytes());
+    }
+    h
+  }
+
+  fn build_on(threads: usize, m: &QuantMatrix) -> Vamana {
+    rayon::ThreadPoolBuilder::new()
+      .num_threads(threads)
+      .build()
+      .unwrap()
+      .install(|| {
+        Vamana::build(
+          m,
+          &BuildParams {
+            r: 32,
+            l_build: 48,
+            alpha: 1.2,
+            seed: 7,
+          },
+        )
+      })
+  }
+
+  #[test]
+  fn build_output_is_thread_invariant_and_matches_pre_rewrite_golden() {
+    let m = synthetic(3000, 32);
+    let one = fingerprint(&build_on(1, &m));
+    let many = fingerprint(&build_on(7, &m));
+    eprintln!("vamana build fingerprint: {one:#018x}");
+    assert_eq!(one, many, "build output must not depend on thread count");
+    assert_eq!(one, PRE_REWRITE_GOLDEN, "build output drifted from the pre-rewrite build");
+  }
+
+  /// Fingerprint of this exact input under the build as of 42587b0 (before the pooled-scratch /
+  /// parallel-transpose rewrite) — the independent oracle for bit-identity.
+  const PRE_REWRITE_GOLDEN: u64 = 0x0ca4_7aac_1453_cd25;
 }
 
 #[cfg(test)]
