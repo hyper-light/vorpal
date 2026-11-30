@@ -1343,12 +1343,18 @@ impl StreamStats {
     let request_report = if req_rows.is_empty() {
       crate::requests::RequestReport::default()
     } else {
+      // The kind column gates the heap read: only Route/Channel rows decode their strings,
+      // so a tree with request sites but few routes never streams the whole string heap.
       let mut routes: Vec<(u64, String)> = Vec::new();
-      writer.for_each_definition(|id, name, _path, kind, _exported| {
-        if matches!(kind, vorpal_kg::SymbolKind::Route | vorpal_kg::SymbolKind::Channel) {
+      for row in 0..writer.node_count() {
+        if matches!(
+          writer.node_kind(row),
+          Some(vorpal_kg::SymbolKind::Route | vorpal_kg::SymbolKind::Channel)
+        ) && let Some((id, name, ..)) = writer.definition(row)
+        {
           routes.push((id.raw(), name.to_string()));
         }
-      });
+      }
       let (matched, report) = crate::requests::match_requests(&routes, &req_rows);
       for &(from, to, confidence) in &matched.requests {
         writer.add_edge(
