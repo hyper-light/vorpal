@@ -55,16 +55,6 @@ const MAX_COARSE: usize = 64;
 /// Maximum fine centroids per coarse bucket.
 const MAX_FINE_PER_COARSE: usize = 512;
 
-/// Fine-centroid count below which query search scans all fine centroids directly
-/// (~2048 × 256 B = 512 KiB in L2, ~10 µs, eliminating coarse-level routing error).
-const FINE_DIRECT_SCAN_CAP: usize = 2048;
-
-/// Target fine centroids evaluated during Stage 2 on very large corpora (`k_fine_total > 2048`).
-const TARGET_FINE_CENTROID_EVALS: usize = 4096;
-
-/// Target oracle pool recall@10 for build-time `default_nprobe` self-calibration.
-const TARGET_POOL_RECALL: f64 = 0.990;
-
 /// Process-local monotonic tag for collision-free scratch directories and backing files.
 static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -150,6 +140,47 @@ struct QuantRowRef<'a> {
 }
 
 /// Reusable per-thread buffers for SOAR orthogonalized residual scoring.
+/// One build-time calibration query and the stored row its exact oracle excludes.
+///
+/// In-distribution probes are stored rows queried with their own vectors (`exclude =
+/// Some(row)`). Out-of-distribution probes are the normalized midpoint of two probe rows
+/// (`exclude = None`): a midpoint sits between both rows' clusters, so its true neighbours
+/// straddle fine-list boundaries the way short natural-language queries' matches do, which
+/// doc-to-doc probes alone never exercise.
+struct CalibrationProbe {
+  query: QuantQuery,
+  exclude: Option<u32>,
+}
+
+fn calibration_probes(
+  dim: usize,
+  padded: usize,
+  prefix: usize,
+  rows: &[u32],
+  vectors: &[Vec<f32>],
+) -> Vec<CalibrationProbe> {
+  let mut probes: Vec<CalibrationProbe> = rows
+    .iter()
+    .zip(vectors)
+    .map(|(&row, v)| CalibrationProbe {
+      query: quantize_query_vec(dim, padded, prefix, v),
+      exclude: Some(row),
+    })
+    .collect();
+  if vectors.len() >= 2 {
+    for (i, a) in vectors.iter().enumerate() {
+      let b = &vectors[(i + 1) % vectors.len()];
+      let mut mid: Vec<f32> = a.iter().zip(b).map(|(x, y)| x + y).collect();
+      crate::normalize(&mut mid);
+      probes.push(CalibrationProbe {
+        query: quantize_query_vec(dim, padded, prefix, &mid),
+        exclude: None,
+      });
+    }
+  }
+  probes
+}
+
 struct SoarScratch {
   residual: Vec<f32>,
   residual_codes: Vec<i8>,
@@ -712,17 +743,19 @@ impl IvfI8 {
         probes.push(cand);
       }
     }
-    let probe_queries: Vec<QuantQuery> = probes
+    let probe_vectors: Vec<Vec<f32>> = probes
       .par_iter()
-      .map_init(
-        || vec![0.0f32; dim],
-        |buf, &p| {
-          buf.fill(0.0);
-          fill(p as usize, buf);
-          quantize_query_vec(dim, padded, prefix, buf)
-        },
-      )
+      .map(|&p| {
+        let mut buf = vec![0.0f32; dim];
+        fill(p as usize, &mut buf);
+        buf
+      })
       .collect();
+    let probe_set = calibration_probes(dim, padded, prefix, &probes, &probe_vectors);
+    drop(probe_vectors);
+    // The oracle is as deep as the production tier fetch (`take = 100` at the default beam),
+    // so calibration holds every neighbour a production search returns, not just the top 10.
+    let oracle_depth = (CALIBRATION_SEARCH_L / 2).max(CALIBRATION_K);
 
     // ---- Pass 1: Strided sample + coarse K-means ------------------------------------------
     let t_p1 = std::time::Instant::now();
@@ -799,8 +832,9 @@ impl IvfI8 {
     let mut chunk_suf = vec![0.0f32; chunk_rows];
     let mut chunk_c1 = vec![0u32; chunk_rows];
     let mut chunk_c2 = vec![u32::MAX; chunk_rows];
-    let mut oracle_heaps: Vec<std::collections::BinaryHeap<RowHeapEntry>> =
-      (0..probe_count).map(|_| std::collections::BinaryHeap::with_capacity(CALIBRATION_K + 1)).collect();
+    let mut oracle_heaps: Vec<std::collections::BinaryHeap<RowHeapEntry>> = (0..probe_set.len())
+      .map(|_| std::collections::BinaryHeap::with_capacity(oracle_depth + 1))
+      .collect();
 
     let mut start = 0usize;
     while start < n {
@@ -853,10 +887,9 @@ impl IvfI8 {
           },
         );
 
-      // Update exact quantized 32-probe oracle while this chunk is hot in L2/SLC.
-      oracle_heaps.par_iter_mut().enumerate().for_each(|(pi, heap)| {
-        let probe_row = probes[pi];
-        let pq = &probe_queries[pi];
+      // Update the exact quantized probe oracle while this chunk is hot in L2/SLC.
+      oracle_heaps.par_iter_mut().zip(&probe_set).for_each(|(heap, probe)| {
+        let pq = &probe.query;
         let mut local = 0usize;
         while local + 4 <= len {
           let r0 = (start + local) as u32;
@@ -871,21 +904,21 @@ impl IvfI8 {
           );
           for (lane, &dot) in dots.iter().enumerate() {
             let row = r0 + lane as u32;
-            if row == probe_row {
+            if probe.exclude == Some(row) {
               continue;
             }
             let li = local + lane;
             let d = c_snorm[li] + pq.snorm - 2.0 * c_scales[li] * pq.scale * dot as f32;
-            admit_row(heap, &mut None, CALIBRATION_K, d, row);
+            admit_row(heap, &mut None, oracle_depth, d, row);
           }
           local += 4;
         }
         while local < len {
           let row = (start + local) as u32;
-          if row != probe_row {
+          if probe.exclude != Some(row) {
             let dot = dot_i8(&c_codes[local * padded..(local + 1) * padded], &pq.codes);
             let d = c_snorm[local] + pq.snorm - 2.0 * c_scales[local] * pq.scale * dot as f32;
-            admit_row(heap, &mut None, CALIBRATION_K, d, row);
+            admit_row(heap, &mut None, oracle_depth, d, row);
           }
           local += 1;
         }
@@ -1139,12 +1172,6 @@ impl IvfI8 {
 
     let k_fine_total = fine_scales.len();
     let flags = if soar { IVF_FLAG_SOAR } else { 0 };
-    let default_probe_coarse = if k_fine_total <= FINE_DIRECT_SCAN_CAP {
-      k_coarse
-    } else {
-      let avg_fine = k_fine_total.div_ceil(k_coarse).max(1);
-      TARGET_FINE_CENTROID_EVALS.div_ceil(avg_fine).clamp(8, k_coarse)
-    };
 
     crate::trace(&format!(
       "ivf: pass3 fine kmeans+stream (k_fine={k_fine_total}, postings={total_postings}) {:?}",
@@ -1169,11 +1196,12 @@ impl IvfI8 {
       out.write_all(&total_postings.to_le_bytes())?;
       out.write_all(&0u64.to_le_bytes())?; // base_stamp
 
-      // 32-byte IVF sub-header (default_nprobe calibrated and patched below).
+      // 32-byte IVF sub-header (default_nprobe + default_probe_coarse calibrated and
+      // patched below; the placeholder routes flat over every fine centroid).
       out.write_all(&(k_coarse as u32).to_le_bytes())?;
       out.write_all(&(k_fine_total as u32).to_le_bytes())?;
-      out.write_all(&1u32.to_le_bytes())?; // default_nprobe placeholder
-      out.write_all(&(default_probe_coarse as u32).to_le_bytes())?;
+      out.write_all(&1u32.to_le_bytes())?;
+      out.write_all(&(k_coarse as u32).to_le_bytes())?;
       out.write_all(&(padded as u32).to_le_bytes())?;
       out.write_all(&flags.to_le_bytes())?;
       out.write_all(&0u64.to_le_bytes())?; // reserved
@@ -1203,9 +1231,16 @@ impl IvfI8 {
     drop((orig_to_posting, list_offsets, coarse_fine_offsets, fine_scales, fine_snorm, fine_codes, coarse));
     drop(scratch);
 
-    // ---- Self-calibrate `default_nprobe` on the 32 seeded oracle probes -------------------
+    // ---- Self-calibrate `default_nprobe` and `default_probe_coarse` on the oracle probes ---
+    // 1. `nprobe`: the first ladder rung whose flat-routed search (every fine centroid
+    //    scored) recovers every oracle neighbour, capped at `max_nprobe`.
+    // 2. Routing: flat whenever scoring all `k_fine_total` centroids costs no more than the
+    //    posting rows that `nprobe` already scans; otherwise the narrowest power-of-two
+    //    coarse fan-out whose recovered neighbours equal flat routing's at the same `nprobe`.
+    //    Zero extra misses over the ~6,400 oracle neighbours bounds the coarse-routing miss
+    //    rate below 3/6,400 at 95% confidence (rule of three).
     let t_cal = std::time::Instant::now();
-    let (calibrated_nprobe, measured_recall) = {
+    let (calibrated_nprobe, calibrated_probe_coarse, measured_recall) = {
       let store = Arc::new(MappedStore::map_file(
         &backing_path,
         StoreKind::AnnCodes,
@@ -1218,29 +1253,43 @@ impl IvfI8 {
       let avg_list = (total_postings as usize).div_ceil(k_fine_total.max(1)).max(1);
       let max_nprobe = max_scan_rows.div_ceil(avg_list).clamp(1, k_fine_total);
       let ladder = [8usize, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512];
-      let pool_take = (CALIBRATION_SEARCH_L / 2).max(CALIBRATION_K);
+      let measure = |np: usize, probe_coarse: usize| {
+        ivf_probe.measure_pool_recall(&probe_set, &oracle, oracle_depth, np, probe_coarse)
+      };
 
       let mut chosen_nprobe = max_nprobe;
-      let mut chosen_recall = 0.0f64;
+      let mut flat_recall = PoolRecall { hits: 0, want: 0 };
       for &rung in &ladder {
         let np = rung.min(max_nprobe);
-        let rec = ivf_probe.measure_pool_recall(&probes, &probe_queries, &oracle, pool_take, np, default_probe_coarse);
+        flat_recall = measure(np, k_coarse);
         chosen_nprobe = np;
-        chosen_recall = rec;
-        if rec >= TARGET_POOL_RECALL || np >= max_nprobe {
+        if flat_recall.hits == flat_recall.want || np >= max_nprobe {
           break;
+        }
+      }
+
+      let mut probe_coarse = k_coarse;
+      if k_fine_total > chosen_nprobe.saturating_mul(avg_list) {
+        let mut width = 1usize;
+        while width < k_coarse {
+          if measure(chosen_nprobe, width).hits >= flat_recall.hits {
+            probe_coarse = width;
+            break;
+          }
+          width *= 2;
         }
       }
       #[cfg(unix)]
       let _ = store.advise_dontneed();
-      (chosen_nprobe, chosen_recall)
+      (chosen_nprobe, probe_coarse, flat_recall.ratio())
     };
 
-    // Patch calibrated `default_nprobe` into sub-header bytes 56..60 before final read-only map.
+    // Patch the calibrated sub-header bytes 56..64 before the final read-only map.
     {
       let mut f = fs::OpenOptions::new().write(true).open(&backing_path)?;
       f.seek(SeekFrom::Start(56))?;
       f.write_all(&(calibrated_nprobe as u32).to_le_bytes())?;
+      f.write_all(&(calibrated_probe_coarse as u32).to_le_bytes())?;
       f.flush()?;
     }
 
@@ -1261,7 +1310,8 @@ impl IvfI8 {
       Some(backing_guard),
     )?;
     crate::trace(&format!(
-      "ivf: calibrate nprobe={calibrated_nprobe}/{k_fine_total} (probe_coarse={default_probe_coarse}/{k_coarse}) pool_recall={measured_recall:.4} cal={:?} total={:?}",
+      "ivf: calibrate nprobe={calibrated_nprobe}/{k_fine_total} (probe_coarse={calibrated_probe_coarse}/{k_coarse}, probes={}) pool_recall={measured_recall:.4} cal={:?} total={:?}",
+      probe_set.len(),
       t_cal.elapsed(),
       t_total.elapsed()
     ));
@@ -1934,26 +1984,38 @@ impl IvfI8 {
 
   fn measure_pool_recall(
     &self,
-    probes: &[u32],
-    probe_queries: &[QuantQuery],
+    probes: &[CalibrationProbe],
     oracle: &[Vec<u32>],
     pool_take: usize,
     nprobe: usize,
     probe_coarse: usize,
-  ) -> f64 {
-    let (mut hits, mut want) = (0usize, 0usize);
-    for ((&probe, pq), truth) in probes.iter().zip(probe_queries).zip(oracle) {
-      let res = self.search_rows(pq, pool_take + 1, nprobe, probe_coarse);
+  ) -> PoolRecall {
+    let mut recall = PoolRecall { hits: 0, want: 0 };
+    for (probe, truth) in probes.iter().zip(oracle) {
+      let res = self.search_rows(&probe.query, pool_take + 1, nprobe, probe_coarse);
       let pool: std::collections::HashSet<u32> = res
         .into_iter()
         .map(|(r, _)| r)
-        .filter(|&r| r != probe)
+        .filter(|&r| probe.exclude != Some(r))
         .take(pool_take)
         .collect();
-      hits += truth.iter().filter(|t| pool.contains(*t)).count();
-      want += truth.len();
+      recall.hits += truth.iter().filter(|t| pool.contains(*t)).count();
+      recall.want += truth.len();
     }
-    if want == 0 { 1.0 } else { hits as f64 / want as f64 }
+    recall
+  }
+}
+
+/// Oracle neighbours a calibration search recovered (`hits`) out of all it should (`want`).
+#[derive(Clone, Copy)]
+struct PoolRecall {
+  hits: usize,
+  want: usize,
+}
+
+impl PoolRecall {
+  fn ratio(self) -> f64 {
+    if self.want == 0 { 1.0 } else { self.hits as f64 / self.want as f64 }
   }
 }
 
