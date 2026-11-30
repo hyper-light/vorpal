@@ -522,6 +522,44 @@ pub fn build_index_live(
   })
 }
 
+/// The bucketed format's canonical ingest order: bucket-major, path-minor. One
+/// `bucket_of` hash per entry feeding a stable counting scatter; the manifest arrives
+/// path-sorted, so each bucket's stable path sort is a linear run check.
+fn bucket_major_order(
+  entries: &[vorpal_ingest::FileStat],
+  tree_root: &str,
+) -> Vec<vorpal_ingest::FileStat> {
+  let buckets = vorpal_kg::identity::bucket_count_for(entries.len());
+  let keys: Vec<usize> = entries
+    .iter()
+    .map(|entry| {
+      vorpal_kg::identity::bucket_of(
+        vorpal_kg::identity::tree_relative(&entry.path, tree_root),
+        buckets,
+      ) as usize
+    })
+    .collect();
+  let mut starts = vec![0usize; buckets as usize + 1];
+  for &key in &keys {
+    starts[key + 1] += 1;
+  }
+  for bucket in 0..buckets as usize {
+    starts[bucket + 1] += starts[bucket];
+  }
+  let mut cursor = starts.clone();
+  let mut order = vec![0usize; entries.len()];
+  for (index, &key) in keys.iter().enumerate() {
+    order[cursor[key]] = index;
+    cursor[key] += 1;
+  }
+  let mut ordered: Vec<vorpal_ingest::FileStat> =
+    order.iter().map(|&index| entries[index].clone()).collect();
+  for span in starts.windows(2) {
+    ordered[span[0]..span[1]].sort_by(|a, b| a.path.cmp(&b.path));
+  }
+  ordered
+}
+
 fn build_index_inner(
   src: &Path,
   out: &Path,
@@ -898,22 +936,7 @@ fn build_index_inner(
   // the entries. The manifest FILE stays path-sorted: every diff (two-pointer, racy-window,
   // whole-tree fast path) keeps its sort invariant.
   let bucket_major: Option<Vec<vorpal_ingest::FileStat>> = match format {
-    vorpal_ingest::PackFormat::Bucketed => {
-      let buckets = vorpal_kg::identity::bucket_count_for(manifest.entries().len());
-      let mut entries = manifest.entries().to_vec();
-      entries.sort_by(|a, b| {
-        let ka = vorpal_kg::identity::bucket_of(
-          vorpal_kg::identity::tree_relative(&a.path, &tree_root),
-          buckets,
-        );
-        let kb = vorpal_kg::identity::bucket_of(
-          vorpal_kg::identity::tree_relative(&b.path, &tree_root),
-          buckets,
-        );
-        ka.cmp(&kb).then_with(|| a.path.cmp(&b.path))
-      });
-      Some(entries)
-    }
+    vorpal_ingest::PackFormat::Bucketed => Some(bucket_major_order(manifest.entries(), &tree_root)),
     vorpal_ingest::PackFormat::Flat => None,
   };
   let stream_entries: &[vorpal_ingest::FileStat] =
@@ -956,8 +979,8 @@ fn build_index_inner(
       pack_reader.as_deref(),
       Some(&fresh_sink),
       |entry, scratch: &mut ExtractScratch| {
-        let cache_name = cache_file_name(&entry.path);
-        if loose.contains(&OsString::from(&cache_name)) {
+        let cache_name = (!loose.is_empty()).then(|| cache_file_name(&entry.path));
+        if let Some(cache_name) = cache_name.filter(|name| loose.contains(&OsString::from(name))) {
           if let Ok(bytes) = fs::read(products_dir.join(&cache_name)) {
             if let Ok(product) = decode_product(&bytes) {
               if product.source_size == entry.size
@@ -3217,24 +3240,29 @@ fn calibrate_rerank_pool_with(
     return;
   }
   let filter = SearchFilter::default();
-  let mut depths: Vec<usize> = Vec::with_capacity(probes.len());
-  for ((target_id, query), q_vec) in probes.iter().zip(&q_vecs) {
-    let Ok(channels) = searcher.channel_lists_with_bm25(
-      query,
-      pool_cap,
-      &filter,
-      searcher.bm25_enabled,
-      None,
-      Some(q_vec.as_slice()),
-    ) else {
-      continue;
-    };
-    let lists = searcher.fused_lists(channels, true, CALIB_K);
-    let fused = searcher.fuse(query, &lists, pool_cap);
-    if let Some(pos) = fused.iter().position(|hit| hit.0 == *target_id) {
-      depths.push(pos + 1);
-    }
-  }
+  // Probes are independent reads: evaluated in parallel, collected in probe order.
+  let mut depths: Vec<usize> = {
+    use rayon::prelude::*;
+    probes
+      .par_iter()
+      .zip(q_vecs.par_iter())
+      .filter_map(|((target_id, query), q_vec)| {
+        let channels = searcher
+          .channel_lists_with_bm25(
+            query,
+            pool_cap,
+            &filter,
+            searcher.bm25_enabled,
+            None,
+            Some(q_vec.as_slice()),
+          )
+          .ok()?;
+        let lists = searcher.fused_lists(channels, true, CALIB_K);
+        let fused = searcher.fuse(query, &lists, pool_cap);
+        fused.iter().position(|hit| hit.0 == *target_id).map(|pos| pos + 1)
+      })
+      .collect()
+  };
   if depths.is_empty() {
     return;
   }
@@ -3493,20 +3521,29 @@ fn calibrate_fusion_with(
   let mut bm25_lists: Vec<Vec<f32>> = Vec::with_capacity(fit_n);
   let mut dense_lists: Vec<Vec<f32>> = Vec::with_capacity(fit_n);
 
+  use rayon::prelude::*;
+  // Probes are independent reads: each phase evaluates them in parallel and folds the
+  // results in probe order, so every list and f64 sum matches the serial walk.
+  let channels_for = |idx: usize| {
+    searcher
+      .channel_lists_with_bm25(
+        &probes[idx].1,
+        pool,
+        &filter,
+        searcher.bm25_enabled,
+        None,
+        query_vecs[idx].as_deref(),
+      )
+      .ok()
+  };
+
   // Phase 1: fit empirical non-relevant null CDFs on the first half (`0..fit_n`).
-  for idx in 0..fit_n {
-    let (target_id, ref query) = probes[idx];
-    let qv = query_vecs[idx].as_deref();
-    let Ok(channels) = searcher.channel_lists_with_bm25(
-      query,
-      pool,
-      &filter,
-      searcher.bm25_enabled,
-      None,
-      qv,
-    ) else {
+  let fit_channels: Vec<Option<Channels>> = (0..fit_n).into_par_iter().map(channels_for).collect();
+  for (idx, channels) in fit_channels.into_iter().enumerate() {
+    let Some(channels) = channels else {
       continue;
     };
+    let target_id = probes[idx].0;
     let sem_cos: Vec<f32> = channels
       .semantic_dist2
       .iter()
@@ -3567,47 +3604,41 @@ fn calibrate_fusion_with(
   let mut wins = 0u32;
   let mut losses = 0u32;
   let (mut sum_fisher, mut sum_rrf) = (0.0f64, 0.0f64);
-  for idx in fit_n..probes.len() {
-    let (target_id, ref query) = probes[idx];
-    let qv = query_vecs[idx].as_deref();
-    let Ok(channels) = searcher.channel_lists_with_bm25(
-      query,
-      pool,
-      &filter,
-      searcher.bm25_enabled,
-      None,
-      qv,
-    ) else {
-      continue;
-    };
-    let sem_cos: Vec<f32> = channels
-      .semantic_dist2
-      .iter()
-      .map(|&d2| 1.0 - 0.5 * d2)
-      .collect();
-    let bm25_sc = channels.bm25_scores.clone();
-    let dense_sc = channels.dense_scores.clone();
-    let lists = searcher.fused_lists(channels, qv.is_some(), CUTOFF);
-    let rrf_hits = searcher.fuse(query, &lists, CUTOFF);
-    let fisher_hits = searcher.fuse_with_calib(
-      query,
-      &lists,
-      &ChannelScores {
-        semantic_cos: sem_cos,
-        bm25: bm25_sc,
-        dense: dense_sc,
-      },
-      &calib,
-      CUTOFF,
-    );
-    let rr_rrf = rrf_hits
-      .iter()
-      .position(|h| h.0 == target_id)
-      .map_or(0.0, |r| 1.0 / (r as f64 + 1.0));
-    let rr_fisher = fisher_hits
-      .iter()
-      .position(|h| h.0 == target_id)
-      .map_or(0.0, |r| 1.0 / (r as f64 + 1.0));
+  let held_out: Vec<Option<(f64, f64)>> = (fit_n..probes.len())
+    .into_par_iter()
+    .map(|idx| {
+      let (target_id, ref query) = probes[idx];
+      let channels = channels_for(idx)?;
+      let sem_cos: Vec<f32> = channels
+        .semantic_dist2
+        .iter()
+        .map(|&d2| 1.0 - 0.5 * d2)
+        .collect();
+      let bm25_sc = channels.bm25_scores.clone();
+      let dense_sc = channels.dense_scores.clone();
+      let lists = searcher.fused_lists(channels, query_vecs[idx].is_some(), CUTOFF);
+      let rrf_hits = searcher.fuse(query, &lists, CUTOFF);
+      let fisher_hits = searcher.fuse_with_calib(
+        query,
+        &lists,
+        &ChannelScores {
+          semantic_cos: sem_cos,
+          bm25: bm25_sc,
+          dense: dense_sc,
+        },
+        &calib,
+        CUTOFF,
+      );
+      let reciprocal_rank = |hits: &[FusedHit]| {
+        hits
+          .iter()
+          .position(|h| h.0 == target_id)
+          .map_or(0.0, |r| 1.0 / (r as f64 + 1.0))
+      };
+      Some((reciprocal_rank(&rrf_hits), reciprocal_rank(&fisher_hits)))
+    })
+    .collect();
+  for (rr_rrf, rr_fisher) in held_out.into_iter().flatten() {
     sum_rrf += rr_rrf;
     sum_fisher += rr_fisher;
     if rr_fisher > rr_rrf {
@@ -3925,22 +3956,38 @@ fn ensure_ann(
   // Build (or reuse fresh) per-definition behaviour sketches and mined corpus
   // abbreviations once for this generation — shared by learned training, learned node
   // embedding, BM25F postings, contracted-name lookup, distillation, and holdout probes.
-  let sketch = if sketch::is_fresh(index_dir, current) {
-    sketch::SketchSidecar::load(index_dir, current)
-  } else {
-    sketch::SketchSidecar::build(&kg, index_dir, current).ok()
-  };
-  let abbrev = if abbrev::is_fresh(index_dir, current) {
-    abbrev::AbbrevTable::load(index_dir, current)
-  } else {
-    abbrev::AbbrevTable::build(&kg, index_dir, current, sketch.as_ref()).ok()
-  };
+  // A learned selection's git-history pairs depend only on the repository, so they are
+  // mined on a scoped thread while both sidecars build.
+  let (sketch, abbrev, commit_pairs) = std::thread::scope(|scope| {
+    let commit_pairs =
+      (selection == SemanticTier::Learned).then(|| scope.spawn(|| learned_commit_pairs(&kg)));
+    let sketch = if sketch::is_fresh(index_dir, current) {
+      sketch::SketchSidecar::load(index_dir, current)
+    } else {
+      sketch::SketchSidecar::build(&kg, index_dir, current).ok()
+    };
+    let abbrev = if abbrev::is_fresh(index_dir, current) {
+      abbrev::AbbrevTable::load(index_dir, current)
+    } else {
+      abbrev::AbbrevTable::build(&kg, index_dir, current, sketch.as_ref()).ok()
+    };
+    let commit_pairs = commit_pairs
+      .map(|miner| miner.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+      .unwrap_or_default();
+    (sketch, abbrev, commit_pairs)
+  });
   // Build under the SELECTED tier. A learned selection whose corpus is below the
   // learned tier's floor falls back to lexical with the reason STATED in the persisted
   // record — never a silent zero.
   let (embedder, note) = match selection {
     SemanticTier::Lexical => (ActiveEmbedder::Lexical(LexicalEmbedder::default()), None),
-    SemanticTier::Learned => match train_learned_model(&kg, index_dir, sketch.as_ref(), abbrev.as_ref()) {
+    SemanticTier::Learned => match train_learned_model(
+      &kg,
+      index_dir,
+      sketch.as_ref(),
+      abbrev.as_ref(),
+      commit_pairs,
+    ) {
       Ok(learned) => (ActiveEmbedder::Learned(Box::new(learned)), None),
       Err(reason) => (
         ActiveEmbedder::Lexical(LexicalEmbedder::default()),
@@ -3948,6 +3995,7 @@ fn ensure_ann(
       ),
     },
   };
+  drop(abbrev);
   // Stage 2: relation-aware retrofit of the learned rows over the graph's typed,
   // grade-passed, hub-pruned edges — learned tier only. ANY problem states itself in
   // the provenance note and the build proceeds unrefined (the auto-disable law).
@@ -3981,6 +4029,7 @@ fn ensure_ann(
       .map_err(|e| format!("removing retrofit scratch: {e}"))?;
     let _ = fs::remove_dir_all(index_dir.join("retrofit.scratch"));
   }
+  vorpal_ingest::release_freed_pages();
   // Commit order: ann.bin → ann.files (both inside build_ann) → ann.model.bin →
   // ann.model.json → ann.stamp. The stamp is the commit point (a committed tier always
   // has a readable record); a crash anywhere earlier leaves a mismatch that routes
@@ -4030,9 +4079,15 @@ fn ensure_ann(
   }
   ensure_communities(&kg, index_dir, current)?;
   // Calibrate the semantic-engine crossover on the just-built tier — measured on this
-  // machine over this index's rows, through the tier's own embedder.
-  let ann = AnnIndex::load(&index_dir.join("ann.bin"))?;
-  let crossover = calibrate_semantic_cutover(&kg, &ann, &embedder, sketch.as_ref());
+  // machine over this index's rows, through the tier's own embedder. The probe tier,
+  // the embedder and the sketches die here: the gate and dense phases open their own.
+  let crossover = {
+    let ann = AnnIndex::load(&index_dir.join("ann.bin"))?;
+    calibrate_semantic_cutover(&kg, &ann, &embedder, sketch.as_ref())
+  };
+  drop(sketch);
+  drop(embedder);
+  vorpal_ingest::release_freed_pages();
   write_ann_calibration(index_dir, current, crossover)?;
   // Gate the per-corpus BM25 fourth list on the now-fully-servable generation and
   // rewrite the record with the verdict (deterministic — see `ensure_bm25_gate`).
@@ -4059,11 +4114,24 @@ const LEARNED_TRAIN_SEED: u64 = 1;
 /// set), with bounded-memory resources derived from the machine and corpus probes. The
 /// training scratch lives inside the generation dir, swept before and removed after —
 /// the scratch lifecycle law.
+/// Item 15: commit-subject ↔ symbol-name parallel pairs from git history (silently
+/// empty on non-git trees or shallow clones).
+fn learned_commit_pairs(kg: &Kg) -> Vec<(String, String)> {
+  let src_root = embedding_root(kg);
+  if src_root.is_empty() {
+    return Vec::new();
+  }
+  cochange::commit_symbol_pairs(Path::new(&src_root), kg)
+}
+
+/// `commit_pairs` are [`learned_commit_pairs`] for this generation, mined by the caller
+/// so the git walk overlaps other warm work.
 fn train_learned_model(
   kg: &Kg,
   index_dir: &Path,
   sketch: Option<&sketch::SketchSidecar>,
   abbrev: Option<&abbrev::AbbrevTable>,
+  commit_pairs: Vec<(String, String)>,
 ) -> Result<LearnedStaticEmbedder, String> {
   let scratch = index_dir.join("train.scratch");
   let _ = fs::remove_dir_all(&scratch);
@@ -4141,14 +4209,6 @@ fn train_learned_model(
       }
       callback(&doc);
     }
-  };
-  // Item 15: commit-subject ↔ symbol-name parallel pairs from git history (silently
-  // empty on non-git trees or shallow clones).
-  let src_root = embedding_root(kg);
-  let commit_pairs = if !src_root.is_empty() {
-    cochange::commit_symbol_pairs(Path::new(&src_root), kg)
-  } else {
-    Vec::new()
   };
   if !commit_pairs.is_empty() {
     vorpal_kg::phase_stamp(&format!(
@@ -4253,34 +4313,130 @@ fn ensure_communities(kg: &Kg, index_dir: &Path, current: u64) -> Result<(), Box
   Ok(())
 }
 
-/// The Stage-2 retrofit working set: three scratch-backed n×dim f32 regions (anchors
-/// Q, the X double-buffer) in `<gen>/retrofit.scratch/` — the OS pager carries the
-/// multi-GB matrices, anonymous RSS stays bounded. Held open until `build_ann` has
-/// consumed the refined rows; deleted on success (a crash leaves only dead scratch,
-/// swept at the next retrofit's entry).
+/// The Stage-2 retrofit result: the refined rows of the ACTIVE subgraph only (rows with
+/// at least one retrofit edge), compacted into one scratch-backed n_active×dim f32
+/// region in `<gen>/retrofit.scratch/`. Every other semantic row has no retrofit edge,
+/// so the solver leaves it at its anchor bit-for-bit and `build_ann` embeds it
+/// directly. Held open until `build_ann` has consumed the refined rows; deleted on
+/// success (a crash leaves only dead scratch, swept at the next retrofit's entry).
 struct RetrofittedRows {
-  anchors: vorpal_mem::ScratchMmap,
-  refined: vorpal_mem::ScratchMmap,
-  spare: vorpal_mem::ScratchMmap,
+  /// `None` when no row has a retrofit edge.
+  refined: Option<vorpal_mem::ScratchMmap>,
+  /// Semantic row → its refined row, `u32::MAX` for rows left at their anchors.
+  active_of: Vec<u32>,
   dim: usize,
 }
 
 impl RetrofittedRows {
-  /// Row `i` of the refined matrix. An empty slice is unreachable by construction
+  /// Semantic row `i`'s refined vector, or `None` when the retrofit leaves it at its
+  /// anchor. An empty slice for an active row is unreachable by construction
   /// (page-aligned mapping, sized at creation); the fill treats it as a zero row
   /// rather than ever panicking.
-  fn row(&self, i: usize) -> &[f32] {
-    bytemuck::try_cast_slice(self.refined.as_bytes())
-      .ok()
-      .and_then(|rows: &[f32]| rows.get(i * self.dim..(i + 1) * self.dim))
-      .unwrap_or(&[])
+  fn refined_row(&self, i: usize) -> Option<&[f32]> {
+    let active = *self.active_of.get(i)?;
+    if active == u32::MAX {
+      return None;
+    }
+    let active = active as usize;
+    Some(
+      self
+        .refined
+        .as_ref()
+        .and_then(|region| bytemuck::try_cast_slice(region.as_bytes()).ok())
+        .and_then(|rows: &[f32]| rows.get(active * self.dim..(active + 1) * self.dim))
+        .unwrap_or(&[]),
+    )
   }
 
   fn delete(self) -> std::io::Result<()> {
-    self.anchors.delete()?;
-    self.refined.delete()?;
-    self.spare.delete()
+    match self.refined {
+      Some(region) => region.delete(),
+      None => Ok(()),
+    }
   }
+}
+
+fn scratch_rows(region: &vorpal_mem::ScratchMmap) -> Result<&[f32], String> {
+  bytemuck::try_cast_slice(region.as_bytes()).map_err(|e| format!("scratch alignment: {e}"))
+}
+
+fn scratch_rows_mut(region: &mut vorpal_mem::ScratchMmap) -> Result<&mut [f32], String> {
+  bytemuck::try_cast_slice_mut(region.as_mut_bytes()).map_err(|e| format!("scratch alignment: {e}"))
+}
+
+/// The semantic rows (positions into `ids`, ascending) touching at least one
+/// grade-passing edge to another semantic row — topology alone, before any anchor
+/// exists. Every row outside this set has no retrofit edge under ANY anchor values,
+/// and the set is closed under the retrofit's edge relation (an edge passing for one
+/// endpoint passes for the other).
+fn retro_candidate_rows(kg: &Kg, ids: &[u64]) -> Vec<u32> {
+  use rayon::prelude::*;
+  let graph = kg.graph();
+  let mut has_row = vec![false; kg.node_count()];
+  for &id in ids {
+    has_row[id as usize] = true;
+  }
+  let passes = |neighbor: u32, raw: u16| {
+    has_row.get(neighbor as usize).copied().unwrap_or(false) && retro_edge_grade(raw).is_some()
+  };
+  (0..ids.len())
+    .into_par_iter()
+    .filter(|&row| {
+      let node = ids[row] as u32;
+      let out = graph.out_targets(node).iter().zip(graph.out_edge_types(node));
+      let incoming = graph.in_targets(node).iter().zip(graph.in_edge_types(node));
+      out.chain(incoming).any(|(&neighbor, &raw)| passes(neighbor, raw))
+    })
+    .map(|row| row as u32)
+    .collect()
+}
+
+/// Row-group boundaries for a compacted subset whose rows sit at `origin` (ascending
+/// positions in the full row space): one group per full-space fixed chunk the subset
+/// touches, so [`build_retro_edges_grouped`] repeats the full build's f64 fold.
+fn origin_row_groups(origin: &[u32]) -> Vec<usize> {
+  let mut groups = vec![0];
+  for row in 1..origin.len() {
+    if origin[row] as usize / RETRO_CHUNK_ROWS != origin[row - 1] as usize / RETRO_CHUNK_ROWS {
+      groups.push(row);
+    }
+  }
+  groups.push(origin.len());
+  groups
+}
+
+/// Restrict candidate-space edges to the rows that kept at least one edge. Edgeless
+/// rows own empty CSR slices, so the slot columns carry over unchanged; only offsets
+/// and targets re-index. A target outside the kept set would break the closure law
+/// and is a typed error, never a silent drop.
+fn compact_retro_edges(
+  edges: vorpal_ann::retrofit::FunctionalEdges,
+  kept: &[usize],
+  kept_of: &[u32],
+) -> Result<vorpal_ann::retrofit::FunctionalEdges, String> {
+  let mut offsets = Vec::with_capacity(kept.len() + 1);
+  offsets.push(0u64);
+  let mut targets = Vec::with_capacity(edges.targets.len());
+  for &row in kept {
+    let (start, end) = (edges.offsets[row] as usize, edges.offsets[row + 1] as usize);
+    for &target in &edges.targets[start..end] {
+      match kept_of.get(target as usize) {
+        Some(&slot) if slot != u32::MAX => targets.push(slot),
+        _ => return Err("retrofit edge leaves the active subgraph".to_string()),
+      }
+    }
+    offsets.push(targets.len() as u64);
+  }
+  if targets.len() != edges.targets.len() {
+    return Err("retrofit edges outside the active rows".to_string());
+  }
+  Ok(vorpal_ann::retrofit::FunctionalEdges {
+    offsets,
+    targets,
+    weights: edges.weights,
+    relation: edges.relation,
+    outgoing: edges.outgoing,
+  })
 }
 
 /// Assemble the retrofit adjacency over the semantic ROW space from the graph's
@@ -4310,6 +4466,42 @@ pub(crate) fn build_retro_edges(
   anchors: &[f32],
   dim: usize,
 ) -> Result<vorpal_ann::retrofit::FunctionalEdges, String> {
+  let n = ids.len();
+  let chunk_count = n.div_ceil(RETRO_CHUNK_ROWS).max(1);
+  let groups: Vec<usize> = (0..=chunk_count)
+    .map(|chunk| (chunk * RETRO_CHUNK_ROWS).min(n))
+    .collect();
+  build_retro_edges_grouped(kg, ids, anchors, dim, &groups)
+}
+
+/// Fixed row-chunk size of the edge builder's deterministic pass-1 fold (the
+/// crate-standard 4096-row reduction shape).
+const RETRO_CHUNK_ROWS: usize = 4096;
+
+/// The grade factor of a retrofit edge type, or `None` when the edge never enters the
+/// retrofit: structural edges (confidence 0) are certain by construction; resolved
+/// edges pass at grade ≥ Constrained with the resolver's own confidence/100 scale.
+fn retro_edge_grade(raw: u16) -> Option<f32> {
+  let confidence = vorpal_kg::EdgeType(raw).confidence();
+  if confidence == 0 {
+    return Some(1.0);
+  }
+  let grade = vorpal_ingest::ResolutionGrade::from_confidence(vorpal_ingest::Confidence(confidence));
+  (grade >= vorpal_ingest::ResolutionGrade::Constrained).then_some(confidence as f32 / 100.0)
+}
+
+/// [`build_retro_edges`] with the pass-1 fold grouped by `groups` (row boundaries,
+/// `groups[0] = 0`, last = `ids.len()`): each group's per-type cosine sums accumulate
+/// in row order and fold in group order. A compacted row subset passes the boundaries
+/// of the FULL row space's fixed chunks, so its f64 sums repeat the full build's
+/// additions exactly (rows outside the subset carry no edges and add nothing).
+fn build_retro_edges_grouped(
+  kg: &Kg,
+  ids: &[u64],
+  anchors: &[f32],
+  dim: usize,
+  groups: &[usize],
+) -> Result<vorpal_ann::retrofit::FunctionalEdges, String> {
   use rayon::prelude::*;
   let n = ids.len();
   let graph = kg.graph();
@@ -4317,16 +4509,7 @@ pub(crate) fn build_retro_edges(
   for (row, &id) in ids.iter().enumerate() {
     row_of[id as usize] = row as u32;
   }
-  let graded = |raw: u16| -> Option<f32> {
-    let edge = vorpal_kg::EdgeType(raw);
-    let confidence = edge.confidence();
-    if confidence == 0 {
-      return Some(1.0); // structural: certain by construction
-    }
-    let grade =
-      vorpal_ingest::ResolutionGrade::from_confidence(vorpal_ingest::Confidence(confidence));
-    (grade >= vorpal_ingest::ResolutionGrade::Constrained).then_some(confidence as f32 / 100.0)
-  };
+  let graded = retro_edge_grade;
   let live: Vec<bool> = anchors
     .par_chunks(dim)
     .map(|row| row.iter().any(|v| *v != 0.0))
@@ -4363,15 +4546,14 @@ pub(crate) fn build_retro_edges(
     }
   };
 
-  // Pass 1 — preliminary degrees + per-base-type anchor-cosine sums, in fixed
-  // 4096-row chunks folded in chunk order (the crate-standard deterministic shape).
-  const CHUNK_ROWS: usize = 4096;
-  let chunk_count = n.div_ceil(CHUNK_ROWS).max(1);
+  // Pass 1 — preliminary degrees + per-base-type anchor-cosine sums, per row group
+  // folded in group order (the crate-standard deterministic shape).
+  let chunk_count = groups.len().saturating_sub(1);
   let partials: Vec<(Vec<u32>, [f64; 256], [u64; 256])> = (0..chunk_count)
     .into_par_iter()
     .map(|chunk| {
-      let start = chunk * CHUNK_ROWS;
-      let end = ((chunk + 1) * CHUNK_ROWS).min(n);
+      let start = groups[chunk];
+      let end = groups[chunk + 1].min(n);
       let mut degrees = vec![0u32; end.saturating_sub(start)];
       let mut dots = [0.0f64; 256];
       let mut counts = [0u64; 256];
@@ -4428,8 +4610,8 @@ pub(crate) fn build_retro_edges(
   let final_partials: Vec<Vec<u32>> = (0..chunk_count)
     .into_par_iter()
     .map(|chunk| {
-      let start = chunk * CHUNK_ROWS;
-      let end = ((chunk + 1) * CHUNK_ROWS).min(n);
+      let start = groups[chunk];
+      let end = groups[chunk + 1].min(n);
       let mut degrees = vec![0u32; end.saturating_sub(start)];
       for row in start..end {
         if hub[row] {
@@ -4566,66 +4748,126 @@ fn retrofit_learned_rows(
   embedder: &ActiveEmbedder,
   sketch: Option<&sketch::SketchSidecar>,
 ) -> Result<RetrofittedRows, String> {
+  let embed_root = embedding_root(kg);
+  retrofit_active_rows(kg, &index_dir.join("retrofit.scratch"), embedder.dim(), &|id, row| {
+    embed_node_with_sketch(kg, embedder, id, row, &embed_root, sketch)
+  })
+}
+
+/// The Stage-2 solve over the ACTIVE subgraph. Topology first: only rows touching a
+/// grade-passing edge are embedded (a compacted candidate matrix), the edges build over
+/// them with the full row space's fold grouping, and the solver runs on the rows that
+/// kept an edge — every other row's refined value is its anchor bit-for-bit (the
+/// solver copies edgeless rows), so it never materializes here. Each scratch region
+/// is checked against free space before it exists (the scratch law) and released as
+/// soon as its phase ends; only the refined active rows outlive the call.
+fn retrofit_active_rows(
+  kg: &Kg,
+  scratch_dir: &Path,
+  dim: usize,
+  embed: &(dyn Fn(u64, &mut [f32]) + Sync),
+) -> Result<RetrofittedRows, String> {
   use rayon::prelude::*;
-  let dim = embedder.dim();
   let ids = semantic_row_ids(kg);
   let n = ids.len();
   if n == 0 || dim == 0 {
     return Err("no semantic rows to refine".to_string());
   }
-  let region_bytes = n
-    .checked_mul(dim)
-    .and_then(|cells| cells.checked_mul(4))
+  let row_bytes = dim
+    .checked_mul(4)
     .ok_or_else(|| "region size overflow".to_string())?;
-  // Typed insufficient-space error BEFORE creating multi-GB scratch (the scratch
-  // law); platforms without statvfs proceed and rely on create() failing cleanly.
-  #[cfg(unix)]
-  {
-    let needed = (region_bytes as u64).saturating_mul(3);
-    let available = vorpal_mem::available_disk_bytes(index_dir)
-      .map_err(|e| format!("scratch space probe: {e}"))?;
-    if available < needed {
-      return Err(format!(
-        "insufficient scratch space: 3 retrofit regions need {needed} bytes, {available} available"
-      ));
+  let _ = fs::remove_dir_all(scratch_dir);
+  fs::create_dir_all(scratch_dir).map_err(|e| format!("creating {}: {e}", scratch_dir.display()))?;
+  let region = |name: &str, rows: usize, access: vorpal_mem::AccessPattern| {
+    let bytes = rows
+      .checked_mul(row_bytes)
+      .ok_or_else(|| "region size overflow".to_string())?;
+    #[cfg(unix)]
+    {
+      let available = vorpal_mem::available_disk_bytes(scratch_dir)
+        .map_err(|e| format!("scratch space probe: {e}"))?;
+      if available < bytes as u64 {
+        return Err(format!(
+          "insufficient scratch space: retrofit region {name} needs {bytes} bytes, {available} available"
+        ));
+      }
     }
-  }
-  let scratch_dir = index_dir.join("retrofit.scratch");
-  let _ = fs::remove_dir_all(&scratch_dir);
-  fs::create_dir_all(&scratch_dir).map_err(|e| format!("creating {}: {e}", scratch_dir.display()))?;
-  let region = |name: &str, access: vorpal_mem::AccessPattern| {
-    vorpal_mem::ScratchMmap::create(&scratch_dir.join(name), region_bytes, access)
+    vorpal_mem::ScratchMmap::create(&scratch_dir.join(name), bytes, access)
       .map_err(|e| format!("scratch region {name}: {e}"))
   };
+  let release = |region: vorpal_mem::ScratchMmap, name: &str| {
+    region
+      .delete()
+      .map_err(|e| format!("removing scratch region {name}: {e}"))
+  };
+  let mut active_of = vec![u32::MAX; n];
+
+  let origin = retro_candidate_rows(kg, &ids);
+  let candidate_ids: Vec<u64> = origin.iter().map(|&row| ids[row as usize]).collect();
+  vorpal_kg::phase_stamp(&format!(
+    "retrofit: {} of {n} rows touch a grade-passing edge",
+    origin.len()
+  ));
+  if origin.is_empty() {
+    return Ok(RetrofittedRows {
+      refined: None,
+      active_of,
+      dim,
+    });
+  }
+  let mut candidates = region("candidates.f32", origin.len(), vorpal_mem::AccessPattern::Random)?;
+  scratch_rows_mut(&mut candidates)?
+    .par_chunks_mut(dim)
+    .enumerate()
+    .for_each(|(row, values)| embed(candidate_ids[row], values));
+  vorpal_kg::phase_stamp("retrofit: anchors embedded");
+  let candidate_edges = build_retro_edges_grouped(
+    kg,
+    &candidate_ids,
+    scratch_rows(&candidates)?,
+    dim,
+    &origin_row_groups(&origin),
+  )?;
+  drop(candidate_ids);
+  let kept: Vec<usize> = (0..origin.len())
+    .filter(|&row| candidate_edges.offsets[row + 1] > candidate_edges.offsets[row])
+    .collect();
+  let mut kept_of = vec![u32::MAX; origin.len()];
+  for (slot, &row) in kept.iter().enumerate() {
+    kept_of[row] = slot as u32;
+    active_of[origin[row] as usize] = slot as u32;
+  }
+  drop(origin);
+  let edges = compact_retro_edges(candidate_edges, &kept, &kept_of)?;
+  drop(kept_of);
+  vorpal_kg::phase_stamp(&format!("retrofit: edges assembled, {} active rows", kept.len()));
+  if kept.is_empty() {
+    release(candidates, "candidates.f32")?;
+    return Ok(RetrofittedRows {
+      refined: None,
+      active_of,
+      dim,
+    });
+  }
   // Q is swept sequentially every sweep; the X double-buffer is read by NEIGHBOR
   // index — random — in alternating roles.
-  let mut anchors = region("q.f32", vorpal_mem::AccessPattern::Sequential)?;
-  let mut refined = region("a.f32", vorpal_mem::AccessPattern::Random)?;
-  let mut spare = region("b.f32", vorpal_mem::AccessPattern::Random)?;
-  let embed_root = embedding_root(kg);
+  let mut anchors = region("q.f32", kept.len(), vorpal_mem::AccessPattern::Sequential)?;
   {
-    let rows: &mut [f32] = bytemuck::try_cast_slice_mut(anchors.as_mut_bytes())
-      .map_err(|e| format!("scratch alignment: {e}"))?;
-    rows
+    let source = scratch_rows(&candidates)?;
+    scratch_rows_mut(&mut anchors)?
       .par_chunks_mut(dim)
-      .enumerate()
-      .for_each(|(i, row)| embed_node_with_sketch(kg, embedder, ids[i], row, &embed_root, sketch));
+      .zip(kept.par_iter())
+      .for_each(|(values, &row)| values.copy_from_slice(&source[row * dim..(row + 1) * dim]));
   }
-  vorpal_kg::phase_stamp("retrofit: anchors embedded");
-  let edges = {
-    let anchor_rows: &[f32] =
-      bytemuck::try_cast_slice(anchors.as_bytes()).map_err(|e| format!("scratch alignment: {e}"))?;
-    build_retro_edges(kg, &ids, anchor_rows, dim)?
-  };
-  vorpal_kg::phase_stamp("retrofit: edges assembled");
+  release(candidates, "candidates.f32")?;
+  drop(kept);
+  let mut refined = region("a.f32", edges.offsets.len() - 1, vorpal_mem::AccessPattern::Random)?;
+  let mut spare = region("b.f32", edges.offsets.len() - 1, vorpal_mem::AccessPattern::Random)?;
   refined.as_mut_bytes().copy_from_slice(anchors.as_bytes());
   let report = {
-    let anchor_rows: &[f32] =
-      bytemuck::try_cast_slice(anchors.as_bytes()).map_err(|e| format!("scratch alignment: {e}"))?;
-    let x: &mut [f32] = bytemuck::try_cast_slice_mut(refined.as_mut_bytes())
-      .map_err(|e| format!("scratch alignment: {e}"))?;
-    let next: &mut [f32] =
-      bytemuck::try_cast_slice_mut(spare.as_mut_bytes()).map_err(|e| format!("scratch alignment: {e}"))?;
+    let anchor_rows = scratch_rows(&anchors)?;
+    let x = scratch_rows_mut(&mut refined)?;
+    let next = scratch_rows_mut(&mut spare)?;
     match RETROFIT_FORM {
       RetrofitForm::Identity => {
         // The identity penalty ignores direction and relation ids: fold to the
@@ -4657,18 +4899,16 @@ fn retrofit_learned_rows(
   ));
   // Stage 2.5 (conditional): one NUDGE step in Stage-2 space — γ scaled by the
   // retrofit's own median displacement, refined → spare, then adopted back. A zero
-  // median (retrofit moved nothing) skips the stage and says so.
+  // median (retrofit moved nothing) skips the stage and says so. Edgeless rows never
+  // move, so the moved-row median over the active rows is the full-space median.
   if let Some(scale) = active_nudge_scale() {
     let (median, gamma, moved) = {
-      let anchor_rows: &[f32] = bytemuck::try_cast_slice(anchors.as_bytes())
-        .map_err(|e| format!("scratch alignment: {e}"))?;
-      let x2: &[f32] = bytemuck::try_cast_slice(refined.as_bytes())
-        .map_err(|e| format!("scratch alignment: {e}"))?;
+      let anchor_rows = scratch_rows(&anchors)?;
+      let x2 = scratch_rows(&refined)?;
       let median = vorpal_ann::retrofit::median_displacement(anchor_rows, x2, dim)?;
       if median > 0.0 {
         let gamma = scale * median;
-        let out: &mut [f32] = bytemuck::try_cast_slice_mut(spare.as_mut_bytes())
-          .map_err(|e| format!("scratch alignment: {e}"))?;
+        let out = scratch_rows_mut(&mut spare)?;
         let nudge_edges = vorpal_ann::retrofit::RetroEdges {
           offsets: edges.offsets.clone(),
           targets: edges.targets.clone(),
@@ -4689,10 +4929,11 @@ fn retrofit_learned_rows(
       vorpal_kg::phase_stamp("retrofit: nudge skipped (zero median displacement)");
     }
   }
+  release(anchors, "q.f32")?;
+  release(spare, "b.f32")?;
   Ok(RetrofittedRows {
-    anchors,
-    refined,
-    spare,
+    refined: Some(refined),
+    active_of,
     dim,
   })
 }
@@ -4712,16 +4953,14 @@ fn build_ann(
   let row_ids = ids.clone();
   // Rows embed straight into the index's storage (i8 codes at scale, in parallel): the
   // full-precision matrix never materializes — 2.9 GB of pure transient at kernel scale.
-  // Under Stage 2 the rows come from the retrofit's refined scratch matrix instead of a
-  // re-embed (same row universe by construction).
+  // Under Stage 2 the active rows come from the retrofit's refined scratch matrix (same
+  // row universe by construction); every other row's refined value is its anchor, so
+  // it embeds here exactly as the retrofit would have.
   let index = match retrofitted {
-    Some(rows) => AnnIndex::build_rows(dim, ids, |i, row| {
-      let source = rows.row(i);
-      if source.len() == row.len() {
-        row.copy_from_slice(source);
-      } else {
-        row.fill(0.0);
-      }
+    Some(rows) => AnnIndex::build_rows(dim, ids, |i, row| match rows.refined_row(i) {
+      Some(source) if source.len() == row.len() => row.copy_from_slice(source),
+      Some(_) => row.fill(0.0),
+      None => embed_node_with_sketch(kg, embedder, row_ids[i], row, &root, sketch),
     }),
     None => AnnIndex::build_rows(dim, ids, |i, row| {
       embed_node_with_sketch(kg, embedder, row_ids[i], row, &root, sketch)
@@ -5083,17 +5322,34 @@ fn calibrate_semantic_cutover(
     }
   }
   let scan_floor = median(&mut scan_samples);
-  let mut width = 1usize;
-  while width < node_count {
-    let mut beam_samples = Vec::new();
+  // A point's median (sorted sample `len / 2`) exceeds the floor iff at least
+  // `len - len / 2` samples do, and stays at or below it iff at least `len / 2 + 1`
+  // samples do — so a point is decided the moment either count is reached: the same
+  // verdict the full sample set gives for the same measurements, without the rest.
+  let point_samples = 3 * queries.len();
+  let above_decides = point_samples - point_samples / 2;
+  let below_decides = point_samples / 2 + 1;
+  let beam_exceeds_floor = |width: usize| -> bool {
+    let (mut above, mut at_or_below) = (0usize, 0usize);
     for _ in 0..3 {
       for query in &queries {
         let started = std::time::Instant::now();
         std::hint::black_box(ann.search(query, width));
-        beam_samples.push(started.elapsed().as_secs_f64());
+        if started.elapsed().as_secs_f64() > scan_floor {
+          above += 1;
+        } else {
+          at_or_below += 1;
+        }
+        if above == above_decides || at_or_below == below_decides {
+          return above == above_decides;
+        }
       }
     }
-    if median(&mut beam_samples) > scan_floor {
+    above >= above_decides
+  };
+  let mut width = 1usize;
+  while width < node_count {
+    if beam_exceeds_floor(width) {
       return width.clamp(1, node_count);
     }
     width = width.saturating_mul(2);
@@ -6123,6 +6379,51 @@ const SCAN_STAT_SAMPLES: usize = 9;
 /// Rows the seeding probe scan covers — a measurement sample large enough to amortize the
 /// parallel scan's start-up and read steady-state throughput (32 K rows ≈ 8 MB of codes).
 const SCAN_PROBE_ROWS: u64 = 32_768;
+
+/// The first `keep` ids in `0..n` satisfying `eligible`, in ascending
+/// `(xxh3_64(id bytes, seed = stamp), id)` order — exactly the prefix a full
+/// sort-then-filter walk yields, without materializing or sorting all `n` keys. Each
+/// parallel fold keeps its `keep` smallest eligible keys (testing eligibility only for
+/// keys that would enter); the `keep` smallest elements of a total order are unique,
+/// so the merge is split-independent and the result identical at any thread count.
+fn smallest_eligible_by_hash(
+  n: u64,
+  stamp: u64,
+  keep: usize,
+  eligible: impl Fn(u64) -> bool + Sync,
+) -> Vec<u64> {
+  use rayon::prelude::*;
+  use std::collections::BinaryHeap;
+  if keep == 0 {
+    return Vec::new();
+  }
+  let admits =
+    |heap: &BinaryHeap<(u64, u64)>, key: (u64, u64)| heap.len() < keep || heap.peek().is_some_and(|top| key < *top);
+  let insert = |heap: &mut BinaryHeap<(u64, u64)>, key: (u64, u64)| {
+    if heap.len() == keep {
+      heap.pop();
+    }
+    heap.push(key);
+  };
+  let kept = (0..n)
+    .into_par_iter()
+    .fold(BinaryHeap::new, |mut heap, id| {
+      let key = (xxhash_rust::xxh3::xxh3_64_with_seed(&id.to_le_bytes(), stamp), id);
+      if admits(&heap, key) && eligible(id) {
+        insert(&mut heap, key);
+      }
+      heap
+    })
+    .reduce(BinaryHeap::new, |mut left, right| {
+      for key in right {
+        if admits(&left, key) {
+          insert(&mut left, key);
+        }
+      }
+      left
+    });
+  kept.into_sorted_vec().into_iter().map(|(_, id)| id).collect()
+}
 
 impl ScanStats {
   fn push(samples: &mut Vec<f64>, value: f64) {
@@ -8500,64 +8801,68 @@ impl Searcher {
     let probe_target: usize = PROBES;
     /// MRR cutoff — the campaign's standing @10 ranking cutoff.
     const CUTOFF: usize = 10;
+    use rayon::prelude::*;
     let kg = &self.kg;
-    let mut order: Vec<(u64, u64)> = (0..kg.node_count() as u64)
-      .map(|id| {
-        (
-          xxhash_rust::xxh3::xxh3_64_with_seed(&id.to_le_bytes(), stamp),
-          id,
-        )
-      })
-      .collect();
-    order.sort_unstable();
-    let filter = SearchFilter::default();
-    let mut probes = 0usize;
-    let mut wins = 0usize;
-    let mut losses = 0usize;
-    let (mut mean_on, mut mean_off) = (0.0f64, 0.0f64);
-
-    // Symmetric name-subset probes: both fusions (3-list without BM25F vs 4-list with
-    // BM25F) see the identical unmasked index, so neither semantic nor BM25F is
-    // asymmetrically handicapped on the probed node.
-    for &(_, id) in &order {
-      if probes == probe_target {
-        break;
-      }
-      let Some(view) = kg.node(NodeId::new(id)) else {
-        continue;
-      };
+    let probe_tokens = |id: u64| -> Option<Vec<String>> {
+      let view = kg.node(NodeId::new(id))?;
       if view.kind == vorpal_kg::SymbolKind::Import {
-        continue;
+        return None;
       }
       let tokens = tokenize(view.name);
       let mut distinct = tokens.clone();
       distinct.sort_unstable();
       distinct.dedup();
-      if distinct.len() < 3 {
-        continue;
-      }
-      let take = 2 + (probes & 1);
-      let query = tokens
-        .iter()
-        .take(take)
-        .cloned()
-        .collect::<Vec<_>>()
-        .join(" ");
-      // Both fusions PAIRED from one channel computation.
-      let channels =
-        self.channel_lists_with_bm25(&query, rerank_pool(CUTOFF), &filter, true, None, None)?;
-      let base = vec![channels.named, channels.semantic, channels.by_degree];
-      let rank_of = |lists: &[Vec<u64>]| -> f64 {
-        self
-          .fuse(&query, lists, CUTOFF)
+      (distinct.len() >= 3).then_some(tokens)
+    };
+    let probe_nodes: Vec<(u64, Vec<String>)> =
+      smallest_eligible_by_hash(kg.node_count() as u64, stamp, probe_target, |id| {
+        probe_tokens(id).is_some()
+      })
+      .into_iter()
+      .filter_map(|id| Some((id, probe_tokens(id)?)))
+      .collect();
+    let filter = SearchFilter::default();
+
+    // Symmetric name-subset probes: both fusions (3-list without BM25F vs 4-list with
+    // BM25F) see the identical unmasked index, so neither semantic nor BM25F is
+    // asymmetrically handicapped on the probed node. Probes are independent reads and
+    // run in parallel; the fold below walks them in probe order, so every sum and the
+    // first-error choice are identical at any thread count.
+    let outcomes: Vec<Result<(f64, f64), String>> = probe_nodes
+      .par_iter()
+      .enumerate()
+      .map(|(index, (id, tokens))| {
+        let take = 2 + (index & 1);
+        let query = tokens
           .iter()
-          .position(|hit| hit.0 == id)
-          .map_or(0.0, |rank| 1.0 / (rank as f64 + 1.0))
-      };
-      let rr_off = rank_of(&base);
-      let mut with_bm25 = base;
-      with_bm25.push(channels.bm25);
-      let rr_on = rank_of(&with_bm25);
+          .take(take)
+          .cloned()
+          .collect::<Vec<_>>()
+          .join(" ");
+        // Both fusions PAIRED from one channel computation.
+        let channels = self
+          .channel_lists_with_bm25(&query, rerank_pool(CUTOFF), &filter, true, None, None)
+          .map_err(|e| e.to_string())?;
+        let base = vec![channels.named, channels.semantic, channels.by_degree];
+        let rank_of = |lists: &[Vec<u64>]| -> f64 {
+          self
+            .fuse(&query, lists, CUTOFF)
+            .iter()
+            .position(|hit| hit.0 == *id)
+            .map_or(0.0, |rank| 1.0 / (rank as f64 + 1.0))
+        };
+        let rr_off = rank_of(&base);
+        let mut with_bm25 = base;
+        with_bm25.push(channels.bm25);
+        Ok((rank_of(&with_bm25), rr_off))
+      })
+      .collect();
+    let mut probes = 0usize;
+    let mut wins = 0usize;
+    let mut losses = 0usize;
+    let (mut mean_on, mut mean_off) = (0.0f64, 0.0f64);
+    for outcome in outcomes {
+      let (rr_on, rr_off) = outcome?;
       mean_on += rr_on;
       mean_off += rr_off;
       if rr_on > rr_off {
@@ -11314,5 +11619,249 @@ pub fn format_decimal_float(value: f64) -> String {
     assert_eq!(path_class("/repo/lib/model.freezed.dart"), PathClass::Generated);
     assert_eq!(path_class("/repo/ui/Form.designer.cs"), PathClass::Generated);
     assert_eq!(path_class("/repo/submodules/foo/bar.c"), PathClass::Vendored);
+  }
+
+  /// Stage 2 over the active subgraph only must land every semantic row on the exact
+  /// bits the full-matrix solve produces: active rows from the compacted solve, all
+  /// other rows at their anchors. Oracle: `retrofit_into` over the full row space with
+  /// the full-space edge build. Checked at 1 and 4 threads.
+  #[test]
+  fn active_subgraph_retrofit_matches_full_matrix_solve_bit_for_bit() {
+    use std::fs;
+    use vorpal_kg::Kg;
+    let base = std::env::temp_dir().join(format!("vorpal-retrofit-active-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let src = base.join("src");
+    let idx = base.join("idx");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(
+      src.join("pipeline.rs"),
+      r#"
+pub struct Pipeline { stages: Vec<u32>, depth: usize }
+impl Pipeline {
+  pub fn new(depth: usize) -> Pipeline { Pipeline { stages: Vec::new(), depth } }
+  pub fn push_stage(&mut self, stage: u32) { self.stages.push(stage); self.rebalance(); }
+  fn rebalance(&mut self) { if self.stages.len() > self.depth { self.drain_front(); } }
+  fn drain_front(&mut self) { self.stages.remove(0); }
+  pub fn total(&self) -> u32 { self.stages.iter().sum() }
+}
+pub fn run_pipeline(depth: usize) -> u32 {
+  let mut pipeline = Pipeline::new(depth);
+  pipeline.push_stage(1);
+  pipeline.push_stage(2);
+  pipeline.total()
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+      src.join("loose.rs"),
+      r#"
+pub fn parse_header_bytes(input: &[u8]) -> usize { input.len() }
+pub fn format_status_line(code: u16) -> String { format!("{code}") }
+pub fn checksum_block_words(words: &[u32]) -> u32 { words.iter().fold(0, |a, w| a ^ w) }
+pub fn report_disk_usage(bytes: u64) -> u64 { bytes / 1024 }
+"#,
+    )
+    .unwrap();
+    unsafe { std::env::set_var("VORPAL_NO_AUTOWARM", "1") };
+    crate::build_index(&src, &idx).unwrap();
+    let kg = Kg::load(&vorpal_kg::resolve_index_dir(&idx)).unwrap();
+    let dim = 8;
+    // Seeded anchors independent of the code under test; every fifth id is a
+    // zero-signal row (stays anchored, drops its edges).
+    let embed = |id: u64, row: &mut [f32]| {
+      if id % 5 == 3 {
+        row.fill(0.0);
+        return;
+      }
+      for (component, value) in row.iter_mut().enumerate() {
+        let hash = xxhash_rust::xxh3::xxh3_64_with_seed(&(id * 31 + component as u64).to_le_bytes(), 7);
+        *value = (hash >> 40) as f32 / (1u64 << 24) as f32 - 0.5;
+      }
+    };
+    let ids = super::semantic_row_ids(&kg);
+    let n = ids.len();
+    let mut anchors = vec![0.0f32; n * dim];
+    for (row, values) in anchors.chunks_mut(dim).enumerate() {
+      embed(ids[row], values);
+    }
+    let full_edges = super::build_retro_edges(&kg, &ids, &anchors, dim).unwrap();
+    let identity = vorpal_ann::retrofit::RetroEdges {
+      offsets: full_edges.offsets.clone(),
+      targets: full_edges.targets.clone(),
+      weights: full_edges.weights.clone(),
+    };
+    let mut expected = anchors.clone();
+    let mut next = vec![0.0f32; n * dim];
+    vorpal_ann::retrofit::retrofit_into(&anchors, &mut expected, &mut next, dim, &identity).unwrap();
+    assert_ne!(expected, anchors, "the full solve must move rows for the comparison to bite");
+    for threads in [1, 4] {
+      let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+      let rows = pool
+        .install(|| super::retrofit_active_rows(&kg, &base.join("scratch"), dim, &embed))
+        .unwrap();
+      let (mut active, mut anchored) = (0, 0);
+      for row in 0..n {
+        let want: Vec<u32> = expected[row * dim..(row + 1) * dim].iter().map(|v| v.to_bits()).collect();
+        let got: Vec<u32> = match rows.refined_row(row) {
+          Some(values) => {
+            active += 1;
+            values.iter().map(|v| v.to_bits()).collect()
+          }
+          None => {
+            anchored += 1;
+            anchors[row * dim..(row + 1) * dim].iter().map(|v| v.to_bits()).collect()
+          }
+        };
+        assert_eq!(got, want, "row {row} at {threads} threads");
+      }
+      assert!(active > 0 && anchored > 0, "need both active ({active}) and anchored ({anchored}) rows");
+      rows.delete().unwrap();
+    }
+    let _ = fs::remove_dir_all(&base);
+  }
+
+  /// Across many full-space row chunks, the candidate-compacted edge build must
+  /// reproduce the full build slot for slot — targets (mapped back), weights,
+  /// relations and directions bit-for-bit — and every non-candidate row must own an
+  /// empty slice. The f64 relation-weight sums only match when the compacted fold
+  /// follows the full space's chunk boundaries. The row universe leaves out file
+  /// nodes (whose containment edges make every definition a candidate), so uncalled
+  /// definitions fall outside the candidate set and open gaps in every chunk.
+  #[test]
+  fn compacted_edge_build_matches_full_build_across_row_chunks() {
+    use std::fmt::Write as _;
+    use std::fs;
+    use vorpal_kg::Kg;
+    let base = std::env::temp_dir().join(format!("vorpal-retro-chunks-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let src = base.join("src");
+    let idx = base.join("idx");
+    fs::create_dir_all(&src).unwrap();
+    let per_file = 300;
+    let files = (3 * super::RETRO_CHUNK_ROWS).div_ceil(per_file);
+    for file in 0..files {
+      let mut body = String::new();
+      for i in 0..per_file {
+        if i % 3 == 2 {
+          writeln!(body, "pub fn standalone_{file}_{i}() -> u32 {{ {i} }}").unwrap();
+        } else {
+          writeln!(body, "pub fn chain_{file}_{i}() -> u32 {{ chain_{file}_{}() + 1 }}", i + 1).unwrap();
+        }
+      }
+      writeln!(body, "pub fn chain_{file}_{per_file}() -> u32 {{ 0 }}").unwrap();
+      fs::write(src.join(format!("part{file}.rs")), body).unwrap();
+    }
+    unsafe { std::env::set_var("VORPAL_NO_AUTOWARM", "1") };
+    crate::build_index(&src, &idx).unwrap();
+    let kg = Kg::load(&vorpal_kg::resolve_index_dir(&idx)).unwrap();
+    let dim = 4;
+    let ids: Vec<u64> = super::semantic_row_ids(&kg)
+      .into_iter()
+      .filter(|&id| {
+        kg.node(vorpal_kg::NodeId::new(id))
+          .is_some_and(|view| view.kind != vorpal_kg::SymbolKind::File)
+      })
+      .collect();
+    let n = ids.len();
+    assert!(n > 2 * super::RETRO_CHUNK_ROWS, "{n} rows must span several chunks");
+    let mut anchors = vec![0.0f32; n * dim];
+    for (row, values) in anchors.chunks_mut(dim).enumerate() {
+      if ids[row] % 7 == 5 {
+        continue;
+      }
+      // Positive full-mantissa values across 2^-20..2^0: relation cosines stay
+      // positive (edges survive the clamp) and dot products round in f64, so the
+      // fold order shows in the weights.
+      for (component, value) in values.iter_mut().enumerate() {
+        let hash = xxhash_rust::xxh3::xxh3_64_with_seed(&(ids[row] * 13 + component as u64).to_le_bytes(), 3);
+        let mantissa = (hash & 0x7f_ffff) as u32;
+        let exponent = 107 + ((hash >> 23) % 20) as u32;
+        *value = f32::from_bits(exponent << 23 | mantissa);
+      }
+    }
+    let full = super::build_retro_edges(&kg, &ids, &anchors, dim).unwrap();
+    let origin = super::retro_candidate_rows(&kg, &ids);
+    let candidate_ids: Vec<u64> = origin.iter().map(|&row| ids[row as usize]).collect();
+    let candidate_anchors: Vec<f32> = origin
+      .iter()
+      .flat_map(|&row| anchors[row as usize * dim..(row as usize + 1) * dim].iter().copied())
+      .collect();
+    let groups = super::origin_row_groups(&origin);
+    assert!(groups.len() > 3, "candidates must span several full-space chunks");
+    let compact =
+      super::build_retro_edges_grouped(&kg, &candidate_ids, &candidate_anchors, dim, &groups).unwrap();
+    assert!(!full.targets.is_empty(), "the corpus must carry retrofit edges");
+    assert!(origin.len() < n, "some rows must sit outside the candidate set");
+    let mut candidate = vec![false; n];
+    for &row in &origin {
+      candidate[row as usize] = true;
+    }
+    for (row, slice) in full.offsets.windows(2).enumerate() {
+      if !candidate[row] {
+        assert_eq!(slice[0], slice[1], "non-candidate row {row} owns edges");
+      }
+    }
+    let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+    for (slot, &row) in origin.iter().enumerate() {
+      let row = row as usize;
+      let wide = full.offsets[row] as usize..full.offsets[row + 1] as usize;
+      let narrow = compact.offsets[slot] as usize..compact.offsets[slot + 1] as usize;
+      let mapped: Vec<u32> = compact.targets[narrow.clone()].iter().map(|&t| origin[t as usize]).collect();
+      assert_eq!(mapped, full.targets[wide.clone()], "targets of row {row}");
+      assert_eq!(bits(&compact.weights[narrow.clone()]), bits(&full.weights[wide.clone()]), "weights of row {row}");
+      assert_eq!(compact.relation[narrow.clone()], full.relation[wide.clone()], "relations of row {row}");
+      assert_eq!(compact.outgoing[narrow], full.outgoing[wide], "directions of row {row}");
+    }
+    let _ = fs::remove_dir_all(&base);
+  }
+
+  /// The bounded parallel selection yields exactly the prefix of the full
+  /// sort-then-filter walk it replaces, at any thread count.
+  #[test]
+  fn probe_selection_equals_sorted_filter_prefix_at_any_thread_count() {
+    let n = 50_000u64;
+    let stamp = 0x5eed_u64;
+    let eligible = |id: u64| xxhash_rust::xxh3::xxh3_64(&id.to_le_bytes()) % 7 < 3;
+    let mut all: Vec<(u64, u64)> = (0..n)
+      .map(|id| (xxhash_rust::xxh3::xxh3_64_with_seed(&id.to_le_bytes(), stamp), id))
+      .collect();
+    all.sort_unstable();
+    let oracle: Vec<u64> = all.iter().map(|&(_, id)| id).filter(|&id| eligible(id)).collect();
+    for keep in [0usize, 1, 512, oracle.len(), oracle.len() + 10] {
+      let want: Vec<u64> = oracle.iter().copied().take(keep).collect();
+      for threads in [1, 4] {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+        let got = pool.install(|| super::smallest_eligible_by_hash(n, stamp, keep, eligible));
+        assert_eq!(got, want, "keep {keep} at {threads} threads");
+      }
+    }
+  }
+
+  /// The counting scatter reproduces the bucket-major, path-minor order of the
+  /// comparator sort it replaced.
+  #[test]
+  fn bucket_major_order_matches_comparator_sort() {
+    let root = "/repo";
+    let mut entries: Vec<vorpal_ingest::FileStat> = (0..3000)
+      .map(|i| vorpal_ingest::FileStat {
+        path: format!("{root}/dir{}/file{i:05}.c", i % 17),
+        size: i as u64,
+        mtime_ns: 0,
+      })
+      .collect();
+    entries.sort_by(|a, b| a.path.cmp(&b.path));
+    let buckets = vorpal_kg::identity::bucket_count_for(entries.len());
+    let mut expected = entries.clone();
+    expected.sort_by(|a, b| {
+      let ka = vorpal_kg::identity::bucket_of(vorpal_kg::identity::tree_relative(&a.path, root), buckets);
+      let kb = vorpal_kg::identity::bucket_of(vorpal_kg::identity::tree_relative(&b.path, root), buckets);
+      ka.cmp(&kb).then_with(|| a.path.cmp(&b.path))
+    });
+    assert!(buckets > 1, "the order must span several buckets");
+    let got = super::bucket_major_order(&entries, root);
+    let paths = |list: &[vorpal_ingest::FileStat]| list.iter().map(|e| e.path.clone()).collect::<Vec<_>>();
+    assert_eq!(paths(&got), paths(&expected));
   }
 }
