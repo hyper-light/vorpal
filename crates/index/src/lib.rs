@@ -3323,19 +3323,32 @@ fn calibrate_rerank_pool_with(
   ));
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FusionModeOverride {
+  Auto,
+  Fisher,
+  Disabled,
+}
+
+fn parse_fusion_mode_override(raw: Option<&str>) -> FusionModeOverride {
+  match raw {
+    Some("rrf") | Some("off") => FusionModeOverride::Disabled,
+    Some("fisher") => FusionModeOverride::Fisher,
+    _ => FusionModeOverride::Auto,
+  }
+}
+
+fn fusion_mode_override() -> FusionModeOverride {
+  parse_fusion_mode_override(std::env::var("VORPAL_FUSION_MODE").ok().as_deref())
+}
+
 fn ensure_dense(
   index_dir: &Path,
   kg: &Kg,
   stamp: u64,
-  encoder: Option<Box<vorpal_ann::encoder::CodeEncoder>>,
+  encoder: Box<vorpal_ann::encoder::CodeEncoder>,
   cap_secs: Option<f64>,
 ) {
-  let Some(encoder) = encoder else {
-    if std::env::var("VORPAL_FUSION_MODE").ok().as_deref() == Some("fisher") {
-      ensure_fusion_calib(index_dir, stamp, None);
-    }
-    return;
-  };
   let sketch = sketch::SketchSidecar::load(index_dir, stamp);
   let exit_recipe_hash = rerank_recipe_hash(true, encoder.query_gemm_path().label());
   if let Some(mut record) = dense::fresh_record(index_dir, stamp, &encoder)
@@ -3922,6 +3935,54 @@ pub fn set_bm25_override(index_dir: &Path, enabled: bool, evidence: &str) -> Res
   .map_err(|e| format!("rewriting tier record: {e}"))
 }
 
+fn finish_warm_tail(
+  kg: Kg,
+  index_dir: &Path,
+  stamp: u64,
+  dense_encoder: Option<Box<vorpal_ann::encoder::CodeEncoder>>,
+  dense_budget: Option<f64>,
+  text_index: bool,
+  cancel: Option<&WarmCancel>,
+) -> Result<WarmOutcome, Box<dyn Error>> {
+  let cancelled = || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed));
+  if cancelled() {
+    return Ok(WarmOutcome::Cancelled);
+  }
+  ensure_communities(&kg, index_dir, stamp)?;
+  vorpal_ingest::release_freed_pages();
+  match dense_encoder {
+    None => {
+      // On macOS XNU only munmap (dropping `MappedStore`) reduces file-backed RSS.
+      // Without a dense encoder, `kg` is unused after `communities` and can be unmapped
+      // before `ensure_bm25_gate` opens its own `Searcher`.
+      drop(kg);
+      vorpal_ingest::release_freed_pages();
+      ensure_bm25_gate(index_dir, stamp)?;
+      vorpal_ingest::release_freed_pages();
+      if fusion_mode_override() == FusionModeOverride::Fisher {
+        ensure_fusion_calib(index_dir, stamp, None);
+      }
+    }
+    Some(encoder) => {
+      ensure_bm25_gate(index_dir, stamp)?;
+      vorpal_ingest::release_freed_pages();
+      if cancelled() {
+        return Ok(WarmOutcome::Cancelled);
+      }
+      ensure_dense(index_dir, &kg, stamp, encoder, dense_budget);
+      drop(kg);
+      vorpal_ingest::release_freed_pages();
+    }
+  }
+  if cancelled() {
+    return Ok(WarmOutcome::Cancelled);
+  }
+  if text_index {
+    let _ = trigrams::heal(index_dir);
+  }
+  Ok(WarmOutcome::Completed)
+}
+
 fn ensure_ann(
   index_dir: &Path,
   selection: SemanticTier,
@@ -3981,47 +4042,15 @@ fn ensure_ann(
     }
     drop(sketch);
     vorpal_ingest::release_freed_pages();
-    ensure_communities(&kg, index_dir, current)?;
-    vorpal_ingest::release_freed_pages();
-    // On macOS XNU only munmap (dropping `MappedStore`) reduces file-backed RSS.
-    // When no dense encoder is selected, `kg` is unused after `communities` and can be
-    // unmapped before `ensure_bm25_gate` opens its own `Searcher` and `trigrams::heal` runs.
-    if dense_encoder.is_none() {
-      drop(kg);
-      vorpal_ingest::release_freed_pages();
-      ensure_bm25_gate(index_dir, current)?;
-      vorpal_ingest::release_freed_pages();
-      if std::env::var("VORPAL_FUSION_MODE").ok().as_deref() == Some("fisher") {
-        ensure_fusion_calib(index_dir, current, None);
-      }
-      if cancelled() {
-        return Ok(WarmOutcome::Cancelled);
-      }
-      if text_index {
-        let _ = trigrams::heal(index_dir);
-      }
-      return Ok(WarmOutcome::Completed);
-    }
-    // The per-corpus BM25 gate heals independently too (pre-gate records carry no
-    // verdict) — deterministic from content, so healing converges in one pass.
-    ensure_bm25_gate(index_dir, current)?;
-    vorpal_ingest::release_freed_pages();
-    if cancelled() {
-      return Ok(WarmOutcome::Cancelled);
-    }
-    // The dense sidecar heals independently (stamp-gated; budget- and
-    // encoder-conditional — see `dense.rs`).
-    ensure_dense(index_dir, &kg, current, dense_encoder, dense_budget);
-    drop(kg);
-    vorpal_ingest::release_freed_pages();
-    if cancelled() {
-      return Ok(WarmOutcome::Cancelled);
-    }
-    // Last, and only when asked: the text tier's uncovered buckets, from source.
-    if text_index {
-      let _ = trigrams::heal(index_dir);
-    }
-    return Ok(WarmOutcome::Completed);
+    return finish_warm_tail(
+      kg,
+      index_dir,
+      current,
+      dense_encoder,
+      dense_budget,
+      text_index,
+      cancel,
+    );
   }
   if cancelled() {
     return Ok(WarmOutcome::Cancelled);
@@ -4147,45 +4176,15 @@ fn ensure_ann(
   }
   drop(sketch);
   vorpal_ingest::release_freed_pages();
-  if cancelled() {
-    return Ok(WarmOutcome::Cancelled);
-  }
-  ensure_communities(&kg, index_dir, current)?;
-  vorpal_ingest::release_freed_pages();
-  // Drop/unmap `kg` before `ensure_bm25_gate` (which opens its own `Searcher`) whenever
-  // no dense encoder is selected so two `Kg` mappings never coexist in RSS.
-  if dense_encoder.is_none() {
-    drop(kg);
-    vorpal_ingest::release_freed_pages();
-    ensure_bm25_gate(index_dir, current)?;
-    vorpal_ingest::release_freed_pages();
-    if std::env::var("VORPAL_FUSION_MODE").ok().as_deref() == Some("fisher") {
-      ensure_fusion_calib(index_dir, current, None);
-    }
-    if cancelled() {
-      return Ok(WarmOutcome::Cancelled);
-    }
-    if text_index {
-      let _ = trigrams::heal(index_dir);
-    }
-    return Ok(WarmOutcome::Completed);
-  }
-  // Gate the per-corpus BM25 fourth list on the now-fully-servable generation and
-  // rewrite the record with the verdict (deterministic — see `ensure_bm25_gate`).
-  ensure_bm25_gate(index_dir, current)?;
-  vorpal_ingest::release_freed_pages();
-  // Last: the dense sidecar + its gate, over the committed tier (`dense.rs`).
-  ensure_dense(index_dir, &kg, current, dense_encoder, dense_budget);
-  drop(kg);
-  vorpal_ingest::release_freed_pages();
-  if cancelled() {
-    return Ok(WarmOutcome::Cancelled);
-  }
-  // And after every search tier, when asked: the text tier's uncovered buckets.
-  if text_index {
-    let _ = trigrams::heal(index_dir);
-  }
-  Ok(WarmOutcome::Completed)
+  finish_warm_tail(
+    kg,
+    index_dir,
+    current,
+    dense_encoder,
+    dense_budget,
+    text_index,
+    cancel,
+  )
 }
 
 /// Seed of the learned training run — an IDENTIFIER of the deterministic protocol
@@ -5767,31 +5766,25 @@ fn build_ann(
   // Under Stage 2 the active rows come from the retrofit's refined scratch matrix (same
   // row universe by construction); every other row's refined value is its anchor, so
   // it embeds here exactly as the retrofit would have.
-  let index = {
-    let embed_ctx = NodeEmbedContext {
+  // Ownership of `bulk` (~140 MB on Linux) and `row_ids` moves into the `fill` closure so
+  // `QuantMatrix::from_rows` drops both by value before `build_vamana` allocates.
+  let rows_ref = retrofitted.as_ref();
+  let index = AnnIndex::build_rows(dim, ids, move |i, row| {
+    if rows_ref.is_some_and(|rows| rows.fill_refined_row(i, row)) {
+      return;
+    }
+    NodeEmbedContext {
       kg,
       embedder,
       bulk: bulk.as_ref(),
       root: &root,
       sketch,
       max_sketch_bytes: usize::MAX,
-    };
-    match retrofitted.as_ref() {
-      Some(rows) => AnnIndex::build_rows(dim, ids, |i, row| {
-        if !rows.fill_refined_row(i, row) {
-          embed_ctx.embed(row_ids[i], row);
-        }
-      }),
-      None => AnnIndex::build_rows(dim, ids, |i, row| {
-        embed_ctx.embed(row_ids[i], row);
-      }),
     }
-  };
-  // Drop the precomputed word table, unmap/unlink `refined.q8` immediately after
-  // `AnnIndex::build_rows` finishes (BEFORE `ann.save`, `postings`, `communities`,
-  // `trigrams`), and return freed heap pages so macOS RSS drops at the phase seam.
-  drop(bulk);
-  drop(row_ids);
+    .embed(row_ids[i], row);
+  });
+  // Unmap/unlink `refined.q8` immediately after `AnnIndex::build_rows` finishes (BEFORE
+  // `ann.save`, `postings`, `communities`, `trigrams`) and purge freed pages at the seam.
   if let Some(rows) = retrofitted {
     rows
       .delete()
@@ -8072,10 +8065,10 @@ impl Searcher {
       return None;
     }
     let calib = self.fusion_calib.as_ref()?;
-    match std::env::var("VORPAL_FUSION_MODE").ok().as_deref() {
-      Some("rrf") | Some("off") => None,
-      Some("fisher") => Some(calib),
-      _ => calib.accepted.then_some(calib),
+    match fusion_mode_override() {
+      FusionModeOverride::Disabled => None,
+      FusionModeOverride::Fisher => Some(calib),
+      FusionModeOverride::Auto => calib.accepted.then_some(calib),
     }
   }
 
@@ -13371,5 +13364,16 @@ pub fn detached_b(x: u32) -> u32 { x * 2 }
       );
       assert_eq!(scaled_width, exact_width, "crossover diverged at total_rows={total_rows}");
     }
+  }
+
+  #[test]
+  fn parse_fusion_mode_override_maps_all_modes() {
+    use super::{FusionModeOverride, parse_fusion_mode_override};
+    assert_eq!(parse_fusion_mode_override(Some("fisher")), FusionModeOverride::Fisher);
+    assert_eq!(parse_fusion_mode_override(Some("rrf")), FusionModeOverride::Disabled);
+    assert_eq!(parse_fusion_mode_override(Some("off")), FusionModeOverride::Disabled);
+    assert_eq!(parse_fusion_mode_override(None), FusionModeOverride::Auto);
+    assert_eq!(parse_fusion_mode_override(Some("auto")), FusionModeOverride::Auto);
+    assert_eq!(parse_fusion_mode_override(Some("")), FusionModeOverride::Auto);
   }
 }
