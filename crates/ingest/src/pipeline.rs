@@ -812,94 +812,6 @@ pub fn phase_trace(label: &str) {
   vorpal_kg::phase_stamp(label);
 }
 
-/// Whether this process opted into batch dirty-page retention (`retain_dirty_pages_for_batch_run`).
-/// Long-lived daemons (MCP/LSP) leave this `false` and always purge at phase seams.
-static BATCH_RETAIN_DIRTY: std::sync::atomic::AtomicBool =
-  std::sync::atomic::AtomicBool::new(false);
-
-/// Total physical RAM of this host in bytes, queried once and cached.
-fn host_physical_ram_bytes() -> Option<u64> {
-  static RAM: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-  *RAM.get_or_init(|| {
-    #[cfg(target_os = "macos")]
-    {
-      unsafe extern "C" {
-        fn sysctlbyname(
-          name: *const std::ffi::c_char,
-          oldp: *mut std::ffi::c_void,
-          oldlenp: *mut usize,
-          newp: *mut std::ffi::c_void,
-          newlen: usize,
-        ) -> std::ffi::c_int;
-      }
-      let mut mem: u64 = 0;
-      let mut len = std::mem::size_of::<u64>();
-      // SAFETY: `hw.memsize` writes one `u64` into `mem` when `len` matches.
-      let rc = unsafe {
-        sysctlbyname(
-          c"hw.memsize".as_ptr(),
-          (&mut mem as *mut u64).cast::<std::ffi::c_void>(),
-          &mut len,
-          std::ptr::null_mut(),
-          0,
-        )
-      };
-      (rc == 0 && mem > 0).then_some(mem)
-    }
-    #[cfg(target_os = "linux")]
-    {
-      let text = std::fs::read_to_string("/proc/meminfo").ok()?;
-      for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("MemTotal:") {
-          let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
-          return Some(kb.saturating_mul(1024));
-        }
-      }
-      None
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-      None
-    }
-  })
-}
-
-/// Current allocator resident footprint (or process RSS peak fallback) used to gate mid-build
-/// purges on memory-constrained hosts.
-fn current_resident_bytes() -> Option<u64> {
-  #[cfg(all(
-    feature = "jemalloc",
-    not(any(target_env = "msvc", all(target_env = "musl", target_arch = "aarch64")))
-  ))]
-  {
-    let mut epoch: u64 = 1;
-    let mut epoch_sz = std::mem::size_of::<u64>();
-    let mut resident: usize = 0;
-    let mut res_sz = std::mem::size_of::<usize>();
-    // SAFETY: `epoch` refreshes jemalloc stats and `stats.resident` writes one `usize`.
-    let ok = unsafe {
-      let _ = tikv_jemalloc_sys::mallctl(
-        c"epoch".as_ptr(),
-        (&mut epoch as *mut u64).cast::<std::ffi::c_void>(),
-        &mut epoch_sz,
-        (&mut epoch as *mut u64).cast::<std::ffi::c_void>(),
-        std::mem::size_of::<u64>(),
-      );
-      tikv_jemalloc_sys::mallctl(
-        c"stats.resident".as_ptr(),
-        (&mut resident as *mut usize).cast::<std::ffi::c_void>(),
-        &mut res_sz,
-        std::ptr::null_mut(),
-        0,
-      )
-    };
-    if ok == 0 && resident > 0 {
-      return Some(resident as u64);
-    }
-  }
-  vorpal_mem::peak_memory().rss_peak
-}
-
 /// Keep freed pages resident for the rest of a batch run (jemalloc decay off). The binaries
 /// compile in `dirty_decay_ms:0,muzzy_decay_ms:0`, which returns every freed run to the
 /// kernel at once — right for a daemon's idle memory, wrong for a build that cycles tens of
@@ -913,7 +825,6 @@ fn current_resident_bytes() -> Option<u64> {
 /// Batch COMMANDS call this once at entry; long-lived processes (the MCP daemon) keep the
 /// compiled-in decay and rely on [`release_freed_pages`] at phase seams.
 pub fn retain_dirty_pages_for_batch_run() {
-  BATCH_RETAIN_DIRTY.store(true, std::sync::atomic::Ordering::Release);
   #[cfg(all(
     feature = "jemalloc",
     not(any(target_env = "msvc", all(target_env = "musl", target_arch = "aarch64")))
@@ -943,19 +854,12 @@ pub fn retain_dirty_pages_for_batch_run() {
 
 /// Hand freed-but-retained allocator pages back to the OS at a phase boundary.
 ///
-/// In daemon mode (default) or on memory-constrained hosts (resident memory >= 25% of host
-/// physical RAM), this flushes the current thread's tcache and synchronously purges all
-/// jemalloc dirty pages so idle or pressured footprints track the live set. In batch CLI runs
-/// with [`retain_dirty_pages_for_batch_run`] active and ample physical RAM headroom, skipping
-/// mid-build all-arena purges lets the next phase immediately reuse warm dirty pages instead
-/// of refaulting gigabytes of kernel zero-fill.
+/// Every call site marks the death of a large allocation profile (stream scratch, the symbol
+/// table, interner, link transients, seal buffers, evidence array) — a handful of times per
+/// run, never per shard. Batch runs keep decay off inside a phase
+/// ([`retain_dirty_pages_for_batch_run`]) so hot loops reuse their own dirty pages, and purge
+/// unconditionally here so one phase's dead pages never stack under the next phase's peak.
 pub fn release_freed_pages() {
-  if BATCH_RETAIN_DIRTY.load(std::sync::atomic::Ordering::Acquire)
-    && let (Some(ram), Some(rss)) = (host_physical_ram_bytes(), current_resident_bytes())
-    && rss < ram / 4
-  {
-    return;
-  }
   purge_dirty_pages_sync();
 }
 
