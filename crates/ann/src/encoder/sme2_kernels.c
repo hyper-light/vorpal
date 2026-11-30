@@ -310,15 +310,18 @@ void vorpal_pack_f16_panel32(
 }
 
 /*
- * 4-ZA-tile (32x32) SME2 FMOPA FP16xFP16 -> FP32 over one M-strip (1..=32 rows) and
- * all 32-col B panels covering n_cols output columns (exact ascending-K reduction).
+ * 4-ZA-tile (32x32) SME2 FMOPA FP16xFP16 -> FP32 over a shard of consecutive 32-row
+ * M-strips (`rows` total, strip s packed at a_strips + s * k2_steps * 64) and all 32-col
+ * B panels covering n_cols output columns, inside ONE streaming-mode entry. Every output
+ * element is one za32 tile lane reduced in strictly ascending K, so results do not depend
+ * on how rows are split into shards.
  */
 __arm_locally_streaming __arm_new("za")
-void vorpal_sme2_f16f32_mstrip(
-    const __fp16 *a_strip,
+void vorpal_sme2_f16f32_shard(
+    const __fp16 *a_strips,
     const __fp16 *b_panels,
     size_t k2_steps,
-    size_t m_rem,
+    size_t rows,
     size_t n_cols,
     float *out,
     size_t ldc
@@ -327,44 +330,50 @@ void vorpal_sme2_f16f32_mstrip(
   svbool_t pg32 = svptrue_b32();
   size_t panel_elems = k2_steps * 64;
   size_t n_tiles = (n_cols + 31) / 32;
-  uint32_t m0 = (uint32_t)(m_rem < 16 ? m_rem : 16);
-  uint32_t m1 = (uint32_t)(m_rem > 16 ? m_rem - 16 : 0);
 
-  for (size_t nt = 0; nt < n_tiles; ++nt) {
-    const __fp16 *bp = b_panels + nt * panel_elems;
-    svzero_za();
-    for (size_t k2 = 0; k2 < k2_steps; ++k2) {
-      size_t off = k2 * 64;
-      svfloat16_t va0 = svld1_f16(pg16, a_strip + off);
-      svfloat16_t va1 = svld1_f16(pg16, a_strip + off + 32);
-      svfloat16_t vb0 = svld1_f16(pg16, bp + off);
-      svfloat16_t vb1 = svld1_f16(pg16, bp + off + 32);
-      svmopa_za32_f16_m(0, pg16, pg16, va0, vb0);
-      svmopa_za32_f16_m(1, pg16, pg16, va0, vb1);
-      svmopa_za32_f16_m(2, pg16, pg16, va1, vb0);
-      svmopa_za32_f16_m(3, pg16, pg16, va1, vb1);
-    }
-    size_t col = nt * 32;
-    float *col_out = out + col;
-    if (col + 32 <= n_cols) {
-      for (uint32_t r = 0; r < m0; ++r) {
-        svst1_f32(pg32, col_out + r * ldc,      svread_hor_za32_f32_m(svundef_f32(), pg32, 0, r));
-        svst1_f32(pg32, col_out + r * ldc + 16, svread_hor_za32_f32_m(svundef_f32(), pg32, 1, r));
+  for (size_t r0 = 0; r0 < rows; r0 += 32) {
+    const __fp16 *a_strip = a_strips + (r0 / 32) * panel_elems;
+    size_t m_rem = rows - r0 < 32 ? rows - r0 : 32;
+    uint32_t m0 = (uint32_t)(m_rem < 16 ? m_rem : 16);
+    uint32_t m1 = (uint32_t)(m_rem > 16 ? m_rem - 16 : 0);
+    float *strip_out = out + r0 * ldc;
+
+    for (size_t nt = 0; nt < n_tiles; ++nt) {
+      const __fp16 *bp = b_panels + nt * panel_elems;
+      svzero_za();
+      for (size_t k2 = 0; k2 < k2_steps; ++k2) {
+        size_t off = k2 * 64;
+        svfloat16_t va0 = svld1_f16(pg16, a_strip + off);
+        svfloat16_t va1 = svld1_f16(pg16, a_strip + off + 32);
+        svfloat16_t vb0 = svld1_f16(pg16, bp + off);
+        svfloat16_t vb1 = svld1_f16(pg16, bp + off + 32);
+        svmopa_za32_f16_m(0, pg16, pg16, va0, vb0);
+        svmopa_za32_f16_m(1, pg16, pg16, va0, vb1);
+        svmopa_za32_f16_m(2, pg16, pg16, va1, vb0);
+        svmopa_za32_f16_m(3, pg16, pg16, va1, vb1);
       }
-      for (uint32_t r = 0; r < m1; ++r) {
-        svst1_f32(pg32, col_out + (r + 16) * ldc,      svread_hor_za32_f32_m(svundef_f32(), pg32, 2, r));
-        svst1_f32(pg32, col_out + (r + 16) * ldc + 16, svread_hor_za32_f32_m(svundef_f32(), pg32, 3, r));
-      }
-    } else {
-      svbool_t pn0 = svwhilelt_b32((uint64_t)col, (uint64_t)n_cols);
-      svbool_t pn1 = svwhilelt_b32((uint64_t)(col + 16), (uint64_t)n_cols);
-      for (uint32_t r = 0; r < m0; ++r) {
-        svst1_f32(pn0, col_out + r * ldc,      svread_hor_za32_f32_m(svundef_f32(), pg32, 0, r));
-        svst1_f32(pn1, col_out + r * ldc + 16, svread_hor_za32_f32_m(svundef_f32(), pg32, 1, r));
-      }
-      for (uint32_t r = 0; r < m1; ++r) {
-        svst1_f32(pn0, col_out + (r + 16) * ldc,      svread_hor_za32_f32_m(svundef_f32(), pg32, 2, r));
-        svst1_f32(pn1, col_out + (r + 16) * ldc + 16, svread_hor_za32_f32_m(svundef_f32(), pg32, 3, r));
+      size_t col = nt * 32;
+      float *col_out = strip_out + col;
+      if (col + 32 <= n_cols) {
+        for (uint32_t r = 0; r < m0; ++r) {
+          svst1_f32(pg32, col_out + r * ldc,      svread_hor_za32_f32_m(svundef_f32(), pg32, 0, r));
+          svst1_f32(pg32, col_out + r * ldc + 16, svread_hor_za32_f32_m(svundef_f32(), pg32, 1, r));
+        }
+        for (uint32_t r = 0; r < m1; ++r) {
+          svst1_f32(pg32, col_out + (r + 16) * ldc,      svread_hor_za32_f32_m(svundef_f32(), pg32, 2, r));
+          svst1_f32(pg32, col_out + (r + 16) * ldc + 16, svread_hor_za32_f32_m(svundef_f32(), pg32, 3, r));
+        }
+      } else {
+        svbool_t pn0 = svwhilelt_b32((uint64_t)col, (uint64_t)n_cols);
+        svbool_t pn1 = svwhilelt_b32((uint64_t)(col + 16), (uint64_t)n_cols);
+        for (uint32_t r = 0; r < m0; ++r) {
+          svst1_f32(pn0, col_out + r * ldc,      svread_hor_za32_f32_m(svundef_f32(), pg32, 0, r));
+          svst1_f32(pn1, col_out + r * ldc + 16, svread_hor_za32_f32_m(svundef_f32(), pg32, 1, r));
+        }
+        for (uint32_t r = 0; r < m1; ++r) {
+          svst1_f32(pn0, col_out + (r + 16) * ldc,      svread_hor_za32_f32_m(svundef_f32(), pg32, 2, r));
+          svst1_f32(pn1, col_out + (r + 16) * ldc + 16, svread_hor_za32_f32_m(svundef_f32(), pg32, 3, r));
+        }
       }
     }
   }
