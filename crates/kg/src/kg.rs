@@ -1694,43 +1694,45 @@ impl Kg {
     let (start, end) = (bounds.row_starts[k] as usize, bounds.row_starts[k + 1] as usize);
     let rows = end - start;
 
-    let slice_u8 = |col: usize| -> io::Result<Vec<u8>> {
+    // Columns borrow straight from the sealed segment; only the three heap-offset columns,
+    // which rebase below, are copied.
+    let slice_u8 = |col: usize| -> io::Result<&[u8]> {
       let view = segment
         .column_at(col)
         .ok_or_else(|| io::Error::other("column vanished mid-save"))?;
       let all = view
         .as_slice::<u8>()
         .ok_or_else(|| io::Error::other("column not sliceable"))?;
-      Ok(all[start..end].to_vec())
+      Ok(&all[start..end])
     };
-    let slice_u32 = |col: usize| -> io::Result<Vec<u32>> {
+    let slice_u32 = |col: usize| -> io::Result<&[u32]> {
       let view = segment
         .column_at(col)
         .ok_or_else(|| io::Error::other("column vanished mid-save"))?;
       let all = view
         .as_slice::<u32>()
         .ok_or_else(|| io::Error::other("column not sliceable"))?;
-      Ok(all[start..end].to_vec())
+      Ok(&all[start..end])
     };
-    let slice_u64 = |col: usize| -> io::Result<Vec<u64>> {
+    let slice_u64 = |col: usize| -> io::Result<&[u64]> {
       let view = segment
         .column_at(col)
         .ok_or_else(|| io::Error::other("column vanished mid-save"))?;
       let all = view
         .as_slice::<u64>()
         .ok_or_else(|| io::Error::other("column not sliceable"))?;
-      Ok(all[start..end].to_vec())
+      Ok(&all[start..end])
     };
     let col_or = |col: Option<usize>, what: &str| -> io::Result<usize> {
       col.ok_or_else(|| io::Error::other(format!("sealed segment missing {what}")))
     };
 
     let kind = slice_u8(cols.kind)?;
-    let mut name_off = slice_u32(cols.name_off)?;
+    let mut name_off = slice_u32(cols.name_off)?.to_vec();
     let name_len = slice_u32(cols.name_len)?;
-    let mut path_off = slice_u32(cols.path_off)?;
+    let mut path_off = slice_u32(cols.path_off)?.to_vec();
     let path_len = slice_u32(cols.path_len)?;
-    let mut sig_off = slice_u32(cols.sig_off)?;
+    let mut sig_off = slice_u32(cols.sig_off)?.to_vec();
     let sig_len = slice_u32(cols.sig_len)?;
     let content_hash = slice_u64(cols.content_hash)?;
     let eid_lo = slice_u64(col_or(cols.eid_lo, "eid_lo")?)?;
@@ -1783,20 +1785,20 @@ impl Kg {
 
     let mut builder = SegmentBuilder::new(0);
     let build_err = |_| io::Error::other("bucket slab build failed");
-    builder.add_u8("kind", &kind).map_err(build_err)?;
+    builder.add_u8("kind", kind).map_err(build_err)?;
     builder.add_u32("name_off", &name_off).map_err(build_err)?;
-    builder.add_u32("name_len", &name_len).map_err(build_err)?;
+    builder.add_u32("name_len", name_len).map_err(build_err)?;
     builder.add_u32("path_off", &path_off).map_err(build_err)?;
-    builder.add_u32("path_len", &path_len).map_err(build_err)?;
+    builder.add_u32("path_len", path_len).map_err(build_err)?;
     builder.add_u32("sig_off", &sig_off).map_err(build_err)?;
-    builder.add_u32("sig_len", &sig_len).map_err(build_err)?;
-    builder.add_u64("content_hash", &content_hash).map_err(build_err)?;
-    builder.add_u64("eid_lo", &eid_lo).map_err(build_err)?;
-    builder.add_u64("eid_hi", &eid_hi).map_err(build_err)?;
-    builder.add_u8("flags", &flags).map_err(build_err)?;
-    builder.add_u32("span_start", &span_start).map_err(build_err)?;
-    builder.add_u32("span_end", &span_end).map_err(build_err)?;
-    builder.add_u32("scc_size", &scc_size).map_err(build_err)?;
+    builder.add_u32("sig_len", sig_len).map_err(build_err)?;
+    builder.add_u64("content_hash", content_hash).map_err(build_err)?;
+    builder.add_u64("eid_lo", eid_lo).map_err(build_err)?;
+    builder.add_u64("eid_hi", eid_hi).map_err(build_err)?;
+    builder.add_u8("flags", flags).map_err(build_err)?;
+    builder.add_u32("span_start", span_start).map_err(build_err)?;
+    builder.add_u32("span_end", span_end).map_err(build_err)?;
+    builder.add_u32("scc_size", scc_size).map_err(build_err)?;
     let vseg = builder.build().map_err(build_err)?;
     let vseg_digest = xxhash_rust::xxh3::xxh3_64(&vseg);
     let heap_digest = xxhash_rust::xxh3::xxh3_64(&self.heaps[0][heap_start..heap_end]);
