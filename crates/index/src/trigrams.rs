@@ -447,36 +447,33 @@ pub fn heal(generation_dir: &Path) -> std::io::Result<Option<HealReport>> {
     return Ok(Some(report));
   }
   vorpal_kg::phase_stamp(&format!("trigrams heal: {} of {} buckets", uncovered.len(), buckets));
-  // Buckets are rebuilt a chunk at a time and written as each chunk completes, so the
-  // working set is a few buckets' postings, not the corpus's (measured 2.4 GB RSS on the
-  // kernel when every bucket was held before the write; the chunked heal holds ~8).
-  // Buckets heal in parallel, each sequential over its files with one pooled scratch;
-  // a chunk's rows commit to the TOC together so an interrupted heal leaves a consistent
-  // family behind.
-  const CHUNK: usize = 16;
+  // Every bucket writes its slab as soon as it is built and keeps only its small TOC row,
+  // so the working set is one pooled scratch per concurrently healing bucket — never the
+  // corpus's postings (measured 2.4 GB RSS on the kernel when every bucket was held
+  // before the write). Buckets heal in parallel, each sequential over its files; all
+  // rows commit to the TOC together, so an interrupted heal leaves the previous family
+  // in force and the next heal rebuilds what it lacks.
   let pool: Mutex<Vec<HealScratch>> = Mutex::new(Vec::new());
-  for chunk in uncovered.chunks(CHUNK) {
-    let healed: std::io::Result<Vec<(trigramstore::HealRow, u64)>> = chunk
-      .par_iter()
-      .map(|&k| {
-        let mut scratch = pool.lock().unwrap_or_else(|p| p.into_inner()).pop().unwrap_or_default();
-        let result = heal_bucket(generation_dir, &pack, &root, k, folds[k as usize], &mut scratch);
-        pool.lock().unwrap_or_else(|p| p.into_inner()).push(scratch);
-        result
-      })
-      .collect();
-    let healed = healed?;
-    for (row, unindexed) in &healed {
-      report.files += u64::from(row.files);
-      report.unindexed += unindexed;
-      report.postings += row.postings;
-    }
-    report.rebuilt_buckets += healed.len() as u32;
-    vorpal_kg::phase_stamp(&format!("trigrams heal: chunk written ({} buckets)", healed.len()));
-    let rows: Vec<trigramstore::HealRow> = healed.into_iter().map(|(row, _)| row).collect();
-    trigramstore::heal_commit_rows(generation_dir, buckets, &folds, &rows)?;
-    vorpal_kg::phase_stamp("trigrams heal: chunk committed");
+  let healed: Vec<(trigramstore::HealRow, u64)> = uncovered
+    .par_iter()
+    .map(|&k| {
+      let mut scratch = pool.lock().unwrap_or_else(|p| p.into_inner()).pop().unwrap_or_default();
+      let result = heal_bucket(generation_dir, &pack, &root, k, folds[k as usize], &mut scratch);
+      pool.lock().unwrap_or_else(|p| p.into_inner()).push(scratch);
+      result
+    })
+    .collect::<std::io::Result<_>>()?;
+  drop(pool);
+  for (row, unindexed) in &healed {
+    report.files += u64::from(row.files);
+    report.unindexed += unindexed;
+    report.postings += row.postings;
   }
+  report.rebuilt_buckets = healed.len() as u32;
+  vorpal_kg::phase_stamp(&format!("trigrams heal: {} buckets written", healed.len()));
+  let rows: Vec<trigramstore::HealRow> = healed.into_iter().map(|(row, _)| row).collect();
+  trigramstore::heal_commit_rows(generation_dir, buckets, &folds, &rows)?;
+  vorpal_kg::phase_stamp("trigrams heal: committed");
   invalidate(generation_dir);
   report.secs = started.elapsed().as_secs_f64();
   vorpal_kg::phase_stamp(&format!(
