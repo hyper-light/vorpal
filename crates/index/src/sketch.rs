@@ -1242,15 +1242,54 @@ pub(crate) fn extract_string_tokens(bytes: &[u8], span: (usize, usize)) -> Vec<S
   out
 }
 
+/// Every node's referential in-degree (the [`Kg::in_degree_referential`] edge families),
+/// saturated at `hub_cutoff + 1`: exact for every non-hub and `> hub_cutoff` exactly for
+/// hubs. One pass over the CSC type tags, so per-edge hub checks never rescan a hub's row.
+fn bounded_referential_in_degrees(kg: &Kg, hub_cutoff: usize) -> Vec<u32> {
+  let cap = (hub_cutoff.min(u32::MAX as usize - 1) as u32) + 1;
+  (0..kg.node_count())
+    .into_par_iter()
+    .map(|id| {
+      let mut count = 0u32;
+      for &tag in kg.in_edge_types_of(NodeId::new(id as u64)) {
+        if matches!(
+          EdgeType(tag).base(),
+          EdgeType::CALLS
+            | EdgeType::REFERENCES
+            | EdgeType::IMPORTS
+            | EdgeType::IMPLEMENTS
+            | EdgeType::OF_TYPE
+            | EdgeType::OVERRIDES
+            | EdgeType::REQUESTS
+            | EdgeType::NOTIFIES
+        ) {
+          count += 1;
+          if count >= cap {
+            break;
+          }
+        }
+      }
+      count
+    })
+    .collect()
+}
+
+/// `id`'s referential in-degree from [`bounded_referential_in_degrees`]: exact up to the
+/// hub cutoff, `hub_cutoff + 1` past it.
+#[inline]
+fn bounded_in_degree(ref_in_deg: &[u32], id: NodeId) -> usize {
+  ref_in_deg.get(id.raw() as usize).copied().unwrap_or(0) as usize
+}
+
 /// Top non-hub callees of `id`: outgoing `CALLS` targets with referential in-degree ≤
 /// `hub_cutoff`, sorted by `(in_degree_referential asc, target_id asc)`, deduped by name.
-fn non_hub_callees(kg: &Kg, id: NodeId, hub_cutoff: usize) -> Vec<String> {
+fn non_hub_callees(kg: &Kg, ref_in_deg: &[u32], id: NodeId, hub_cutoff: usize) -> Vec<String> {
   let mut targets: Vec<(usize, u64, String)> = Vec::new();
   for (target, _) in kg.outgoing_with_confidence(id, EdgeType::CALLS) {
     if target == id {
       continue;
     }
-    let deg = kg.in_degree_referential(target);
+    let deg = bounded_in_degree(ref_in_deg, target);
     if deg > hub_cutoff {
       continue;
     }
@@ -1356,6 +1395,7 @@ fn is_anchor_noise_token(tok: &str) -> bool {
 /// `rb_erase` ← `remove tree node`, `drop_gil` ← `eval gil thread`).
 fn caller_anchor_tokens(
   kg: &Kg,
+  ref_in_deg: &[u32],
   id: NodeId,
   kind: SymbolKind,
   self_name: &str,
@@ -1410,7 +1450,7 @@ fn caller_anchor_tokens(
             && !view.name.is_empty()
             && view.name != self_name
             && !crate::is_demoted_code_path(view.path)
-            && kg.in_degree_referential(caller) <= hub_cutoff
+            && bounded_in_degree(ref_in_deg, caller) <= hub_cutoff
           {
             sampled_total += 1;
             let is_specific = kg.out_degree(caller) <= MAX_CALLER_OUT_DEGREE;
@@ -1517,6 +1557,7 @@ fn container_members(kg: &Kg, id: NodeId, self_name: &str) -> Vec<String> {
 /// deduplicating against tokens already present in `signature` so the surface stays crisp.
 fn non_hub_type_refs(
   kg: &Kg,
+  ref_in_deg: &[u32],
   id: NodeId,
   self_name: &str,
   signature: &str,
@@ -1542,7 +1583,7 @@ fn non_hub_type_refs(
     if tid == id {
       continue;
     }
-    let deg = kg.in_degree_referential(tid);
+    let deg = bounded_in_degree(ref_in_deg, tid);
     if deg > hub_cutoff {
       continue;
     }
@@ -2287,6 +2328,7 @@ impl SketchSidecar {
     vorpal_kg::phase_stamp("sketch: build start");
     let node_count = kg.node_count();
     let hub_cutoff = callee_hub_cutoff(node_count);
+    let ref_in_deg = bounded_referential_in_degrees(kg, hub_cutoff);
     let runs = crate::cached_runs(kg, Some(dir));
     let pack = crate::cached_pack(dir);
     let embed_root = crate::embedding_root(kg);
@@ -2371,7 +2413,7 @@ impl SketchSidecar {
               } else {
                 continue;
               };
-              let callees = non_hub_callees(kg, node, hub_cutoff);
+              let callees = non_hub_callees(kg, &ref_in_deg, node, hub_cutoff);
               let mut sketch = doc.clone();
               for callee in callees.iter().take(4) {
                 sketch.push(' ');
@@ -2431,8 +2473,8 @@ impl SketchSidecar {
 
             let own_words = doc.split_whitespace().count();
             let rich_doc = own_words >= 8;
-            let mut callees = non_hub_callees(kg, node, hub_cutoff);
-            let mut callers = caller_anchor_tokens(kg, node, kind, self_name, hub_cutoff);
+            let mut callees = non_hub_callees(kg, &ref_in_deg, node, hub_cutoff);
+            let mut callers = caller_anchor_tokens(kg, &ref_in_deg, node, kind, self_name, hub_cutoff);
             if rich_doc {
               // Preserve crisp Field-2 BM25F length normalization on well-documented APIs
               // (`d_lookup`, `skb_clone`, `PyObject_Str`, `folio_mark_dirty`) while still
@@ -2463,7 +2505,7 @@ impl SketchSidecar {
                   | SymbolKind::Struct
                   | SymbolKind::Class
               ) {
-              non_hub_type_refs(kg, node, self_name, sig_str, hub_cutoff)
+              non_hub_type_refs(kg, &ref_in_deg, node, self_name, sig_str, hub_cutoff)
             } else {
               Vec::new()
             };
@@ -2494,7 +2536,7 @@ impl SketchSidecar {
             let body_comments = if is_primary_def
               && !path_is_demoted
               && own_words < 5
-              && kg.in_degree_referential(node) >= 1
+              && bounded_in_degree(&ref_in_deg, node) >= 1
               && let Some(b) = bytes
               && end > start
             {
@@ -2686,10 +2728,15 @@ impl SketchSidecar {
               .iter()
               .any(|ct| ct.len() >= 3 && self_toks.iter().any(|st| st == ct))
           });
-          let deg = kg.in_degree_referential(target);
-          if !shares_tok && deg > hub_cutoff {
+          let bounded = bounded_in_degree(&ref_in_deg, target);
+          if !shares_tok && bounded > hub_cutoff {
             continue;
           }
+          let deg = if bounded > hub_cutoff {
+            kg.in_degree_referential(target)
+          } else {
+            bounded
+          };
           if !same_file && !shares_tok && out_deg > 2 {
             continue;
           }
@@ -3169,4 +3216,94 @@ mod tests {
     let _ = fs::remove_dir_all(&base);
   }
 
+
+  use vorpal_kg::{KgWriter, NodeDef};
+
+  fn define(w: &mut KgWriter, kind: SymbolKind, name: &str, entity_path: &str) -> NodeId {
+    w.define(NodeDef {
+      kind,
+      name,
+      entity_path,
+      path: "src/graph.c",
+      signature: "",
+      exported: true,
+      content_hash: 1,
+      span: (0, 0),
+    })
+  }
+
+  #[test]
+  fn bounded_referential_in_degrees_are_exact_up_to_the_cutoff_and_saturate_past_it() {
+    let mut w = KgWriter::new();
+    let file = define(&mut w, SymbolKind::File, "graph.c", "graph.c");
+    let hub = define(&mut w, SymbolKind::Function, "hub", "hub");
+    let mid = define(&mut w, SymbolKind::Function, "mid", "mid");
+    let quiet = define(&mut w, SymbolKind::Function, "quiet", "quiet");
+    let owner = define(&mut w, SymbolKind::Struct, "owner", "owner");
+    let callers: Vec<NodeId> = (0..70)
+      .map(|i| {
+        let name = format!("caller_{i}");
+        define(&mut w, SymbolKind::Function, &name, &name)
+      })
+      .collect();
+    for &node in [hub, mid, quiet].iter().chain(&callers) {
+      w.add_edge(file, node, EdgeType::DEFINES);
+    }
+    // hub: 70 distinct callers + 2 repeated calls + REFERENCES + confidence-tagged IMPORTS = 74.
+    for &c in &callers {
+      w.add_edge(c, hub, EdgeType::CALLS.with_confidence(100));
+    }
+    w.add_edge(callers[0], hub, EdgeType::CALLS);
+    w.add_edge(callers[0], hub, EdgeType::CALLS);
+    w.add_edge(callers[1], hub, EdgeType::REFERENCES);
+    w.add_edge(callers[2], hub, EdgeType::IMPORTS.with_confidence(90));
+    w.add_edge(callers[1], hub, EdgeType::DATA_FLOWS);
+    w.add_edge(mid, hub, EdgeType::SIMILAR_TO);
+    w.add_edge(mid, hub, EdgeType::CHANGES_WITH);
+    w.add_edge(owner, hub, EdgeType::HAS_METHOD);
+    // mid: one edge from each remaining referential family = 6.
+    w.add_edge(callers[0], mid, EdgeType::CALLS);
+    w.add_edge(callers[1], mid, EdgeType::OF_TYPE);
+    w.add_edge(callers[2], mid, EdgeType::OVERRIDES.with_confidence(50));
+    w.add_edge(callers[3], mid, EdgeType::IMPLEMENTS);
+    w.add_edge(callers[4], mid, EdgeType::REQUESTS);
+    w.add_edge(callers[5], mid, EdgeType::NOTIFIES);
+    // quiet: non-referential in-edges only.
+    w.add_edge(callers[0], quiet, EdgeType::DATA_FLOWS);
+    w.add_edge(mid, quiet, EdgeType::SIMILAR_TO);
+    w.add_edge(mid, quiet, EdgeType::CHANGES_WITH);
+    w.add_edge(owner, quiet, EdgeType::HAS_FIELD);
+    let kg = w.seal();
+
+    assert_eq!(kg.in_degree_referential(hub), 74);
+    assert_eq!(kg.in_degree_referential(mid), 6);
+    assert_eq!(kg.in_degree_referential(quiet), 0);
+    assert_eq!(kg.in_degree(quiet), 5);
+
+    let at = |cutoff: usize, node: NodeId| {
+      bounded_referential_in_degrees(&kg, cutoff)[node.raw() as usize]
+    };
+    assert_eq!(at(64, hub), 65, "a hub saturates at cutoff + 1");
+    assert_eq!(at(73, hub), 74, "one past the cutoff still reads as a hub");
+    assert_eq!(at(74, hub), 74, "at the cutoff the degree is exact");
+    assert_eq!(at(1000, hub), 74);
+    assert_eq!(at(0, hub), 1);
+    assert_eq!(at(5, mid), 6);
+    assert_eq!(at(6, mid), 6);
+    assert_eq!(at(1000, quiet), 0, "non-referential families never count");
+    assert_eq!(at(usize::MAX, hub), 74, "the cap cannot overflow");
+
+    for cutoff in [0, 1, 5, 6, 7, 64, 72, 73, 74, 75, 1000, usize::MAX] {
+      let bounded = bounded_referential_in_degrees(&kg, cutoff);
+      assert_eq!(bounded.len(), kg.node_count());
+      for raw in 0..kg.node_count() as u64 {
+        let exact = kg.in_degree_referential(NodeId::new(raw));
+        assert_eq!(
+          bounded[raw as usize] as usize,
+          exact.min(cutoff.saturating_add(1)),
+          "node {raw} at cutoff {cutoff}"
+        );
+      }
+    }
+  }
 }
