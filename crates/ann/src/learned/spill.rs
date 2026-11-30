@@ -43,28 +43,41 @@ fn unpack_pair(key: u64) -> (u32, u32) {
 }
 
 /// Deterministic base-256 LSD radix sort over packed `u64` pair keys `((a << 32) | b)`.
-/// Computes all 8 byte histograms in a single pass and skips any byte position where all
-/// keys share the same value (for vocab < 65,536 only 4 passes run; for < 16M only 6).
-/// Bit-identical to `slice::sort_unstable` and reuses caller-provided `scratch`.
+/// Computes all 8 byte histograms in a single unrolled pass and skips any byte position
+/// where all keys share the same value. Bit-identical to `slice::sort_unstable` and reuses
+/// caller-provided `scratch`.
 pub(crate) fn radix_sort_u64(keys: &mut Vec<u64>, scratch: &mut Vec<u64>) {
   let n = keys.len();
   if n < 256 {
     keys.sort_unstable();
     return;
   }
-  let mut hist = [[0usize; 256]; 8];
+  let mut h0 = [0usize; 256];
+  let mut h1 = [0usize; 256];
+  let mut h2 = [0usize; 256];
+  let mut h3 = [0usize; 256];
+  let mut h4 = [0usize; 256];
+  let mut h5 = [0usize; 256];
+  let mut h6 = [0usize; 256];
+  let mut h7 = [0usize; 256];
   for &k in keys.iter() {
-    for (pass, bucket) in hist.iter_mut().enumerate() {
-      bucket[((k >> (pass * 8)) & 0xFF) as usize] += 1;
-    }
+    h0[(k & 0xFF) as usize] += 1;
+    h1[((k >> 8) & 0xFF) as usize] += 1;
+    h2[((k >> 16) & 0xFF) as usize] += 1;
+    h3[((k >> 24) & 0xFF) as usize] += 1;
+    h4[((k >> 32) & 0xFF) as usize] += 1;
+    h5[((k >> 40) & 0xFF) as usize] += 1;
+    h6[((k >> 48) & 0xFF) as usize] += 1;
+    h7[((k >> 56) & 0xFF) as usize] += 1;
   }
+  let hists = [&h0, &h1, &h2, &h3, &h4, &h5, &h6, &h7];
   scratch.resize(n, 0);
   let mut in_scratch = false;
-  for (pass, bucket) in hist.iter().enumerate() {
+  for (pass, bucket) in hists.iter().enumerate() {
     let shift = pass * 8;
     let first_byte = ((if in_scratch { scratch[0] } else { keys[0] }) >> shift) & 0xFF;
     if bucket[first_byte as usize] == n {
-      continue; // constant byte across all keys — skip pass
+      continue;
     }
     let mut offsets = [0usize; 256];
     let mut sum = 0usize;
@@ -87,6 +100,66 @@ pub(crate) fn radix_sort_u64(keys: &mut Vec<u64>, scratch: &mut Vec<u64>) {
   if in_scratch {
     std::mem::swap(keys, scratch);
   }
+}
+
+/// 11-bit LSD radix sort over compact 44-bit packed `(lo << 22) | hi` keys (`id_bound <= 2^22`):
+/// runs at most 4 passes instead of 6 with L1-resident 2048-entry histograms.
+fn radix_sort_u44(keys: &mut Vec<u64>, scratch: &mut Vec<u64>) {
+  const RADIX: usize = 1 << 11;
+  const MASK: u64 = (RADIX - 1) as u64;
+  let n = keys.len();
+  if n < 512 {
+    keys.sort_unstable();
+    return;
+  }
+  let mut h0 = vec![0usize; RADIX];
+  let mut h1 = vec![0usize; RADIX];
+  let mut h2 = vec![0usize; RADIX];
+  let mut h3 = vec![0usize; RADIX];
+  for &k in keys.iter() {
+    h0[(k & MASK) as usize] += 1;
+    h1[((k >> 11) & MASK) as usize] += 1;
+    h2[((k >> 22) & MASK) as usize] += 1;
+    h3[((k >> 33) & MASK) as usize] += 1;
+  }
+  let hists = [&h0, &h1, &h2, &h3];
+  scratch.resize(n, 0);
+  let mut in_scratch = false;
+  let mut offsets = vec![0usize; RADIX];
+  for (pass, bucket) in hists.iter().enumerate() {
+    let shift = pass * 11;
+    let first_digit = ((if in_scratch { scratch[0] } else { keys[0] }) >> shift) & MASK;
+    if bucket[first_digit as usize] == n {
+      continue;
+    }
+    let mut sum = 0usize;
+    for b in 0..RADIX {
+      offsets[b] = sum;
+      sum += bucket[b];
+    }
+    let (src, dst): (&[u64], &mut [u64]) = if in_scratch {
+      (scratch.as_slice(), keys.as_mut_slice())
+    } else {
+      (keys.as_slice(), scratch.as_mut_slice())
+    };
+    for &k in src {
+      let b = ((k >> shift) & MASK) as usize;
+      dst[offsets[b]] = k;
+      offsets[b] += 1;
+    }
+    in_scratch = !in_scratch;
+  }
+  if in_scratch {
+    std::mem::swap(keys, scratch);
+  }
+}
+
+fn spill_writer_cap(page_bytes: usize) -> usize {
+  page_bytes.saturating_mul(64).max(1 << 20)
+}
+
+fn spill_reader_cap(page_bytes: usize) -> usize {
+  page_bytes.saturating_mul(4).max(64 * 1024)
 }
 
 /// Derive the event-buffer capacity (in events) for an expected total: `√N` balanced
@@ -180,7 +253,7 @@ impl SpillCounter {
     if self.writer.is_none() {
       let file = File::create(&self.scratch_path)
         .map_err(|e| format!("creating spill scratch {}: {e}", self.scratch_path.display()))?;
-      self.writer = Some(BufWriter::new(file));
+      self.writer = Some(BufWriter::with_capacity(spill_writer_cap(self.page_bytes), file));
     }
     let writer = self
       .writer
@@ -324,7 +397,7 @@ fn compact_to_fan_in(
           let path = name_base.with_extension(format!("m{level}_{group_index}"));
           let file = File::create(&path)
             .map_err(|e| format!("creating merge level {}: {e}", path.display()))?;
-          let mut writer = BufWriter::new(file);
+          let mut writer = BufWriter::with_capacity(spill_writer_cap(page_bytes), file);
           let mut cursors = Vec::with_capacity(group.len());
           for run in *group {
             let source = files
@@ -468,7 +541,7 @@ impl RunCursor {
       .seek(SeekFrom::Start(offset))
       .map_err(|e| format!("seeking run: {e}"))?;
     let mut cursor = RunCursor {
-      reader: BufReader::with_capacity(page_bytes.max(RECORD_BYTES), file),
+      reader: BufReader::with_capacity(spill_reader_cap(page_bytes), file),
       remaining: records,
       head: None,
     };
@@ -487,9 +560,12 @@ impl RunCursor {
       .read_exact(&mut record)
       .map_err(|e| format!("reading spill record: {e}"))?;
     self.remaining -= 1;
-    let a = u32::from_le_bytes(record[0..4].try_into().map_err(|_| "record slice")?);
-    let b = u32::from_le_bytes(record[4..8].try_into().map_err(|_| "record slice")?);
-    let count = u64::from_le_bytes(record[8..16].try_into().map_err(|_| "record slice")?);
+    let a = u32::from_le_bytes([record[0], record[1], record[2], record[3]]);
+    let b = u32::from_le_bytes([record[4], record[5], record[6], record[7]]);
+    let count = u64::from_le_bytes([
+      record[8], record[9], record[10], record[11], record[12], record[13], record[14],
+      record[15],
+    ]);
     self.head = Some((a, b, count));
     Ok(())
   }
@@ -527,7 +603,7 @@ impl Iterator for PairIter<'_> {
 /// summation order cannot change a single bit.
 struct RunMerge {
   cursors: Vec<RunCursor>,
-  heap: std::collections::BinaryHeap<std::cmp::Reverse<((u32, u32), usize)>>,
+  heap: std::collections::BinaryHeap<std::cmp::Reverse<(u64, usize)>>,
 }
 
 impl RunMerge {
@@ -535,7 +611,7 @@ impl RunMerge {
     let mut heap = std::collections::BinaryHeap::with_capacity(cursors.len());
     for (index, cursor) in cursors.iter().enumerate() {
       if let Some((a, b, _)) = cursor.head {
-        heap.push(std::cmp::Reverse(((a, b), index)));
+        heap.push(std::cmp::Reverse((pack_pair(a, b), index)));
       }
     }
     RunMerge { cursors, heap }
@@ -561,10 +637,11 @@ impl RunMerge {
       total += count;
       cursor.advance()?;
       if let Some((a, b, _)) = cursor.head {
-        self.heap.push(std::cmp::Reverse(((a, b), index)));
+        self.heap.push(std::cmp::Reverse((pack_pair(a, b), index)));
       }
     }
-    Ok(Some((key.0, key.1, total)))
+    let (a, b) = unpack_pair(key);
+    Ok(Some((a, b, total)))
   }
 }
 
@@ -609,7 +686,7 @@ pub fn count_ranges<F>(
   emit: F,
 ) -> Result<SpilledCounts, String>
 where
-  F: Fn(usize, &mut dyn FnMut(u32, u32)) + Sync,
+  F: Fn(usize, &mut dyn FnMut(u32, u32)) -> Result<(), String> + Sync,
 {
   use rayon::prelude::*;
   let page_bytes = page_bytes.max(RECORD_BYTES);
@@ -621,6 +698,7 @@ where
     files: Vec<PathBuf>,
     writers: Vec<Mutex<(BufWriter<File>, u64)>>,
   }
+  let writer_cap = spill_writer_cap(page_bytes);
   let mut files = Vec::with_capacity(pool_size);
   let mut writers = Vec::with_capacity(pool_size);
   for slot in 0..pool_size {
@@ -628,16 +706,18 @@ where
     let file = File::create(&path)
       .map_err(|e| format!("creating spill scratch {}: {e}", path.display()))?;
     files.push(path);
-    writers.push(Mutex::new((BufWriter::new(file), 0u64)));
+    writers.push(Mutex::new((BufWriter::with_capacity(writer_cap, file), 0u64)));
   }
   let pool = CounterPool { files, writers };
+  let compact_u44 = id_bound <= (1usize << 22);
 
   /// Per rayon SPLIT (bounded ≈ 2×threads by `with_min_len`), reused across every
-  /// range that split processes: pre-sized marginals, cleared-and-reused event & radix
-  /// scratch buffers, and the split's accumulated runs.
+  /// range that split processes: pre-sized marginals, cleared-and-reused event, radix,
+  /// and serialization scratch buffers, plus the split's accumulated runs.
   struct WorkerState {
     buffer: Vec<u64>,
     sort_scratch: Vec<u64>,
+    bytes_buf: Vec<u8>,
     marginals: Vec<u64>,
     total: u64,
     runs: Vec<SegmentRun>,
@@ -646,15 +726,18 @@ where
   let flush_run = |pool: &CounterPool,
                    range: usize,
                    events: &mut Vec<u64>,
-                   sort_scratch: &mut Vec<u64>|
+                   sort_scratch: &mut Vec<u64>,
+                   bytes: &mut Vec<u8>|
    -> Result<Option<SegmentRun>, String> {
     if events.is_empty() {
       return Ok(None);
     }
-    radix_sort_u64(events, sort_scratch);
-    // Serialize the aggregated records locally, then append under the writer lock in
-    // one bounded write (the lock never covers sorting or aggregation).
-    let mut bytes = Vec::with_capacity(events.len().min(1 << 20) * RECORD_BYTES);
+    if compact_u44 {
+      radix_sort_u44(events, sort_scratch);
+    } else {
+      radix_sort_u64(events, sort_scratch);
+    }
+    bytes.clear();
     let mut records = 0u64;
     let mut index = 0usize;
     while index < events.len() {
@@ -664,7 +747,11 @@ where
         run += 1;
         index += 1;
       }
-      let (a, b) = unpack_pair(key);
+      let (a, b) = if compact_u44 {
+        ((key >> 22) as u32, (key & ((1u64 << 22) - 1)) as u32)
+      } else {
+        unpack_pair(key)
+      };
       bytes.extend_from_slice(&a.to_le_bytes());
       bytes.extend_from_slice(&b.to_le_bytes());
       bytes.extend_from_slice(&run.to_le_bytes());
@@ -677,7 +764,7 @@ where
     let offset_records = guard.1;
     guard
       .0
-      .write_all(&bytes)
+      .write_all(bytes)
       .map_err(|e| format!("writing spill run: {e}"))?;
     guard.1 += records;
     Ok(Some(SegmentRun {
@@ -697,6 +784,7 @@ where
       || WorkerState {
         buffer: Vec::new(),
         sort_scratch: Vec::new(),
+        bytes_buf: Vec::new(),
         marginals: vec![0u64; id_bound],
         total: 0,
         runs: Vec::new(),
@@ -708,7 +796,7 @@ where
         }
         state.buffer.clear();
         let mut out_of_bound = false;
-        {
+        let emit_res = {
           let buffer = &mut state.buffer;
           let marginals = &mut state.marginals;
           let total = &mut state.total;
@@ -721,14 +809,29 @@ where
             marginals[lo as usize] += 1;
             marginals[hi as usize] += 1;
             *total += 1;
-            buffer.push(pack_pair(lo, hi));
-          });
+            let key = if compact_u44 {
+              ((lo as u64) << 22) | (hi as u64)
+            } else {
+              pack_pair(lo, hi)
+            };
+            buffer.push(key);
+          })
+        };
+        if let Err(reason) = emit_res {
+          state.error = Some(reason);
+          return state;
         }
         if out_of_bound {
           state.error = Some(format!("event id outside bound {id_bound} (caller invariant)"));
           return state;
         }
-        match flush_run(&pool, range, &mut state.buffer, &mut state.sort_scratch) {
+        match flush_run(
+          &pool,
+          range,
+          &mut state.buffer,
+          &mut state.sort_scratch,
+          &mut state.bytes_buf,
+        ) {
           Ok(Some(run)) => state.runs.push(run),
           Ok(None) => {}
           Err(reason) => state.error = Some(reason),
@@ -741,19 +844,33 @@ where
   // Flush and explicitly drop all writer handles BEFORE compaction so their FDs are
   // released (critical on macOS 256-FD defaults and Windows unlink-while-open semantics).
   let CounterPool { files, writers } = pool;
+  let mut flush_err: Option<String> = None;
   for writer in writers {
-    writer
+    if let Err(e) = writer
       .into_inner()
       .unwrap_or_else(|poisoned| poisoned.into_inner())
       .0
       .flush()
-      .map_err(|e| format!("flushing spill runs: {e}"))?;
+      && flush_err.is_none()
+    {
+      flush_err = Some(format!("flushing spill runs: {e}"));
+    }
+  }
+  let cleanup_files = |paths: &[PathBuf]| {
+    for path in paths {
+      let _ = std::fs::remove_file(path);
+    }
+  };
+  if let Some(reason) = flush_err {
+    cleanup_files(&files);
+    return Err(reason);
   }
   let mut marginals: Vec<u64> = vec![0; id_bound];
   let mut total_events = 0u64;
   let mut runs = Vec::new();
   for worker in &workers {
     if let Some(reason) = &worker.error {
+      cleanup_files(&files);
       return Err(reason.clone());
     }
     runs.extend_from_slice(&worker.runs);
@@ -913,6 +1030,7 @@ mod tests {
           push(a, b);
         }
       }
+      Ok(())
     })
     .unwrap();
 
@@ -947,6 +1065,27 @@ mod tests {
       let mut got = case.clone();
       let mut want = case;
       radix_sort_u64(&mut got, &mut scratch);
+      want.sort_unstable();
+      assert_eq!(got, want);
+    }
+
+    // Compact 44-bit 11-bit LSD radix sort across 0..4 active digits.
+    let mask22 = (1u64 << 22) - 1;
+    let u44_cases: Vec<Vec<u64>> = vec![
+      vec![],
+      vec![99],
+      vec![5; 600],
+      // Low 11 bits only (1 active pass).
+      (0..1_200).map(|_| next() & 0x7FF).collect(),
+      // Full 44-bit keys (all 4 passes active).
+      (0..3_000).map(|_| ((next() & mask22) << 22) | (next() & mask22)).collect(),
+      // 3 active passes (odd pass count forcing buffer swap).
+      (0..1_500).map(|_| (next() & 0x1FFF_FFFF) << 11).collect(),
+    ];
+    for case in u44_cases {
+      let mut got = case.clone();
+      let mut want = case;
+      radix_sort_u44(&mut got, &mut scratch);
       want.sort_unstable();
       assert_eq!(got, want);
     }
@@ -985,10 +1124,27 @@ mod tests {
       for &(a, b) in &events[lo..hi] {
         push(a, b);
       }
+      Ok(())
     })
     .unwrap();
     assert_eq!(collect(&counts), reference(&events));
     counts.delete().unwrap();
+
+    // Propagate emitter errors cleanly and remove all temporary spill files.
+    let err = count_ranges(&dir, 4, 300, 64, 64, |r, push| {
+      if r == 2 {
+        return Err("simulated range read failure".to_string());
+      }
+      push(1, 2);
+      Ok(())
+    })
+    .err()
+    .expect("emitter error must surface");
+    assert!(err.contains("simulated range read failure"), "unexpected error: {err}");
+    assert!(
+      std::fs::read_dir(&dir).unwrap().next().is_none(),
+      "failed count_ranges must clean up scratch spill files"
+    );
     let _ = std::fs::remove_dir_all(&dir);
   }
 }

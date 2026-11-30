@@ -24,8 +24,8 @@ pub const LEARNED_EMBED_VERSION: u32 = 2;
 /// QUERY side — bulk tables stay on the page cache; a kernel-scale model never
 /// materializes per open). Both run the SAME generic pipeline, so their bits agree.
 enum ModelBacking {
-  Owned(LearnedModel),
-  Mapped(ModelView),
+  Owned(Box<LearnedModel>),
+  Mapped(Box<ModelView>),
 }
 
 /// A trained corpus-derived static embedder (docs/wip/SEMANTIC_TIER.md Tier 1).
@@ -38,7 +38,7 @@ impl LearnedStaticEmbedder {
   pub fn new(model: LearnedModel) -> Self {
     Self {
       dim: model.dim,
-      backing: ModelBacking::Owned(model),
+      backing: ModelBacking::Owned(Box::new(model)),
     }
   }
 
@@ -50,7 +50,7 @@ impl LearnedStaticEmbedder {
     Ok((
       Self {
         dim: view.dim(),
-        backing: ModelBacking::Mapped(view),
+        backing: ModelBacking::Mapped(Box::new(view)),
       },
       checksum,
     ))
@@ -63,7 +63,7 @@ impl LearnedStaticEmbedder {
     Ok((
       Self {
         dim: view.dim(),
-        backing: ModelBacking::Mapped(view),
+        backing: ModelBacking::Mapped(Box::new(view)),
       },
       checksum,
     ))
