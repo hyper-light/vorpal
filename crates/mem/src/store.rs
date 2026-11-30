@@ -23,6 +23,26 @@ pub struct MappedStore {
 }
 
 impl MappedStore {
+  /// Map an already-open read-only `file` and apply the resolved policy's access + huge-page
+  /// advice. Mapping by file descriptor survives subsequent renames or unlinks of its path.
+  ///
+  /// # Safety-adjacent note
+  /// mmap of a file is `unsafe` in `memmap2` because concurrent external truncation is UB; the
+  /// caller owns the segment file (append-only, sealed) so this holds by construction (§9.1).
+  pub fn map_open_file(
+    file: &File,
+    kind: StoreKind,
+    access: AccessPattern,
+    hotness: Hotness,
+    policy: &ResourcePolicy,
+  ) -> io::Result<Self> {
+    // SAFETY: sealed append-only segment; not mutated or truncated while mapped (§9.1).
+    let mmap = unsafe { MmapOptions::new().map(file)? };
+    let policy = policy.for_store(kind, access, hotness);
+    apply_advice(&mmap, &policy);
+    Ok(Self { mmap, policy })
+  }
+
   /// Map `path` read-only and apply the resolved policy's access + huge-page advice.
   ///
   /// # Safety-adjacent note
@@ -36,11 +56,7 @@ impl MappedStore {
     policy: &ResourcePolicy,
   ) -> io::Result<Self> {
     let file = File::open(path)?;
-    // SAFETY: sealed append-only segment; not mutated or truncated while mapped (§9.1).
-    let mmap = unsafe { MmapOptions::new().map(&file)? };
-    let policy = policy.for_store(kind, access, hotness);
-    apply_advice(&mmap, &policy);
-    Ok(Self { mmap, policy })
+    Self::map_open_file(&file, kind, access, hotness, policy)
   }
 
   pub fn as_bytes(&self) -> &[u8] {
@@ -312,5 +328,58 @@ mod tests {
       store.advise_dontneed().unwrap();
     }
     let _ = std::fs::remove_file(&path);
+  }
+
+  #[test]
+  fn map_open_file_roundtrips_and_survives_rename_and_unlink() {
+    let rp = tiny_policy();
+    let dir = std::env::temp_dir().join(format!(
+      "vorpal-mem-open-file-{}-{}",
+      std::process::id(),
+      std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let src = dir.join("payload.tmp");
+    let dst = dir.join("payload.bin");
+    {
+      let mut f = File::create(&src).unwrap();
+      f.write_all(b"open-fd-survives-path-loss").unwrap();
+      f.sync_all().unwrap();
+    }
+    let open = File::open(&src).unwrap();
+
+    #[cfg(unix)]
+    {
+      std::fs::rename(&src, &dst).unwrap();
+      assert!(!src.exists());
+      let renamed_store = MappedStore::map_open_file(
+        &open,
+        StoreKind::VectorsFull,
+        AccessPattern::Random,
+        Hotness::Cold,
+        &rp,
+      )
+      .unwrap();
+      assert_eq!(renamed_store.as_bytes(), b"open-fd-survives-path-loss");
+
+      std::fs::remove_file(&dst).unwrap();
+      assert!(!dst.exists());
+    }
+
+    let store = MappedStore::map_open_file(
+      &open,
+      StoreKind::VectorsFull,
+      AccessPattern::Random,
+      Hotness::Cold,
+      &rp,
+    )
+    .unwrap();
+    assert_eq!(store.as_bytes(), b"open-fd-survives-path-loss");
+
+    let _ = std::fs::remove_dir_all(&dir);
   }
 }

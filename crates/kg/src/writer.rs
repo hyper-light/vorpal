@@ -69,47 +69,49 @@ enum HeapStore {
 
 /// Positional exact read without mutating the file cursor, safe for concurrent `&File`
 /// readers across worker threads.
-pub(crate) fn read_exact_at(file: &std::fs::File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+pub(crate) fn read_exact_at(
+  file: &std::fs::File,
+  buf: &mut [u8],
+  offset: u64,
+) -> std::io::Result<()> {
   #[cfg(unix)]
   {
-    use std::os::unix::fs::FileExt;
-    while !buf.is_empty() {
-      let n = file.read_at(buf, offset)?;
-      if n == 0 {
-        return Err(std::io::Error::new(
-          std::io::ErrorKind::UnexpectedEof,
-          "unexpected EOF reading string heap",
-        ));
-      }
-      offset += n as u64;
-      buf = &mut buf[n..];
-    }
-    Ok(())
+    std::os::unix::fs::FileExt::read_exact_at(file, buf, offset)
   }
   #[cfg(windows)]
   {
     use std::os::windows::fs::FileExt;
-    while !buf.is_empty() {
-      let n = file.seek_read(buf, offset)?;
-      if n == 0 {
-        return Err(std::io::Error::new(
-          std::io::ErrorKind::UnexpectedEof,
-          "unexpected EOF reading string heap",
-        ));
+    let mut rem = buf;
+    let mut pos = offset;
+    while !rem.is_empty() {
+      match file.seek_read(rem, pos) {
+        Ok(0) => {
+          return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "unexpected EOF reading string heap",
+          ));
+        }
+        Ok(n) => {
+          pos += n as u64;
+          rem = &mut rem[n..];
+        }
+        Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+        Err(e) => return Err(e),
       }
-      offset += n as u64;
-      buf = &mut buf[n..];
     }
     Ok(())
   }
 }
 
-pub(crate) fn map_heap_file(path: &std::path::Path, len: usize) -> std::io::Result<vorpal_mem::PodColumn<u8>> {
+pub(crate) fn map_heap_file(
+  file: &std::fs::File,
+  len: usize,
+) -> std::io::Result<vorpal_mem::PodColumn<u8>> {
   if len == 0 {
     return Ok(vorpal_mem::PodColumn::from_vec(Vec::new()));
   }
-  let store = std::sync::Arc::new(vorpal_mem::MappedStore::map_file(
-    path,
+  let store = std::sync::Arc::new(vorpal_mem::MappedStore::map_open_file(
+    file,
     vorpal_mem::StoreKind::VectorsFull,
     vorpal_mem::AccessPattern::Random,
     vorpal_mem::Hotness::Cold,
@@ -179,12 +181,12 @@ impl HeapStore {
     match self {
       HeapStore::Ram(heap) => heap,
       HeapStore::Disk {
-        path,
+        file,
         len,
         mapped,
         ..
       } => mapped.get_or_init(|| {
-        map_heap_file(path, *len as usize).expect("lazy mmap of streamed string heap failed")
+        map_heap_file(file, *len as usize).expect("lazy mmap of streamed string heap failed")
       }),
       HeapStore::Streaming { .. } => {
         panic!("read from a streaming writer heap before finalize_streamed_heap")
@@ -699,7 +701,8 @@ impl KgWriter {
         let id = NodeId::new(row as u64);
         let p_off = self.path_off[row];
         let p_len = self.path_len[row];
-        let path = std::str::from_utf8(&bytes[p_off as usize..(p_off + p_len) as usize]).unwrap_or("");
+        let p_start = p_off as usize;
+        let path = std::str::from_utf8(&bytes[p_start..p_start + p_len as usize]).unwrap_or("");
         if tag == file_tag {
           visit(TableRow {
             id,
@@ -714,7 +717,8 @@ impl KgWriter {
         }
         let n_off = self.name_off[row];
         let n_len = self.name_len[row];
-        let name = std::str::from_utf8(&bytes[n_off as usize..(n_off + n_len) as usize]).unwrap_or("");
+        let n_start = n_off as usize;
+        let name = std::str::from_utf8(&bytes[n_start..n_start + n_len as usize]).unwrap_or("");
         let owner = match owner_of[row] {
           None => None,
           Some(src) if (src as usize) >= self.kind.len() => None,
@@ -723,8 +727,9 @@ impl KgWriter {
             last_owner_src = Some(src);
             let o_off = self.name_off[src as usize];
             let o_len = self.name_len[src as usize];
+            let o_start = o_off as usize;
             let owner_name =
-              std::str::from_utf8(&bytes[o_off as usize..(o_off + o_len) as usize]).unwrap_or("");
+              std::str::from_utf8(&bytes[o_start..o_start + o_len as usize]).unwrap_or("");
             Some((src, Some(owner_name)))
           }
         };
@@ -813,11 +818,11 @@ impl KgWriter {
           read_exact_at(file, &mut win_buf, win_start).expect("disk heap window read failed");
         }
 
-        for (row, &owner_row) in owner_of.iter().enumerate().take(chunk_end).skip(cursor) {
-          let tag = self.kind[row];
+        for (offset, &tag) in self.kind[cursor..chunk_end].iter().enumerate() {
           if tag == import_tag {
             continue;
           }
+          let row = cursor + offset;
           let kind = SymbolKind::from_tag(tag);
           let id = NodeId::new(row as u64);
           let p_off = self.path_off[row];
@@ -868,7 +873,7 @@ impl KgWriter {
               std::str::from_utf8(&fallback_name).unwrap_or("")
             }
           };
-          let owner = match owner_row {
+          let owner = match owner_of[row] {
             None => None,
             Some(src) if (src as usize) >= self.kind.len() => None,
             Some(src) if last_owner_src == Some(src) => Some((src, None)),
@@ -956,7 +961,8 @@ impl KgWriter {
   }
 
   fn heap_str(&self, off: u32, len: u32) -> &str {
-    std::str::from_utf8(&self.heap.bytes()[off as usize..(off + len) as usize]).unwrap_or("")
+    let start = off as usize;
+    std::str::from_utf8(&self.heap.bytes()[start..start + len as usize]).unwrap_or("")
   }
 
   /// Seal the accumulated nodes into a `.vseg` node segment + string heap and compact the edges
@@ -1635,8 +1641,16 @@ mod entity_identity_tests {
     };
     let ram_kg = ram_w.seal();
     let disk_kg = disk_w.seal();
+    assert!(
+      !disk_kg.disk_heap_is_mapped(),
+      "seal must not trigger lazy full-heap mmap"
+    );
     ram_kg.save_with(&ram_out, &layout).unwrap();
     disk_kg.save_with(&disk_out, &layout).unwrap();
+    assert!(
+      !disk_kg.disk_heap_is_mapped(),
+      "bucketed save must not trigger lazy full-heap mmap"
+    );
 
     for rel in ["nodes/toc.bin", "nodes/0000.vseg", "nodes/0000.heap", "names.idx"] {
       assert_eq!(
@@ -1646,12 +1660,309 @@ mod entity_identity_tests {
       );
     }
 
-    // Verify lazy query fallback still works after save.
+    // Sweep temp heap file after bucketed save and verify live slice queries map from the
+    // retained open file descriptor without ENOENT.
+    std::fs::remove_file(&heap_tmp).unwrap();
+    assert!(!heap_tmp.exists());
+    assert!(
+      !disk_kg.disk_heap_is_mapped(),
+      "unlinking temp heap before query must still leave heap unmapped"
+    );
+    assert_eq!(disk_kg.node_name(NodeId::new(2)), Some("distant_member"));
     assert_eq!(
       disk_kg.node_name(NodeId::new(2)),
       ram_kg.node_name(NodeId::new(2))
     );
+    assert_eq!(disk_kg.node_path(NodeId::new(2)), Some("/repo/a.c"));
+    assert_eq!(disk_kg.node(NodeId::new(2)), ram_kg.node(NodeId::new(2)));
+    assert!(
+      disk_kg.disk_heap_is_mapped(),
+      "slice query should lazily materialize the mapping from the open fd"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  /// Flat save renames `strings.heap.tmp -> strings.heap`, and writer/sealed-Kg callers may
+  /// unlink `strings.heap.tmp`; both `HeapStore::Disk::bytes` and `HeapSlab::Disk::as_bytes`
+  /// must lazily map the retained open file descriptor while staying unmapped through seal & save.
+  #[test]
+  fn disk_backed_heap_survives_flat_save_rename_and_writer_unlink() {
+    let dir = std::env::temp_dir().join(format!(
+      "vorpal-disk-heap-flat-test-{}-{}",
+      std::process::id(),
+      std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos()
+    ));
+    let flat_dir = dir.join("flat");
+    let writer_dir = dir.join("writer");
+    std::fs::create_dir_all(&flat_dir).unwrap();
+    std::fs::create_dir_all(&writer_dir).unwrap();
+
+    let populate = |w: &mut KgWriter| {
+      let mut shard = KgWriter::new();
+      let path_a = "/repo/a.c";
+      shard.shared_path_for(path_a);
+      let file_a = shard.define(NodeDef {
+        kind: SymbolKind::File,
+        name: path_a,
+        entity_path: "",
+        path: path_a,
+        signature: "",
+        exported: true,
+        content_hash: 1,
+        span: (0, 0),
+      });
+      let sym_a = shard.define(NodeDef {
+        kind: SymbolKind::Struct,
+        name: "MyStruct",
+        entity_path: "MyStruct",
+        path: path_a,
+        signature: "struct MyStruct",
+        exported: true,
+        content_hash: 2,
+        span: (1, 20),
+      });
+      shard.add_edge(file_a, sym_a, EdgeType::DEFINES);
+      w.absorb(&mut shard);
+    };
+
+    // Part A: `Kg::save_with(Flat)` renames `strings.heap.tmp -> strings.heap`; live queries
+    // (`node_name`, `node_path`, `node`, `build_names_index`, `nodes_named`) must succeed.
+    let mut ram_w = KgWriter::new();
+    populate(&mut ram_w);
+    let mut ram_kg = ram_w.seal();
+
+    let flat_tmp = flat_dir.join("strings.heap.tmp");
+    let mut flat_w = KgWriter::new();
+    flat_w.stream_heap_to(&flat_tmp).unwrap();
+    populate(&mut flat_w);
+    flat_w.finalize_streamed_heap().unwrap();
+    let mut flat_kg = flat_w.seal();
+    assert!(!flat_kg.disk_heap_is_mapped());
+
+    flat_kg
+      .save_with(&flat_dir, &crate::kg::SegmentLayout::Flat)
+      .unwrap();
+    assert!(!flat_tmp.exists(), "flat save must publish strings.heap.tmp via rename");
+    assert!(flat_dir.join("strings.heap").is_file());
+    assert!(
+      !flat_kg.disk_heap_is_mapped(),
+      "flat save must keep streamed heap unmapped"
+    );
+
+    assert_eq!(flat_kg.node_name(NodeId::new(1)), Some("MyStruct"));
+    assert_eq!(flat_kg.node_path(NodeId::new(1)), Some("/repo/a.c"));
+    assert_eq!(flat_kg.node(NodeId::new(1)), ram_kg.node(NodeId::new(1)));
+    ram_kg.build_names_index();
+    flat_kg.build_names_index();
+    assert_eq!(flat_kg.nodes_named("MyStruct"), vec![NodeId::new(1)]);
+    assert_eq!(flat_kg.nodes_named("MyStruct"), ram_kg.nodes_named("MyStruct"));
+    assert!(flat_kg.disk_heap_is_mapped());
+
+    // Re-running flat save on the same Kg after the initial rename must still succeed.
+    flat_kg
+      .save_with(&flat_dir, &crate::kg::SegmentLayout::Flat)
+      .unwrap();
+    assert!(flat_dir.join("strings.heap").is_file());
+
+    // Part B: `HeapStore::Disk::bytes()` via `KgWriter::definition` survives `strings.heap.tmp`
+    // unlink while staying unmapped beforehand.
+    let writer_tmp = writer_dir.join("strings.heap.tmp");
+    let mut disk_w = KgWriter::new();
+    disk_w.stream_heap_to(&writer_tmp).unwrap();
+    populate(&mut disk_w);
+    disk_w.finalize_streamed_heap().unwrap();
+    assert!(disk_w.heap.resident_bytes().is_none());
+    std::fs::remove_file(&writer_tmp).unwrap();
+    assert!(!writer_tmp.exists());
+    let (id, name, path, kind, exported) = disk_w.definition(1).unwrap();
+    assert_eq!(id, NodeId::new(1));
+    assert_eq!(name, "MyStruct");
+    assert_eq!(path, "/repo/a.c");
+    assert_eq!(kind, SymbolKind::Struct);
+    assert!(exported);
+    assert!(disk_w.heap.resident_bytes().is_some());
+
+    let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  /// `visit_table_rows` must match between `Ram` and `Disk` heaps even when `owner_of` is
+  /// shorter than `range.end` (empty with File/Import-only rows, trailing File/Import rows
+  /// past `owner_of.len()`, and panicking identically on OOB non-File rows).
+  #[test]
+  fn visit_table_rows_disk_matches_ram_with_short_owner_of() {
+    let dir = std::env::temp_dir().join(format!(
+      "vorpal-visit-rows-short-owner-{}-{}",
+      std::process::id(),
+      std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Case 1: only File and Import rows with empty `owner_of`.
+    let populate_files_only = |w: &mut KgWriter| {
+      let mut shard = KgWriter::new();
+      let path_a = "/repo/only_file.c";
+      shard.define(NodeDef {
+        kind: SymbolKind::File,
+        name: path_a,
+        entity_path: "",
+        path: path_a,
+        signature: "",
+        exported: true,
+        content_hash: 1,
+        span: (0, 0),
+      });
+      shard.define(NodeDef {
+        kind: SymbolKind::Import,
+        name: "stdio",
+        entity_path: "stdio",
+        path: path_a,
+        signature: "",
+        exported: false,
+        content_hash: 2,
+        span: (1, 10),
+      });
+      w.absorb(&mut shard);
+    };
+
+    let mut ram_w = KgWriter::new();
+    populate_files_only(&mut ram_w);
+    let mut disk_w = KgWriter::new();
+    disk_w
+      .stream_heap_to(&dir.join("files_only.heap.tmp"))
+      .unwrap();
+    populate_files_only(&mut disk_w);
+    disk_w.finalize_streamed_heap().unwrap();
+
+    let collect = |w: &KgWriter, range: Range<usize>, owner_of: &[Option<u32>]| {
+      let mut seen = Vec::new();
+      w.visit_table_rows(std::slice::from_ref(&range), owner_of, |r| {
+        seen.push((r.id.raw(), r.kind, r.name.to_owned(), r.path.to_owned()));
+      });
+      seen
+    };
+
+    let ram_only = collect(&ram_w, 0..2, &[]);
+    let disk_only = collect(&disk_w, 0..2, &[]);
+    assert_eq!(
+      ram_only,
+      vec![(0, SymbolKind::File, String::new(), "/repo/only_file.c".to_owned())]
+    );
+    assert_eq!(disk_only, ram_only);
+    assert!(disk_w.heap.resident_bytes().is_none());
+
+    // Case 2: [File, Struct, File, Import] with `owner_of` covering only rows 0..2.
+    let populate_mixed = |w: &mut KgWriter| {
+      let mut shard = KgWriter::new();
+      shard.define(NodeDef {
+        kind: SymbolKind::File,
+        name: "/repo/a.c",
+        entity_path: "",
+        path: "/repo/a.c",
+        signature: "",
+        exported: true,
+        content_hash: 10,
+        span: (0, 0),
+      });
+      shard.define(NodeDef {
+        kind: SymbolKind::Struct,
+        name: "Alpha",
+        entity_path: "Alpha",
+        path: "/repo/a.c",
+        signature: "struct Alpha",
+        exported: true,
+        content_hash: 11,
+        span: (1, 5),
+      });
+      shard.define(NodeDef {
+        kind: SymbolKind::File,
+        name: "/repo/b.c",
+        entity_path: "",
+        path: "/repo/b.c",
+        signature: "",
+        exported: true,
+        content_hash: 12,
+        span: (0, 0),
+      });
+      shard.define(NodeDef {
+        kind: SymbolKind::Import,
+        name: "dep",
+        entity_path: "dep",
+        path: "/repo/b.c",
+        signature: "",
+        exported: false,
+        content_hash: 13,
+        span: (1, 4),
+      });
+      w.absorb(&mut shard);
+    };
+
+    let mut ram_m = KgWriter::new();
+    populate_mixed(&mut ram_m);
+    let mut disk_m = KgWriter::new();
+    disk_m
+      .stream_heap_to(&dir.join("mixed.heap.tmp"))
+      .unwrap();
+    populate_mixed(&mut disk_m);
+    disk_m.finalize_streamed_heap().unwrap();
+
+    let short_owners = [None, None];
+    let ram_mixed = collect(&ram_m, 0..4, &short_owners);
+    let disk_mixed = collect(&disk_m, 0..4, &short_owners);
+    assert_eq!(
+      ram_mixed,
+      vec![
+        (0, SymbolKind::File, String::new(), "/repo/a.c".to_owned()),
+        (1, SymbolKind::Struct, "Alpha".to_owned(), "/repo/a.c".to_owned()),
+        (2, SymbolKind::File, String::new(), "/repo/b.c".to_owned()),
+      ]
+    );
+    assert_eq!(disk_mixed, ram_mixed);
+    assert!(disk_m.heap.resident_bytes().is_none());
+
+    // Case 3: non-File row past `owner_of.len()` panics identically instead of silently dropping.
+    let ram_oob = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+      collect(&ram_m, 0..2, &[])
+    }));
+    let disk_oob = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+      collect(&disk_m, 0..2, &[])
+    }));
+    assert!(ram_oob.is_err());
+    assert!(disk_oob.is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  #[test]
+  fn read_exact_at_reads_ranges_and_reports_unexpected_eof() {
+    let path = std::env::temp_dir().join(format!(
+      "vorpal-read-exact-at-{}-{}",
+      std::process::id(),
+      std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos()
+    ));
+    std::fs::write(&path, b"0123456789abcdef").unwrap();
+    let file = std::fs::File::open(&path).unwrap();
+
+    let mut empty = [];
+    read_exact_at(&file, &mut empty, 0).unwrap();
+
+    let mut mid = [0u8; 6];
+    read_exact_at(&file, &mut mid, 4).unwrap();
+    assert_eq!(&mid, b"456789");
+
+    let mut past_eof = [0u8; 8];
+    let err = read_exact_at(&file, &mut past_eof, 12).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+
+    let _ = std::fs::remove_file(&path);
   }
 }
