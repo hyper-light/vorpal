@@ -24,6 +24,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::hash::{BuildHasher, Hasher};
 use std::io::{Read as _, Write as _};
 use std::path::Path;
 
@@ -34,6 +35,86 @@ use vorpal_kg::{EdgeType, Kg, NodeId, SymbolKind};
 use crate::annfiles::FileRun;
 use crate::dense::leading_comment_lines;
 use crate::trigrams;
+
+#[derive(Clone, Default)]
+pub(crate) struct FastBuildHasher;
+
+pub(crate) struct FastHasher(u64);
+
+const FX_K: u64 = 0x517c_c1b7_2722_0a95;
+
+impl BuildHasher for FastBuildHasher {
+  type Hasher = FastHasher;
+  #[inline]
+  fn build_hasher(&self) -> FastHasher {
+    FastHasher(0)
+  }
+}
+
+impl Hasher for FastHasher {
+  #[inline]
+  fn write(&mut self, mut bytes: &[u8]) {
+    let mut h = self.0;
+    while bytes.len() >= 8 {
+      let w = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
+      h = (h.rotate_left(5) ^ w).wrapping_mul(FX_K);
+      bytes = &bytes[8..];
+    }
+    if bytes.len() >= 4 {
+      let w = u32::from_ne_bytes(bytes[..4].try_into().unwrap()) as u64;
+      h = (h.rotate_left(5) ^ w).wrapping_mul(FX_K);
+      bytes = &bytes[4..];
+    }
+    if bytes.len() >= 2 {
+      let w = u16::from_ne_bytes(bytes[..2].try_into().unwrap()) as u64;
+      h = (h.rotate_left(5) ^ w).wrapping_mul(FX_K);
+      bytes = &bytes[2..];
+    }
+    if let Some(&b) = bytes.first() {
+      h = (h.rotate_left(5) ^ b as u64).wrapping_mul(FX_K);
+    }
+    self.0 = h;
+  }
+
+  #[inline]
+  fn write_u8(&mut self, i: u8) {
+    self.0 = (self.0.rotate_left(5) ^ i as u64).wrapping_mul(FX_K);
+  }
+
+  #[inline]
+  fn write_u32(&mut self, i: u32) {
+    self.0 = (self.0.rotate_left(5) ^ i as u64).wrapping_mul(FX_K);
+  }
+
+  #[inline]
+  fn write_u64(&mut self, i: u64) {
+    self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(FX_K);
+  }
+
+  #[inline]
+  fn write_usize(&mut self, i: usize) {
+    self.0 = (self.0.rotate_left(5) ^ i as u64).wrapping_mul(FX_K);
+  }
+
+  #[inline]
+  fn finish(&self) -> u64 {
+    let mut h = self.0;
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h ^= h >> 33;
+    h
+  }
+}
+
+pub(crate) type FastMap<K, V> = HashMap<K, V, FastBuildHasher>;
+pub(crate) type FastSet<K> = HashSet<K, FastBuildHasher>;
+
+/// Streaming tokenizer matching `vorpal_ann::tokenize` byte-for-byte without per-token heap
+/// allocation (delegates to the single canonical `vorpal_ann::learned::for_each_token`).
+#[inline]
+pub(crate) fn for_each_token(text: &str, _scratch: &mut String, emit: impl FnMut(&str)) {
+  vorpal_ann::learned::for_each_token(text, emit);
+}
 
 const MAGIC: &[u8; 4] = b"VSKT";
 pub(crate) const VERSION: u32 = 7;
@@ -76,28 +157,47 @@ const MAX_BODY_SCAN_BYTES: usize = 4096;
 /// Maximum bytes scanned at the top of a file for its module/file-header comment.
 const MAX_FILE_HEADER_BYTES: usize = 4096;
 
-/// Whether `path` looks like a test file across common repository layouts.
+#[inline]
+fn starts_with_ascii_ci(haystack: &str, prefix: &str) -> bool {
+  haystack.len() >= prefix.len()
+    && haystack.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+}
+
+#[inline]
+fn ends_with_ascii_ci(haystack: &str, suffix: &str) -> bool {
+  haystack.len() >= suffix.len()
+    && haystack.as_bytes()[haystack.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+}
+
+/// Whether `path` looks like a test file across common repository layouts (zero allocation).
 pub(crate) fn is_test_path(path: &str) -> bool {
-  let lower = path.to_ascii_lowercase();
-  let mut segments = lower.split('/');
-  let last = lower.rsplit('/').next().unwrap_or(&lower);
-  if segments.any(|seg| matches!(seg, "test" | "tests" | "__tests__" | "spec" | "specs" | "selftests")) {
-    return true;
+  let mut last = path;
+  for seg in path.split('/') {
+    last = seg;
+    if seg.eq_ignore_ascii_case("test")
+      || seg.eq_ignore_ascii_case("tests")
+      || seg.eq_ignore_ascii_case("__tests__")
+      || seg.eq_ignore_ascii_case("spec")
+      || seg.eq_ignore_ascii_case("specs")
+      || seg.eq_ignore_ascii_case("selftests")
+    {
+      return true;
+    }
   }
-  last.starts_with("test_")
-    || last.ends_with("_test.rs")
-    || last.ends_with("_test.go")
-    || last.ends_with("_test.py")
-    || last.ends_with("_test.c")
-    || last.ends_with("_test.cc")
-    || last.ends_with("_test.cpp")
-    || last.ends_with(".test.ts")
-    || last.ends_with(".test.tsx")
-    || last.ends_with(".test.js")
-    || last.ends_with(".test.jsx")
-    || last.ends_with(".spec.ts")
-    || last.ends_with(".spec.js")
-    || last.ends_with("test.java")
+  starts_with_ascii_ci(last, "test_")
+    || ends_with_ascii_ci(last, "_test.rs")
+    || ends_with_ascii_ci(last, "_test.go")
+    || ends_with_ascii_ci(last, "_test.py")
+    || ends_with_ascii_ci(last, "_test.c")
+    || ends_with_ascii_ci(last, "_test.cc")
+    || ends_with_ascii_ci(last, "_test.cpp")
+    || ends_with_ascii_ci(last, ".test.ts")
+    || ends_with_ascii_ci(last, ".test.tsx")
+    || ends_with_ascii_ci(last, ".test.js")
+    || ends_with_ascii_ci(last, ".test.jsx")
+    || ends_with_ascii_ci(last, ".spec.ts")
+    || ends_with_ascii_ci(last, ".spec.js")
+    || ends_with_ascii_ci(last, "test.java")
 }
 
 /// Extract the first docstring or leading inline body comment inside a definition span:
@@ -1061,15 +1161,54 @@ pub(crate) fn extract_string_tokens(bytes: &[u8], span: (usize, usize)) -> Vec<S
   out
 }
 
+/// Every node's referential in-degree (the [`Kg::in_degree_referential`] edge families),
+/// saturated at `hub_cutoff + 1`: exact for every non-hub and `> hub_cutoff` exactly for
+/// hubs. One pass over the CSC type tags, so per-edge hub checks never rescan a hub's row.
+fn bounded_referential_in_degrees(kg: &Kg, hub_cutoff: usize) -> Vec<u32> {
+  let cap = (hub_cutoff.min(u32::MAX as usize - 1) as u32) + 1;
+  (0..kg.node_count())
+    .into_par_iter()
+    .map(|id| {
+      let mut count = 0u32;
+      for &tag in kg.in_edge_types_of(NodeId::new(id as u64)) {
+        if matches!(
+          EdgeType(tag).base(),
+          EdgeType::CALLS
+            | EdgeType::REFERENCES
+            | EdgeType::IMPORTS
+            | EdgeType::IMPLEMENTS
+            | EdgeType::OF_TYPE
+            | EdgeType::OVERRIDES
+            | EdgeType::REQUESTS
+            | EdgeType::NOTIFIES
+        ) {
+          count += 1;
+          if count >= cap {
+            break;
+          }
+        }
+      }
+      count
+    })
+    .collect()
+}
+
+/// `id`'s referential in-degree from [`bounded_referential_in_degrees`]: exact up to the
+/// hub cutoff, `hub_cutoff + 1` past it.
+#[inline]
+fn bounded_in_degree(ref_in_deg: &[u32], id: NodeId) -> usize {
+  ref_in_deg.get(id.raw() as usize).copied().unwrap_or(0) as usize
+}
+
 /// Top non-hub callees of `id`: outgoing `CALLS` targets with referential in-degree ≤
 /// `hub_cutoff`, sorted by `(in_degree_referential asc, target_id asc)`, deduped by name.
-fn non_hub_callees(kg: &Kg, id: NodeId, hub_cutoff: usize) -> Vec<String> {
+fn non_hub_callees(kg: &Kg, ref_in_deg: &[u32], id: NodeId, hub_cutoff: usize) -> Vec<String> {
   let mut targets: Vec<(usize, u64, String)> = Vec::new();
   for (target, _) in kg.outgoing_with_confidence(id, EdgeType::CALLS) {
     if target == id {
       continue;
     }
-    let deg = kg.in_degree_referential(target);
+    let deg = bounded_in_degree(ref_in_deg, target);
     if deg > hub_cutoff {
       continue;
     }
@@ -1175,6 +1314,7 @@ fn is_anchor_noise_token(tok: &str) -> bool {
 /// `rb_erase` ← `remove tree node`, `drop_gil` ← `eval gil thread`).
 fn caller_anchor_tokens(
   kg: &Kg,
+  ref_in_deg: &[u32],
   id: NodeId,
   kind: SymbolKind,
   self_name: &str,
@@ -1229,7 +1369,7 @@ fn caller_anchor_tokens(
             && !view.name.is_empty()
             && view.name != self_name
             && !crate::is_demoted_code_path(view.path)
-            && kg.in_degree_referential(caller) <= hub_cutoff
+            && bounded_in_degree(ref_in_deg, caller) <= hub_cutoff
           {
             sampled_total += 1;
             let is_specific = kg.out_degree(caller) <= MAX_CALLER_OUT_DEGREE;
@@ -1336,6 +1476,7 @@ fn container_members(kg: &Kg, id: NodeId, self_name: &str) -> Vec<String> {
 /// deduplicating against tokens already present in `signature` so the surface stays crisp.
 fn non_hub_type_refs(
   kg: &Kg,
+  ref_in_deg: &[u32],
   id: NodeId,
   self_name: &str,
   signature: &str,
@@ -1361,7 +1502,7 @@ fn non_hub_type_refs(
     if tid == id {
       continue;
     }
-    let deg = kg.in_degree_referential(tid);
+    let deg = bounded_in_degree(ref_in_deg, tid);
     if deg > hub_cutoff {
       continue;
     }
@@ -2106,6 +2247,7 @@ impl SketchSidecar {
     vorpal_kg::phase_stamp("sketch: build start");
     let node_count = kg.node_count();
     let hub_cutoff = callee_hub_cutoff(node_count);
+    let ref_in_deg = bounded_referential_in_degrees(kg, hub_cutoff);
     let runs = crate::cached_runs(kg, Some(dir));
     let pack = crate::cached_pack(dir);
     let embed_root = crate::embedding_root(kg);
@@ -2190,7 +2332,7 @@ impl SketchSidecar {
               } else {
                 continue;
               };
-              let callees = non_hub_callees(kg, node, hub_cutoff);
+              let callees = non_hub_callees(kg, &ref_in_deg, node, hub_cutoff);
               let mut sketch = doc.clone();
               for callee in callees.iter().take(4) {
                 sketch.push(' ');
@@ -2250,8 +2392,8 @@ impl SketchSidecar {
 
             let own_words = doc.split_whitespace().count();
             let rich_doc = own_words >= 8;
-            let mut callees = non_hub_callees(kg, node, hub_cutoff);
-            let mut callers = caller_anchor_tokens(kg, node, kind, self_name, hub_cutoff);
+            let mut callees = non_hub_callees(kg, &ref_in_deg, node, hub_cutoff);
+            let mut callers = caller_anchor_tokens(kg, &ref_in_deg, node, kind, self_name, hub_cutoff);
             if rich_doc {
               // Preserve crisp Field-2 BM25F length normalization on well-documented APIs
               // (`d_lookup`, `skb_clone`, `PyObject_Str`, `folio_mark_dirty`) while still
@@ -2282,7 +2424,7 @@ impl SketchSidecar {
                   | SymbolKind::Struct
                   | SymbolKind::Class
               ) {
-              non_hub_type_refs(kg, node, self_name, sig_str, hub_cutoff)
+              non_hub_type_refs(kg, &ref_in_deg, node, self_name, sig_str, hub_cutoff)
             } else {
               Vec::new()
             };
@@ -2313,7 +2455,7 @@ impl SketchSidecar {
             let body_comments = if is_primary_def
               && !path_is_demoted
               && own_words < 5
-              && kg.in_degree_referential(node) >= 1
+              && bounded_in_degree(&ref_in_deg, node) >= 1
               && let Some(b) = bytes
               && end > start
             {
@@ -2505,10 +2647,15 @@ impl SketchSidecar {
               .iter()
               .any(|ct| ct.len() >= 3 && self_toks.iter().any(|st| st == ct))
           });
-          let deg = kg.in_degree_referential(target);
-          if !shares_tok && deg > hub_cutoff {
+          let bounded = bounded_in_degree(&ref_in_deg, target);
+          if !shares_tok && bounded > hub_cutoff {
             continue;
           }
+          let deg = if bounded > hub_cutoff {
+            kg.in_degree_referential(target)
+          } else {
+            bounded
+          };
           if !same_file && !shares_tok && out_deg > 2 {
             continue;
           }
@@ -2856,5 +3003,226 @@ mod tests {
     fs::write(&path, &bytes).unwrap();
     assert!(SketchSidecar::load(&gen_dir, stamp).is_none());
     let _ = fs::remove_dir_all(&base);
+  }
+
+  #[test]
+  fn is_test_path_zero_alloc_matches_lowercase_reference() {
+    let reference = |path: &str| -> bool {
+      let lower = path.to_ascii_lowercase();
+      let last = lower.rsplit('/').next().unwrap_or(&lower);
+      lower
+        .split('/')
+        .any(|seg| matches!(seg, "test" | "tests" | "__tests__" | "spec" | "specs" | "selftests"))
+        || last.starts_with("test_")
+        || last.ends_with("_test.rs")
+        || last.ends_with("_test.go")
+        || last.ends_with("_test.py")
+        || last.ends_with("_test.c")
+        || last.ends_with("_test.cc")
+        || last.ends_with("_test.cpp")
+        || last.ends_with(".test.ts")
+        || last.ends_with(".test.tsx")
+        || last.ends_with(".test.js")
+        || last.ends_with(".test.jsx")
+        || last.ends_with(".spec.ts")
+        || last.ends_with(".spec.js")
+        || last.ends_with("test.java")
+    };
+    for p in [
+      "",
+      "src/lib.rs",
+      "src/TESTS/foo.rs",
+      "src/SelfTests/bar.c",
+      "pkg/Test_Helper.py",
+      "pkg/Foo_Test.RS",
+      "pkg/Bar.Spec.TS",
+      "pkg/MyTest.JAVA",
+      "pkg/testing/not_a_test.rs",
+      "pkg/my_test_helper.c",
+    ] {
+      assert_eq!(is_test_path(p), reference(p), "path: {p:?}");
+    }
+  }
+
+  #[test]
+  fn build_is_byte_identical_across_threads_and_exercises_external_docs_and_macros() {
+    let base = std::env::temp_dir().join(format!("vorpal-sketch-parity-{}", std::process::id()));
+    let src = base.join("src");
+    let out = base.join("index");
+    let out_single = base.join("single");
+    let out_multi = base.join("multi");
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(src.join("Doc")).unwrap();
+    fs::create_dir_all(&out_single).unwrap();
+    fs::create_dir_all(&out_multi).unwrap();
+
+    fs::write(
+      src.join("Doc").join("api.rst"),
+      ".. c:function:: int rst_only_fn(int x)\n\n   Compute hash digest over incoming packet payload.\n",
+    )
+    .unwrap();
+    fs::write(
+      src.join("api.h"),
+      "/* Header declarations for packet subsystem. */\n\
+       /**\n * hdr_documented_fn() - Allocate and initialize a zeroed packet ring.\n */\n\
+       int hdr_documented_fn(int n);\n\
+       /**\n * HDR_DOC_MACRO() - Compute aligned packet header length.\n */\n\
+       #define HDR_DOC_MACRO(x) ((x) + 8)\n",
+    )
+    .unwrap();
+    fs::write(
+      src.join("api.c"),
+      "/* Packet ring implementation module. */\n\n\
+       #define UNDOC_MACRO(x) ((x) + 1)\n\
+       /* Inline documented macro for ring slots. */\n\
+       #define INLINE_DOC_MACRO(x) ((x) * 2)\n\n\
+       #define HDR_DOC_MACRO(x) ((x) + 8)\n\
+       PyDoc_STRVAR(pydoc_fn__doc__, \"pydoc_fn(x)\\n--\\n\\nFlush queued packets to output socket.\");\n\
+       int helper_leaf(int x) { const char *msg = \"packet_ring_overflow\"; return x + 1; }\n\
+       /* Short doc. */\n\
+       int hdr_documented_fn(int n) { return helper_leaf(n); }\n\
+       int rst_only_fn(int x) { return helper_leaf(x); }\n\
+       int pydoc_fn(int x) { return x; }\n",
+    )
+    .unwrap();
+    fs::write(
+      src.join("api_test.c"),
+      "int test_case(void) { return hdr_documented_fn(4); }\n",
+    )
+    .unwrap();
+
+    unsafe { std::env::set_var("VORPAL_NO_AUTOWARM", "1") };
+    crate::build_index(&src, &out).unwrap();
+    let gen_dir = vorpal_kg::resolve_index_dir(&out);
+    let kg = Kg::load(&gen_dir).unwrap();
+    let stamp = crate::stamp_of(&kg);
+
+    let single = rayon::ThreadPoolBuilder::new()
+      .num_threads(1)
+      .build()
+      .unwrap()
+      .install(|| SketchSidecar::build(&kg, &out_single, stamp).unwrap());
+    let multi = SketchSidecar::build(&kg, &out_multi, stamp).unwrap();
+
+    let single_bytes = fs::read(out_single.join(FILE_NAME)).unwrap();
+    let multi_bytes = fs::read(out_multi.join(FILE_NAME)).unwrap();
+    assert_eq!(single_bytes, multi_bytes, "sketch.bin must be byte-identical across thread counts");
+
+    // Verify all external-doc attachment paths fired cleanly.
+    let find_id = |name: &str, path_suffix: &str| -> u64 {
+      (0..kg.node_count() as u64)
+        .find(|&id| {
+          kg.node_name(NodeId::new(id)) == Some(name)
+            && kg.node_path(NodeId::new(id)).is_some_and(|p| p.ends_with(path_suffix))
+        })
+        .unwrap_or_else(|| panic!("missing {name} in {path_suffix}"))
+    };
+    let hdr_fn = find_id("hdr_documented_fn", "api.c");
+    assert!(multi.doc_sentence(hdr_fn).contains("Short doc."));
+    assert!(multi.doc_sentence(hdr_fn).contains("zeroed packet ring"));
+    assert!(multi.sketch(hdr_fn).contains("helper_leaf"));
+    let rst_fn = find_id("rst_only_fn", "api.c");
+    assert!(multi.doc_sentence(rst_fn).contains("incoming packet payload"));
+    let pydoc_fn = find_id("pydoc_fn", "api.c");
+    assert!(multi.doc_sentence(pydoc_fn).contains("Flush queued packets"));
+    let hdr_macro = find_id("HDR_DOC_MACRO", "api.c");
+    assert!(multi.doc_sentence(hdr_macro).contains("aligned packet header length"));
+    let inline_macro = find_id("INLINE_DOC_MACRO", "api.c");
+    assert!(multi.doc_sentence(inline_macro).contains("Inline documented macro"));
+    let undoc_macro = find_id("UNDOC_MACRO", "api.c");
+    assert!(multi.doc_sentence(undoc_macro).is_empty());
+    assert_eq!(single.sketch(hdr_fn), multi.sketch(hdr_fn));
+    let _ = fs::remove_dir_all(&base);
+  }
+
+
+  use vorpal_kg::{KgWriter, NodeDef};
+
+  fn define(w: &mut KgWriter, kind: SymbolKind, name: &str, entity_path: &str) -> NodeId {
+    w.define(NodeDef {
+      kind,
+      name,
+      entity_path,
+      path: "src/graph.c",
+      signature: "",
+      exported: true,
+      content_hash: 1,
+      span: (0, 0),
+    })
+  }
+
+  #[test]
+  fn bounded_referential_in_degrees_are_exact_up_to_the_cutoff_and_saturate_past_it() {
+    let mut w = KgWriter::new();
+    let file = define(&mut w, SymbolKind::File, "graph.c", "graph.c");
+    let hub = define(&mut w, SymbolKind::Function, "hub", "hub");
+    let mid = define(&mut w, SymbolKind::Function, "mid", "mid");
+    let quiet = define(&mut w, SymbolKind::Function, "quiet", "quiet");
+    let owner = define(&mut w, SymbolKind::Struct, "owner", "owner");
+    let callers: Vec<NodeId> = (0..70)
+      .map(|i| {
+        let name = format!("caller_{i}");
+        define(&mut w, SymbolKind::Function, &name, &name)
+      })
+      .collect();
+    for &node in [hub, mid, quiet].iter().chain(&callers) {
+      w.add_edge(file, node, EdgeType::DEFINES);
+    }
+    // hub: 70 distinct callers + 2 repeated calls + REFERENCES + confidence-tagged IMPORTS = 74.
+    for &c in &callers {
+      w.add_edge(c, hub, EdgeType::CALLS.with_confidence(100));
+    }
+    w.add_edge(callers[0], hub, EdgeType::CALLS);
+    w.add_edge(callers[0], hub, EdgeType::CALLS);
+    w.add_edge(callers[1], hub, EdgeType::REFERENCES);
+    w.add_edge(callers[2], hub, EdgeType::IMPORTS.with_confidence(90));
+    w.add_edge(callers[1], hub, EdgeType::DATA_FLOWS);
+    w.add_edge(mid, hub, EdgeType::SIMILAR_TO);
+    w.add_edge(mid, hub, EdgeType::CHANGES_WITH);
+    w.add_edge(owner, hub, EdgeType::HAS_METHOD);
+    // mid: one edge from each remaining referential family = 6.
+    w.add_edge(callers[0], mid, EdgeType::CALLS);
+    w.add_edge(callers[1], mid, EdgeType::OF_TYPE);
+    w.add_edge(callers[2], mid, EdgeType::OVERRIDES.with_confidence(50));
+    w.add_edge(callers[3], mid, EdgeType::IMPLEMENTS);
+    w.add_edge(callers[4], mid, EdgeType::REQUESTS);
+    w.add_edge(callers[5], mid, EdgeType::NOTIFIES);
+    // quiet: non-referential in-edges only.
+    w.add_edge(callers[0], quiet, EdgeType::DATA_FLOWS);
+    w.add_edge(mid, quiet, EdgeType::SIMILAR_TO);
+    w.add_edge(mid, quiet, EdgeType::CHANGES_WITH);
+    w.add_edge(owner, quiet, EdgeType::HAS_FIELD);
+    let kg = w.seal();
+
+    assert_eq!(kg.in_degree_referential(hub), 74);
+    assert_eq!(kg.in_degree_referential(mid), 6);
+    assert_eq!(kg.in_degree_referential(quiet), 0);
+    assert_eq!(kg.in_degree(quiet), 5);
+
+    let at = |cutoff: usize, node: NodeId| {
+      bounded_referential_in_degrees(&kg, cutoff)[node.raw() as usize]
+    };
+    assert_eq!(at(64, hub), 65, "a hub saturates at cutoff + 1");
+    assert_eq!(at(73, hub), 74, "one past the cutoff still reads as a hub");
+    assert_eq!(at(74, hub), 74, "at the cutoff the degree is exact");
+    assert_eq!(at(1000, hub), 74);
+    assert_eq!(at(0, hub), 1);
+    assert_eq!(at(5, mid), 6);
+    assert_eq!(at(6, mid), 6);
+    assert_eq!(at(1000, quiet), 0, "non-referential families never count");
+    assert_eq!(at(usize::MAX, hub), 74, "the cap cannot overflow");
+
+    for cutoff in [0, 1, 5, 6, 7, 64, 72, 73, 74, 75, 1000, usize::MAX] {
+      let bounded = bounded_referential_in_degrees(&kg, cutoff);
+      assert_eq!(bounded.len(), kg.node_count());
+      for raw in 0..kg.node_count() as u64 {
+        let exact = kg.in_degree_referential(NodeId::new(raw));
+        assert_eq!(
+          bounded[raw as usize] as usize,
+          exact.min(cutoff.saturating_add(1)),
+          "node {raw} at cutoff {cutoff}"
+        );
+      }
+    }
   }
 }

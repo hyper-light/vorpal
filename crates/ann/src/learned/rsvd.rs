@@ -291,22 +291,29 @@ impl SymmetricCsr {
     out
       .par_chunks_mut(k)
       .enumerate()
-      .for_each(|(row, out_row)| {
-        let mut acc = vec![0.0f64; k];
-        let start = self.row_starts[row];
-        let end = self.row_starts[row + 1];
-        for slot in start..end {
-          let column = self.columns[slot] as usize;
-          let value = self.values[slot] as f64;
-          let x_row = &x[column * k..column * k + k];
-          for (a, &xv) in acc.iter_mut().zip(x_row) {
-            *a += value * xv as f64;
+      .for_each_init(
+        || vec![0.0f64; k],
+        |acc, (row, out_row)| {
+          let start = self.row_starts[row];
+          let end = self.row_starts[row + 1];
+          if start == end {
+            out_row.fill(0.0);
+            return;
           }
-        }
-        for (o, a) in out_row.iter_mut().zip(&acc) {
-          *o = *a as f32;
-        }
-      });
+          acc.fill(0.0);
+          for slot in start..end {
+            let column = self.columns[slot] as usize;
+            let value = self.values[slot] as f64;
+            let x_row = &x[column * k..column * k + k];
+            for (a, &xv) in acc.iter_mut().zip(x_row) {
+              *a += value * xv as f64;
+            }
+          }
+          for (o, &a) in out_row.iter_mut().zip(acc.iter()) {
+            *o = a as f32;
+          }
+        },
+      );
   }
 }
 
@@ -429,46 +436,500 @@ fn left_pack(block: &mut [f32], stride: usize, kept_slots: &[usize]) {
   });
 }
 
-/// Bounds `block_gram`'s transient per-chunk partials at GRAM_PARTIAL_CAP·k²·8 bytes
-/// (≤ 37 MB at the D2 dimension clamp's k ≤ 266) for ANY corpus size. Memory/
-/// scheduling shape only — the fold order is the fixed chunk order, so the resulting
-/// bits are invariant to this cap and to thread count.
+/// Bounds per-chunk Gram partials at `GRAM_PARTIAL_CAP * k^2 * 8` bytes (<= 37 MB at
+/// `k <= 266`). Fixed chunk sizes preserve thread-count bit-determinism across all pools.
 const GRAM_PARTIAL_CAP: usize = 64;
+/// Fixed f32->f64 conversion tile height keeping temporary tiles L2-resident (~256-512 KB)
+/// while saturating AMX/NEON double-precision kernels identically at any thread count.
+const GEMM_TILE_ROWS: usize = 128;
 
-/// Deterministic block Gram product `Bᵢⱼ = Σ_r a[r,i]·b[r,j]` over two row-major n×k
-/// blocks (B = Aᵀ·B̃) as per-row rank-1 accumulations — contiguous row reads, one
-/// parallel launch, chunk rows = max([`REDUCTION_BLOCK`], ⌈rows/[`GRAM_PARTIAL_CAP`]⌉),
-/// partials folded in chunk order.
-#[allow(dead_code)]
-pub(super) fn block_gram(a: &[f32], b: &[f32], k: usize) -> Vec<f64> {
-  debug_assert_eq!(a.len(), b.len());
-  if k == 0 {
-    return Vec::new();
+#[cfg(target_os = "macos")]
+mod blas_f64 {
+  use std::ffi::{c_char, c_int, c_void};
+  use std::sync::OnceLock;
+
+  pub const CBLAS_ROW_MAJOR: i32 = 101;
+  pub const CBLAS_NO_TRANS: i32 = 111;
+  pub const CBLAS_TRANS: i32 = 112;
+  pub const CBLAS_UPPER: i32 = 121;
+  pub const CBLAS_NON_UNIT: i32 = 131;
+  pub const CBLAS_RIGHT: i32 = 142;
+
+  /// `RTLD_DEFAULT` from `/usr/include/dlfcn.h` (`((void *) -2)` on macOS).
+  const RTLD_DEFAULT: *mut c_void = (-2isize) as *mut c_void;
+  /// `BLAS_THREADING_SINGLE_THREADED` from `vecLib/thread_api.h` (`= 1`).
+  const BLAS_THREADING_SINGLE_THREADED: u32 = 1;
+
+  type BlasSetThreadingFn = unsafe extern "C" fn(u32) -> c_int;
+  type BlasGetThreadingFn = unsafe extern "C" fn() -> u32;
+
+  unsafe extern "C" {
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
   }
-  let rows = a.len() / k;
-  let chunk_rows = REDUCTION_BLOCK.max(rows.div_ceil(GRAM_PARTIAL_CAP)).max(1);
-  let partials: Vec<Vec<f64>> = a
-    .par_chunks(chunk_rows * k)
-    .zip(b.par_chunks(chunk_rows * k))
-    .map(|(rows_a, rows_b)| {
-      let mut acc = vec![0.0f64; k * k];
-      for (row_a, row_b) in rows_a.chunks_exact(k).zip(rows_b.chunks_exact(k)) {
-        for (i, &left) in row_a.iter().enumerate() {
-          let left = left as f64;
-          for (slot, &right) in acc[i * k..(i + 1) * k].iter_mut().zip(row_b) {
-            *slot += left * right as f64;
+
+  #[link(name = "Accelerate", kind = "framework")]
+  unsafe extern "C" {
+    pub fn cblas_dsyrk(
+      order: i32,
+      uplo: i32,
+      trans: i32,
+      n: i32,
+      k: i32,
+      alpha: f64,
+      a: *const f64,
+      lda: i32,
+      beta: f64,
+      c: *mut f64,
+      ldc: i32,
+    );
+
+    pub fn cblas_dgemm(
+      order: i32,
+      trans_a: i32,
+      trans_b: i32,
+      m: i32,
+      n: i32,
+      k: i32,
+      alpha: f64,
+      a: *const f64,
+      lda: i32,
+      b: *const f64,
+      ldb: i32,
+      beta: f64,
+      c: *mut f64,
+      ldc: i32,
+    );
+
+    pub fn cblas_dtrsm(
+      order: i32,
+      side: i32,
+      uplo: i32,
+      trans_a: i32,
+      diag: i32,
+      m: i32,
+      n: i32,
+      alpha: f64,
+      a: *const f64,
+      lda: i32,
+      b: *mut f64,
+      ldb: i32,
+    );
+  }
+
+  fn resolve_set_threading() -> Option<BlasSetThreadingFn> {
+    static RESOLVED: OnceLock<Option<BlasSetThreadingFn>> = OnceLock::new();
+    *RESOLVED.get_or_init(|| {
+      // SAFETY: `RTLD_DEFAULT` and NUL-terminated symbol name are valid `dlsym` arguments;
+      // on macOS 15+, `BLASSetThreading` has C ABI `int (unsigned int)`.
+      let ptr = unsafe { dlsym(RTLD_DEFAULT, c"BLASSetThreading".as_ptr()) };
+      if ptr.is_null() {
+        None
+      } else {
+        Some(unsafe { std::mem::transmute::<*mut c_void, BlasSetThreadingFn>(ptr) })
+      }
+    })
+  }
+
+  pub(super) fn resolve_get_threading() -> Option<BlasGetThreadingFn> {
+    static RESOLVED: OnceLock<Option<BlasGetThreadingFn>> = OnceLock::new();
+    *RESOLVED.get_or_init(|| {
+      // SAFETY: `RTLD_DEFAULT` and NUL-terminated symbol name are valid `dlsym` arguments;
+      // on macOS 15+, `BLASGetThreading` has C ABI `enum BLAS_THREADING (void)`.
+      let ptr = unsafe { dlsym(RTLD_DEFAULT, c"BLASGetThreading".as_ptr()) };
+      if ptr.is_null() {
+        None
+      } else {
+        Some(unsafe { std::mem::transmute::<*mut c_void, BlasGetThreadingFn>(ptr) })
+      }
+    })
+  }
+
+  /// Holds the calling thread in `BLAS_THREADING_SINGLE_THREADED` (per-thread TLS per
+  /// `vecLib/thread_api.h`, macOS 15+) so Accelerate never spawns nested GCD pools inside
+  /// Rayon loops, and restores the thread's previous mode on drop: Rayon workers are shared
+  /// with callers whose own BLAS calls expect their mode untouched.
+  pub struct SingleThreaded {
+    restore: Option<(BlasSetThreadingFn, u32)>,
+  }
+
+  impl SingleThreaded {
+    pub fn enter() -> Self {
+      let restore = match (resolve_get_threading(), resolve_set_threading()) {
+        (Some(get_fn), Some(set_fn)) => {
+          // SAFETY: both symbols resolved with their documented C ABIs and only read or
+          // write the calling thread's Accelerate threading mode.
+          let previous = unsafe { get_fn() };
+          (previous != BLAS_THREADING_SINGLE_THREADED).then(|| {
+            // SAFETY: as above.
+            unsafe {
+              let _ = set_fn(BLAS_THREADING_SINGLE_THREADED);
+            }
+            (set_fn, previous)
+          })
+        }
+        _ => None,
+      };
+      Self { restore }
+    }
+  }
+
+  impl Drop for SingleThreaded {
+    fn drop(&mut self) {
+      if let Some((set_fn, previous)) = self.restore {
+        // SAFETY: `set_fn` is the resolved `BLASSetThreading`; `previous` came from
+        // `BLASGetThreading` on this same thread.
+        unsafe {
+          let _ = set_fn(previous);
+        }
+      }
+    }
+  }
+}
+
+/// Accumulate `acc += tileᵀ * tile` into upper triangle of `acc` (`cols × cols`),
+/// where `tile` is row-major `rows × cols`.
+fn dsyrk_upper_accum(tile: &[f64], rows: usize, cols: usize, acc: &mut [f64]) {
+  if rows == 0 || cols == 0 {
+    return;
+  }
+  #[cfg(target_os = "macos")]
+  {
+    debug_assert_eq!(tile.len(), rows * cols);
+    debug_assert_eq!(acc.len(), cols * cols);
+    let _single_threaded = blas_f64::SingleThreaded::enter();
+    // SAFETY: slice bounds match `rows × cols` and `cols × cols` row-major buffers.
+    unsafe {
+      blas_f64::cblas_dsyrk(
+        blas_f64::CBLAS_ROW_MAJOR,
+        blas_f64::CBLAS_UPPER,
+        blas_f64::CBLAS_TRANS,
+        cols as i32,
+        rows as i32,
+        1.0,
+        tile.as_ptr(),
+        cols as i32,
+        1.0,
+        acc.as_mut_ptr(),
+        cols as i32,
+      );
+    }
+  }
+  #[cfg(not(target_os = "macos"))]
+  {
+    // L1-tiled 4×4 register-blocked upper-triangle rank-k update.
+    let mut i0 = 0usize;
+    while i0 + 4 <= cols {
+      let mut j0 = i0;
+      while j0 + 4 <= cols {
+        let mut c00 = acc[i0 * cols + j0];
+        let mut c01 = acc[i0 * cols + j0 + 1];
+        let mut c02 = acc[i0 * cols + j0 + 2];
+        let mut c03 = acc[i0 * cols + j0 + 3];
+        let mut c10 = acc[(i0 + 1) * cols + j0];
+        let mut c11 = acc[(i0 + 1) * cols + j0 + 1];
+        let mut c12 = acc[(i0 + 1) * cols + j0 + 2];
+        let mut c13 = acc[(i0 + 1) * cols + j0 + 3];
+        let mut c20 = acc[(i0 + 2) * cols + j0];
+        let mut c21 = acc[(i0 + 2) * cols + j0 + 1];
+        let mut c22 = acc[(i0 + 2) * cols + j0 + 2];
+        let mut c23 = acc[(i0 + 2) * cols + j0 + 3];
+        let mut c30 = acc[(i0 + 3) * cols + j0];
+        let mut c31 = acc[(i0 + 3) * cols + j0 + 1];
+        let mut c32 = acc[(i0 + 3) * cols + j0 + 2];
+        let mut c33 = acc[(i0 + 3) * cols + j0 + 3];
+        for r in 0..rows {
+          let row = &tile[r * cols..(r + 1) * cols];
+          let a0 = row[i0];
+          let a1 = row[i0 + 1];
+          let a2 = row[i0 + 2];
+          let a3 = row[i0 + 3];
+          let b0 = row[j0];
+          let b1 = row[j0 + 1];
+          let b2 = row[j0 + 2];
+          let b3 = row[j0 + 3];
+          c00 += a0 * b0;
+          c01 += a0 * b1;
+          c02 += a0 * b2;
+          c03 += a0 * b3;
+          c10 += a1 * b0;
+          c11 += a1 * b1;
+          c12 += a1 * b2;
+          c13 += a1 * b3;
+          c20 += a2 * b0;
+          c21 += a2 * b1;
+          c22 += a2 * b2;
+          c23 += a2 * b3;
+          c30 += a3 * b0;
+          c31 += a3 * b1;
+          c32 += a3 * b2;
+          c33 += a3 * b3;
+        }
+        acc[i0 * cols + j0] = c00;
+        acc[i0 * cols + j0 + 1] = c01;
+        acc[i0 * cols + j0 + 2] = c02;
+        acc[i0 * cols + j0 + 3] = c03;
+        acc[(i0 + 1) * cols + j0] = c10;
+        acc[(i0 + 1) * cols + j0 + 1] = c11;
+        acc[(i0 + 1) * cols + j0 + 2] = c12;
+        acc[(i0 + 1) * cols + j0 + 3] = c13;
+        acc[(i0 + 2) * cols + j0] = c20;
+        acc[(i0 + 2) * cols + j0 + 1] = c21;
+        acc[(i0 + 2) * cols + j0 + 2] = c22;
+        acc[(i0 + 2) * cols + j0 + 3] = c23;
+        acc[(i0 + 3) * cols + j0] = c30;
+        acc[(i0 + 3) * cols + j0 + 1] = c31;
+        acc[(i0 + 3) * cols + j0 + 2] = c32;
+        acc[(i0 + 3) * cols + j0 + 3] = c33;
+        j0 += 4;
+      }
+      for r in 0..rows {
+        let row = &tile[r * cols..(r + 1) * cols];
+        for i in i0..i0 + 4 {
+          let ai = row[i];
+          for j in j0..cols {
+            acc[i * cols + j] += ai * row[j];
           }
         }
       }
-      acc
-    })
-    .collect();
-  fold_partials(partials, k * k)
+      i0 += 4;
+    }
+    for r in 0..rows {
+      let row = &tile[r * cols..(r + 1) * cols];
+      for i in i0..cols {
+        let ai = row[i];
+        for j in i..cols {
+          acc[i * cols + j] += ai * row[j];
+        }
+      }
+    }
+  }
+}
+
+/// Accumulate `acc += aᵀ * b` (`ka × kb`), where `a` is `rows × ka` and `b` is `rows × kb`.
+fn dgemm_at_b_accum(a: &[f64], b: &[f64], rows: usize, ka: usize, kb: usize, acc: &mut [f64]) {
+  if rows == 0 || ka == 0 || kb == 0 {
+    return;
+  }
+  #[cfg(target_os = "macos")]
+  {
+    debug_assert_eq!(a.len(), rows * ka);
+    debug_assert_eq!(b.len(), rows * kb);
+    debug_assert_eq!(acc.len(), ka * kb);
+    let _single_threaded = blas_f64::SingleThreaded::enter();
+    // SAFETY: dimensions match row-major buffers `a`, `b`, `acc`.
+    unsafe {
+      blas_f64::cblas_dgemm(
+        blas_f64::CBLAS_ROW_MAJOR,
+        blas_f64::CBLAS_TRANS,
+        blas_f64::CBLAS_NO_TRANS,
+        ka as i32,
+        kb as i32,
+        rows as i32,
+        1.0,
+        a.as_ptr(),
+        ka as i32,
+        b.as_ptr(),
+        kb as i32,
+        1.0,
+        acc.as_mut_ptr(),
+        kb as i32,
+      );
+    }
+  }
+  #[cfg(not(target_os = "macos"))]
+  {
+    let mut i0 = 0usize;
+    while i0 + 4 <= ka {
+      let mut j0 = 0usize;
+      while j0 + 4 <= kb {
+        let mut c00 = acc[i0 * kb + j0];
+        let mut c01 = acc[i0 * kb + j0 + 1];
+        let mut c02 = acc[i0 * kb + j0 + 2];
+        let mut c03 = acc[i0 * kb + j0 + 3];
+        let mut c10 = acc[(i0 + 1) * kb + j0];
+        let mut c11 = acc[(i0 + 1) * kb + j0 + 1];
+        let mut c12 = acc[(i0 + 1) * kb + j0 + 2];
+        let mut c13 = acc[(i0 + 1) * kb + j0 + 3];
+        let mut c20 = acc[(i0 + 2) * kb + j0];
+        let mut c21 = acc[(i0 + 2) * kb + j0 + 1];
+        let mut c22 = acc[(i0 + 2) * kb + j0 + 2];
+        let mut c23 = acc[(i0 + 2) * kb + j0 + 3];
+        let mut c30 = acc[(i0 + 3) * kb + j0];
+        let mut c31 = acc[(i0 + 3) * kb + j0 + 1];
+        let mut c32 = acc[(i0 + 3) * kb + j0 + 2];
+        let mut c33 = acc[(i0 + 3) * kb + j0 + 3];
+        for r in 0..rows {
+          let ar = &a[r * ka..(r + 1) * ka];
+          let br = &b[r * kb..(r + 1) * kb];
+          let a0 = ar[i0];
+          let a1 = ar[i0 + 1];
+          let a2 = ar[i0 + 2];
+          let a3 = ar[i0 + 3];
+          let b0 = br[j0];
+          let b1 = br[j0 + 1];
+          let b2 = br[j0 + 2];
+          let b3 = br[j0 + 3];
+          c00 += a0 * b0;
+          c01 += a0 * b1;
+          c02 += a0 * b2;
+          c03 += a0 * b3;
+          c10 += a1 * b0;
+          c11 += a1 * b1;
+          c12 += a1 * b2;
+          c13 += a1 * b3;
+          c20 += a2 * b0;
+          c21 += a2 * b1;
+          c22 += a2 * b2;
+          c23 += a2 * b3;
+          c30 += a3 * b0;
+          c31 += a3 * b1;
+          c32 += a3 * b2;
+          c33 += a3 * b3;
+        }
+        acc[i0 * kb + j0] = c00;
+        acc[i0 * kb + j0 + 1] = c01;
+        acc[i0 * kb + j0 + 2] = c02;
+        acc[i0 * kb + j0 + 3] = c03;
+        acc[(i0 + 1) * kb + j0] = c10;
+        acc[(i0 + 1) * kb + j0 + 1] = c11;
+        acc[(i0 + 1) * kb + j0 + 2] = c12;
+        acc[(i0 + 1) * kb + j0 + 3] = c13;
+        acc[(i0 + 2) * kb + j0] = c20;
+        acc[(i0 + 2) * kb + j0 + 1] = c21;
+        acc[(i0 + 2) * kb + j0 + 2] = c22;
+        acc[(i0 + 2) * kb + j0 + 3] = c23;
+        acc[(i0 + 3) * kb + j0] = c30;
+        acc[(i0 + 3) * kb + j0 + 1] = c31;
+        acc[(i0 + 3) * kb + j0 + 2] = c32;
+        acc[(i0 + 3) * kb + j0 + 3] = c33;
+        j0 += 4;
+      }
+      for r in 0..rows {
+        let ar = &a[r * ka..(r + 1) * ka];
+        let br = &b[r * kb..(r + 1) * kb];
+        for i in i0..i0 + 4 {
+          let ai = ar[i];
+          for j in j0..kb {
+            acc[i * kb + j] += ai * br[j];
+          }
+        }
+      }
+      i0 += 4;
+    }
+    for r in 0..rows {
+      let ar = &a[r * ka..(r + 1) * ka];
+      let br = &b[r * kb..(r + 1) * kb];
+      for i in i0..ka {
+        let ai = ar[i];
+        for j in 0..kb {
+          acc[i * kb + j] += ai * br[j];
+        }
+      }
+    }
+  }
+}
+
+/// Compute `c = a * b + beta * c` where `a` is `m × k`, `b` is `k × n`, `c` is `m × n`.
+fn dgemm_ab_into(a: &[f64], b: &[f64], m: usize, n: usize, k: usize, beta: f64, c: &mut [f64]) {
+  if m == 0 || n == 0 || k == 0 {
+    if beta == 0.0 {
+      c.fill(0.0);
+    }
+    return;
+  }
+  #[cfg(target_os = "macos")]
+  {
+    debug_assert_eq!(a.len(), m * k);
+    debug_assert_eq!(b.len(), k * n);
+    debug_assert_eq!(c.len(), m * n);
+    let _single_threaded = blas_f64::SingleThreaded::enter();
+    // SAFETY: dimensions match row-major slices `a`, `b`, `c`.
+    unsafe {
+      blas_f64::cblas_dgemm(
+        blas_f64::CBLAS_ROW_MAJOR,
+        blas_f64::CBLAS_NO_TRANS,
+        blas_f64::CBLAS_NO_TRANS,
+        m as i32,
+        n as i32,
+        k as i32,
+        1.0,
+        a.as_ptr(),
+        k as i32,
+        b.as_ptr(),
+        n as i32,
+        beta,
+        c.as_mut_ptr(),
+        n as i32,
+      );
+    }
+  }
+  #[cfg(not(target_os = "macos"))]
+  {
+    if beta == 0.0 {
+      c.fill(0.0);
+    } else if beta != 1.0 {
+      for v in c.iter_mut() {
+        *v *= beta;
+      }
+    }
+    for r in 0..m {
+      let ar = &a[r * k..(r + 1) * k];
+      let cr = &mut c[r * n..(r + 1) * n];
+      for (p, &av) in ar.iter().enumerate() {
+        let bp = &b[p * n..(p + 1) * n];
+        for (dst, &bv) in cr.iter_mut().zip(bp) {
+          *dst += av * bv;
+        }
+      }
+    }
+  }
+}
+
+/// Solve `tile * R = tile` in place for `tile` (`rows × rank`) and upper-triangular `R`
+/// (`rank × rank`), row-major.
+fn dtrsm_right_upper(r_upper: &[f64], rank: usize, tile: &mut [f64], rows: usize) {
+  if rows == 0 || rank == 0 {
+    return;
+  }
+  #[cfg(target_os = "macos")]
+  {
+    debug_assert_eq!(r_upper.len(), rank * rank);
+    debug_assert_eq!(tile.len(), rows * rank);
+    let _single_threaded = blas_f64::SingleThreaded::enter();
+    // SAFETY: dimensions match row-major buffers `r_upper` and `tile`.
+    unsafe {
+      blas_f64::cblas_dtrsm(
+        blas_f64::CBLAS_ROW_MAJOR,
+        blas_f64::CBLAS_RIGHT,
+        blas_f64::CBLAS_UPPER,
+        blas_f64::CBLAS_NO_TRANS,
+        blas_f64::CBLAS_NON_UNIT,
+        rows as i32,
+        rank as i32,
+        1.0,
+        r_upper.as_ptr(),
+        rank as i32,
+        tile.as_mut_ptr(),
+        rank as i32,
+      );
+    }
+  }
+  #[cfg(not(target_os = "macos"))]
+  {
+    for row in tile.chunks_exact_mut(rank) {
+      for j in 0..rank {
+        let mut s = row[j];
+        for i in 0..j {
+          s -= row[i] * r_upper[i * rank + j];
+        }
+        row[j] = s / r_upper[j * rank + j];
+      }
+    }
+  }
 }
 
 /// Deterministic symmetric Gram `G = Aᵀ·A` (upper triangle computed, mirrored once after
 /// chunk-order folding) over the first `cols` columns of a row-major stride-`stride` block.
-/// Half the flops of [`block_gram`], identical fixed-chunk reduction law.
 fn block_gram_sym_strided(a: &[f32], stride: usize, cols: usize) -> Vec<f64> {
   if cols == 0 || stride == 0 {
     return Vec::new();
@@ -477,20 +938,24 @@ fn block_gram_sym_strided(a: &[f32], stride: usize, cols: usize) -> Vec<f64> {
   let chunk_rows = REDUCTION_BLOCK.max(rows.div_ceil(GRAM_PARTIAL_CAP)).max(1);
   let partials: Vec<Vec<f64>> = a
     .par_chunks(chunk_rows * stride)
-    .map(|block| {
-      let mut acc = vec![0.0f64; cols * cols];
-      for row in block.chunks_exact(stride) {
-        let slice = &row[..cols];
-        for i in 0..cols {
-          let left = slice[i] as f64;
-          let acc_row = &mut acc[i * cols + i..(i + 1) * cols];
-          for (slot, &right) in acc_row.iter_mut().zip(&slice[i..]) {
-            *slot += left * right as f64;
+    .map_init(
+      || vec![0.0f64; GEMM_TILE_ROWS * cols],
+      |tile, block| {
+        let mut acc = vec![0.0f64; cols * cols];
+        for sub in block.chunks(GEMM_TILE_ROWS * stride) {
+          let t_rows = sub.len() / stride;
+          let tile_slice = &mut tile[..t_rows * cols];
+          for (r, row) in sub.chunks_exact(stride).enumerate() {
+            let dst = &mut tile_slice[r * cols..(r + 1) * cols];
+            for (d, &v) in dst.iter_mut().zip(&row[..cols]) {
+              *d = v as f64;
+            }
           }
+          dsyrk_upper_accum(tile_slice, t_rows, cols, &mut acc);
         }
-      }
-      acc
-    })
+        acc
+      },
+    )
     .collect();
   let mut gram = fold_partials(partials, cols * cols);
   for i in 0..cols {
@@ -501,13 +966,77 @@ fn block_gram_sym_strided(a: &[f32], stride: usize, cols: usize) -> Vec<f64> {
   gram
 }
 
+/// Deterministic centered symmetric Gram `G = (A − μ)ᵀ(A − μ)` over row-major `n × d` `f32`
+/// rows — shared by ABTT fitting so it gets the same tiled BLAS acceleration.
+pub(super) fn block_gram_centered_sym(rows_f32: &[f32], d: usize, mean: &[f64]) -> Vec<f64> {
+  if d == 0 {
+    return Vec::new();
+  }
+  let rows = rows_f32.len() / d;
+  let chunk_rows = REDUCTION_BLOCK.max(rows.div_ceil(GRAM_PARTIAL_CAP)).max(1);
+  let partials: Vec<Vec<f64>> = rows_f32
+    .par_chunks(chunk_rows * d)
+    .map_init(
+      || vec![0.0f64; GEMM_TILE_ROWS * d],
+      |tile, block| {
+        let mut acc = vec![0.0f64; d * d];
+        for sub in block.chunks(GEMM_TILE_ROWS * d) {
+          let t_rows = sub.len() / d;
+          let tile_slice = &mut tile[..t_rows * d];
+          for (r, row) in sub.chunks_exact(d).enumerate() {
+            let dst = &mut tile_slice[r * d..(r + 1) * d];
+            for ((slot, &v), &m) in dst.iter_mut().zip(row).zip(mean) {
+              *slot = v as f64 - m;
+            }
+          }
+          dsyrk_upper_accum(tile_slice, t_rows, d, &mut acc);
+        }
+        acc
+      },
+    )
+    .collect();
+  let mut gram = fold_partials(partials, d * d);
+  for i in 0..d {
+    for j in (i + 1)..d {
+      gram[j * d + i] = gram[i * d + j];
+    }
+  }
+  gram
+}
+
 /// Deterministic symmetric Gram `G = Aᵀ·A` for a dense row-major n×k block.
 pub(super) fn block_gram_sym(a: &[f32], k: usize) -> Vec<f64> {
   block_gram_sym_strided(a, k, k)
 }
 
+/// Rotate every `dim`-length row of `rows` in place by orthogonal `basis_v` (`dim × dim`,
+/// row-major: `out[r, j] = Σ_i rows[r, i] * basis_v[i * dim + j]`) in fixed tiles.
+pub(super) fn rotate_rows_in_place(rows: &mut [f32], dim: usize, basis_v: &[f64]) {
+  if dim == 0 || rows.is_empty() {
+    return;
+  }
+  debug_assert_eq!(basis_v.len(), dim * dim);
+  rows
+    .par_chunks_mut(GEMM_TILE_ROWS * dim)
+    .for_each_init(
+      || (vec![0.0f64; GEMM_TILE_ROWS * dim], vec![0.0f64; GEMM_TILE_ROWS * dim]),
+      |(src_tile, dst_tile), chunk| {
+        let t_rows = chunk.len() / dim;
+        let src = &mut src_tile[..t_rows * dim];
+        let dst = &mut dst_tile[..t_rows * dim];
+        for (s, &v) in src.iter_mut().zip(chunk.iter()) {
+          *s = v as f64;
+        }
+        dgemm_ab_into(src, basis_v, t_rows, dim, dim, 0.0, dst);
+        for (out, &v) in chunk.iter_mut().zip(dst.iter()) {
+          *out = v as f32;
+        }
+      },
+    );
+}
+
 /// Deterministic rectangular Gram `H = Aᵀ·B` (row-major `ka × kb`) over row-major
-/// `a` (`n × ka`) and `b` (`n × kb`). Same fixed-chunk fold order as [`block_gram`].
+/// `a` (`n × ka`) and `b` (`n × kb`). Same fixed-chunk fold order as [`block_gram_sym`].
 fn block_gram_rect(a: &[f32], ka: usize, b: &[f32], kb: usize) -> Vec<f64> {
   if ka == 0 || kb == 0 {
     return Vec::new();
@@ -518,43 +1047,52 @@ fn block_gram_rect(a: &[f32], ka: usize, b: &[f32], kb: usize) -> Vec<f64> {
   let partials: Vec<Vec<f64>> = a
     .par_chunks(chunk_rows * ka)
     .zip(b.par_chunks(chunk_rows * kb))
-    .map(|(rows_a, rows_b)| {
-      let mut acc = vec![0.0f64; ka * kb];
-      for (row_a, row_b) in rows_a.chunks_exact(ka).zip(rows_b.chunks_exact(kb)) {
-        for (i, &left) in row_a.iter().enumerate() {
-          let left = left as f64;
-          for (slot, &right) in acc[i * kb..(i + 1) * kb].iter_mut().zip(row_b) {
-            *slot += left * right as f64;
+    .map_init(
+      || (vec![0.0f64; GEMM_TILE_ROWS * ka], vec![0.0f64; GEMM_TILE_ROWS * kb]),
+      |(a_tile, b_tile), (rows_a, rows_b)| {
+        let mut acc = vec![0.0f64; ka * kb];
+        for (sub_a, sub_b) in rows_a
+          .chunks(GEMM_TILE_ROWS * ka)
+          .zip(rows_b.chunks(GEMM_TILE_ROWS * kb))
+        {
+          let t_rows = sub_a.len() / ka;
+          let at = &mut a_tile[..t_rows * ka];
+          let bt = &mut b_tile[..t_rows * kb];
+          for (dst, &v) in at.iter_mut().zip(sub_a) {
+            *dst = v as f64;
           }
+          for (dst, &v) in bt.iter_mut().zip(sub_b) {
+            *dst = v as f64;
+          }
+          dgemm_at_b_accum(at, bt, t_rows, ka, kb, &mut acc);
         }
-      }
-      acc
-    })
+        acc
+      },
+    )
     .collect();
   fold_partials(partials, ka * kb)
 }
 
 /// Subtract `Q · H` from `W` in place (`W` is `n × kw`, `Q` is `n × kq`, `H` is row-major
-/// `kq × kw`), row-parallel with f64 inner sums — fixed column order, thread-count invariant.
+/// `kq × kw`), tiled row-parallel with f64 accumulation — thread-count invariant.
 fn subtract_block_projection(w: &mut [f32], kw: usize, q: &[f32], kq: usize, h: &[f64]) {
   if kq == 0 || kw == 0 {
     return;
   }
   debug_assert_eq!(h.len(), kq * kw);
-  w.par_chunks_mut(kw)
-    .zip(q.par_chunks(kq))
+  w.par_chunks_mut(GEMM_TILE_ROWS * kw)
+    .zip(q.par_chunks(GEMM_TILE_ROWS * kq))
     .for_each_init(
-      || vec![0.0f64; kw],
-      |acc, (w_row, q_row)| {
-        acc.fill(0.0);
-        for (i, &qi) in q_row.iter().enumerate() {
-          let qi = qi as f64;
-          let h_row = &h[i * kw..(i + 1) * kw];
-          for (slot, &hij) in acc.iter_mut().zip(h_row) {
-            *slot += qi * hij;
-          }
+      || (vec![0.0f64; GEMM_TILE_ROWS * kq], vec![0.0f64; GEMM_TILE_ROWS * kw]),
+      |(q_tile, proj_tile), (w_chunk, q_chunk)| {
+        let t_rows = w_chunk.len() / kw;
+        let qt = &mut q_tile[..t_rows * kq];
+        let pt = &mut proj_tile[..t_rows * kw];
+        for (dst, &v) in qt.iter_mut().zip(q_chunk) {
+          *dst = v as f64;
         }
-        for (w_val, &proj) in w_row.iter_mut().zip(acc.iter()) {
+        dgemm_ab_into(qt, h, t_rows, kw, kq, 0.0, pt);
+        for (w_val, &proj) in w_chunk.iter_mut().zip(pt.iter()) {
           *w_val = (*w_val as f64 - proj) as f32;
         }
       },
@@ -643,7 +1181,7 @@ fn pivoted_cholesky(
 }
 
 /// Apply `block[:, 0..rank] = block[:, perm[0..rank]] · R⁻¹` in place for a stride-`stride`
-/// row-major block. Purely row-local forward substitution in f64 — thread-count invariant.
+/// row-major block. Fixed-tile `dtrsm` in f64 — thread-count invariant.
 fn apply_cholesky_trsm(
   block: &mut [f32],
   stride: usize,
@@ -651,24 +1189,31 @@ fn apply_cholesky_trsm(
   r_upper: &[f64],
   rank: usize,
 ) {
-  block.par_chunks_mut(stride).for_each_init(
-    || (vec![0.0f64; rank], vec![0.0f64; rank]),
-    |(src, sol), row| {
-      for j in 0..rank {
-        src[j] = row[perm[j]] as f64;
-      }
-      for j in 0..rank {
-        let mut s = src[j];
-        for i in 0..j {
-          s -= sol[i] * r_upper[i * rank + j];
+  if rank == 0 || stride == 0 {
+    return;
+  }
+  block
+    .par_chunks_mut(GEMM_TILE_ROWS * stride)
+    .for_each_init(
+      || vec![0.0f64; GEMM_TILE_ROWS * rank],
+      |tile, chunk| {
+        let t_rows = chunk.len() / stride;
+        let tile_slice = &mut tile[..t_rows * rank];
+        for (r, row) in chunk.chunks_exact(stride).enumerate() {
+          let dst = &mut tile_slice[r * rank..(r + 1) * rank];
+          for (j, slot) in dst.iter_mut().enumerate() {
+            *slot = row[perm[j]] as f64;
+          }
         }
-        sol[j] = s / r_upper[j * rank + j];
-      }
-      for j in 0..rank {
-        row[j] = sol[j] as f32;
-      }
-    },
-  );
+        dtrsm_right_upper(r_upper, rank, tile_slice, t_rows);
+        for (r, row) in chunk.chunks_exact_mut(stride).enumerate() {
+          let src = &tile_slice[r * rank..(r + 1) * rank];
+          for (j, &val) in src.iter().enumerate() {
+            row[j] = val as f32;
+          }
+        }
+      },
+    );
 }
 
 /// Rank-revealing CholeskyQR2 orthonormalization (Yamamoto et al. 2015) over a row-major
@@ -736,19 +1281,32 @@ fn orthonormalize_cholesky_qr2(
   apply_cholesky_trsm(block, k, &perm2, &upper2, r2);
 
   // Yamamoto et al. Theorem 3.1 guarantee: when every Pass-2 Cholesky pivot clears 0.5
-  // (no drop and well-conditioned Q₁), ‖Q₂ᵀQ₂ − I‖ = O(ε₃₂). Otherwise (severely graded /
-  // rank-deficient matrix with κ ≳ 10⁷), finish with one exact MGS sweep so orthogonality
-  // holds unconditionally.
+  // (no drop and well-conditioned Q₁), ‖Q₂ᵀQ₂ − I‖ = O(ε₃₂). On severely graded spectra
+  // (κ ≳ 10⁷), try one GEMM-shaped CholeskyQR3 pass before falling back to exact MGS so
+  // orthogonality holds unconditionally without triggering 266 sequential passes.
   let final_rank = if r2 < r1 || min_rel2 < 0.5 {
-    let kept = mgs_pass(block, k, r2)?;
-    if kept.is_empty() {
+    let g3 = block_gram_sym_strided(block, k, r2);
+    let (r3, perm3, upper3, min_rel3) = pivoted_cholesky(g3, r2, None, eps32 * eps32)?;
+    if r3 == 0 {
       if allow_empty {
         return Ok(0);
       }
       return Err("orthonormalization found no independent directions (zero matrix)".to_string());
     }
-    left_pack(block, k, &kept);
-    kept.len()
+    apply_cholesky_trsm(block, k, &perm3, &upper3, r3);
+    if r3 < r2 || min_rel3 < 0.5 {
+      let kept = mgs_pass(block, k, r3)?;
+      if kept.is_empty() {
+        if allow_empty {
+          return Ok(0);
+        }
+        return Err("orthonormalization found no independent directions (zero matrix)".to_string());
+      }
+      left_pack(block, k, &kept);
+      kept.len()
+    } else {
+      r3
+    }
   } else {
     r2
   };
@@ -1052,17 +1610,28 @@ pub fn top_symmetric_eigen(
     return Err("empty matrix".to_string());
   }
 
-  // Seeded Gaussian test block via Box–Muller over xorshift uniforms.
+  // Seeded Gaussian test block via Box–Muller over xorshift uniforms: generate RNG pairs
+  // serially in bounded chunks so the transcendental `ln`/`sqrt`/`cos` work runs in
+  // parallel while remaining 100% bit-identical to the sequential stream.
   let mut rng = Rng::new(seed);
-  let mut gaussian = || -> f64 {
-    // Uniforms in (0, 1]: (next() >> 11) spans [0, 2^53); +1 avoids ln(0).
-    let u1 = ((rng.next() >> 11) + 1) as f64 / (1u64 << 53) as f64;
-    let u2 = (rng.next() >> 11) as f64 / (1u64 << 53) as f64;
-    (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
-  };
   let mut omega = FactorBlock::new(n * k, &workspace, 0)?;
-  for value in omega.as_mut_slice().iter_mut() {
-    *value = gaussian() as f32;
+  {
+    const RNG_CHUNK: usize = 65_536;
+    let mut pairs = vec![(0u64, 0u64); RNG_CHUNK];
+    for chunk in omega.as_mut_slice().chunks_mut(RNG_CHUNK) {
+      let len = chunk.len();
+      for slot in &mut pairs[..len] {
+        *slot = (rng.next(), rng.next());
+      }
+      chunk
+        .par_iter_mut()
+        .zip(pairs[..len].par_iter())
+        .for_each(|(out, &(r1, r2))| {
+          let u1 = ((r1 >> 11) + 1) as f64 / (1u64 << 53) as f64;
+          let u2 = (r2 >> 11) as f64 / (1u64 << 53) as f64;
+          *out = ((-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()) as f32;
+        });
+    }
   }
 
   // Initial block Q₀ = orth(M · Ω) — SpMM #1.
@@ -1195,39 +1764,50 @@ pub fn top_symmetric_eigen(
   });
   order.truncate(d.min(m));
 
-  // Lift: U = Σ_a Q_a · V_{a, top} (row-major n×d_kept), fixed-order accumulation.
+  // Lift: U = Σ_a Q_a · V_{a, top} (row-major n×d_kept), tiled fixed-order accumulation.
   let d_kept = order.len();
   let mut vectors = vec![0.0f32; n * d_kept];
   {
-    let slices: Vec<(&[f32], usize, usize)> = q_blocks
-      .iter()
-      .enumerate()
-      .map(|(idx, (blk, width))| (blk.as_slice(), *width, offsets[idx]))
-      .collect();
-    // Pre-transpose selected eigenvectors into [col_in_d][i_in_m] for contiguous dot reads.
-    let mut v_cols = vec![0.0f64; d_kept * m];
-    for (slot, &source) in order.iter().enumerate() {
-      for i in 0..m {
-        v_cols[slot * m + i] = small_vectors[i * m + source];
-      }
-    }
-    vectors
-      .par_chunks_mut(d_kept)
-      .enumerate()
-      .for_each(|(row, out_row)| {
-        for (slot, out_val) in out_row.iter_mut().enumerate() {
-          let v_col = &v_cols[slot * m..(slot + 1) * m];
-          let mut acc = 0.0f64;
-          for &(q_slice, width, off) in &slices {
-            let q_row = &q_slice[row * width..(row + 1) * width];
-            let v_seg = &v_col[off..off + width];
-            for (&q, &v) in q_row.iter().zip(v_seg) {
-              acc += q as f64 * v;
-            }
-          }
-          *out_val = acc as f32;
+    let mut block_vs: Vec<(&[f32], usize, Vec<f64>)> = Vec::with_capacity(q_blocks.len());
+    for (idx, (blk, width)) in q_blocks.iter().enumerate() {
+      let off = offsets[idx];
+      let mut v_blk = vec![0.0f64; (*width) * d_kept];
+      for r in 0..*width {
+        for (slot, &source) in order.iter().enumerate() {
+          v_blk[r * d_kept + slot] = small_vectors[(off + r) * m + source];
         }
-      });
+      }
+      block_vs.push((blk.as_slice(), *width, v_blk));
+    }
+    let max_width = block_vs.iter().map(|b| b.1).max().unwrap_or(0);
+    vectors
+      .par_chunks_mut(GEMM_TILE_ROWS * d_kept)
+      .enumerate()
+      .for_each_init(
+        || {
+          (
+            vec![0.0f64; GEMM_TILE_ROWS * max_width],
+            vec![0.0f64; GEMM_TILE_ROWS * d_kept],
+          )
+        },
+        |(q_tile, out_tile), (tile_idx, out_chunk)| {
+          let row_start = tile_idx * GEMM_TILE_ROWS;
+          let t_rows = out_chunk.len() / d_kept;
+          let acc = &mut out_tile[..t_rows * d_kept];
+          for (blk_idx, (q_slice, width, v_blk)) in block_vs.iter().enumerate() {
+            let qt = &mut q_tile[..t_rows * (*width)];
+            let q_src = &q_slice[row_start * (*width)..(row_start + t_rows) * (*width)];
+            for (dst, &val) in qt.iter_mut().zip(q_src) {
+              *dst = val as f64;
+            }
+            let beta = if blk_idx == 0 { 0.0 } else { 1.0 };
+            dgemm_ab_into(qt, v_blk, t_rows, d_kept, *width, beta, acc);
+          }
+          for (dst, &val) in out_chunk.iter_mut().zip(acc.iter()) {
+            *dst = val as f32;
+          }
+        },
+      );
   }
   for (blk, _) in q_blocks {
     blk.delete()?;
@@ -1245,6 +1825,41 @@ pub fn top_symmetric_eigen(
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  /// A thread's Accelerate threading mode survives a BLAS kernel call: the kernel holds the
+  /// thread single-threaded only for its own duration.
+  #[cfg(target_os = "macos")]
+  #[test]
+  fn blas_kernels_restore_the_calling_threads_accelerate_mode() {
+    const MULTI_THREADED: u32 = 0;
+    std::thread::spawn(|| {
+      let Some(get_fn) = blas_f64::resolve_get_threading() else {
+        return;
+      };
+      // SAFETY: resolved `BLASGetThreading`; reads this thread's mode only.
+      let before = unsafe { get_fn() };
+      assert_eq!(before, MULTI_THREADED, "fresh threads start multi-threaded");
+      let (rows, cols) = (4, 3);
+      let tile: Vec<f64> = (0..rows * cols).map(|i| i as f64).collect();
+      let mut acc = vec![0.0f64; cols * cols];
+      dsyrk_upper_accum(&tile, rows, cols, &mut acc);
+      assert_eq!(
+        acc[0],
+        (0..rows)
+          .map(|r| (r * cols) as f64)
+          .map(|x| x * x)
+          .sum::<f64>()
+      );
+      // SAFETY: as above.
+      assert_eq!(
+        unsafe { get_fn() },
+        before,
+        "BLAS call left the thread's mode changed"
+      );
+    })
+    .join()
+    .expect("probe thread");
+  }
 
   /// Dense reference: full Jacobi on the dense symmetric matrix.
   fn dense_reference(dense: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {

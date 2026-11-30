@@ -34,7 +34,9 @@
 //! on the same stamp / model / recipe pair continues at the recorded coverage. A new
 //! generation rebuilds (cross-generation carry is a recorded lead). An explicit
 //! cap (`--dense-budget-timeout`, `<root>/dense.budget`; human durations) ends a
-//! round early; `<root>/dense.channel = off` turns the channel off.
+//! round early: each window is trimmed to the rows the round's measured wall-clock
+//! rate finishes in the time left, so no embedded row is discarded;
+//! `<root>/dense.channel = off` turns the channel off.
 //!
 //! Batches are [`BATCH_SEQUENCES`] surfaces: the recorded sweep
 //! (examples/sweep_encoder.rs) saturates from 256 sequences on (1369 vs 1444
@@ -68,11 +70,154 @@ const MAGIC: &[u8; 4] = b"VDNS";
 pub(crate) const VERSION: u32 = 3;
 /// Fixed header: magic 4 + version 4 + stamp 8 + n 8 + dim 4 + pad 4.
 const HEADER_BYTES: usize = 32;
-/// Sequences per forward batch (module doc: the recorded sweep's saturation point).
+/// Sequences per forward batch cap (module doc: short-surface saturation point).
 pub(crate) const BATCH_SEQUENCES: usize = 256;
 /// Length-bucketing lookahead window (4 micro-batches = 1024 rows) so equal-length
 /// sequences batch together without straggler skew while keeping budget caps responsive.
 const BUCKET_WINDOW: usize = BATCH_SEQUENCES * 4;
+
+/// Token budget per forward batch derived from a bounded 96 MiB non-MLP activation
+/// working set (`x + qkv + context + proj_out = 6 * dim * 4` bytes/token; MLP is
+/// L2-strip-mined separately to <= 12 MiB). Evaluates to 5,461 tokens at `dim = 768`,
+/// preventing multi-GiB activation spikes on long `HeadDocBody` surfaces while saturating
+/// wide GEMM shards.
+pub(crate) fn target_batch_tokens(dim: usize) -> usize {
+  const TARGET_ACT_BYTES: usize = 96 * 1024 * 1024;
+  let per_token_bytes = (6 * dim.max(1) * std::mem::size_of::<f32>()).max(1);
+  (TARGET_ACT_BYTES / per_token_bytes).clamp(4096, 8192)
+}
+
+/// Partition length-sorted `(token_len, slot)` items into contiguous micro-batch ranges,
+/// each bounded by both `max_tokens` and `max_seqs` (always admitting at least 1 sequence).
+pub(crate) fn slice_token_batches(
+  items: &[(usize, usize)],
+  max_tokens: usize,
+  max_seqs: usize,
+) -> Vec<std::ops::Range<usize>> {
+  let max_seqs = max_seqs.max(1);
+  let max_tokens = max_tokens.max(1);
+  let mut ranges = Vec::new();
+  let mut start = 0usize;
+  while start < items.len() {
+    let mut end = start;
+    let mut tokens = 0usize;
+    while end < items.len() && (end - start) < max_seqs {
+      let next_toks = items[end].0;
+      if end > start && tokens.saturating_add(next_toks) > max_tokens {
+        break;
+      }
+      tokens = tokens.saturating_add(next_toks);
+      end += 1;
+    }
+    ranges.push(start..end);
+    start = end;
+  }
+  ranges
+}
+
+/// Fit `head + extra` to `token_cap`, returning `(fitted_surface, clamped_token_ids, truncated)`
+/// in ONE tokenization flow so callers never re-tokenize the fitted surface.
+pub(crate) fn fit_cap_tokens(
+  encoder: &CodeEncoder,
+  head: String,
+  mut extra: String,
+  token_cap: usize,
+) -> (String, Vec<u32>, bool) {
+  let mut surface = format!("{head} {extra}");
+  let mut ids = encoder.clamped_token_ids(&surface);
+  if ids.len() <= token_cap {
+    return (surface, ids, false);
+  }
+  while ids.len() > token_cap && !extra.is_empty() {
+    let tokens = ids.len();
+    let keep = (extra.len() * token_cap / tokens).min(extra.len().saturating_sub(1));
+    let boundary = extra
+      .char_indices()
+      .map(|(at, _)| at)
+      .take_while(|&at| at <= keep)
+      .last()
+      .unwrap_or(0);
+    extra.truncate(boundary);
+    surface = if extra.is_empty() {
+      head.clone()
+    } else {
+      format!("{head} {extra}")
+    };
+    ids = encoder.clamped_token_ids(&surface);
+  }
+  (surface, ids, true)
+}
+
+/// Zero-I/O query-time surface and clamped token IDs for node `id`: combines `head`
+/// (`[parent] name signature [parent_dir/]basename`, relative to `embed_root`) with
+/// `sketch.sketch(id)` capped at [`SURFACE_TOKEN_CAP`]. Used by
+/// [`SurfaceBuilder::surface_fast_query`] without touching source files on disk.
+pub(crate) fn fast_query_surface_tokens(
+  kg: &Kg,
+  sketch: Option<&crate::sketch::SketchSidecar>,
+  embed_root: &str,
+  id: u64,
+  encoder: &CodeEncoder,
+) -> (String, Vec<u32>, bool) {
+  let Some(view) = kg.node(NodeId::new(id)) else {
+    return (String::new(), encoder.clamped_token_ids(""), false);
+  };
+  let mut head = surface_of(&view, embed_root);
+  if matches!(
+    view.kind,
+    vorpal_kg::SymbolKind::Method
+      | vorpal_kg::SymbolKind::Constructor
+      | vorpal_kg::SymbolKind::Field
+      | vorpal_kg::SymbolKind::Property
+  ) {
+    let containers = crate::postings::enclosing_container_names(kg, NodeId::new(id));
+    if let Some(parent) = containers.first()
+      && !view.name.contains(parent.as_str())
+    {
+      head = format!("{parent} {head}");
+    }
+  }
+  let extra = sketch
+    .map(|s| s.sketch(id).trim())
+    .filter(|s| !s.is_empty())
+    .unwrap_or("");
+  if extra.is_empty() {
+    let ids = encoder.clamped_token_ids(&head);
+    return (head, ids, false);
+  }
+  // Fast char-budget pre-trim before tokenizing (`96 tok ≈ 420 chars` max) so we rarely
+  // iterate in `fit_cap_tokens`.
+  let head_len = head.len();
+  let max_extra_bytes = 520usize.saturating_sub(head_len.min(180));
+  let trimmed_extra = if extra.len() > max_extra_bytes {
+    let mut cut = max_extra_bytes;
+    while cut > 0 && !extra.is_char_boundary(cut) {
+      cut -= 1;
+    }
+    extra[..cut]
+      .rsplit_once(char::is_whitespace)
+      .map_or(&extra[..cut], |(prefix, _)| prefix)
+  } else {
+    extra
+  };
+  if trimmed_extra.is_empty() {
+    let ids = encoder.clamped_token_ids(&head);
+    (head, ids, false)
+  } else {
+    fit_cap_tokens(encoder, head, trimmed_extra.to_string(), SURFACE_TOKEN_CAP)
+  }
+}
+
+/// Drop guard that trims warm-batch thread-local forward scratch back to query size when
+/// a warm pass exits so long-lived daemon threads never retain multi-batch scratch.
+pub(crate) struct ForwardScratchGuard;
+
+impl Drop for ForwardScratchGuard {
+  fn drop(&mut self) {
+    vorpal_ann::encoder::release_thread_scratch();
+    rayon::broadcast(|_| vorpal_ann::encoder::release_thread_scratch());
+  }
+}
 
 /// Content hash of an encoded surface string for cross-generation carry (`VDNS` v2).
 #[inline]
@@ -228,7 +373,7 @@ impl SurfaceRecipe {
     }
   }
 
-  fn reads_source(self) -> bool {
+  pub(crate) fn reads_source(self) -> bool {
     !matches!(self, SurfaceRecipe::Head)
   }
 
@@ -698,11 +843,12 @@ impl<'a> SurfaceBuilder<'a> {
     self.files.get(path).and_then(|bytes| bytes.as_deref())
   }
 
-  /// The surface for node `id`, fitted to [`SURFACE_TOKEN_CAP`] through `encoder`.
-  pub(crate) fn surface(&mut self, kg: &Kg, id: u64, encoder: &CodeEncoder) -> String {
+  /// Extract raw `(head, extra)` strings for node `id` using the cached file map. Callers
+  /// can then run [`fit_cap_tokens`] in parallel.
+  pub(crate) fn prepare_raw_surface(&mut self, kg: &Kg, id: u64) -> (String, String) {
     let root = self.root_for(kg).to_string();
     let Some(view) = kg.node(NodeId::new(id)) else {
-      return String::new();
+      return (String::new(), String::new());
     };
     let mut head = surface_of(&view, &root);
     if matches!(
@@ -720,11 +866,11 @@ impl<'a> SurfaceBuilder<'a> {
       }
     }
     if !self.recipe.reads_source() {
-      return head;
+      return (head, String::new());
     }
     let (start, end) = (view.span.0 as usize, view.span.1 as usize);
     let (path, recipe) = (view.path.to_string(), self.recipe);
-    // Unified concise surface aligned with `surface_fast_query` (`SURFACE_TOKEN_CAP = 112`):
+    // Unified concise surface aligned with `surface_fast_query` (`SURFACE_TOKEN_CAP`):
     // 1. Prefer cleaned doc summary from `sketch` (preserving kerneldoc/Javadoc description
     //    paragraphs, `.rst`/`.h`/`PyDoc_STRVAR` docs, unstarred block comments, and file
     //    header fallbacks); fall back to cleaned `leading_comment_lines` when `sketch` is
@@ -770,8 +916,21 @@ impl<'a> SurfaceBuilder<'a> {
       }
       extra.push_str(&body_text);
     }
+    (head, extra)
+  }
+
+  /// The surface for node `id`, fitted to [`SURFACE_TOKEN_CAP`] through `encoder`.
+  pub(crate) fn surface(&mut self, kg: &Kg, id: u64, encoder: &CodeEncoder) -> String {
+    let (head, extra) = self.prepare_raw_surface(kg, id);
+    if !self.recipe.reads_source() {
+      return head;
+    }
     if !extra.is_empty() {
-      self.fit_cap(encoder, head, extra, SURFACE_TOKEN_CAP)
+      let (surface, _, truncated) = fit_cap_tokens(encoder, head, extra, SURFACE_TOKEN_CAP);
+      if truncated {
+        self.truncations += 1;
+      }
+      surface
     } else {
       self.fallbacks += 1;
       head
@@ -784,58 +943,13 @@ impl<'a> SurfaceBuilder<'a> {
   /// `SURFACE_TOKEN_CAP` (112 tokens) — aligned with `surface()` so covered (`ann.dense`)
   /// and uncovered query-time candidates share one unified distribution with zero I/O.
   pub(crate) fn surface_fast_query(&mut self, kg: &Kg, id: u64, encoder: &CodeEncoder) -> String {
-    let root = self.root_for(kg).to_string();
-    let Some(view) = kg.node(NodeId::new(id)) else {
-      return String::new();
-    };
-    let mut head = surface_of(&view, &root);
-    if matches!(
-      view.kind,
-      vorpal_kg::SymbolKind::Method
-        | vorpal_kg::SymbolKind::Constructor
-        | vorpal_kg::SymbolKind::Field
-        | vorpal_kg::SymbolKind::Property
-    ) {
-      let containers = crate::postings::enclosing_container_names(kg, NodeId::new(id));
-      if let Some(parent) = containers.first()
-        && !view.name.contains(parent.as_str())
-      {
-        head = format!("{parent} {head}");
-      }
+    let sketch = self.sketch;
+    let root = self.root_for(kg);
+    let (surface, _, truncated) = fast_query_surface_tokens(kg, sketch, root, id, encoder);
+    if truncated {
+      self.truncations += 1;
     }
-    let extra = self
-      .sketch
-      .map(|s| s.sketch(id).trim())
-      .filter(|s| !s.is_empty())
-      .unwrap_or("");
-    if extra.is_empty() {
-      return head;
-    }
-    // Fast char-budget pre-trim before tokenizing (`96 tok ≈ 420 chars` max) so we rarely
-    // iterate in `fit_cap`.
-    let head_len = head.len();
-    let max_extra_bytes = 520usize.saturating_sub(head_len.min(180));
-    let trimmed_extra = if extra.len() > max_extra_bytes {
-      let mut cut = max_extra_bytes;
-      while cut > 0 && !extra.is_char_boundary(cut) {
-        cut -= 1;
-      }
-      extra[..cut]
-        .rsplit_once(char::is_whitespace)
-        .map_or(&extra[..cut], |(prefix, _)| prefix)
-    } else {
-      extra
-    };
-    if trimmed_extra.is_empty() {
-      head
-    } else {
-      self.fit_cap(
-        encoder,
-        head,
-        trimmed_extra.to_string(),
-        SURFACE_TOKEN_CAP,
-      )
-    }
+    surface
   }
 
   /// Decompose definition `id` into distinct structural code facets for MUVERA Fixed-Dimensional
@@ -898,37 +1012,6 @@ impl<'a> SurfaceBuilder<'a> {
       }
     }
     out
-  }
-
-  /// `head + extra` cut so the whole surface fits `token_cap`: each pass scales the
-  /// extra text by the measured tokens-over-cap ratio (at a char boundary) until it
-  /// fits — converges in a few passes since the ratio strictly shrinks the text.
-  fn fit_cap(
-    &mut self,
-    encoder: &CodeEncoder,
-    head: String,
-    mut extra: String,
-    token_cap: usize,
-  ) -> String {
-    let mut surface = format!("{head} {extra}");
-    let mut tokens = encoder.sequence_len(&surface);
-    if tokens <= token_cap {
-      return surface;
-    }
-    self.truncations += 1;
-    while tokens > token_cap && !extra.is_empty() {
-      let keep = (extra.len() * token_cap / tokens).min(extra.len().saturating_sub(1));
-      let boundary = extra
-        .char_indices()
-        .map(|(at, _)| at)
-        .take_while(|&at| at <= keep)
-        .last()
-        .unwrap_or(0);
-      extra.truncate(boundary);
-      surface = if extra.is_empty() { head.clone() } else { format!("{head} {extra}") };
-      tokens = encoder.sequence_len(&surface);
-    }
-    surface
   }
 }
 
@@ -1560,6 +1643,7 @@ pub(crate) fn fill(
   sketch: Option<&crate::sketch::SketchSidecar>,
   cap_secs: Option<f64>,
 ) -> Result<DenseRecord, String> {
+  let _scratch_guard = ForwardScratchGuard;
   let round_started = std::time::Instant::now();
   let dim = encoder.dim();
   let rung = encoder.doc_side_rung();
@@ -1636,62 +1720,122 @@ pub(crate) fn fill(
   let mut round_batches = 0usize;
   let mut round_tokens = 0u64;
   let mut round_embed_secs = 0.0f64;
-  let mut fastest_per_token = f64::INFINITY;
+  let mut round_wall_secs = 0.0f64;
+  let prior_s_per_token = prior_fill_s_per_token(&record);
+  let mut fastest_per_token = if record.measured_s_per_token.is_finite() && record.measured_s_per_token > 0.0 {
+    record.measured_s_per_token
+  } else {
+    f64::INFINITY
+  };
   let mut cursor = rows.len();
+  let batch_token_budget = target_batch_tokens(dim);
 
-  // Windowed cross-generation carry + length-bucketed micro-batching:
-  // Each window builds surfaces, copies unchanged rows verbatim from any matching
-  // sibling generation (`VDNS` v2 `hashes`), sorts remaining misses by `(token_len, slot)`
-  // into length-matched `BATCH_SEQUENCES` micro-batches (eliminating Rayon attention
-  // stragglers and shrinking SwiGLU peak RAM), and scatters back into exact `coverage_order`.
+  // Windowed cross-generation carry + parallel single-pass tokenization + token-budgeted
+  // length-bucketed streaming micro-batches:
+  // Each window reads raw surfaces once via the cached file map, fits & tokenizes them ONCE
+  // in parallel across CPU cores, copies unchanged rows verbatim from any matching sibling
+  // generation (`VDNS` v2 `hashes`), sorts remaining misses by `(token_len, slot)` into
+  // token-budgeted micro-batches (<= `batch_token_budget` tokens, <= `BATCH_SEQUENCES` seqs),
+  // and scatters back into exact `coverage_order`.
+  let reads_source = builder.recipe().reads_source();
+  let out_of_time =
+    |started: &std::time::Instant| cap_secs.is_some_and(|cap| started.elapsed().as_secs_f64() >= cap);
   while cursor < referenced {
-    let win_limit = if committed == 0 && round_batches < 2 {
-      BATCH_SEQUENCES
-    } else {
-      BUCKET_WINDOW
-    };
-    let win_end = (cursor + win_limit).min(referenced);
-    let win_ids = &order[cursor..win_end];
-    let win_len = win_ids.len();
+    let win_started = std::time::Instant::now();
+    let win_limit = next_window_limit(
+      committed,
+      round_batches,
+      round_tokens,
+      cap_secs,
+      round_started.elapsed().as_secs_f64(),
+      &record,
+      donor.is_some(),
+    );
+    let raw_pairs: Vec<(String, String)> = order[cursor..(cursor + win_limit).min(referenced)]
+      .iter()
+      .map(|&id| builder.prepare_raw_surface(kg, id))
+      .collect();
 
-    let mut win_surfaces: Vec<String> = Vec::with_capacity(win_len);
-    let mut win_hashes: Vec<u64> = Vec::with_capacity(win_len);
+    let mut prepared: Vec<(u64, Option<Vec<u32>>, bool, bool)> = {
+      use rayon::prelude::*;
+      let donor_ref = donor.as_ref();
+      raw_pairs
+        .into_par_iter()
+        .map(|(head, extra)| {
+          let (surface, ids_opt, fallback, truncated) = if !reads_source {
+            (head, None, false, false)
+          } else if extra.is_empty() {
+            (head, None, true, false)
+          } else {
+            let (surf, ids, trunc) = fit_cap_tokens(encoder, head, extra, SURFACE_TOKEN_CAP);
+            (surf, Some(ids), false, trunc)
+          };
+          let h = hash_surface(&surface);
+          if donor_ref.and_then(|d| d.copy_by_hash(h)).is_some() {
+            (h, None, fallback, truncated)
+          } else {
+            let ids = ids_opt.unwrap_or_else(|| encoder.clamped_token_ids(&surface));
+            (h, Some(ids), fallback, truncated)
+          }
+        })
+        .collect()
+    };
+
+    // Fit the window to the time left at this round's measured wall-clock rate (or the
+    // prior round's recorded rate on a resumed fill's first window) so a capped fill never
+    // starts rows it cannot finish before the cap.
+    let rate_s_per_token = if round_tokens > 0 {
+      Some(round_wall_secs.max(1e-9) / round_tokens as f64)
+    } else if committed > 0 && prior_s_per_token > 0.0 {
+      Some(prior_s_per_token)
+    } else {
+      None
+    };
+    let fitted = match (cap_secs, rate_s_per_token) {
+      (Some(cap), Some(spt)) => {
+        let rem_secs = (cap - round_started.elapsed().as_secs_f64()).max(0.0);
+        let tokens_left = rem_secs / spt.max(1e-9);
+        let keep = prefix_within_tokens(&prepared, tokens_left);
+        let fitted = keep < prepared.len();
+        prepared.truncate(keep);
+        fitted
+      }
+      _ => false,
+    };
+    let win_len = prepared.len();
     let mut win_scales = vec![0.0f32; win_len];
     let mut win_codes = vec![0i8; win_len * dim];
     let mut win_halves = vec![0u16; win_len * dim];
     // Miss entries: `(token_len, window_slot)` sorted for length-bucketed batching.
     let mut misses: Vec<(usize, usize)> = Vec::new();
-    let mut win_carried = 0u64;
-    let mut win_tokens = 0u64;
-
-    for (slot, &id) in win_ids.iter().enumerate() {
-      let surface = builder.surface(kg, id, encoder);
-      let h = hash_surface(&surface);
-      win_hashes.push(h);
-      if let Some((scale, codes, halves)) = donor.as_ref().and_then(|d| d.copy_by_hash(h)) {
-        win_scales[slot] = scale;
-        win_codes[slot * dim..(slot + 1) * dim].copy_from_slice(codes);
-        win_halves[slot * dim..(slot + 1) * dim].copy_from_slice(halves);
-        win_carried += 1;
-        win_surfaces.push(String::new());
-      } else {
-        let tok_len = encoder.sequence_len(&surface);
-        win_tokens += tok_len as u64;
-        misses.push((tok_len, slot));
-        win_surfaces.push(surface);
+    for (slot, (h, ids_opt, _, _)) in prepared.iter().enumerate() {
+      match ids_opt {
+        None => {
+          if let Some((scale, codes, halves)) = donor.as_ref().and_then(|d| d.copy_by_hash(*h)) {
+            win_scales[slot] = scale;
+            win_codes[slot * dim..(slot + 1) * dim].copy_from_slice(codes);
+            win_halves[slot * dim..(slot + 1) * dim].copy_from_slice(halves);
+          }
+        }
+        Some(ids) => misses.push((ids.len(), slot)),
       }
     }
-    let fallbacks = std::mem::take(&mut builder.fallbacks);
-    let truncations = std::mem::take(&mut builder.truncations);
 
-    // Sort misses by `(token_len, slot)` so each micro-batch encodes equal-length sequences.
+    // Sort misses by `(token_len, slot)` and slice by token budget (`<= batch_token_budget`,
+    // `<= BATCH_SEQUENCES`) so Peak RSS stays bounded and attention has zero straggler skew.
     misses.sort_unstable();
+    let batch_ranges = slice_token_batches(&misses, batch_token_budget, BATCH_SEQUENCES);
     let mut win_embed_secs = 0.0f64;
-    for chunk in misses.chunks(BATCH_SEQUENCES) {
-      let texts: Vec<&str> = chunk.iter().map(|&(_, slot)| win_surfaces[slot].as_str()).collect();
+    let mut win_embedded_tokens = 0u64;
+    for range in batch_ranges {
+      let chunk = &misses[range];
+      let seq_slices: Vec<&[u32]> = chunk
+        .iter()
+        .map(|&(_, slot)| prepared[slot].1.as_deref().unwrap_or(&[]))
+        .collect();
       let chunk_tokens: u64 = chunk.iter().map(|&(t, _)| t as u64).sum();
       let batch_started = std::time::Instant::now();
-      let embedded = encoder.embed_batch_with(&texts, rung.path())?;
+      let embedded = encoder.embed_token_batch_with(&seq_slices, rung.path())?;
       let elapsed = batch_started.elapsed().as_secs_f64();
       if embedded.len() != chunk.len() {
         return Err("dense sidecar: encoder returned a short batch (invariant)".to_string());
@@ -1723,34 +1867,44 @@ pub(crate) fn fill(
       }
       round_batches += 1;
       win_embed_secs += elapsed;
+      win_embedded_tokens += chunk_tokens;
       if round_batches >= 2 && chunk_tokens > 0 {
         fastest_per_token = fastest_per_token.min(elapsed / chunk_tokens as f64);
         record.measured_s_per_token = fastest_per_token;
       }
     }
+    let win_end = cursor + win_len;
 
-    rows.ids.extend_from_slice(win_ids);
-    rows.hashes.extend_from_slice(&win_hashes);
+    rows.ids.extend_from_slice(&order[cursor..win_end]);
+    rows.hashes.extend(prepared.iter().map(|(h, ..)| *h));
     rows.scales.extend_from_slice(&win_scales);
     rows.codes.extend_from_slice(&win_codes);
     rows.halves.extend_from_slice(&win_halves);
-    record.surface_fallbacks += fallbacks as u64;
-    record.surface_truncations += truncations as u64;
-    record.carried_rows += win_carried;
-    record.covered_tokens += win_tokens;
+    record.surface_fallbacks += prepared.iter().filter(|(_, _, fb, _)| *fb).count() as u64;
+    record.surface_truncations += prepared.iter().filter(|(_, _, _, tr)| *tr).count() as u64;
+    record.carried_rows += prepared.iter().filter(|(_, ids, ..)| ids.is_none()).count() as u64;
+    record.covered_tokens +=
+      prepared.iter().filter_map(|(_, ids, ..)| ids.as_ref()).map(|ids| ids.len() as u64).sum::<u64>();
     record.fill_secs += win_embed_secs;
-    round_tokens += win_tokens;
+    round_tokens += win_embedded_tokens;
     round_embed_secs += win_embed_secs;
+    round_wall_secs += win_started.elapsed().as_secs_f64();
     cursor = win_end;
 
     let exhausted = cursor >= referenced;
-    let capped = cap_secs.is_some_and(|cap| round_started.elapsed().as_secs_f64() >= cap);
+    let capped = fitted || out_of_time(&round_started);
     let due = rows.len() - committed >= committed.max(2 * BATCH_SEQUENCES);
     if exhausted || capped || due {
       record.complete = exhausted;
       record.cap_secs = if capped { cap_secs } else { None };
       record.gemm_path = rung.label();
-      let bytes = checkpoint(dir, stamp, dim, &rows, &mut record)?;
+      let bytes = if win_len == 0 && rows.len() == committed && committed > 0 {
+        record.coverage = rows.len();
+        write_record(dir, &record).map_err(|e| format!("dense sidecar record: {e}"))?;
+        fs::metadata(dir.join(SIDECAR_FILE)).map_or(0, |m| m.len() as usize)
+      } else {
+        checkpoint(dir, stamp, dim, &rows, &mut record)?
+      };
       committed = rows.len();
       vorpal_kg::phase_stamp(&format!(
         "dense: checkpoint {} — {committed} of {referenced} rows ({:.1}%, {} carried), {bytes} bytes, {:.0} tok/s this round, {:.1} tok/def{}",
@@ -1767,6 +1921,77 @@ pub(crate) fn fill(
     }
   }
   Ok(record)
+}
+
+/// Initial window size when resuming a budget-capped fill without any recorded token rate.
+const RESUME_PROBE_ROWS: usize = 32;
+
+/// Conservative prior seconds-per-token estimate from a resumed [`DenseRecord`], taking the
+/// slower of average `fill_secs / covered_tokens` and `measured_s_per_token`.
+fn prior_fill_s_per_token(record: &DenseRecord) -> f64 {
+  let avg = if record.covered_tokens > 0 && record.fill_secs.is_finite() && record.fill_secs > 0.0 {
+    record.fill_secs / record.covered_tokens as f64
+  } else {
+    0.0
+  };
+  let measured = if record.measured_s_per_token.is_finite() && record.measured_s_per_token > 0.0 {
+    record.measured_s_per_token
+  } else {
+    0.0
+  };
+  avg.max(measured)
+}
+
+/// Choose the next preparation window size: keeps fresh fills' 2-batch rate probe, bounds a
+/// resumed budget-capped fill's first window using the recorded rate (or a small probe batch
+/// when no prior rate exists), and otherwise uses [`BUCKET_WINDOW`].
+fn next_window_limit(
+  committed: usize,
+  round_batches: usize,
+  round_tokens: u64,
+  cap_secs: Option<f64>,
+  elapsed_secs: f64,
+  record: &DenseRecord,
+  has_donor: bool,
+) -> usize {
+  if committed == 0 && round_batches < 2 {
+    return BATCH_SEQUENCES;
+  }
+  if committed > 0
+    && round_tokens == 0
+    && let Some(cap) = cap_secs
+  {
+    let prior_spt = prior_fill_s_per_token(record);
+    if prior_spt <= 0.0 {
+      return RESUME_PROBE_ROWS;
+    }
+    if !has_donor {
+      let rem = (cap - elapsed_secs).max(0.0);
+      let embedded_prev = committed.saturating_sub(record.carried_rows as usize).max(1) as f64;
+      let avg_toks = (record.covered_tokens as f64 / embedded_prev).max(16.0);
+      let est_rows = (rem / (prior_spt * avg_toks)).ceil();
+      let bounded = if est_rows.is_finite() && est_rows > 0.0 {
+        (est_rows as usize).saturating_mul(2)
+      } else {
+        0
+      };
+      return bounded.clamp(RESUME_PROBE_ROWS, BUCKET_WINDOW);
+    }
+  }
+  BUCKET_WINDOW
+}
+
+/// Longest prefix of prepared window rows whose embedded tokens fit `token_budget`
+/// (carried rows embed nothing).
+fn prefix_within_tokens(prepared: &[(u64, Option<Vec<u32>>, bool, bool)], token_budget: f64) -> usize {
+  let mut used = 0.0f64;
+  prepared
+    .iter()
+    .position(|(_, ids, _, _)| {
+      used += ids.as_ref().map_or(0, Vec::len) as f64;
+      used > token_budget
+    })
+    .unwrap_or(prepared.len())
 }
 
 /// Header check without mapping: `(n, dim)` when the file carries this format
@@ -2478,5 +2703,102 @@ mod surface_tests {
     assert!(tail.contains("switch (op)"), "missing switch line: {tail}");
     assert!(tail.contains("dispatch_bytecode"), "missing call line: {tail}");
     assert!(tail.contains("finalize_frame_result"), "missing tail return line: {tail}");
+  }
+
+  #[test]
+  fn token_batch_slicing_respects_token_and_sequence_caps() {
+    use super::{BATCH_SEQUENCES, slice_token_batches, target_batch_tokens};
+    let budget = target_batch_tokens(768);
+    assert!((4096..=8192).contains(&budget), "unexpected budget {budget}");
+
+    // 256 max-length (398-tok) surfaces must split into bounded token batches (~13 seqs each).
+    let long_items: Vec<(usize, usize)> = (0..256).map(|i| (398, i)).collect();
+    let long_ranges = slice_token_batches(&long_items, budget, BATCH_SEQUENCES);
+    assert!(long_ranges.len() > 1, "long batch must split under token budget");
+    let mut covered = 0usize;
+    for r in &long_ranges {
+      assert_eq!(r.start, covered);
+      let toks: usize = long_items[r.clone()].iter().map(|&(t, _)| t).sum();
+      assert!(toks <= budget, "batch tokens {toks} exceeded budget {budget}");
+      assert!(r.len() <= BATCH_SEQUENCES);
+      covered = r.end;
+    }
+    assert_eq!(covered, 256);
+
+    // 300 short (12-tok) surfaces hit the BATCH_SEQUENCES (256) sequence cap first.
+    let short_items: Vec<(usize, usize)> = (0..300).map(|i| (12, i)).collect();
+    let short_ranges = slice_token_batches(&short_items, budget, BATCH_SEQUENCES);
+    assert_eq!(short_ranges, vec![0..256, 256..300]);
+
+    // A single oversized item (> budget) still makes progress as a 1-item batch.
+    let huge = vec![(budget + 500, 0), (100, 1)];
+    assert_eq!(slice_token_batches(&huge, budget, BATCH_SEQUENCES), vec![0..1, 1..2]);
+  }
+
+  #[test]
+  fn capped_window_keeps_the_longest_prefix_whose_tokens_fit() {
+    use super::prefix_within_tokens;
+    let row = |tokens: Option<usize>| (0u64, tokens.map(|n| vec![0u32; n]), false, false);
+    // Rows embed 10, 0 (carried), 5 and 20 tokens: cumulative 10, 10, 15, 35.
+    let window = vec![row(Some(10)), row(None), row(Some(5)), row(Some(20))];
+    assert_eq!(prefix_within_tokens(&window, 15.0), 3);
+    assert_eq!(prefix_within_tokens(&window, 14.9), 2);
+    assert_eq!(prefix_within_tokens(&window, 9.0), 0);
+    assert_eq!(prefix_within_tokens(&window, -1.0), 0);
+    assert_eq!(prefix_within_tokens(&window, 35.0), 4);
+    assert_eq!(prefix_within_tokens(&window, f64::INFINITY), 4);
+    // Carried rows cost nothing, so a carried-only window always fits.
+    let carried = vec![row(None), row(None)];
+    assert_eq!(prefix_within_tokens(&carried, 0.0), 2);
+  }
+
+  #[test]
+  fn resumed_capped_window_seeds_rate_and_bounds_initial_window() {
+    use super::{
+      BATCH_SEQUENCES, BUCKET_WINDOW, DenseRecord, RESUME_PROBE_ROWS, SurfaceRecipe,
+      next_window_limit, prior_fill_s_per_token,
+    };
+    let mut rec = DenseRecord {
+      stamp: 7,
+      model_identity: 1,
+      weights_digest: 2,
+      surface: SurfaceRecipe::HeadDocBody.label().to_string(),
+      rerank_surface: SurfaceRecipe::Head.label().to_string(),
+      gemm_path: "fixed-order".to_string(),
+      coverage: 256,
+      eligible: 1000,
+      referenced: 1000,
+      exported_only: 0,
+      coverage_rule: "referenced".to_string(),
+      population: 2000,
+      complete: false,
+      cap_secs: None,
+      measured_s_per_token: 0.0002,
+      covered_tokens: 20_000,
+      surface_fallbacks: 0,
+      surface_truncations: 0,
+      fill_secs: 5.0, // avg = 0.00025 s/tok
+      checkpoints: 1,
+      carried_rows: 0,
+      rerank_p95_rank: None,
+    };
+    assert!((prior_fill_s_per_token(&rec) - 0.00025).abs() < 1e-12);
+
+    // Resumed 1s cap with recorded rate must bound window far below BUCKET_WINDOW (1024).
+    let win = next_window_limit(256, 0, 0, Some(1.0), 0.0, &rec, false);
+    assert!(
+      (RESUME_PROBE_ROWS..256).contains(&win),
+      "expected bounded resumed window, got {win}"
+    );
+
+    // Resumed capped fill with NO recorded prior rate falls back to a small probe window.
+    rec.measured_s_per_token = 0.0;
+    rec.fill_secs = 0.0;
+    assert_eq!(prior_fill_s_per_token(&rec), 0.0);
+    assert_eq!(next_window_limit(256, 0, 0, Some(1.0), 0.0, &rec, false), RESUME_PROBE_ROWS);
+
+    // Uncapped resumed fill keeps full BUCKET_WINDOW; fresh fill keeps BATCH_SEQUENCES.
+    assert_eq!(next_window_limit(256, 0, 0, None, 0.0, &rec, false), BUCKET_WINDOW);
+    assert_eq!(next_window_limit(0, 0, 0, Some(1.0), 0.0, &rec, false), BATCH_SEQUENCES);
   }
 }

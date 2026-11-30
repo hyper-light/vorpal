@@ -25,10 +25,12 @@
 //! | xxh3_128 u128 over all preceding bytes
 //! ```
 
-use std::collections::HashMap;
+use std::io::{BufWriter, Write};
 use std::path::Path;
 
-use crate::learned::model::{GramTable, LearnedModel};
+use rayon::prelude::*;
+
+use crate::learned::model::{FxMap, GramTable, LearnedModel};
 use crate::learned::pool::{Abtt, SentenceComponents, UsifWeighting};
 
 /// VMD format version — bumped on ANY layout or semantics change so stale files can
@@ -42,13 +44,150 @@ pub const LEARNED_MODEL_VERSION: u32 = 5;
 
 const MAGIC: &[u8; 4] = b"VMD1";
 
-/// Serialize `model` to deterministic VMD1 bytes (checksum trailer included).
-pub fn model_to_bytes(model: &LearnedModel) -> Result<Vec<u8>, String> {
+struct HashingWriter<W: Write> {
+  inner: W,
+  hasher: xxhash_rust::xxh3::Xxh3,
+  written: usize,
+}
+
+impl<W: Write> HashingWriter<W> {
+  fn new(inner: W) -> Self {
+    Self {
+      inner,
+      hasher: xxhash_rust::xxh3::Xxh3::new(),
+      written: 0,
+    }
+  }
+
+  fn write_bytes(&mut self, buf: &[u8]) -> Result<(), String> {
+    self
+      .inner
+      .write_all(buf)
+      .map_err(|e| format!("writing model bytes: {e}"))?;
+    self.hasher.update(buf);
+    self.written += buf.len();
+    Ok(())
+  }
+
+  fn write_f32_slice(&mut self, vals: &[f32]) -> Result<(), String> {
+    #[cfg(target_endian = "little")]
+    {
+      self.write_bytes(bytemuck::cast_slice(vals))
+    }
+    #[cfg(target_endian = "big")]
+    {
+      let mut buf = [0u8; 4096];
+      for chunk in vals.chunks(1024) {
+        let mut at = 0;
+        for &v in chunk {
+          buf[at..at + 4].copy_from_slice(&v.to_le_bytes());
+          at += 4;
+        }
+        self.write_bytes(&buf[..at])?;
+      }
+      Ok(())
+    }
+  }
+
+  fn write_u32_slice(&mut self, vals: &[u32]) -> Result<(), String> {
+    #[cfg(target_endian = "little")]
+    {
+      self.write_bytes(bytemuck::cast_slice(vals))
+    }
+    #[cfg(target_endian = "big")]
+    {
+      let mut buf = [0u8; 4096];
+      for chunk in vals.chunks(1024) {
+        let mut at = 0;
+        for &v in chunk {
+          buf[at..at + 4].copy_from_slice(&v.to_le_bytes());
+          at += 4;
+        }
+        self.write_bytes(&buf[..at])?;
+      }
+      Ok(())
+    }
+  }
+
+  fn write_u64_slice(&mut self, vals: &[u64]) -> Result<(), String> {
+    #[cfg(target_endian = "little")]
+    {
+      self.write_bytes(bytemuck::cast_slice(vals))
+    }
+    #[cfg(target_endian = "big")]
+    {
+      let mut buf = [0u8; 4096];
+      for chunk in vals.chunks(512) {
+        let mut at = 0;
+        for &v in chunk {
+          buf[at..at + 8].copy_from_slice(&v.to_le_bytes());
+          at += 8;
+        }
+        self.write_bytes(&buf[..at])?;
+      }
+      Ok(())
+    }
+  }
+
+  fn write_f64_slice(&mut self, vals: &[f64]) -> Result<(), String> {
+    #[cfg(target_endian = "little")]
+    {
+      self.write_bytes(bytemuck::cast_slice(vals))
+    }
+    #[cfg(target_endian = "big")]
+    {
+      let mut buf = [0u8; 4096];
+      for chunk in vals.chunks(512) {
+        let mut at = 0;
+        for &v in chunk {
+          buf[at..at + 8].copy_from_slice(&v.to_le_bytes());
+          at += 8;
+        }
+        self.write_bytes(&buf[..at])?;
+      }
+      Ok(())
+    }
+  }
+
+  fn pad_to8(&mut self) -> Result<(), String> {
+    let rem = (8 - (self.written % 8)) % 8;
+    if rem > 0 {
+      let zeros = [0u8; 8];
+      self.write_bytes(&zeros[..rem])?;
+    }
+    Ok(())
+  }
+
+  fn finish_with_checksum(mut self) -> Result<(W, u128), String> {
+    let checksum = self.hasher.digest128();
+    self
+      .inner
+      .write_all(&checksum.to_le_bytes())
+      .map_err(|e| format!("writing model checksum: {e}"))?;
+    Ok((self.inner, checksum))
+  }
+}
+
+struct PreparedModel<'a> {
+  dim: usize,
+  word_count: usize,
+  gram_mode: u8,
+  gram_slots: usize,
+  sentence_canonical: bool,
+  sentence_count: usize,
+  word_terms: Vec<&'a str>,
+  gram_terms: Vec<&'a str>,
+  frequencies: Vec<(&'a str, f64)>,
+  word_sorted: Vec<u32>,
+  gram_sorted: Vec<u32>,
+  total_bytes: usize,
+}
+
+fn prepare_model<'a>(model: &'a LearnedModel) -> Result<PreparedModel<'a>, String> {
   let dim = model.dim;
   let word_count = model.word_terms.len();
   let (gram_mode, gram_slots, exact_grams) = match &model.gram_table {
     GramTable::Exact(map) => {
-      // Invert to slot order; the map must be a bijection onto 0..len.
       let mut terms = vec![None::<&str>; map.len()];
       for (gram, &slot) in map {
         let cell = terms
@@ -74,149 +213,271 @@ pub fn model_to_bytes(model: &LearnedModel) -> Result<Vec<u8>, String> {
   if model.gram_rows.len() != gram_slots * dim {
     return Err("gram row table shape mismatch".to_string());
   }
-
-  // v4 layout: fixed 56-byte header, then 8-aligned numeric sections in one
-  // deterministic order, then offset/permutation tables, then raw term blobs — every
-  // section boundary derivable from the header (+ the offsets' final entries for the
-  // blobs), so the zero-copy view casts sections in place with no scan.
-  let sentence_canonical =
-    model.sentence.components.is_empty() && !model.sentence.canonical_indices.is_empty();
-  let sentence_mode: u32 = u32::from(sentence_canonical);
-  let sentence_count = model.sentence.lambdas.len();
-  let mut bytes = Vec::new();
-  bytes.extend_from_slice(MAGIC);
-  bytes.extend_from_slice(&LEARNED_MODEL_VERSION.to_le_bytes());
-  bytes.extend_from_slice(&(dim as u32).to_le_bytes());
-  bytes.extend_from_slice(&(word_count as u32).to_le_bytes());
-  bytes.extend_from_slice(&(gram_mode as u32).to_le_bytes());
-  bytes.extend_from_slice(&(model.abtt.components.len() as u32).to_le_bytes());
-  bytes.extend_from_slice(&(sentence_count as u32).to_le_bytes());
-  bytes.extend_from_slice(&sentence_mode.to_le_bytes());
-  bytes.extend_from_slice(&(gram_slots as u64).to_le_bytes());
-  bytes.extend_from_slice(&(model.frequencies.len() as u64).to_le_bytes());
-  bytes.extend_from_slice(&model.usif.a.to_le_bytes());
-
-  // Frequencies sorted by term: HashMap order must never reach the bytes, and the
-  // sorted order IS the mapped view's direct binary-search order.
-  let mut frequencies: Vec<(&String, &f64)> = model.frequencies.iter().collect();
-  frequencies.sort_by(|a, b| a.0.cmp(b.0));
-  for (_, probability) in &frequencies {
-    bytes.extend_from_slice(&probability.to_le_bytes());
-  }
-  for value in &model.word_rows {
-    bytes.extend_from_slice(&value.to_le_bytes());
-  }
-  for value in &model.gram_rows {
-    bytes.extend_from_slice(&value.to_le_bytes());
-  }
   if model.abtt.mean.len() != dim {
     return Err("ABTT mean shape mismatch".to_string());
-  }
-  for value in &model.abtt.mean {
-    bytes.extend_from_slice(&value.to_le_bytes());
   }
   for component in &model.abtt.components {
     if component.len() != dim {
       return Err("ABTT component shape mismatch".to_string());
     }
-    for value in component {
-      bytes.extend_from_slice(&value.to_le_bytes());
-    }
   }
+  let sentence_canonical =
+    model.sentence.components.is_empty() && !model.sentence.canonical_indices.is_empty();
+  let sentence_count = model.sentence.lambdas.len();
   if sentence_canonical {
     if model.sentence.canonical_indices.len() != sentence_count {
       return Err("sentence canonical index shape mismatch".to_string());
-    }
-    for value in &model.sentence.lambdas {
-      bytes.extend_from_slice(&value.to_le_bytes());
     }
     for &idx in &model.sentence.canonical_indices {
       if (idx as usize) >= dim {
         return Err(format!("sentence canonical index {idx} out of range {dim}"));
       }
-      bytes.extend_from_slice(&idx.to_le_bytes());
     }
   } else {
     if model.sentence.lambdas.len() != model.sentence.components.len() {
       return Err("sentence component shape mismatch".to_string());
     }
-    for value in &model.sentence.lambdas {
-      bytes.extend_from_slice(&value.to_le_bytes());
-    }
     for component in &model.sentence.components {
       if component.len() != dim {
         return Err("sentence component shape mismatch".to_string());
       }
-      for value in component {
-        bytes.extend_from_slice(&value.to_le_bytes());
-      }
     }
   }
-  while bytes.len() % 8 != 0 {
-    bytes.push(0);
-  }
 
-  // String sections: u64 prefix-offset tables (with a leading 0 sentinel), u32
-  // sorted-permutation tables for in-place binary search, then the raw term blobs.
-  // Word/gram terms stay in ROW/SLOT order (their float rows bind by position);
-  // frequencies are term-sorted already, so they need no permutation. Bucketed gram
-  // tables carry no strings at all.
   let word_terms: Vec<&str> = model.word_terms.iter().map(String::as_str).collect();
   let gram_terms: Vec<&str> = exact_grams.unwrap_or_default();
-  let freq_terms: Vec<&str> = frequencies.iter().map(|(term, _)| term.as_str()).collect();
-  let write_offsets = |bytes: &mut Vec<u8>, terms: &[&str]| {
+  let mut frequencies: Vec<(&str, f64)> = model
+    .frequencies
+    .iter()
+    .map(|(k, &v)| (k.as_str(), v))
+    .collect();
+  let mut word_sorted: Vec<u32> = (0..word_terms.len() as u32).collect();
+  let mut gram_sorted: Vec<u32> = if gram_mode == 0 {
+    (0..gram_terms.len() as u32).collect()
+  } else {
+    Vec::new()
+  };
+
+  // All three key tables have strictly unique strings, so parallel unstable sort matches
+  // the exact deterministic byte order.
+  rayon::join(
+    || {
+      frequencies.par_sort_unstable_by(|a, b| {
+        a.0
+          .cmp(b.0)
+          .then_with(|| a.1.to_bits().cmp(&b.1.to_bits()))
+      });
+    },
+    || {
+      rayon::join(
+        || {
+          word_sorted.par_sort_unstable_by(|&a, &b| {
+            word_terms[a as usize]
+              .as_bytes()
+              .cmp(word_terms[b as usize].as_bytes())
+              .then_with(|| a.cmp(&b))
+          });
+        },
+        || {
+          if gram_mode == 0 {
+            gram_sorted.par_sort_unstable_by(|&a, &b| {
+              gram_terms[a as usize]
+                .as_bytes()
+                .cmp(gram_terms[b as usize].as_bytes())
+                .then_with(|| a.cmp(&b))
+            });
+          }
+        },
+      );
+    },
+  );
+
+  let sent_payload = if sentence_canonical {
+    sentence_count * 4
+  } else {
+    sentence_count * dim * 4
+  };
+  let numeric_end = HEADER_BYTES
+    + frequencies.len() * 8
+    + model.word_rows.len() * 4
+    + model.gram_rows.len() * 4
+    + dim * 4
+    + model.abtt.components.len() * dim * 4
+    + sentence_count * 4
+    + sent_payload;
+  let padded_numeric = (numeric_end + 7) & !7;
+  let offsets_bytes = (word_count + 1) * 8
+    + if gram_mode == 0 { (gram_slots + 1) * 8 } else { 0 }
+    + (frequencies.len() + 1) * 8;
+  let sorted_bytes = word_count * 4 + if gram_mode == 0 { gram_slots * 4 } else { 0 };
+  let blob_bytes: usize = word_terms.iter().map(|s| s.len()).sum::<usize>()
+    + gram_terms.iter().map(|s| s.len()).sum::<usize>()
+    + frequencies.iter().map(|(s, _)| s.len()).sum::<usize>();
+  let total_bytes = padded_numeric + offsets_bytes + sorted_bytes + blob_bytes + 16;
+
+  Ok(PreparedModel {
+    dim,
+    word_count,
+    gram_mode,
+    gram_slots,
+    sentence_canonical,
+    sentence_count,
+    word_terms,
+    gram_terms,
+    frequencies,
+    word_sorted,
+    gram_sorted,
+    total_bytes,
+  })
+}
+
+fn stream_model_to<W: Write>(
+  model: &LearnedModel,
+  prepared: &PreparedModel<'_>,
+  inner: W,
+) -> Result<(W, u128), String> {
+  let mut hw = HashingWriter::new(inner);
+  let mut header = [0u8; HEADER_BYTES];
+  header[0..4].copy_from_slice(MAGIC);
+  header[4..8].copy_from_slice(&LEARNED_MODEL_VERSION.to_le_bytes());
+  header[8..12].copy_from_slice(&(prepared.dim as u32).to_le_bytes());
+  header[12..16].copy_from_slice(&(prepared.word_count as u32).to_le_bytes());
+  header[16..20].copy_from_slice(&(prepared.gram_mode as u32).to_le_bytes());
+  header[20..24].copy_from_slice(&(model.abtt.components.len() as u32).to_le_bytes());
+  header[24..28].copy_from_slice(&(prepared.sentence_count as u32).to_le_bytes());
+  header[28..32].copy_from_slice(&u32::from(prepared.sentence_canonical).to_le_bytes());
+  header[32..40].copy_from_slice(&(prepared.gram_slots as u64).to_le_bytes());
+  header[40..48].copy_from_slice(&(prepared.frequencies.len() as u64).to_le_bytes());
+  header[48..56].copy_from_slice(&model.usif.a.to_le_bytes());
+  hw.write_bytes(&header)?;
+
+  let mut f64_chunk = Vec::with_capacity(8192);
+  for chunk in prepared.frequencies.chunks(8192) {
+    f64_chunk.clear();
+    for &(_, p) in chunk {
+      f64_chunk.push(p);
+    }
+    hw.write_f64_slice(&f64_chunk)?;
+  }
+  hw.write_f32_slice(&model.word_rows)?;
+  hw.write_f32_slice(&model.gram_rows)?;
+  hw.write_f32_slice(&model.abtt.mean)?;
+  for component in &model.abtt.components {
+    hw.write_f32_slice(component)?;
+  }
+  hw.write_f32_slice(&model.sentence.lambdas)?;
+  if prepared.sentence_canonical {
+    hw.write_u32_slice(&model.sentence.canonical_indices)?;
+  } else {
+    for component in &model.sentence.components {
+      hw.write_f32_slice(component)?;
+    }
+  }
+  hw.pad_to8()?;
+
+  let mut u64_chunk = Vec::with_capacity(8192);
+  let write_offsets = |hw: &mut HashingWriter<W>, terms: &[&str], buf: &mut Vec<u64>| -> Result<(), String> {
     let mut offset = 0u64;
-    bytes.extend_from_slice(&offset.to_le_bytes());
+    buf.clear();
+    buf.push(offset);
     for term in terms {
       offset += term.len() as u64;
-      bytes.extend_from_slice(&offset.to_le_bytes());
+      buf.push(offset);
+      if buf.len() == 8192 {
+        hw.write_u64_slice(buf)?;
+        buf.clear();
+      }
     }
+    if !buf.is_empty() {
+      hw.write_u64_slice(buf)?;
+    }
+    Ok(())
   };
-  let sorted_by_bytes = |terms: &[&str]| -> Vec<u32> {
-    let mut order: Vec<u32> = (0..terms.len() as u32).collect();
-    order.sort_by(|&a, &b| terms[a as usize].as_bytes().cmp(terms[b as usize].as_bytes()));
-    order
-  };
-  write_offsets(&mut bytes, &word_terms);
-  if gram_mode == 0 {
-    write_offsets(&mut bytes, &gram_terms);
+  write_offsets(&mut hw, &prepared.word_terms, &mut u64_chunk)?;
+  if prepared.gram_mode == 0 {
+    write_offsets(&mut hw, &prepared.gram_terms, &mut u64_chunk)?;
   }
-  write_offsets(&mut bytes, &freq_terms);
-  for index in sorted_by_bytes(&word_terms) {
-    bytes.extend_from_slice(&index.to_le_bytes());
-  }
-  if gram_mode == 0 {
-    for index in sorted_by_bytes(&gram_terms) {
-      bytes.extend_from_slice(&index.to_le_bytes());
+  {
+    let mut offset = 0u64;
+    u64_chunk.clear();
+    u64_chunk.push(offset);
+    for &(term, _) in &prepared.frequencies {
+      offset += term.len() as u64;
+      u64_chunk.push(offset);
+      if u64_chunk.len() == 8192 {
+        hw.write_u64_slice(&u64_chunk)?;
+        u64_chunk.clear();
+      }
+    }
+    if !u64_chunk.is_empty() {
+      hw.write_u64_slice(&u64_chunk)?;
     }
   }
-  for term in &word_terms {
-    bytes.extend_from_slice(term.as_bytes());
-  }
-  for term in &gram_terms {
-    bytes.extend_from_slice(term.as_bytes());
-  }
-  for term in &freq_terms {
-    bytes.extend_from_slice(term.as_bytes());
+  hw.write_u32_slice(&prepared.word_sorted)?;
+  if prepared.gram_mode == 0 {
+    hw.write_u32_slice(&prepared.gram_sorted)?;
   }
 
-  let checksum = xxhash_rust::xxh3::xxh3_128(&bytes);
-  bytes.extend_from_slice(&checksum.to_le_bytes());
+  let mut blob_buf = Vec::with_capacity(64 * 1024);
+  let write_blob = |hw: &mut HashingWriter<W>, bytes: &[u8], buf: &mut Vec<u8>| -> Result<(), String> {
+    if buf.len() + bytes.len() > 64 * 1024 {
+      if !buf.is_empty() {
+        hw.write_bytes(buf)?;
+        buf.clear();
+      }
+      if bytes.len() >= 64 * 1024 {
+        return hw.write_bytes(bytes);
+      }
+    }
+    buf.extend_from_slice(bytes);
+    Ok(())
+  };
+  for term in &prepared.word_terms {
+    write_blob(&mut hw, term.as_bytes(), &mut blob_buf)?;
+  }
+  for term in &prepared.gram_terms {
+    write_blob(&mut hw, term.as_bytes(), &mut blob_buf)?;
+  }
+  for &(term, _) in &prepared.frequencies {
+    write_blob(&mut hw, term.as_bytes(), &mut blob_buf)?;
+  }
+  if !blob_buf.is_empty() {
+    hw.write_bytes(&blob_buf)?;
+  }
+
+  hw.finish_with_checksum()
+}
+
+/// Serialize `model` to deterministic VMD1 bytes (checksum trailer included).
+pub fn model_to_bytes(model: &LearnedModel) -> Result<Vec<u8>, String> {
+  let prepared = prepare_model(model)?;
+  let bytes = Vec::with_capacity(prepared.total_bytes);
+  let (bytes, _) = stream_model_to(model, &prepared, bytes)?;
   Ok(bytes)
 }
 
-/// Atomically persist `model` at `path` (tmp + rename). Returns the checksum — the
-/// tier's `weights_hash`.
+/// Atomically persist `model` at `path` (streaming 1 MiB `BufWriter` + incremental
+/// `xxh3_128`, tmp + rename). Returns the checksum — the tier's `weights_hash`.
 pub fn save_model(model: &LearnedModel, path: &Path) -> Result<u128, String> {
-  let bytes = model_to_bytes(model)?;
-  let checksum_offset = bytes.len() - 16;
-  let checksum = u128::from_le_bytes(
-    bytes[checksum_offset..]
-      .try_into()
-      .map_err(|_| "checksum trailer slice")?,
-  );
+  let prepared = prepare_model(model)?;
   let tmp = path.with_extension("bin.tmp");
-  std::fs::write(&tmp, &bytes).map_err(|e| format!("writing {}: {e}", tmp.display()))?;
+  let write_result = (|| -> Result<u128, String> {
+    let file =
+      std::fs::File::create(&tmp).map_err(|e| format!("writing {}: {e}", tmp.display()))?;
+    let writer = BufWriter::with_capacity(1 << 20, file);
+    let (mut writer, checksum) = stream_model_to(model, &prepared, writer)?;
+    writer
+      .flush()
+      .map_err(|e| format!("flushing {}: {e}", tmp.display()))?;
+    Ok(checksum)
+  })();
+  let checksum = match write_result {
+    Ok(checksum) => checksum,
+    Err(err) => {
+      let _ = std::fs::remove_file(&tmp);
+      return Err(err);
+    }
+  };
   std::fs::rename(&tmp, path).map_err(|e| format!("committing {}: {e}", path.display()))?;
   Ok(checksum)
 }
@@ -490,7 +751,7 @@ pub fn load_model(path: &Path) -> Result<(LearnedModel, u128), String> {
   }
 
   let gram_table = if exact {
-    let mut map = HashMap::with_capacity(header.gram_slots);
+    let mut map = FxMap::with_capacity_and_hasher(header.gram_slots, Default::default());
     for (slot, gram) in gram_terms.into_iter().enumerate() {
       if map.insert(gram, slot as u32).is_some() {
         return Err(format!("duplicate gram term at slot {slot}"));
@@ -500,18 +761,17 @@ pub fn load_model(path: &Path) -> Result<(LearnedModel, u128), String> {
   } else {
     GramTable::Bucketed(header.gram_slots)
   };
-  let mut frequencies = HashMap::with_capacity(header.freq_count);
+  let mut frequencies = FxMap::with_capacity_and_hasher(header.freq_count, Default::default());
   for (term, probability) in freq_terms.into_iter().zip(freq_values) {
     if !(probability.is_finite() && probability >= 0.0) {
       return Err(format!("degenerate frequency for {term:?}: {probability}"));
     }
     frequencies.insert(term, probability);
   }
-  let word_ids: HashMap<String, u32> = word_terms
-    .iter()
-    .enumerate()
-    .map(|(id, term)| (term.clone(), id as u32))
-    .collect();
+  let mut word_ids = FxMap::with_capacity_and_hasher(word_terms.len(), Default::default());
+  for (id, term) in word_terms.iter().enumerate() {
+    word_ids.insert(term.clone(), id as u32);
+  }
   if word_ids.len() != word_terms.len() {
     return Err("duplicate word terms in model".to_string());
   }
@@ -1082,6 +1342,11 @@ mod tests {
 
     let path = std::env::temp_dir().join(format!("vorpal-vmd1-{}.bin", std::process::id()));
     let checksum = save_model(&model, &path).unwrap();
+    assert_eq!(
+      std::fs::read(&path).unwrap(),
+      bytes_a,
+      "streaming save_model must match model_to_bytes byte-for-byte"
+    );
     let (loaded, stored) = load_model(&path).unwrap();
     assert_eq!(checksum, stored);
     assert_eq!(loaded.dim, model.dim);

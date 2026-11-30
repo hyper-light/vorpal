@@ -124,10 +124,10 @@ pub(crate) fn save(
   let prior_toc = prior.and_then(|p| Toc::load(&p.join(EDGES_TOC)));
   let prior_ok = prior_toc.as_ref().is_some_and(|toc| toc.rows.len() == buckets);
 
-  const SLAB_WAVE: usize = 16;
+  let slab_wave = rayon::current_num_threads().max(1);
   let mut toc_rows: Vec<TocRow> = Vec::with_capacity(buckets);
-  for wave_start in (0..buckets).step_by(SLAB_WAVE) {
-    let wave_end = (wave_start + SLAB_WAVE).min(buckets);
+  for wave_start in (0..buckets).step_by(slab_wave) {
+    let wave_end = (wave_start + slab_wave).min(buckets);
     let wave: io::Result<Vec<TocRow>> = (wave_start..wave_end)
       .into_par_iter()
       .map(|bucket| -> io::Result<TocRow> {

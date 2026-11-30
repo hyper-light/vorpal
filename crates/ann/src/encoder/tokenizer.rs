@@ -109,10 +109,15 @@ impl WordPiece {
 
   /// `[CLS] pieces([A]) [SEP]` — the single-sequence template the model card uses.
   pub fn encode(&self, text: &str) -> Vec<u32> {
-    let mut ids = vec![self.cls];
-    for word in self.pre_tokenize(&self.normalize(text)) {
-      self.word_pieces(&word, &mut ids);
-    }
+    let normalized = self.normalize(text);
+    let mut ids = Vec::with_capacity((normalized.len() / 4).saturating_add(4));
+    ids.push(self.cls);
+    let mut char_bounds = Vec::with_capacity(32);
+    let mut pieces = Vec::with_capacity(8);
+    let mut probe = String::with_capacity(self.continuing_prefix.len() + 32);
+    for_each_pre_token(&normalized, |word| {
+      self.word_pieces(word, &mut ids, &mut char_bounds, &mut pieces, &mut probe);
+    });
     ids.push(self.sep);
     ids
   }
@@ -121,6 +126,27 @@ impl WordPiece {
   /// marks) → lowercase. Order matches the reference implementation; the gated
   /// battery test pins it against the real library.
   fn normalize(&self, text: &str) -> String {
+    if text.is_ascii() {
+      let mut out = String::with_capacity(text.len());
+      for &b in text.as_bytes() {
+        if self.clean_text {
+          if b == 0 || ((b < 0x20 || b == 0x7F) && b != b'\t' && b != b'\n' && b != b'\r') {
+            continue;
+          }
+          if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' {
+            out.push(' ');
+            continue;
+          }
+        }
+        let ch = if self.lowercase {
+          b.to_ascii_lowercase()
+        } else {
+          b
+        };
+        out.push(ch as char);
+      }
+      return out;
+    }
     let mut cleaned = String::with_capacity(text.len());
     for c in text.chars() {
       if self.clean_text {
@@ -154,54 +180,58 @@ impl WordPiece {
 
   /// BertPreTokenizer: whitespace-separated runs, with every punctuation character
   /// (ASCII or Unicode P*) split out as its own token.
+  #[cfg(test)]
   fn pre_tokenize(&self, text: &str) -> Vec<String> {
     let mut words = Vec::new();
-    let mut current = String::new();
-    for c in text.chars() {
-      if c.is_whitespace() {
-        if !current.is_empty() {
-          words.push(std::mem::take(&mut current));
-        }
-      } else if is_punctuation(c) {
-        if !current.is_empty() {
-          words.push(std::mem::take(&mut current));
-        }
-        words.push(c.to_string());
-      } else {
-        current.push(c);
-      }
-    }
-    if !current.is_empty() {
-      words.push(current);
-    }
+    for_each_pre_token(text, |word| words.push(word.to_string()));
     words
   }
 
   /// Greedy longest-match WordPiece: first piece bare, continuations prefixed;
   /// an unmatchable word (or one over the char cap) is one `[UNK]`.
-  fn word_pieces(&self, word: &str, ids: &mut Vec<u32>) {
-    let chars: Vec<char> = word.chars().collect();
-    if chars.len() > self.max_input_chars {
+  fn word_pieces(
+    &self,
+    word: &str,
+    ids: &mut Vec<u32>,
+    char_bounds: &mut Vec<usize>,
+    pieces: &mut Vec<u32>,
+    probe: &mut String,
+  ) {
+    char_bounds.clear();
+    char_bounds.extend(word.char_indices().map(|(idx, _)| idx));
+    char_bounds.push(word.len());
+    let char_len = char_bounds.len() - 1;
+    if char_len > self.max_input_chars {
       ids.push(self.unk);
       return;
     }
-    let mut pieces = Vec::new();
+    pieces.clear();
+    let prefix_len = self.continuing_prefix.len();
     let mut start = 0usize;
-    while start < chars.len() {
-      let mut end = chars.len();
+    while start < char_len {
+      let mut end = char_len;
       let mut found = None;
-      while end > start {
-        let mut piece: String = if start > 0 {
-          self.continuing_prefix.clone()
-        } else {
-          String::new()
-        };
-        piece.extend(&chars[start..end]);
-        if let Some(&id) = self.vocab.get(&piece) {
-          found = Some(id);
-          break;
+      if start == 0 {
+        while end > 0 {
+          if let Some(&id) = self.vocab.get(&word[..char_bounds[end]]) {
+            found = Some(id);
+            break;
+          }
+          end -= 1;
         }
-        end -= 1;
+      } else {
+        let start_byte = char_bounds[start];
+        probe.clear();
+        probe.push_str(&self.continuing_prefix);
+        probe.push_str(&word[start_byte..]);
+        while end > start {
+          probe.truncate(prefix_len + (char_bounds[end] - start_byte));
+          if let Some(&id) = self.vocab.get(probe.as_str()) {
+            found = Some(id);
+            break;
+          }
+          end -= 1;
+        }
       }
       match found {
         Some(id) => {
@@ -214,7 +244,29 @@ impl WordPiece {
         }
       }
     }
-    ids.extend(pieces);
+    ids.extend_from_slice(pieces);
+  }
+}
+
+/// Zero-allocation BertPreTokenizer iterator yielding contiguous slices of `text`.
+fn for_each_pre_token(text: &str, mut emit: impl FnMut(&str)) {
+  let mut word_start: Option<usize> = None;
+  for (byte_idx, c) in text.char_indices() {
+    if c.is_whitespace() {
+      if let Some(start) = word_start.take() {
+        emit(&text[start..byte_idx]);
+      }
+    } else if is_punctuation(c) {
+      if let Some(start) = word_start.take() {
+        emit(&text[start..byte_idx]);
+      }
+      emit(&text[byte_idx..byte_idx + c.len_utf8()]);
+    } else if word_start.is_none() {
+      word_start = Some(byte_idx);
+    }
+  }
+  if let Some(start) = word_start {
+    emit(&text[start..]);
   }
 }
 

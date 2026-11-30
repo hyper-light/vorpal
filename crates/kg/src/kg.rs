@@ -116,6 +116,9 @@ struct BuiltBucket {
   vseg: Vec<u8>,
   vseg_digest: u64,
   heap_range: (usize, usize),
+  /// Populated when the source heap is an unmapped disk file so `save_nodes_bucketed`
+  /// writes the bucket's slice from this bounded buffer without mapping the full heap.
+  heap_bytes: Option<Vec<u8>>,
   heap_len: usize,
   heap_digest: u64,
 }
@@ -271,13 +274,28 @@ impl NodeIdMap {
 
   /// The dense table for bulk conversion (write paths): one O(nodes) fill, then O(1) per
   /// endpoint.
+  ///
+  /// The fill is serial on purpose: the bucketed save paths call this from inside rayon
+  /// tasks, and a rayon dispatch inside `get_or_init` lets the initializing worker steal a
+  /// sibling task that re-enters this same `OnceLock` — a reentrant init, which deadlocks
+  /// (<https://doc.rust-lang.org/std/sync/struct.OnceLock.html#method.get_or_init>).
+  /// File rows apply in `by_start` order, so a later row wins on any overlap. Panics when
+  /// a file row runs past the last base, as indexing always did.
   fn dense_table(&self) -> &[(u64, u32)] {
     self.dense.get_or_init(|| {
       let total = self.bases.last().copied().unwrap_or(0) as usize;
+      assert!(
+        self
+          .by_start
+          .iter()
+          .all(|&(_, start, rows)| start + u64::from(rows) <= total as u64),
+        "file row past the last dense base"
+      );
       let mut table = vec![(u64::MAX, u32::MAX); total];
       for &(key, start, rows) in &self.by_start {
-        for ordinal in 0..rows {
-          table[(start + u64::from(ordinal)) as usize] = (key, ordinal);
+        let rows_at = &mut table[start as usize..(start + u64::from(rows)) as usize];
+        for (ordinal, slot) in (0u32..).zip(rows_at) {
+          *slot = (key, ordinal);
         }
       }
       table
@@ -409,19 +427,53 @@ fn open_names_index(
   Some((hashes, ids))
 }
 
-/// Write `name` under `dir` through a `.tmp` sibling, then atomically swap it in.
+/// Write `name` under `dir` through a unique sibling temp file, then atomically swap it in.
 fn write_via_tmp(
   dir: &Path,
   name: &str,
   write: impl FnOnce(&mut std::io::BufWriter<fs::File>) -> io::Result<()>,
 ) -> io::Result<()> {
   use std::io::Write;
-  let tmp = dir.join(format!("{name}.tmp"));
-  let mut out = std::io::BufWriter::with_capacity(1 << 20, fs::File::create(&tmp)?);
+  use std::sync::atomic::{AtomicU64, Ordering};
+
+  struct TempFileGuard {
+    path: PathBuf,
+    armed: bool,
+  }
+  impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+      if self.armed {
+        let _ = fs::remove_file(&self.path);
+      }
+    }
+  }
+
+  static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(0);
+  let pid = std::process::id();
+  let (tmp, file) = loop {
+    let seq = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
+    let candidate = dir.join(format!(".{name}.{pid}.{seq}.tmp"));
+    match fs::OpenOptions::new()
+      .write(true)
+      .create_new(true)
+      .open(&candidate)
+    {
+      Ok(file) => break (candidate, file),
+      Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+      Err(err) => return Err(err),
+    }
+  };
+  let mut guard = TempFileGuard {
+    path: tmp,
+    armed: true,
+  };
+  let mut out = std::io::BufWriter::with_capacity(1 << 20, file);
   write(&mut out)?;
   out.flush()?;
   drop(out);
-  replace_file(&tmp, &dir.join(name))
+  replace_file(&guard.path, &dir.join(name))?;
+  guard.armed = false;
+  Ok(())
 }
 
 /// Atomic-replace rename (POSIX semantics; Windows needs the destination cleared first).
@@ -511,6 +563,139 @@ impl NodeColumns {
   }
 }
 
+/// Backing store for one node slab's string heap. Loaded generations and in-RAM seals keep
+/// a zero-copy `InMemory` column; cold streaming builds hand off an unmapped read-only
+/// `Disk` file handle so `bucket_bounds`, `save_nodes_bucketed`, and `write_names_index`
+/// read bounded spans via positional `pread` without pinning 935 MB of resident file pages.
+/// Query methods (`node`, `node_name`, `node_path`, `build_names_index`) lazily map `Disk`
+/// on first slice access via `OnceLock`.
+pub(crate) enum HeapSlab {
+  InMemory(vorpal_mem::PodColumn<u8>),
+  Disk {
+    file: fs::File,
+    len: usize,
+    mapped: std::sync::OnceLock<vorpal_mem::PodColumn<u8>>,
+  },
+}
+
+impl HeapSlab {
+  fn len(&self) -> usize {
+    match self {
+      HeapSlab::InMemory(col) => col.len(),
+      HeapSlab::Disk { len, .. } => *len,
+    }
+  }
+
+  fn resident_bytes(&self) -> Option<&[u8]> {
+    match self {
+      HeapSlab::InMemory(col) => Some(&col[..]),
+      HeapSlab::Disk { mapped, .. } => mapped.get().map(|col| &col[..]),
+    }
+  }
+
+  fn as_bytes(&self) -> &[u8] {
+    match self {
+      HeapSlab::InMemory(col) => &col[..],
+      HeapSlab::Disk { file, len, mapped } => mapped.get_or_init(|| {
+        crate::writer::map_heap_file(file, *len).expect("lazy mmap of streamed string heap failed")
+      }),
+    }
+  }
+
+  fn read_range_into(&self, start: usize, end: usize, buf: &mut Vec<u8>) -> io::Result<()> {
+    if start > end || end > self.len() {
+      return Err(io::Error::other("heap slice out of bounds"));
+    }
+    let len = end - start;
+    buf.resize(len, 0);
+    if len == 0 {
+      return Ok(());
+    }
+    if let Some(bytes) = self.resident_bytes() {
+      buf.copy_from_slice(&bytes[start..end]);
+      return Ok(());
+    }
+    let HeapSlab::Disk { file, .. } = self else {
+      unreachable!("resident_bytes handles InMemory");
+    };
+    crate::writer::read_exact_at(file, buf, start as u64)
+  }
+
+  fn copy_to(&self, out: &mut impl io::Write) -> io::Result<()> {
+    if let Some(bytes) = self.resident_bytes() {
+      return out.write_all(bytes);
+    }
+    let HeapSlab::Disk { file, len, .. } = self else {
+      unreachable!("resident_bytes handles InMemory");
+    };
+    let mut chunk = vec![0u8; (1 << 20).min(*len)];
+    let mut off = 0usize;
+    while off < *len {
+      let take = chunk.len().min(*len - off);
+      crate::writer::read_exact_at(file, &mut chunk[..take], off as u64)?;
+      out.write_all(&chunk[..take])?;
+      off += take;
+    }
+    Ok(())
+  }
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileIdentity {
+  dev: u64,
+  ino: u64,
+}
+
+#[cfg(unix)]
+impl FileIdentity {
+  fn from_metadata(meta: &fs::Metadata) -> Self {
+    use std::os::unix::fs::MetadataExt;
+    Self {
+      dev: meta.dev(),
+      ino: meta.ino(),
+    }
+  }
+
+  fn of_file(file: &fs::File) -> Option<Self> {
+    file.metadata().ok().map(|m| Self::from_metadata(&m))
+  }
+
+  fn of_path(path: &Path) -> Option<Self> {
+    fs::metadata(path).ok().map(|m| Self::from_metadata(&m))
+  }
+}
+
+/// Provenance of a single-slab graph's flat string heap on disk, separating the streamed
+/// staging file from a flat-loaded generation's `strings.heap`.
+enum HeapOrigin {
+  /// In-RAM seal or bucketed load: no single flat heap file on disk.
+  None,
+  /// Cold streaming seal (`KgWriter::stream_heap_to`) backed by `HeapSlab::Disk`'s open fd.
+  /// `published` guards the one-shot fast-path rename so concurrent or repeated saves fall
+  /// back to copying from the open fd without racing on `strings.heap.tmp`.
+  Streamed {
+    staged_path: PathBuf,
+    published: std::sync::atomic::AtomicBool,
+  },
+  /// Flat generation loaded from `path`, with inode identity captured from the opened fd.
+  Loaded {
+    path: PathBuf,
+    #[cfg(unix)]
+    identity: Option<FileIdentity>,
+  },
+}
+
+impl HeapOrigin {
+  fn parent_dir(&self) -> Option<&Path> {
+    match self {
+      Self::None => None,
+      Self::Streamed { staged_path, .. } => staged_path.parent(),
+      Self::Loaded { path, .. } => path.parent(),
+    }
+  }
+}
+
 /// A queryable knowledge graph: a node segment (SoA columns) + string heap + compacted graph.
 pub struct Kg {
   /// Node slabs covering the dense id space in order — ONE for a sealed in-RAM graph or a
@@ -519,17 +704,16 @@ pub struct Kg {
   /// bucketed load rebases nothing.
   segments: Vec<Segment>,
   cols: Vec<NodeColumns>,
-  heaps: Vec<vorpal_mem::PodColumn<u8>>,
+  heaps: Vec<HeapSlab>,
   /// Cached total rows across slabs (`node_count` stays O(1)).
   total_rows: u64,
   /// Persisted name index (`names.idx`): `(xxh3(name), id)` pairs sorted by `(hash, id)`,
   /// mapped zero-copy. `None` for index dirs written before the sidecar existed — lookups
   /// fall back to the parallel scan.
   names: Option<(vorpal_mem::PodColumn<u64>, vorpal_mem::PodColumn<u64>)>,
-  /// Where the (flat) heap bytes already live on disk, when they do (streamed commit or
-  /// flat load) — lets `save` rename or skip instead of rewriting a file readers may have
-  /// mapped. Always `None` for bucketed loads.
-  heap_file: Option<std::path::PathBuf>,
+  /// On-disk provenance of a flat graph's string heap (streamed commit or flat load) —
+  /// lets `save_nodes_flat` rename or skip only when file identity matches.
+  heap_origin: HeapOrigin,
   /// The generation directory this graph was loaded from (`None` for in-RAM seals) — the
   /// anchor for lazy sidecars (communities) under either layout.
   home_dir: Option<std::path::PathBuf>,
@@ -554,34 +738,42 @@ impl Kg {
     graph: Graph,
     directory: SegmentDirectory,
   ) -> Result<Self, SegmentError> {
-    Self::with_heap_column(
-      nodes,
-      vorpal_mem::PodColumn::from_vec(heap),
+    Self::with_slabs(
+      vec![nodes],
+      vec![HeapSlab::InMemory(vorpal_mem::PodColumn::from_vec(heap))],
+      HeapOrigin::None,
       None,
       graph,
       directory,
     )
   }
 
-  /// Construct over an already-built heap column — the streamed-commit and load paths, where
-  /// the heap bytes live on disk (`heap_file`) and the column is a zero-copy map of them.
-  pub(crate) fn with_heap_column(
+  /// Construct over an unmapped disk-backed string heap — the cold streaming commit path,
+  /// keeping `strings.heap.tmp` out of process RSS through seal, evidence save, and kg save.
+  pub(crate) fn with_disk_heap(
     nodes: Segment,
-    heap: vorpal_mem::PodColumn<u8>,
-    heap_file: Option<std::path::PathBuf>,
+    file: fs::File,
+    len: usize,
+    path: std::path::PathBuf,
+    mapped: std::sync::OnceLock<vorpal_mem::PodColumn<u8>>,
     graph: Graph,
     directory: SegmentDirectory,
   ) -> Result<Self, SegmentError> {
-    Self::with_slabs(vec![nodes], vec![heap], heap_file, None, graph, directory)
+    let heap = HeapSlab::Disk { file, len, mapped };
+    let origin = HeapOrigin::Streamed {
+      staged_path: path,
+      published: std::sync::atomic::AtomicBool::new(false),
+    };
+    Self::with_slabs(vec![nodes], vec![heap], origin, None, graph, directory)
   }
 
   /// The general constructor: parallel node/heap slabs covering the dense id space in
   /// directory order. Single-slab callers are the sealed/flat paths; the bucketed load
   /// hands one slab per bucket.
-  pub(crate) fn with_slabs(
+  fn with_slabs(
     segments: Vec<Segment>,
-    heaps: Vec<vorpal_mem::PodColumn<u8>>,
-    heap_file: Option<std::path::PathBuf>,
+    heaps: Vec<HeapSlab>,
+    heap_origin: HeapOrigin,
     home_dir: Option<std::path::PathBuf>,
     graph: Graph,
     directory: SegmentDirectory,
@@ -602,7 +794,7 @@ impl Kg {
       cols,
       heaps,
       total_rows,
-      heap_file,
+      heap_origin,
       home_dir,
       names: None,
       evidence: std::sync::OnceLock::new(),
@@ -619,7 +811,7 @@ impl Kg {
       let dir = self
         .home_dir
         .as_deref()
-        .or_else(|| self.heap_file.as_ref()?.parent())?;
+        .or_else(|| self.heap_origin.parent_dir())?;
       crate::communities::load(dir, self.node_segment_stamp(), self.node_count())
     });
     table.as_ref()?.get(id.raw() as usize).copied()
@@ -821,6 +1013,15 @@ impl Kg {
     crate::evidence::EvidenceStore::open(dir).is_some_and(|store| self.evidence.set(store).is_ok())
   }
 
+  /// Whether this graph has materialized an mmap for any disk-backed string heap slab.
+  #[cfg(test)]
+  pub(crate) fn disk_heap_is_mapped(&self) -> bool {
+    self
+      .heaps
+      .iter()
+      .any(|h| matches!(h, HeapSlab::Disk { mapped, .. } if mapped.get().is_some()))
+  }
+
   /// Whether this graph carries an evidence family (loaded or attached).
   pub fn has_evidence(&self) -> bool {
     self.evidence.get().is_some()
@@ -1014,7 +1215,7 @@ impl Kg {
     let segment = &self.segments[seg];
     let off = segment.column_at(off_col)?.get_u32(row)? as usize;
     let len = segment.column_at(len_col)?.get_u32(row)? as usize;
-    std::str::from_utf8(self.heaps[seg].get(off..off + len)?).ok()
+    std::str::from_utf8(self.heaps[seg].as_bytes().get(off..off + len)?).ok()
   }
 
   /// Out-edges of `id` (`refsTo` / containment direction).
@@ -1422,12 +1623,20 @@ impl Kg {
         // names.idx under the bucketed format is a WARM DERIVED artifact: written
         // eagerly for query UX, excluded from the generation's identity (its ids move
         // with every id shift, and queries fall back to the scan when it is absent).
-        self.write_names_index(dir)?;
         // Derived CSR/CSC cache (`graph.bin` + `graph.stamp`): best-effort — never
         // load-bearing (the loader rebuilds from slabs on any mismatch), never identity.
-        if let Some(stamp) = crate::edgestore::expected_stamp(dir, node_fold) {
-          let _ = crate::edgestore::write_cache(dir, &self.graph, stamp);
-        }
+        // The two write different files from immutable state, and the cache streams
+        // through a fixed buffer, so they run side by side without stacking transients.
+        std::thread::scope(|scope| {
+          let cache = scope.spawn(|| {
+            if let Some(stamp) = crate::edgestore::expected_stamp(dir, node_fold) {
+              let _ = crate::edgestore::write_cache(dir, &self.graph, stamp);
+            }
+          });
+          let names = self.write_names_index(dir);
+          cache.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+          names
+        })?;
       }
     }
     crate::phase_stamp("kg save: done");
@@ -1448,14 +1657,53 @@ impl Kg {
     }
     write_via_tmp(dir, "nodes.vseg", |out| out.write_all(self.segments[0].bytes()))?;
     let heap_final = dir.join("strings.heap");
-    match &self.heap_file {
-      // Streamed commit: the bytes are already in the tmp file — publish it.
-      Some(existing) if *existing == dir.join("strings.heap.tmp") => {
-        replace_file(existing, &heap_final)
+    let copy_heap = || write_via_tmp(dir, "strings.heap", |out| self.heaps[0].copy_to(out));
+    match (&self.heap_origin, &self.heaps[0]) {
+      (
+        HeapOrigin::Streamed {
+          staged_path,
+          published,
+        },
+        HeapSlab::Disk { file, .. },
+      ) => {
+        use std::sync::atomic::Ordering;
+        let heap_tmp = dir.join("strings.heap.tmp");
+        #[cfg(unix)]
+        let can_rename = {
+          let _ = staged_path;
+          !published.load(Ordering::Acquire)
+            && FileIdentity::of_file(file)
+              .is_some_and(|id| FileIdentity::of_path(&heap_tmp) == Some(id))
+        };
+        #[cfg(not(unix))]
+        let can_rename = {
+          let _ = file;
+          !published.load(Ordering::Acquire)
+            && fs::canonicalize(staged_path)
+              .ok()
+              .is_some_and(|s| fs::canonicalize(&heap_tmp).ok().is_some_and(|t| s == t))
+        };
+        if can_rename && !published.swap(true, Ordering::AcqRel) {
+          match replace_file(&heap_tmp, &heap_final) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => copy_heap(),
+            Err(err) => Err(err),
+          }
+        } else {
+          copy_heap()
+        }
       }
-      // Loaded from this very directory: identical bytes are already in place.
-      Some(existing) if *existing == heap_final => Ok(()),
-      _ => write_via_tmp(dir, "strings.heap", |out| out.write_all(&self.heaps[0][..])),
+      #[cfg(unix)]
+      (HeapOrigin::Loaded { identity, .. }, _) => {
+        if identity.is_some_and(|id| FileIdentity::of_path(&heap_final) == Some(id)) {
+          Ok(())
+        } else {
+          copy_heap()
+        }
+      }
+      #[cfg(not(unix))]
+      (HeapOrigin::Loaded { .. }, _) => copy_heap(),
+      _ => copy_heap(),
     }?;
     // One truth per directory: a format downgrade must retire the bucketed layout, or the
     // sniff (bucketed first) would resurrect stale nodes.
@@ -1489,9 +1737,9 @@ impl Kg {
       .as_ref()
       .is_some_and(|toc| toc.rows.len() as u32 == buckets);
 
-    // Build and land bucket slabs in bounded parallel waves (16 at a time) so we never
-    // materialize all 256 encoded `.vseg` buffers in RAM simultaneously, while retaining
-    // only the tiny per-bucket TOC metadata across waves.
+    // Build and land bucket slabs in bounded parallel waves (one bucket per pool thread) so
+    // we never materialize every encoded `.vseg` buffer in RAM simultaneously, while
+    // retaining only the tiny per-bucket TOC metadata across waves.
     struct BuiltBucketMeta {
       rows: u32,
       vseg_len: u64,
@@ -1499,11 +1747,11 @@ impl Kg {
       heap_len: usize,
       heap_digest: u64,
     }
-    const SLAB_WAVE: usize = 16;
+    let slab_wave = (rayon::current_num_threads() / 2).clamp(1, (buckets as usize).max(1));
     let total_buckets = buckets as usize;
     let mut metas: Vec<BuiltBucketMeta> = Vec::with_capacity(total_buckets);
-    for wave_start in (0..total_buckets).step_by(SLAB_WAVE) {
-      let wave_end = (wave_start + SLAB_WAVE).min(total_buckets);
+    for wave_start in (0..total_buckets).step_by(slab_wave) {
+      let wave_end = (wave_start + slab_wave).min(total_buckets);
       let wave: io::Result<Vec<BuiltBucketMeta>> = (wave_start..wave_end)
         .into_par_iter()
         .map(|k| -> io::Result<BuiltBucketMeta> {
@@ -1547,8 +1795,12 @@ impl Kg {
           if !landed {
             write_via_tmp(&nodes_dir, &vseg_name, |out| out.write_all(&bucket.vseg))?;
             write_via_tmp(&nodes_dir, &heap_name, |out| {
-              let (start, end) = bucket.heap_range;
-              out.write_all(&self.heaps[0][start..end])
+              if let Some(bytes) = &bucket.heap_bytes {
+                out.write_all(bytes)
+              } else {
+                let (start, end) = bucket.heap_range;
+                out.write_all(&self.heaps[0].as_bytes()[start..end])
+              }
             })?;
           }
           Ok(BuiltBucketMeta {
@@ -1650,11 +1902,33 @@ impl Kg {
     let buckets = crate::identity::bucket_count_for(live_files);
     let mut row_starts: Vec<u64> = vec![u64::MAX; buckets as usize + 1];
     let mut files: Vec<(u64, u64, u32)> = Vec::with_capacity(file_rows.len());
+    let path_off_col = segment
+      .column_at(cols.path_off)
+      .ok_or_else(|| io::Error::other("path_off column unavailable for bucket bounds"))?;
+    let path_len_col = segment
+      .column_at(cols.path_len)
+      .ok_or_else(|| io::Error::other("path_len column unavailable for bucket bounds"))?;
+    let mut path_buf: Vec<u8> = Vec::new();
+    let resident_heap = self.heaps[0].resident_bytes();
     let mut last_bucket: i64 = -1;
     for (i, &file_row) in file_rows.iter().enumerate() {
-      let path = self
-        .heap_str(0, cols.path_off, cols.path_len, file_row)
-        .ok_or_else(|| io::Error::other("File node without a path"))?;
+      let off = path_off_col
+        .get_u32(file_row)
+        .ok_or_else(|| io::Error::other("File node without a path"))? as usize;
+      let len = path_len_col
+        .get_u32(file_row)
+        .ok_or_else(|| io::Error::other("File node without a path"))? as usize;
+      let path: &str = if let Some(heap) = resident_heap {
+        let slice = heap
+          .get(off..off + len)
+          .ok_or_else(|| io::Error::other("File node without a path"))?;
+        std::str::from_utf8(slice).map_err(|_| io::Error::other("File node without a path"))?
+      } else {
+        self.heaps[0]
+          .read_range_into(off, off + len, &mut path_buf)
+          .map_err(|_| io::Error::other("File node without a path"))?;
+        std::str::from_utf8(&path_buf).map_err(|_| io::Error::other("File node without a path"))?
+      };
       let rel = crate::identity::tree_relative(path, tree_root);
       let bucket = crate::identity::bucket_of(rel, buckets);
       if i64::from(bucket) < last_bucket {
@@ -1694,43 +1968,45 @@ impl Kg {
     let (start, end) = (bounds.row_starts[k] as usize, bounds.row_starts[k + 1] as usize);
     let rows = end - start;
 
-    let slice_u8 = |col: usize| -> io::Result<Vec<u8>> {
+    // Columns borrow straight from the sealed segment; only the three heap-offset columns,
+    // which rebase below, are copied.
+    let slice_u8 = |col: usize| -> io::Result<&[u8]> {
       let view = segment
         .column_at(col)
         .ok_or_else(|| io::Error::other("column vanished mid-save"))?;
       let all = view
         .as_slice::<u8>()
         .ok_or_else(|| io::Error::other("column not sliceable"))?;
-      Ok(all[start..end].to_vec())
+      Ok(&all[start..end])
     };
-    let slice_u32 = |col: usize| -> io::Result<Vec<u32>> {
+    let slice_u32 = |col: usize| -> io::Result<&[u32]> {
       let view = segment
         .column_at(col)
         .ok_or_else(|| io::Error::other("column vanished mid-save"))?;
       let all = view
         .as_slice::<u32>()
         .ok_or_else(|| io::Error::other("column not sliceable"))?;
-      Ok(all[start..end].to_vec())
+      Ok(&all[start..end])
     };
-    let slice_u64 = |col: usize| -> io::Result<Vec<u64>> {
+    let slice_u64 = |col: usize| -> io::Result<&[u64]> {
       let view = segment
         .column_at(col)
         .ok_or_else(|| io::Error::other("column vanished mid-save"))?;
       let all = view
         .as_slice::<u64>()
         .ok_or_else(|| io::Error::other("column not sliceable"))?;
-      Ok(all[start..end].to_vec())
+      Ok(&all[start..end])
     };
     let col_or = |col: Option<usize>, what: &str| -> io::Result<usize> {
       col.ok_or_else(|| io::Error::other(format!("sealed segment missing {what}")))
     };
 
     let kind = slice_u8(cols.kind)?;
-    let mut name_off = slice_u32(cols.name_off)?;
+    let mut name_off = slice_u32(cols.name_off)?.to_vec();
     let name_len = slice_u32(cols.name_len)?;
-    let mut path_off = slice_u32(cols.path_off)?;
+    let mut path_off = slice_u32(cols.path_off)?.to_vec();
     let path_len = slice_u32(cols.path_len)?;
-    let mut sig_off = slice_u32(cols.sig_off)?;
+    let mut sig_off = slice_u32(cols.sig_off)?.to_vec();
     let sig_len = slice_u32(cols.sig_len)?;
     let content_hash = slice_u64(cols.content_hash)?;
     let eid_lo = slice_u64(col_or(cols.eid_lo, "eid_lo")?)?;
@@ -1783,28 +2059,36 @@ impl Kg {
 
     let mut builder = SegmentBuilder::new(0);
     let build_err = |_| io::Error::other("bucket slab build failed");
-    builder.add_u8("kind", &kind).map_err(build_err)?;
+    builder.add_u8("kind", kind).map_err(build_err)?;
     builder.add_u32("name_off", &name_off).map_err(build_err)?;
-    builder.add_u32("name_len", &name_len).map_err(build_err)?;
+    builder.add_u32("name_len", name_len).map_err(build_err)?;
     builder.add_u32("path_off", &path_off).map_err(build_err)?;
-    builder.add_u32("path_len", &path_len).map_err(build_err)?;
+    builder.add_u32("path_len", path_len).map_err(build_err)?;
     builder.add_u32("sig_off", &sig_off).map_err(build_err)?;
-    builder.add_u32("sig_len", &sig_len).map_err(build_err)?;
-    builder.add_u64("content_hash", &content_hash).map_err(build_err)?;
-    builder.add_u64("eid_lo", &eid_lo).map_err(build_err)?;
-    builder.add_u64("eid_hi", &eid_hi).map_err(build_err)?;
-    builder.add_u8("flags", &flags).map_err(build_err)?;
-    builder.add_u32("span_start", &span_start).map_err(build_err)?;
-    builder.add_u32("span_end", &span_end).map_err(build_err)?;
-    builder.add_u32("scc_size", &scc_size).map_err(build_err)?;
+    builder.add_u32("sig_len", sig_len).map_err(build_err)?;
+    builder.add_u64("content_hash", content_hash).map_err(build_err)?;
+    builder.add_u64("eid_lo", eid_lo).map_err(build_err)?;
+    builder.add_u64("eid_hi", eid_hi).map_err(build_err)?;
+    builder.add_u8("flags", flags).map_err(build_err)?;
+    builder.add_u32("span_start", span_start).map_err(build_err)?;
+    builder.add_u32("span_end", span_end).map_err(build_err)?;
+    builder.add_u32("scc_size", scc_size).map_err(build_err)?;
     let vseg = builder.build().map_err(build_err)?;
     let vseg_digest = xxhash_rust::xxh3::xxh3_64(&vseg);
-    let heap_digest = xxhash_rust::xxh3::xxh3_64(&self.heaps[0][heap_start..heap_end]);
+    let (heap_digest, heap_bytes) = if let Some(heap) = self.heaps[0].resident_bytes() {
+      (xxhash_rust::xxh3::xxh3_64(&heap[heap_start..heap_end]), None)
+    } else {
+      let mut buf = Vec::new();
+      self.heaps[0].read_range_into(heap_start, heap_end, &mut buf)?;
+      let digest = xxhash_rust::xxh3::xxh3_64(&buf);
+      (digest, Some(buf))
+    };
     Ok(BuiltBucket {
       rows: rows as u32,
       vseg,
       vseg_digest,
       heap_range: (heap_start, heap_end),
+      heap_bytes,
       heap_len: heap_end - heap_start,
       heap_digest,
     })
@@ -1854,6 +2138,100 @@ impl Kg {
 
   pub fn write_names_index(&self, dir: &Path) -> io::Result<()> {
     use rayon::prelude::*;
+    // Unmapped single-slab disk heap: scan `name_off`/`name_len` directly in bounded
+    // positional `pread` windows per parallel chunk so `names.idx` never maps the 935 MB
+    // streamed heap into RSS.
+    if self.segments.len() == 1
+      && let HeapSlab::Disk { file, len, mapped, .. } = &self.heaps[0]
+      && mapped.get().is_none()
+      && let Some(name_off) = self.segments[0]
+        .column_at(self.cols[0].name_off)
+        .and_then(|c| c.as_slice::<u32>())
+      && let Some(name_len) = self.segments[0]
+        .column_at(self.cols[0].name_len)
+        .and_then(|c| c.as_slice::<u32>())
+    {
+      let total = self.node_count();
+      let heap_len = *len;
+      let threads = rayon::current_num_threads().max(1);
+      let chunk_rows = (total / (threads * 4)).max(4096);
+      let window_bytes = (heap_len / (threads * 16)).clamp(256 << 10, 4 << 20);
+      let chunks: io::Result<Vec<Vec<(u64, u64)>>> = (0..total)
+        .step_by(chunk_rows)
+        .collect::<Vec<usize>>()
+        .into_par_iter()
+        .map(|start| -> io::Result<Vec<(u64, u64)>> {
+          let end = (start + chunk_rows).min(total);
+          let mut out = Vec::with_capacity(end - start);
+          let mut win_buf = Vec::new();
+          let mut fallback_buf = Vec::new();
+          let mut cursor = start;
+          while cursor < end {
+            let mut win_start = usize::MAX;
+            let mut win_end = 0usize;
+            let mut sub_end = cursor;
+            while sub_end < end {
+              let l = name_len[sub_end] as usize;
+              if l > 0 {
+                let s = name_off[sub_end] as usize;
+                let e = s.saturating_add(l);
+                if e <= heap_len {
+                  let ns = win_start.min(s);
+                  let ne = win_end.max(e);
+                  if ne - ns > window_bytes {
+                    if sub_end == cursor {
+                      sub_end += 1;
+                    }
+                    break;
+                  }
+                  win_start = ns;
+                  win_end = ne;
+                }
+              }
+              sub_end += 1;
+            }
+            let has_win = win_start < win_end;
+            if has_win {
+              win_buf.resize(win_end - win_start, 0);
+              crate::writer::read_exact_at(file, &mut win_buf, win_start as u64)?;
+            }
+            for row in cursor..sub_end {
+              let s = name_off[row] as usize;
+              let l = name_len[row] as usize;
+              let Some(e) = s.checked_add(l) else {
+                continue;
+              };
+              if e > heap_len {
+                continue;
+              }
+              let bytes: &[u8] = if l == 0 {
+                &[]
+              } else if has_win && s >= win_start && e <= win_end {
+                let lo = s - win_start;
+                &win_buf[lo..lo + l]
+              } else {
+                fallback_buf.resize(l, 0);
+                crate::writer::read_exact_at(file, &mut fallback_buf, s as u64)?;
+                &fallback_buf
+              };
+              if let Ok(name) = std::str::from_utf8(bytes) {
+                out.push((xxhash_rust::xxh3::xxh3_64(name.as_bytes()), row as u64));
+              }
+            }
+            cursor = sub_end;
+          }
+          Ok(out)
+        })
+        .collect();
+      let chunks = chunks?;
+      let total_pairs: usize = chunks.iter().map(Vec::len).sum();
+      let mut pairs = Vec::with_capacity(total_pairs);
+      for chunk in chunks {
+        pairs.extend(chunk);
+      }
+      pairs.par_sort_unstable();
+      return write_names_index_pairs(dir, &pairs);
+    }
     // Name-only extraction in parallel: `node_name` reads one heap string, where the full
     // `NodeView` materialized three per row — and the scan itself fans out (rayon's ordered
     // collect keeps row order, so the sorted result is unchanged).
@@ -1885,22 +2263,19 @@ pub(crate) fn write_names_index_pairs(dir: &Path, pairs: &[(u64, u64)]) -> io::R
     write_via_tmp(dir, "names.idx", |out| {
       out.write_all(&NAMES_MAGIC.to_le_bytes())?;
       out.write_all(&(pairs.len() as u32).to_le_bytes())?;
-      // The on-disk format is little-endian. Split the sorted pairs into the two columns and
-      // write each as one bulk slice on LE hosts (byte-identical to the per-element
-      // `to_le_bytes` loop it replaces — that loop did 2×n eight-byte `write_all`s); the
-      // per-element form remains the portable path for big-endian targets.
-      let hashes: Vec<u64> = pairs.iter().map(|&(h, _)| h).collect();
-      let ids: Vec<u64> = pairs.iter().map(|&(_, i)| i).collect();
-      if cfg!(target_endian = "little") {
-        out.write_all(bytemuck::cast_slice(&hashes))?;
-        out.write_all(bytemuck::cast_slice(&ids))?;
-      } else {
-        for &hash in &hashes {
-          out.write_all(&hash.to_le_bytes())?;
-        }
-        for &id in &ids {
-          out.write_all(&id.to_le_bytes())?;
-        }
+      // Stream hashes then ids through a single 1 MiB staging buffer instead of
+      // materializing full parallel `Vec<u64>` copies (~142 MiB saved at kernel scale).
+      const STAGE_LEN: usize = 131_072; // 1 MiB of u64s
+      let mut stage: Vec<u64> = Vec::with_capacity(STAGE_LEN.min(pairs.len()));
+      for chunk in pairs.chunks(STAGE_LEN) {
+        stage.clear();
+        stage.extend(chunk.iter().map(|&(h, _)| h.to_le()));
+        out.write_all(bytemuck::cast_slice(&stage))?;
+      }
+      for chunk in pairs.chunks(STAGE_LEN) {
+        stage.clear();
+        stage.extend(chunk.iter().map(|&(_, i)| i.to_le()));
+        out.write_all(bytemuck::cast_slice(&stage))?;
       }
       Ok(())
     })
@@ -1956,7 +2331,7 @@ impl Kg {
       flags: u8s(cols.flags)?,
       span_start: u32s(need(cols.span_start, "span_start")?)?,
       span_end: u32s(need(cols.span_end, "span_end")?)?,
-      heap: self.heaps[0][..].to_vec(),
+      heap: self.heaps[0].as_bytes().to_vec(),
     })
   }
 
@@ -1966,7 +2341,7 @@ impl Kg {
     let dir = &resolve_index_dir(dir);
     crate::phase_stamp("kg load: nodes");
     let bucketed = dir.join(NODES_TOC).is_file();
-    let (segments, heaps, heap_file, directory) = if bucketed {
+    let (segments, heaps, heap_origin, directory) = if bucketed {
       Self::open_bucketed_slabs(dir)?
     } else {
       Self::open_flat_slabs(dir)?
@@ -2022,7 +2397,7 @@ impl Kg {
     let mut kg = Self::with_slabs(
       segments,
       heaps,
-      heap_file,
+      heap_origin,
       Some(dir.to_path_buf()),
       graph,
       directory,
@@ -2064,16 +2439,20 @@ impl Kg {
   fn open_flat_slabs(
     dir: &Path,
   ) -> Result<
-    (Vec<Segment>, Vec<vorpal_mem::PodColumn<u8>>, Option<PathBuf>, SegmentDirectory),
+    (Vec<Segment>, Vec<HeapSlab>, HeapOrigin, SegmentDirectory),
     SegmentError,
   > {
     let nodes_path = dir.join("nodes.vseg");
     let size = fs::metadata(&nodes_path)?.len();
     let policy = ResourcePolicy::probe(CorpusProbe::new(size, 1));
     let nodes = Segment::open_file(&nodes_path, &policy)?;
+    let heap_path = dir.join("strings.heap");
+    let heap_file = fs::File::open(&heap_path)?;
+    #[cfg(unix)]
+    let identity = FileIdentity::of_file(&heap_file);
     let heap_store = std::sync::Arc::new(
-      vorpal_mem::MappedStore::map_file(
-        &dir.join("strings.heap"),
+      vorpal_mem::MappedStore::map_open_file(
+        &heap_file,
         vorpal_mem::StoreKind::VectorsFull,
         vorpal_mem::AccessPattern::Random,
         vorpal_mem::Hotness::Hot,
@@ -2088,8 +2467,12 @@ impl Kg {
     directory.insert(0, nodes.row_count(), 0);
     Ok((
       vec![nodes],
-      vec![heap],
-      Some(dir.join("strings.heap")),
+      vec![HeapSlab::InMemory(heap)],
+      HeapOrigin::Loaded {
+        path: heap_path,
+        #[cfg(unix)]
+        identity,
+      },
       directory,
     ))
   }
@@ -2103,7 +2486,7 @@ impl Kg {
   fn open_bucketed_slabs(
     dir: &Path,
   ) -> Result<
-    (Vec<Segment>, Vec<vorpal_mem::PodColumn<u8>>, Option<PathBuf>, SegmentDirectory),
+    (Vec<Segment>, Vec<HeapSlab>, HeapOrigin, SegmentDirectory),
     SegmentError,
   > {
     let toc = NodesToc::load(&dir.join(NODES_TOC))
@@ -2155,9 +2538,9 @@ impl Kg {
       }
       base += u64::from(row.rows);
       segments.push(segment);
-      heaps.push(heap);
+      heaps.push(HeapSlab::InMemory(heap));
     }
-    Ok((segments, heaps, None, directory))
+    Ok((segments, heaps, HeapOrigin::None, directory))
   }
 }
 
@@ -2166,4 +2549,359 @@ fn is_containment(e: EdgeType) -> bool {
     e.base(),
     EdgeType::DEFINES | EdgeType::HAS_METHOD | EdgeType::HAS_FIELD
   )
+}
+
+#[cfg(test)]
+mod node_id_map_tests {
+  use super::NodeIdMap;
+
+  /// Every dense id maps to its file row's `(key, ordinal)`; ids no row covers map to
+  /// nothing, and ids past the last base are out of range.
+  #[test]
+  fn locate_bulk_matches_file_rows_with_gaps() {
+    let map = NodeIdMap::from_parts(vec![0, 6, 13], vec![(70, 0, 3), (90, 5, 4), (40, 10, 3)]);
+    let expected: Vec<Option<(u64, u32)>> = vec![
+      Some((70, 0)),
+      Some((70, 1)),
+      Some((70, 2)),
+      None,
+      None,
+      Some((90, 0)),
+      Some((90, 1)),
+      Some((90, 2)),
+      Some((90, 3)),
+      None,
+      Some((40, 0)),
+      Some((40, 1)),
+      Some((40, 2)),
+      None,
+    ];
+    let got: Vec<Option<(u64, u32)>> = (0..14).map(|id| map.locate_bulk(id)).collect();
+    assert_eq!(got, expected);
+  }
+
+  /// Rayon tasks racing on a fresh map's first `locate_bulk` (the bucketed save shape: a
+  /// `par_iter` over buckets, each converting endpoints) all finish with correct rows: 32
+  /// tasks on a 4-thread pool, over 64 fresh maps. The hang guard turns a deadlock into a
+  /// failure instead of a stuck test run.
+  #[test]
+  fn concurrent_first_use_on_a_bounded_pool_never_deadlocks() {
+    const ROWS_PER_FILE: u32 = 4096;
+    const FILES: u64 = 256;
+    const TASKS: u32 = 32;
+    const ROUNDS: usize = 64;
+    let total = FILES * u64::from(ROWS_PER_FILE);
+    let files: Vec<(u64, u64, u32)> = (0..FILES)
+      .map(|f| (1000 + f, f * u64::from(ROWS_PER_FILE), ROWS_PER_FILE))
+      .collect();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+      let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .expect("build a 4-thread pool");
+      let mut wrong = Vec::new();
+      for _ in 0..ROUNDS {
+        let map = NodeIdMap::from_parts(vec![0, total], files.clone());
+        let results = std::sync::Mutex::new(Vec::new());
+        pool.scope(|s| {
+          for task in 0..TASKS {
+            let (map, results) = (&map, &results);
+            s.spawn(move |_| {
+              let id = task * (total as u32 / TASKS) + task;
+              let got = map.locate_bulk(id);
+              results.lock().expect("results lock").push((id, got));
+            });
+          }
+        });
+        for (id, got) in results.into_inner().expect("results lock") {
+          let expected = (1000 + u64::from(id / ROWS_PER_FILE), id % ROWS_PER_FILE);
+          if got != Some(expected) {
+            wrong.push((id, got, expected));
+          }
+        }
+      }
+      let _ = done_tx.send(wrong);
+    });
+    let wrong = done_rx
+      .recv_timeout(std::time::Duration::from_secs(120))
+      .expect("dense_table deadlocked under concurrent first use");
+    assert!(wrong.is_empty(), "wrong rows: {wrong:?}");
+  }
+
+  /// The table build needs no free pool worker: a first lookup completes while every
+  /// worker of the global pool is blocked until that lookup returns — the state a bucketed
+  /// save reaches when its sibling workers all wait on the cell the initializer is filling.
+  #[test]
+  fn first_lookup_completes_while_every_pool_worker_waits_on_it() {
+    const ROWS_PER_FILE: u32 = 4096;
+    const FILES: u64 = 1024;
+    let total = FILES * u64::from(ROWS_PER_FILE);
+    let files: Vec<(u64, u64, u32)> = (0..FILES)
+      .map(|f| (1000 + f, f * u64::from(ROWS_PER_FILE), ROWS_PER_FILE))
+      .collect();
+    let map = NodeIdMap::from_parts(vec![0, total], files);
+    let workers = rayon::current_num_threads();
+    let parked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let release = std::sync::Arc::new(std::sync::Barrier::new(workers + 1));
+    for _ in 0..workers {
+      let (parked, release) = (parked.clone(), release.clone());
+      rayon::spawn(move || {
+        parked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        release.wait();
+      });
+    }
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+      while parked.load(std::sync::atomic::Ordering::SeqCst) < workers {
+        std::thread::yield_now();
+      }
+      let rows = [0, total as u32 / 2 + 3, total as u32 - 1].map(|id| (id, map.locate_bulk(id)));
+      release.wait();
+      let _ = done_tx.send(rows);
+    });
+    let rows = done_rx
+      .recv_timeout(std::time::Duration::from_secs(120))
+      .expect("first lookup deadlocked while every pool worker waited on it");
+    for (id, got) in rows {
+      assert_eq!(got, Some((1000 + u64::from(id / ROWS_PER_FILE), id % ROWS_PER_FILE)));
+    }
+  }
+}
+
+#[cfg(test)]
+mod flat_save_tests {
+  use std::fs;
+  use std::path::{Path, PathBuf};
+  use std::sync::atomic::{AtomicU64, Ordering};
+
+  use super::{EdgeType, Kg, NodeId, SymbolKind};
+  use crate::{KgWriter, NodeDef};
+
+  struct TestDir(PathBuf);
+
+  impl TestDir {
+    fn new(tag: &str) -> Self {
+      static SEQ: AtomicU64 = AtomicU64::new(0);
+      let dir = std::env::temp_dir().join(format!(
+        "vorpal-kg-flat-save-{}-{tag}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+      ));
+      let _ = fs::remove_dir_all(&dir);
+      fs::create_dir_all(&dir).expect("create test dir");
+      Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+      &self.0
+    }
+  }
+
+  impl Drop for TestDir {
+    fn drop(&mut self) {
+      let _ = fs::remove_dir_all(&self.0);
+    }
+  }
+
+  fn populate_alpha(w: &mut KgWriter) {
+    let mut shard = KgWriter::new();
+    let file_a = shard.define(NodeDef {
+      kind: SymbolKind::File,
+      name: "/repo/a.c",
+      entity_path: "",
+      path: "/repo/a.c",
+      signature: "",
+      exported: true,
+      content_hash: 1,
+      span: (0, 0),
+    });
+    let sym_a = shard.define(NodeDef {
+      kind: SymbolKind::Function,
+      name: "alpha",
+      entity_path: "alpha",
+      path: "/repo/a.c",
+      signature: "int alpha(void)",
+      exported: true,
+      content_hash: 2,
+      span: (1, 20),
+    });
+    shard.add_edge(file_a, sym_a, EdgeType::DEFINES);
+    w.absorb(&mut shard);
+  }
+
+  fn populate_beta(w: &mut KgWriter) {
+    let mut shard = KgWriter::new();
+    let file_b = shard.define(NodeDef {
+      kind: SymbolKind::File,
+      name: "/repo/bbbbbbbb.c",
+      entity_path: "",
+      path: "/repo/bbbbbbbb.c",
+      signature: "",
+      exported: true,
+      content_hash: 10,
+      span: (0, 0),
+    });
+    let sym_b = shard.define(NodeDef {
+      kind: SymbolKind::Function,
+      name: "ZZZZZZZZ_OTHER_GRAPH",
+      entity_path: "ZZZZZZZZ_OTHER_GRAPH",
+      path: "/repo/bbbbbbbb.c",
+      signature: "void ZZZZZZZZ_OTHER_GRAPH(void)",
+      exported: true,
+      content_hash: 20,
+      span: (1, 40),
+    });
+    shard.add_edge(file_b, sym_b, EdgeType::DEFINES);
+    w.absorb(&mut shard);
+  }
+
+  fn build_streamed(heap_tmp: &Path, populate: impl FnOnce(&mut KgWriter)) -> Kg {
+    let mut w = KgWriter::new();
+    w.stream_heap_to(heap_tmp).expect("stream_heap_to");
+    populate(&mut w);
+    w.finalize_streamed_heap().expect("finalize_streamed_heap");
+    w.seal()
+  }
+
+  #[test]
+  fn aliased_path_flat_save_preserves_unmapped_and_mapped_disk_heap() {
+    for pre_map in [false, true] {
+      let root = TestDir::new(if pre_map { "alias-mapped" } else { "alias-unmapped" });
+      let real_dir = root.path().join("real");
+      fs::create_dir_all(&real_dir).expect("create real dir");
+      let canon_dir = fs::canonicalize(&real_dir).expect("canonicalize");
+      #[cfg(unix)]
+      let alias_dir = {
+        let link = root.path().join("alias");
+        std::os::unix::fs::symlink(&real_dir, &link).expect("symlink alias");
+        link
+      };
+      #[cfg(not(unix))]
+      let alias_dir = real_dir.join(".").join("..").join("real");
+      assert_ne!(alias_dir, canon_dir);
+
+      let kg = build_streamed(&alias_dir.join("strings.heap.tmp"), populate_alpha);
+      if pre_map {
+        assert_eq!(kg.node_name(NodeId::new(1)), Some("alpha"));
+        assert!(kg.disk_heap_is_mapped());
+      } else {
+        assert!(!kg.disk_heap_is_mapped());
+      }
+
+      kg.save(&canon_dir).expect("save via canonical alias");
+      assert_eq!(kg.node_name(NodeId::new(1)), Some("alpha"));
+      assert_eq!(kg.node_path(NodeId::new(1)), Some("/repo/a.c"));
+
+      let loaded = Kg::load(&canon_dir).expect("reload");
+      assert_eq!(loaded.node_name(NodeId::new(1)), Some("alpha"));
+      assert_eq!(loaded.node_path(NodeId::new(1)), Some("/repo/a.c"));
+    }
+  }
+
+  #[test]
+  fn repeat_flat_save_ignores_stale_partial_tmp() {
+    let root = TestDir::new("stale-tmp");
+    let dir = root.path();
+    let heap_tmp = dir.join("strings.heap.tmp");
+    let kg = build_streamed(&heap_tmp, populate_alpha);
+    kg.save(dir).expect("first save");
+
+    fs::write(&heap_tmp, b"PARTIAL").expect("plant partial tmp");
+    kg.save(dir).expect("second save");
+
+    let loaded = Kg::load(dir).expect("reload");
+    assert_eq!(loaded.node_name(NodeId::new(1)), Some("alpha"));
+    assert_eq!(loaded.node_path(NodeId::new(1)), Some("/repo/a.c"));
+    assert_eq!(fs::read(&heap_tmp).expect("read partial"), b"PARTIAL");
+  }
+
+  #[test]
+  fn repeat_flat_save_does_not_hijack_foreign_writer_tmp() {
+    let root = TestDir::new("foreign-tmp");
+    let dir = root.path();
+    let heap_tmp = dir.join("strings.heap.tmp");
+    let kg1 = build_streamed(&heap_tmp, populate_alpha);
+    kg1.save(dir).expect("save kg1");
+
+    let mut w2 = KgWriter::new();
+    w2.stream_heap_to(&heap_tmp).expect("foreign stream_heap_to");
+    populate_beta(&mut w2);
+    w2.finalize_streamed_heap().expect("foreign finalize");
+    let foreign_bytes = fs::read(&heap_tmp).expect("read foreign tmp");
+
+    kg1.save(dir).expect("resave kg1");
+    let loaded = Kg::load(dir).expect("reload kg1");
+    assert_eq!(loaded.node_name(NodeId::new(1)), Some("alpha"));
+    assert_eq!(loaded.node_path(NodeId::new(1)), Some("/repo/a.c"));
+    assert_eq!(
+      fs::read(&heap_tmp).expect("foreign tmp untouched"),
+      foreign_bytes
+    );
+  }
+
+  #[test]
+  fn loaded_kg_rewrites_strings_heap_after_dir_overwrite_and_skips_when_unchanged() {
+    let root = TestDir::new("loaded-overwrite");
+    let dir = root.path();
+
+    let mut w1 = KgWriter::new();
+    populate_alpha(&mut w1);
+    w1.seal().save(dir).expect("save alpha");
+    let loaded1 = Kg::load(dir).expect("load alpha");
+
+    #[cfg(unix)]
+    let orig_id = super::FileIdentity::of_path(&dir.join("strings.heap")).expect("orig id");
+    loaded1.save(dir).expect("resave unchanged");
+    #[cfg(unix)]
+    assert_eq!(
+      super::FileIdentity::of_path(&dir.join("strings.heap")),
+      Some(orig_id),
+      "unchanged loaded Kg should keep the same strings.heap inode"
+    );
+
+    let mut w2 = KgWriter::new();
+    populate_beta(&mut w2);
+    w2.seal().save(dir).expect("overwrite with beta");
+
+    loaded1.save(dir).expect("resave alpha after overwrite");
+    let reloaded = Kg::load(dir).expect("reload restored alpha");
+    assert_eq!(reloaded.node_name(NodeId::new(1)), Some("alpha"));
+    assert_eq!(reloaded.node_path(NodeId::new(1)), Some("/repo/a.c"));
+  }
+
+  #[test]
+  fn concurrent_flat_saves_succeed_without_corruption_or_leftover_tmps() {
+    let root = TestDir::new("concurrent");
+    let streamed_dir = root.path().join("streamed");
+    fs::create_dir_all(&streamed_dir).expect("create streamed dir");
+    let streamed_kg = build_streamed(&streamed_dir.join("strings.heap.tmp"), populate_alpha);
+
+    let barrier = std::sync::Barrier::new(4);
+    std::thread::scope(|s| {
+      for _ in 0..4 {
+        s.spawn(|| {
+          barrier.wait();
+          for _ in 0..4 {
+            streamed_kg.save(&streamed_dir).expect("concurrent streamed save");
+          }
+        });
+      }
+    });
+    assert_eq!(streamed_kg.node_name(NodeId::new(1)), Some("alpha"));
+    let loaded = Kg::load(&streamed_dir).expect("reload after concurrent streamed save");
+    assert_eq!(loaded.node_name(NodeId::new(1)), Some("alpha"));
+    assert_eq!(loaded.node_path(NodeId::new(1)), Some("/repo/a.c"));
+
+    let leftover_tmps: Vec<String> = fs::read_dir(&streamed_dir)
+      .expect("read_dir")
+      .flatten()
+      .filter_map(|e| e.file_name().into_string().ok())
+      .filter(|name| name.ends_with(".tmp"))
+      .collect();
+    assert!(
+      leftover_tmps.is_empty(),
+      "concurrent save left temp files behind: {leftover_tmps:?}"
+    );
+  }
 }

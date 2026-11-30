@@ -225,6 +225,10 @@ pub(crate) struct FlowSidecar {
   pub(crate) requests: Vec<ReqRec>,
 }
 
+/// Sequential write buffer capacity for flow spill files (matches `stream_heap_to` and
+/// `PackWriter` to amortize `write(2)` syscalls 128× over stdlib's 8 KiB default).
+const FLOW_SPILL_BUF_BYTES: usize = 1 << 20;
+
 /// Append-only arg spill (staging `.args.spill`): written by the absorber in absorb order,
 /// loaded once at link into the join map. Process-private scratch — no versioning.
 pub(crate) struct ArgSpillWriter {
@@ -236,7 +240,7 @@ pub(crate) struct ArgSpillWriter {
 impl ArgSpillWriter {
   fn create(path: &std::path::Path) -> io::Result<Self> {
     Ok(Self {
-      file: std::io::BufWriter::new(std::fs::File::create(path)?),
+      file: std::io::BufWriter::with_capacity(FLOW_SPILL_BUF_BYTES, std::fs::File::create(path)?),
       path: path.to_path_buf(),
       count: 0,
     })
@@ -391,7 +395,7 @@ pub(crate) struct ParamSpillWriter {
 impl ParamSpillWriter {
   fn create(path: &std::path::Path) -> io::Result<Self> {
     Ok(Self {
-      file: std::io::BufWriter::new(std::fs::File::create(path)?),
+      file: std::io::BufWriter::with_capacity(FLOW_SPILL_BUF_BYTES, std::fs::File::create(path)?),
       path: path.to_path_buf(),
       count: 0,
     })
@@ -428,7 +432,7 @@ pub(crate) struct RetSpillWriter {
 impl RetSpillWriter {
   fn create(path: &std::path::Path) -> io::Result<Self> {
     Ok(Self {
-      file: std::io::BufWriter::new(std::fs::File::create(path)?),
+      file: std::io::BufWriter::with_capacity(FLOW_SPILL_BUF_BYTES, std::fs::File::create(path)?),
       path: path.to_path_buf(),
       count: 0,
     })
@@ -565,7 +569,7 @@ const SIG_RECORD_LEN: usize = 8 + 4 + crate::signature::BINS;
 impl SigSpillWriter {
   fn create(path: &std::path::Path) -> io::Result<Self> {
     Ok(Self {
-      file: std::io::BufWriter::new(std::fs::File::create(path)?),
+      file: std::io::BufWriter::with_capacity(FLOW_SPILL_BUF_BYTES, std::fs::File::create(path)?),
       path: path.to_path_buf(),
       count: 0,
     })
@@ -628,7 +632,7 @@ pub(crate) struct ReqSpillWriter {
 impl ReqSpillWriter {
   fn create(path: &std::path::Path) -> io::Result<Self> {
     Ok(Self {
-      file: std::io::BufWriter::new(std::fs::File::create(path)?),
+      file: std::io::BufWriter::with_capacity(FLOW_SPILL_BUF_BYTES, std::fs::File::create(path)?),
       path: path.to_path_buf(),
       count: 0,
     })
@@ -848,22 +852,14 @@ pub fn retain_dirty_pages_for_batch_run() {
   }
 }
 
-/// Hand freed-but-retained allocator pages back to the OS at a phase boundary. On macOS the
-/// default malloc keeps freed pages dirty in per-thread magazines, so a build's peak
-/// footprint reads as (largest phase) + (every earlier phase's retained garbage) even when
-/// the live set shrank between phases. One `malloc_zone_pressure_relief` sweep at each seam
-/// makes the footprint track the live set instead. Elsewhere this is a no-op — the peak
-/// figures we publish are honest live-set peaks, not allocator accidents.
+/// Hand freed-but-retained allocator pages back to the OS at a phase boundary.
+///
+/// Every call site marks the death of a large allocation profile (stream scratch, the symbol
+/// table, interner, link transients, seal buffers, evidence array) — a handful of times per
+/// run, never per shard. Batch runs keep decay off inside a phase
+/// ([`retain_dirty_pages_for_batch_run`]) so hot loops reuse their own dirty pages, and purge
+/// unconditionally here so one phase's dead pages never stack under the next phase's peak.
 pub fn release_freed_pages() {
-  // Every call site marks the death of a large allocation profile (stream scratch, the
-  // symbol table, interner, link transients, seal buffers, evidence array) — a handful of
-  // times per run, never per shard.
-  //
-  // Under the shipped allocator this flushes the current thread's tcache and purges
-  // jemalloc's dirty pages via `arena.<MALLCTL_ARENAS_ALL>.purge` SYNCHRONOUSLY: running
-  // on a detached thread raced with the next phase's allocation so Peak RSS stacked both
-  // phases' pages simultaneously. Each synchronous phase-seam purge takes a few ms and
-  // ensures dirty pages return to the OS before the next phase allocates.
   purge_dirty_pages_sync();
 }
 
@@ -909,53 +905,161 @@ fn purge_dirty_pages_sync() {
   }
 }
 
-/// Synchronously flush this thread's tcache and purge ONLY this thread's jemalloc arena.
-/// Called after a worker finishes parsing a giant file (> 4 MiB) before releasing its
-/// giant/AST permit: reclaims the giant AST's dirty pages without locking or stealing
-/// dirty pages from the other 17 active worker threads' arenas.
-fn purge_current_thread_arena_sync() {
+/// Dedicated jemalloc arena checkout for giant-file parses (`> GIANT_CLEANUP_BYTES`): binds
+/// the current thread to a pooled isolated arena with `dirty_decay_ms:0` so purging giant AST
+/// pages on completion never steals dirty pages from sibling worker threads' arenas.
+struct GiantArenaGuard {
   #[cfg(all(
     feature = "jemalloc",
     not(any(target_env = "msvc", all(target_env = "musl", target_arch = "aarch64")))
   ))]
-  {
-    unsafe {
-      let _ = tikv_jemalloc_sys::mallctl(
-        c"thread.tcache.flush".as_ptr(),
-        std::ptr::null_mut(),
-        std::ptr::null_mut(),
-        std::ptr::null_mut(),
-        0,
-      );
-      let mut arena: std::ffi::c_uint = 0;
-      let mut sz = std::mem::size_of::<std::ffi::c_uint>();
-      let ok = tikv_jemalloc_sys::mallctl(
-        c"thread.arena".as_ptr(),
-        (&mut arena as *mut std::ffi::c_uint).cast::<std::ffi::c_void>(),
-        &mut sz,
-        std::ptr::null_mut(),
-        0,
-      );
-      if ok == 0 {
-        let key = format!("arena.{arena}.purge\0");
-        let _ = tikv_jemalloc_sys::mallctl(
-          key.as_ptr() as *const std::ffi::c_char,
-          std::ptr::null_mut(),
-          std::ptr::null_mut(),
-          std::ptr::null_mut(),
-          0,
-        );
+  prev_arena: Option<std::ffi::c_uint>,
+  #[cfg(all(
+    feature = "jemalloc",
+    not(any(target_env = "msvc", all(target_env = "musl", target_arch = "aarch64")))
+  ))]
+  giant_arena: Option<std::ffi::c_uint>,
+  should_purge: bool,
+}
+
+#[cfg(all(
+  feature = "jemalloc",
+  not(any(target_env = "msvc", all(target_env = "musl", target_arch = "aarch64")))
+))]
+fn giant_arena_pool() -> &'static std::sync::Mutex<Vec<std::ffi::c_uint>> {
+  static POOL: std::sync::OnceLock<std::sync::Mutex<Vec<std::ffi::c_uint>>> =
+    std::sync::OnceLock::new();
+  POOL.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+impl GiantArenaGuard {
+  fn enter() -> Self {
+    #[cfg(all(
+      feature = "jemalloc",
+      not(any(target_env = "msvc", all(target_env = "musl", target_arch = "aarch64")))
+    ))]
+    {
+      let pooled = giant_arena_pool().lock().ok().and_then(|mut p| p.pop());
+      let giant_arena = pooled.or_else(|| {
+        let mut created: std::ffi::c_uint = 0;
+        let mut sz = std::mem::size_of::<std::ffi::c_uint>();
+        // SAFETY: `arenas.create` writes one `unsigned` arena index.
+        let rc = unsafe {
+          tikv_jemalloc_sys::mallctl(
+            c"arenas.create".as_ptr(),
+            (&mut created as *mut std::ffi::c_uint).cast::<std::ffi::c_void>(),
+            &mut sz,
+            std::ptr::null_mut(),
+            0,
+          )
+        };
+        if rc != 0 {
+          return None;
+        }
+        // Keep dedicated giant arenas at immediate decay so late-freed giant buffers return
+        // pages to the OS without holding them across batch runs.
+        for suffix in ["dirty_decay_ms", "muzzy_decay_ms"] {
+          let key = format!("arena.{created}.{suffix}\0");
+          let mut zero: isize = 0;
+          unsafe {
+            let _ = tikv_jemalloc_sys::mallctl(
+              key.as_ptr() as *const std::ffi::c_char,
+              std::ptr::null_mut(),
+              std::ptr::null_mut(),
+              (&mut zero as *mut isize).cast::<std::ffi::c_void>(),
+              std::mem::size_of::<isize>(),
+            );
+          }
+        }
+        Some(created)
+      });
+      if let Some(mut giant) = giant_arena {
+        let mut prev: std::ffi::c_uint = 0;
+        let mut prev_sz = std::mem::size_of::<std::ffi::c_uint>();
+        // SAFETY: `thread.arena` atomically reads previous arena and sets the new one.
+        let rc = unsafe {
+          tikv_jemalloc_sys::mallctl(
+            c"thread.arena".as_ptr(),
+            (&mut prev as *mut std::ffi::c_uint).cast::<std::ffi::c_void>(),
+            &mut prev_sz,
+            (&mut giant as *mut std::ffi::c_uint).cast::<std::ffi::c_void>(),
+            std::mem::size_of::<std::ffi::c_uint>(),
+          )
+        };
+        if rc == 0 {
+          return Self {
+            prev_arena: Some(prev),
+            giant_arena: Some(giant),
+            should_purge: false,
+          };
+        }
+        if let Ok(mut pool) = giant_arena_pool().lock() {
+          pool.push(giant);
+        }
+      }
+      Self {
+        prev_arena: None,
+        giant_arena: None,
+        should_purge: false,
+      }
+    }
+    #[cfg(not(all(
+      feature = "jemalloc",
+      not(any(target_env = "msvc", all(target_env = "musl", target_arch = "aarch64")))
+    )))]
+    {
+      Self { should_purge: false }
+    }
+  }
+
+  fn mark_purge(&mut self) {
+    self.should_purge = true;
+  }
+}
+
+impl Drop for GiantArenaGuard {
+  fn drop(&mut self) {
+    #[cfg(all(
+      feature = "jemalloc",
+      not(any(target_env = "msvc", all(target_env = "musl", target_arch = "aarch64")))
+    ))]
+    {
+      if let (Some(mut prev), Some(giant)) = (self.prev_arena.take(), self.giant_arena.take()) {
+        unsafe {
+          let _ = tikv_jemalloc_sys::mallctl(
+            c"thread.tcache.flush".as_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+          );
+          let _ = tikv_jemalloc_sys::mallctl(
+            c"thread.arena".as_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            (&mut prev as *mut std::ffi::c_uint).cast::<std::ffi::c_void>(),
+            std::mem::size_of::<std::ffi::c_uint>(),
+          );
+          if self.should_purge {
+            let key = format!("arena.{giant}.purge\0");
+            let _ = tikv_jemalloc_sys::mallctl(
+              key.as_ptr() as *const std::ffi::c_char,
+              std::ptr::null_mut(),
+              std::ptr::null_mut(),
+              std::ptr::null_mut(),
+              0,
+            );
+          }
+        }
+        if let Ok(mut pool) = giant_arena_pool().lock() {
+          pool.push(giant);
+        }
         return;
       }
     }
-    purge_dirty_pages_sync();
-  }
-  #[cfg(not(all(
-    feature = "jemalloc",
-    not(any(target_env = "msvc", all(target_env = "musl", target_arch = "aarch64")))
-  )))]
-  {
-    purge_dirty_pages_sync();
+    if self.should_purge {
+      purge_dirty_pages_sync();
+    }
   }
 }
 
@@ -1239,12 +1343,18 @@ impl StreamStats {
     let request_report = if req_rows.is_empty() {
       crate::requests::RequestReport::default()
     } else {
+      // The kind column gates the heap read: only Route/Channel rows decode their strings,
+      // so a tree with request sites but few routes never streams the whole string heap.
       let mut routes: Vec<(u64, String)> = Vec::new();
-      writer.for_each_definition(|id, name, _path, kind, _exported| {
-        if matches!(kind, vorpal_kg::SymbolKind::Route | vorpal_kg::SymbolKind::Channel) {
-          routes.push((id.raw(), name.to_string()));
+      for row in 0..writer.node_count() {
+        if matches!(
+          writer.node_kind(row),
+          Some(vorpal_kg::SymbolKind::Route | vorpal_kg::SymbolKind::Channel)
+        ) && let Some(name) = writer.node_name_owned(row)
+        {
+          routes.push((row as u64, name));
         }
-      });
+      }
       let (matched, report) = crate::requests::match_requests(&routes, &req_rows);
       for &(from, to, confidence) in &matched.requests {
         writer.add_edge(
@@ -1386,6 +1496,9 @@ fn link_resolve<'i>(
   // `reach.bin` graph scoped composes replay from (see resolve::reach).
   let include_edges = vorpal_resolve::include_edges(interner, &table, spill.imports());
   let reach = vorpal_resolve::IncludeReach::from_edges(&include_edges);
+  // Purge import-binding and include-reach scratch pages before allocating the bulk
+  // evidence array so transient pages do not stack onto the resolve peak.
+  release_freed_pages();
   phase_trace("link: include-reach done");
   // Edges stream straight into the writer's edge log, in resolution order. Evidence rows
   // pack into 36 bytes (`[u32; 9]`) with non-empty tie-set alternatives stored in a compact
@@ -1711,6 +1824,115 @@ pub(crate) fn apply_product_view_with_args<'i>(
   );
 }
 
+/// Apply freshly extracted borrowed parts directly to the per-file writer without paying
+/// a `.vpb` decode roundtrip or per-string UTF-8 re-validation.
+pub(crate) fn apply_extracted_parts_with_args<'i>(
+  interner: &'i vorpal_resolve::Interner,
+  path: &str,
+  parts: &crate::product::ExtractedParts<'_>,
+  writer: &mut KgWriter,
+  references: &mut Vec<Reference<'i>>,
+  mut flow_out: Option<&mut FlowSidecar>,
+) {
+  if let Some(flow_out) = flow_out.as_deref_mut() {
+    for &(name, ret) in &parts.returns {
+      flow_out.rets.push(RetRec {
+        name: Box::from(name),
+        ret: Box::from(ret),
+      });
+    }
+  }
+  let entity_params: Vec<(u32, Vec<&str>)> = if parts.entity_params.is_empty() {
+    Vec::new()
+  } else {
+    parts
+      .entity_params
+      .iter()
+      .map(|(entity, params)| (*entity, params.iter().map(|(name, _)| *name).collect()))
+      .collect()
+  };
+  apply_parts(
+    interner,
+    path,
+    &parts.items,
+    parts.refs.iter().map(crate::product::RefView::from_ref_parts),
+    &entity_params,
+    parts
+      .signatures
+      .iter()
+      .map(|sig| (sig.entity_index, sig.shingles, &sig.sketch[..])),
+    parts
+      .requests
+      .iter()
+      .map(|r| (r.from.raw() as u32, r.method.as_str(), r.path.as_ref(), (r.start, r.end))),
+    writer,
+    references,
+    flow_out,
+  );
+}
+
+#[derive(Clone, Copy)]
+struct DirectApplyHook {
+  ctx: *mut (),
+  invoke: unsafe fn(*mut (), &crate::product::ExtractedParts<'_>, usize, usize),
+}
+
+thread_local! {
+  static DIRECT_APPLY: std::cell::Cell<Option<DirectApplyHook>> =
+    const { std::cell::Cell::new(None) };
+}
+
+/// Arms direct-apply on the current thread strictly for the dynamic extent of `body`,
+/// clearing or restoring the thread-local hook on return or unwind so `f` cannot outlive
+/// its stack frame and no caller can forget the guard.
+fn with_direct_apply<F, R>(mut f: F, body: impl FnOnce() -> R) -> R
+where
+  F: FnMut(&crate::product::ExtractedParts<'_>, usize, usize),
+{
+  unsafe fn trampoline<F: FnMut(&crate::product::ExtractedParts<'_>, usize, usize)>(
+    ctx: *mut (),
+    parts: &crate::product::ExtractedParts<'_>,
+    buf_ptr: usize,
+    buf_len: usize,
+  ) {
+    // SAFETY: `ctx` points to `f` in `with_direct_apply`'s stack frame, which stays live
+    // until `Guard` drops before `with_direct_apply` returns or unwinds;
+    // `try_direct_apply_encoded` takes the hook before invoking so access is exclusive.
+    unsafe { (&mut *ctx.cast::<F>())(parts, buf_ptr, buf_len) };
+  }
+
+  struct Guard(Option<DirectApplyHook>);
+  impl Drop for Guard {
+    fn drop(&mut self) {
+      DIRECT_APPLY.with(|slot| slot.set(self.0));
+    }
+  }
+
+  let prev = DIRECT_APPLY.with(|slot| {
+    slot.replace(Some(DirectApplyHook {
+      ctx: (&mut f as *mut F).cast::<()>(),
+      invoke: trampoline::<F>,
+    }))
+  });
+  let _guard = Guard(prev);
+  body()
+}
+
+/// Invoked by `product::encode_parts_into` once `.vpb` encoding succeeds: if a streaming
+/// worker armed a direct-apply slot on this thread, consumes it and applies `parts` directly.
+pub(crate) fn try_direct_apply_encoded(
+  parts: &crate::product::ExtractedParts<'_>,
+  buf_ptr: usize,
+  buf_len: usize,
+) {
+  let hook = DIRECT_APPLY.with(|slot| slot.take());
+  if let Some(hook) = hook {
+    // SAFETY: `with_direct_apply` keeps `hook.ctx` live on this thread's stack until its
+    // local `Guard` drops, and `slot.take()` guarantees exclusive access with no re-entrancy.
+    unsafe { (hook.invoke)(hook.ctx, parts, buf_ptr, buf_len) };
+  }
+}
+
 /// The single application kernel both product forms share.
 #[allow(clippy::too_many_arguments)] // the single shared application kernel: every input is load-bearing
 fn apply_parts<'a, 'i>(
@@ -1898,60 +2120,55 @@ pub(crate) fn build_symbol_table_over<'i>(
     let mut table = SymbolTable::new();
     table.reserve(ranges.iter().map(std::ops::Range::len).sum());
     // Rows are contiguous per file and members are contiguous per owner, so both the path
-    // intern and the owner peek repeat their previous answer almost every row. Memoize on the
-    // heap slice identity (writer paths intern once per file into the heap, so equal paths ARE
-    // the same `&str` — pointer+length equality is exact), collapsing ~node_count interner
-    // round-trips per build to ~distinct-file count. `intern`/`peek` are idempotent, so the
-    // memo returns byte-identical ids and the table layout is unchanged.
-    let mut last_path: Option<(*const u8, usize, vorpal_resolve::NameId<'i>)> = None;
+    // intern and the owner peek repeat their previous answer almost every row. Memoize on
+    // `(path_off, path_len)` (writer paths intern once per file into the heap, so equal
+    // `(off, len)` keys ARE identical paths even across bounded disk read windows), collapsing
+    // ~node_count interner round-trips per build to ~distinct-file count.
+    let mut last_path: Option<((u32, u32), vorpal_resolve::NameId<'i>)> = None;
     let mut last_owner: Option<(u32, Option<vorpal_resolve::NameId<'i>>)> = None;
-    for row in ranges.iter().flat_map(Clone::clone) {
-      let (id, name, path, kind, exported) = writer.definition(row).expect("row < node_count");
-      if kind == SymbolKind::File {
+    writer.visit_table_rows(ranges, &owner_of, |row| {
+      if row.kind == SymbolKind::File {
         // File nodes are the targets of path-form imports (`import "./util"`).
-        table.insert_file(interner, path, id);
-      } else if kind != SymbolKind::Import {
-        // Import/alias nodes are wiring, not definitions: offering them as resolution targets
-        // let a `use foo` in one file steal call edges meant for the real `foo`.
-        // Owners resolve by `peek`: an owner name no reference ever interned can never match
-        // a qualifier, but member-ness must survive — the unmatchable sentinel keeps such
-        // members out of the top-level (module-stem) matching path.
-        let owner = match owner_of[row] {
-          None => None,
-          Some(src) => match last_owner {
-            Some((cached_src, cached)) if cached_src == src => cached,
-            _ => {
-              let looked_up = writer.definition(src as usize).map(|(_, owner_name, _, _, _)| {
-                interner
-                  .peek(owner_name)
-                  .unwrap_or_else(|| unmatchable_owner(interner))
-              });
-              last_owner = Some((src, looked_up));
-              looked_up
-            }
-          },
-        };
-        let path_id = match last_path {
-          Some((ptr, len, id)) if ptr == path.as_ptr() && len == path.len() => id,
-          _ => {
-            let id = interner.intern(path);
-            last_path = Some((path.as_ptr(), path.len(), id));
-            id
-          }
-        };
-        table.insert_if_referenced(
-          interner,
-          name,
-          Symbol {
-            id,
-            kind,
-            path: path_id,
-            exported,
-            owner,
-          },
-        );
+        table.insert_file(interner, row.path, row.id);
+        return;
       }
-    }
+      // Import/alias nodes are already skipped by `visit_table_rows`.
+      let owner = match row.owner {
+        None => None,
+        Some((src, None)) => match last_owner {
+          Some((cached_src, cached)) if cached_src == src => cached,
+          _ => None,
+        },
+        Some((src, Some(owner_name))) => {
+          let looked_up = Some(
+            interner
+              .peek(owner_name)
+              .unwrap_or_else(|| unmatchable_owner(interner)),
+          );
+          last_owner = Some((src, looked_up));
+          looked_up
+        }
+      };
+      let path_id = match last_path {
+        Some((key, id)) if key == row.path_key => id,
+        _ => {
+          let id = interner.intern(row.path);
+          last_path = Some((row.path_key, id));
+          id
+        }
+      };
+      table.insert_if_referenced(
+        interner,
+        row.name,
+        Symbol {
+          id: row.id,
+          kind: row.kind,
+          path: path_id,
+          exported: row.exported,
+          owner,
+        },
+      );
+    });
     table
   };
 
@@ -2149,6 +2366,7 @@ pub struct ByteBudget {
   capacity: u64,
   used: crossbeam_utils::CachePadded<std::sync::atomic::AtomicU64>,
   peak: crossbeam_utils::CachePadded<std::sync::atomic::AtomicU64>,
+  waiters: crossbeam_utils::CachePadded<std::sync::atomic::AtomicUsize>,
   gate: std::sync::Mutex<()>,
   room: std::sync::Condvar,
 }
@@ -2159,6 +2377,7 @@ impl ByteBudget {
       capacity: capacity.max(1),
       used: crossbeam_utils::CachePadded::new(std::sync::atomic::AtomicU64::new(0)),
       peak: crossbeam_utils::CachePadded::new(std::sync::atomic::AtomicU64::new(0)),
+      waiters: crossbeam_utils::CachePadded::new(std::sync::atomic::AtomicUsize::new(0)),
       gate: std::sync::Mutex::new(()),
       room: std::sync::Condvar::new(),
     }
@@ -2183,21 +2402,48 @@ impl ByteBudget {
         }
         continue; // CAS race: retry immediately.
       }
-      // No room: park until a release, then re-check.
+      // Publish waiter presence with `SeqCst` before re-reading `used` (`SeqCst`) so
+      // `release`'s `used.fetch_sub(SeqCst)` + `waiters.load(SeqCst)` can never miss a park.
       let guard = self.gate.lock().unwrap();
-      if self.used.load(Ordering::Acquire) + want <= self.capacity {
-        continue; // Released between the check and the lock.
+      self.waiters.fetch_add(1, Ordering::SeqCst);
+      let _guard = if self.used.load(Ordering::SeqCst) + want > self.capacity {
+        self.room.wait(guard).unwrap()
+      } else {
+        guard
+      };
+      self.waiters.fetch_sub(1, Ordering::Release);
+    }
+  }
+
+  /// Non-blocking reservation attempt for batched admission: returns `Some(want)` when
+  /// space is immediately available, `None` when callers must flush held work before blocking.
+  pub fn try_reserve(&self, bytes: u64) -> Option<u64> {
+    use std::sync::atomic::Ordering;
+    let want = bytes.clamp(1, self.capacity);
+    loop {
+      let current = self.used.load(Ordering::Acquire);
+      if current + want > self.capacity {
+        return None;
       }
-      let _guard = self.room.wait(guard).unwrap();
+      if self
+        .used
+        .compare_exchange(current, current + want, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+      {
+        self.peak.fetch_max(current + want, Ordering::AcqRel);
+        return Some(want);
+      }
     }
   }
 
   pub fn release(&self, bytes: u64) {
     use std::sync::atomic::Ordering;
-    let amount = bytes.clamp(1, self.capacity); // the mirror of reserve's clamp
-    self.used.fetch_sub(amount, Ordering::AcqRel);
-    let _guard = self.gate.lock().unwrap();
-    self.room.notify_all();
+    let amount = bytes.clamp(1, self.capacity);
+    self.used.fetch_sub(amount, Ordering::SeqCst);
+    if self.waiters.load(Ordering::SeqCst) > 0 {
+      let _guard = self.gate.lock().unwrap();
+      self.room.notify_all();
+    }
   }
 
   /// High-water mark of concurrent reservations — the observable proof that admission
@@ -2216,6 +2462,7 @@ impl ByteBudget {
 pub struct ExtractScratch {
   pub source: String,
   pub encode: Vec<u8>,
+  size_hint: usize,
 }
 
 impl ExtractScratch {
@@ -2226,14 +2473,61 @@ impl ExtractScratch {
   /// reallocates (rare by construction — that's what makes the buffer *scratch*).
   const RETAIN_LIMIT: usize = 2 * 1024 * 1024;
 
+  /// Supply the manifest-known byte length of the next file so [`Self::read_source`] can
+  /// pre-reserve exact capacity and bypass per-file `fstat(2)`.
+  pub(crate) fn set_size_hint(&mut self, bytes: u64) {
+    self.size_hint = usize::try_from(bytes).unwrap_or(0);
+  }
+
   /// Read `path` into the reused source buffer (replacing its contents), UTF-8-validated
   /// exactly like `fs::read_to_string`.
   pub fn read_source(&mut self, path: &Path) -> io::Result<&str> {
     use std::io::Read;
+    struct UnhintedFile<'a>(&'a mut std::fs::File);
+    impl Read for UnhintedFile<'_> {
+      #[inline]
+      fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf)
+      }
+    }
     self.release_oversized();
-    self.source.clear();
-    std::fs::File::open(path)?.read_to_string(&mut self.source)?;
-    Ok(&self.source)
+    let hint = std::mem::take(&mut self.size_hint);
+    let mut file = std::fs::File::open(path)?;
+    let mut bytes = std::mem::take(&mut self.source).into_bytes();
+    bytes.clear();
+    let reserve_len = if hint > 0 {
+      hint
+    } else {
+      file
+        .metadata()
+        .ok()
+        .and_then(|m| usize::try_from(m.len()).ok())
+        .unwrap_or(0)
+    };
+    let target = reserve_len.saturating_add(1);
+    if bytes.capacity() < target {
+      bytes.reserve(target);
+    }
+    if let Err(err) = UnhintedFile(&mut file).read_to_end(&mut bytes) {
+      bytes.clear();
+      self.source = String::from_utf8(bytes).unwrap_or_default();
+      return Err(err);
+    }
+    match String::from_utf8(bytes) {
+      Ok(s) => {
+        self.source = s;
+        Ok(&self.source)
+      }
+      Err(err) => {
+        let mut recycled = err.into_bytes();
+        recycled.clear();
+        self.source = String::from_utf8(recycled).unwrap_or_default();
+        Err(io::Error::new(
+          io::ErrorKind::InvalidData,
+          "stream did not contain valid UTF-8",
+        ))
+      }
+    }
   }
 
   /// Immediately drop oversized scratch buffers (> `RETAIN_LIMIT`) rather than pinning
@@ -2253,30 +2547,30 @@ impl ExtractScratch {
   }
 }
 
-/// Large-file AST-weighted admission thresholds & giant-file LPT scheduler.
+/// Large-file AST-weighted admission thresholds & adaptive LPT scheduler.
 ///
 /// Tree-sitter expands generated C/code files ~30–43× in AST memory while parsing.
-/// Admitting raw source bytes alone let 18 threads simultaneously parse 18 vendored
-/// `parser.c` files (11–12 GB Peak RSS) and left the 54.7 MB `julia/src/parser.c` late in
-/// bucket-major order as a single-core tail.
+/// Heavy files above `adaptive_lpt_threshold(total_bytes, threads)` (clamped to
+/// `[MIN_LPT_BYTES, LARGE_FILE_BYTES]`) dispatch at `t = 0` via LPT (largest first!)
+/// carrying their original canonical `sequence` so committers and absorber fold shards
+/// in exact deterministic order.
 ///
-/// - Files `> LPT_GIANT_BYTES` (2 MiB) dispatch at `t = 0` via LPT (largest first!),
-///   carrying their original canonical `sequence` so committers and absorber fold shards
-///   in exact deterministic order.
-/// - Files `> LARGE_FILE_BYTES` (1 MiB) charge AST-weighted bytes against `ast_budget`
-///   (`size * AST_EXPANSION`, clamped to `ast_budget` so even a 55 MB file always makes
-///   progress when the large-file lane is empty).
-/// - Files `> GIANT_CLEANUP_BYTES` (4 MiB) drop `REUSED_PARSER`, drop oversized
-///   `ExtractScratch`, and synchronously purge the worker thread's own jemalloc arena
-///   BEFORE releasing their permit.
-/// - Huge files `> GIANT_CAP_BYTES` (16 MiB) are additionally concurrency-capped to
-///   `max_giants` (`2` by default), while 4–16 MiB files pack freely inside `ast_budget`
-///   without starving cores.
+/// Because `lpt_threshold <= LARGE_FILE_BYTES`, every AST-weighted file (`> 1 MiB`) enters
+/// `GiantScheduler` rather than the normal queue, so normal workers never park on AST budget
+/// while holding a `ByteBudget` reservation.
+const MIN_LPT_BYTES: u64 = 128 << 10;
 const LARGE_FILE_BYTES: u64 = 1 << 20;
-const LPT_GIANT_BYTES: u64 = 2 << 20;
 const GIANT_CLEANUP_BYTES: u64 = 4 << 20;
 const GIANT_CAP_BYTES: u64 = 16 << 20;
 const AST_EXPANSION_FACTOR: u64 = 32;
+
+/// Derive the LPT pre-schedule cutoff from corpus total bytes and worker count, clamped so
+/// small/medium corpora hoist ~200 KiB–2 MiB stragglers to `t = 0` and large corpora always
+/// route every AST-weighted (`> 1 MiB`) file through `GiantScheduler`.
+fn adaptive_lpt_threshold(total_bytes: u64, threads: usize) -> u64 {
+  let denom = (threads.max(1) as u64).saturating_mul(20);
+  (total_bytes / denom).clamp(MIN_LPT_BYTES, LARGE_FILE_BYTES)
+}
 
 fn ast_budget_bytes() -> u64 {
   std::env::var("VORPAL_AST_BUDGET_MB")
@@ -2323,13 +2617,20 @@ struct GiantSchedulerState<'a> {
 }
 
 struct GiantScheduler<'a> {
+  /// Lock-free fast-path gate: `false` once the LPT queue is empty OR no remaining entry
+  /// fits current AST/giant permits; re-armed by `release()` when permits return.
+  can_try_steal: crossbeam_utils::CachePadded<std::sync::atomic::AtomicBool>,
   state: std::sync::Mutex<GiantSchedulerState<'a>>,
   avail: std::sync::Condvar,
 }
 
 impl<'a> GiantScheduler<'a> {
   fn new(giants: Vec<(usize, &'a crate::FileStat)>) -> Self {
+    let has_work = !giants.is_empty();
     Self {
+      can_try_steal: crossbeam_utils::CachePadded::new(std::sync::atomic::AtomicBool::new(
+        has_work,
+      )),
       state: std::sync::Mutex::new(GiantSchedulerState {
         queue: giants.into(),
         active_giants: 0,
@@ -2363,16 +2664,26 @@ impl<'a> GiantScheduler<'a> {
     true
   }
 
-  /// Non-blocking steal of the largest admissible LPT giant file. Returns `None` without
-  /// parking when the giant queue is empty OR all giant slots / AST budget are busy (so
-  /// workers immediately fall through to normal files at full 18-thread parallelism).
+  /// Non-blocking steal of the largest admissible LPT file. Zero mutex acquisitions once
+  /// the LPT queue drains or while all remaining entries are permit-blocked.
   fn try_take_giant(&self) -> Option<(usize, &'a crate::FileStat, u64, bool)> {
-    let mut st = self.state.lock().unwrap();
-    if st.queue.is_empty() {
+    use std::sync::atomic::Ordering;
+    if !self.can_try_steal.load(Ordering::Acquire) {
       return None;
     }
-    let pos = st.queue.iter().position(|(_, e)| Self::can_admit(&st, e.size))?;
+    let mut st = self.state.lock().unwrap();
+    if st.queue.is_empty() {
+      self.can_try_steal.store(false, Ordering::Release);
+      return None;
+    }
+    let Some(pos) = st.queue.iter().position(|(_, e)| Self::can_admit(&st, e.size)) else {
+      self.can_try_steal.store(false, Ordering::Release);
+      return None;
+    };
     let (seq, entry) = st.queue.remove(pos)?;
+    if st.queue.is_empty() {
+      self.can_try_steal.store(false, Ordering::Release);
+    }
     let is_giant = entry.size > GIANT_CAP_BYTES;
     let w = Self::ast_weight(entry.size, st.ast_budget);
     if is_giant {
@@ -2382,18 +2693,26 @@ impl<'a> GiantScheduler<'a> {
     Some((seq, entry, w, is_giant))
   }
 
-  /// Blocking wait for the next admissible LPT giant once the normal queue is exhausted.
+  /// Blocking wait for the next admissible LPT file once the normal queue is exhausted.
   fn take_giant_blocking(
     &self,
     abort: &std::sync::atomic::AtomicBool,
   ) -> Option<(usize, &'a crate::FileStat, u64, bool)> {
+    use std::sync::atomic::Ordering;
     let mut st = self.state.lock().unwrap();
     loop {
-      if st.queue.is_empty() || abort.load(std::sync::atomic::Ordering::Acquire) {
+      if st.queue.is_empty() {
+        self.can_try_steal.store(false, Ordering::Release);
+        return None;
+      }
+      if abort.load(Ordering::Acquire) {
         return None;
       }
       if let Some(pos) = st.queue.iter().position(|(_, e)| Self::can_admit(&st, e.size)) {
         let (seq, entry) = st.queue.remove(pos)?;
+        if st.queue.is_empty() {
+          self.can_try_steal.store(false, Ordering::Release);
+        }
         let is_giant = entry.size > GIANT_CAP_BYTES;
         let w = Self::ast_weight(entry.size, st.ast_budget);
         if is_giant {
@@ -2406,35 +2725,15 @@ impl<'a> GiantScheduler<'a> {
     }
   }
 
-  /// Charge AST-weighted admission for medium-large files (`1 MiB < size <= 2 MiB`) that
-  /// traveled through the normal queue.
-  fn acquire_medium_large(
-    &self,
-    size: u64,
-    abort: &std::sync::atomic::AtomicBool,
-  ) -> Option<u64> {
-    let mut st = self.state.lock().unwrap();
-    let w = Self::ast_weight(size, st.ast_budget);
-    if w == 0 {
-      return Some(0);
-    }
-    loop {
-      if abort.load(std::sync::atomic::Ordering::Acquire) {
-        return None;
-      }
-      if st.active_ast_bytes == 0 || st.active_ast_bytes + w <= st.ast_budget {
-        st.active_ast_bytes += w;
-        return Some(w);
-      }
-      st = self.avail.wait(st).unwrap();
-    }
-  }
-
   fn release(&self, weight: u64, is_giant: bool) {
+    use std::sync::atomic::Ordering;
     let mut st = self.state.lock().unwrap();
     st.active_ast_bytes = st.active_ast_bytes.saturating_sub(weight);
     if is_giant {
       st.active_giants = st.active_giants.saturating_sub(1);
+    }
+    if !st.queue.is_empty() {
+      self.can_try_steal.store(true, Ordering::Release);
     }
     self.avail.notify_all();
   }
@@ -2706,6 +3005,8 @@ where
     let (mut parsed, mut replayed) = (0u64, 0u64);
     for entry in entries {
       let mut was_fresh = false;
+      scratch.set_size_hint(entry.size);
+      let mut giant_arena = (entry.size > GIANT_CLEANUP_BYTES).then(GiantArenaGuard::enter);
       match work(entry, &mut scratch)? {
         StreamWork::Parsed(path, product) => {
           was_fresh = true;
@@ -2739,8 +3040,11 @@ where
       if entry.size > GIANT_CLEANUP_BYTES && (was_fresh || scratch.is_oversized()) {
         vorpal_core::tree_sitter::reset_reused_parser();
         scratch.release_oversized();
-        purge_current_thread_arena_sync();
+        if let Some(guard) = giant_arena.as_mut() {
+          guard.mark_purge();
+        }
       }
+      drop(giant_arena);
     }
     sink.consume(references, flow, 0)?;
     return Ok((
@@ -2753,23 +3057,27 @@ where
     ));
   }
 
-  // LPT (Longest Processing Time first) pre-partition for giant files (> 2 MiB):
-  // Giants enter `giant_sched` sorted descending by size so workers start the heaviest
-  // files at `t = 0` (eliminating the single-core tail when a 55 MB parser.c lands mid/late
-  // in bucket-major order), while carrying their original canonical `sequence` so committers
-  // and `absorber` still fold shards in exact canonical deterministic order.
+  // Adaptive LPT (Longest Processing Time first) pre-partition:
+  // Heavy files above `lpt_threshold` (derived from `total_bytes / (threads * 8)`, clamped to
+  // `[256 KiB, 1 MiB]`) enter `giant_sched` sorted descending by size so workers start the
+  // heaviest files at `t = 0` (eliminating single-core drain tails and medium-large convoys)
+  // while carrying their original canonical `sequence` for deterministic shard folding.
+  let total_bytes: u64 = entries.iter().map(|e| e.size).sum();
+  let lpt_threshold = adaptive_lpt_threshold(total_bytes, threads);
   let mut lpt_giants: Vec<(usize, &crate::FileStat)> = entries
     .iter()
     .enumerate()
-    .filter(|(_, e)| e.size > LPT_GIANT_BYTES)
+    .filter(|(_, e)| e.size > lpt_threshold)
     .collect();
   lpt_giants.sort_unstable_by(|a, b| b.1.size.cmp(&a.1.size).then_with(|| a.0.cmp(&b.0)));
   let giant_sched = GiantScheduler::new(lpt_giants);
 
   let num_shards = entries.len().div_ceil(shard_size);
-  // Half the workers commit: replay-heavy runs are apply-bound, and with threads/4 the
-  // committers were the throughput ceiling once shards got small enough to keep them all fed.
-  let committers = num_shards.min((threads / 2).max(1));
+  // Committers only reorder and splice pre-applied per-file writers (~4% of 1 core total on
+  // Linux kernel), so keeping a single committer per 16 cores and giving all `threads` cores
+  // to parse/extract/direct-apply workers avoids idling 2 full cores on 18-core hosts.
+  let committers = (threads / 16).max(1).min(num_shards);
+  let workers = threads.max(1);
   let budget = ByteBudget::new(budget_bytes);
   let abort = std::sync::atomic::AtomicBool::new(false);
   let first_error: std::sync::Mutex<Option<io::Error>> = std::sync::Mutex::new(None);
@@ -2779,14 +3087,13 @@ where
     giant_sched.notify_abort();
   };
 
-  // Admission → workers: a bounded MPMC of (sequence, entry); fixed capacity IS the
-  // backpressure.
-  // Queue DEPTH is decoupled from the byte budget: entries are 16-byte (sequence, &stat)
-  // pairs whose source bytes are already reserved, so a deep queue costs kilobytes while
-  // absorbing admission jitter — at threads*2 the queue drained in single-digit
-  // milliseconds whenever admission paused, starving every parser.
-  let (work_tx, work_rx) =
-    crossbeam_channel::bounded::<(usize, &crate::FileStat)>((threads * 64).clamp(64, 4096));
+  // Admission → workers: bounded MPMC of small normal-file batches, amortizing channel
+  // waker/yield overhead by up to 16× while staying bounded by the byte budget.
+  let max_batch = (entries.len() / (workers * 64)).clamp(1, 16);
+  let batch_byte_cap = budget_bytes / (workers as u64 * 4);
+  let (work_tx, work_rx) = crossbeam_channel::bounded::<Vec<(usize, &crate::FileStat)>>(
+    ((workers * 64) / max_batch).clamp(64, 1024),
+  );
   // Workers → committers: one bounded channel per committer thread; shard k routes to
   // committer k % committers.
   let (slot_txs, slot_rxs): (Vec<_>, Vec<_>) = (0..committers)
@@ -2795,7 +3102,7 @@ where
   // Writer-husk recycling: committers return absorbed per-file writers (cleared, all
   // capacity kept) and workers start the next apply from a warm husk — the per-file
   // column/heap/canonical-map builds were the top allocation and reallocation sites.
-  let (husk_tx, husk_rx) = crossbeam_channel::bounded::<KgWriter>(threads * 2);
+  let (husk_tx, husk_rx) = crossbeam_channel::bounded::<KgWriter>(workers * 2);
 
   let total_sequences = entries.len();
   let mut writer = KgWriter::new();
@@ -2862,10 +3169,12 @@ where
                   // rebase by the same base; `rets` are entity-path keyed and never rebase.
                   let (writer, references, flow) = writers.get_mut(&shard).expect("owned shard");
                   let id_base = writer.absorb(&mut file_writer);
-                  // Husk back to the workers: cleared-with-capacity, so the next file's
-                  // apply allocates nothing for columns, heap, edges, or the canonical map.
-                  file_writer.reset_for_reuse();
-                  let _ = husk_tx.try_send(file_writer);
+                  // Husk back to the workers: cleared-with-capacity unless oversized from a
+                  // large file (capped to 512 KiB so pooled husks stay lean across the stream).
+                  if file_writer.retained_capacity_bytes() <= (512 << 10) {
+                    file_writer.reset_for_reuse();
+                    let _ = husk_tx.try_send(file_writer);
+                  }
                   references.extend(file_references.into_iter().map(|mut reference| {
                     reference.from = NodeId::new(reference.from.raw() + id_base);
                     reference
@@ -2916,7 +3225,7 @@ where
 
     // Extraction workers: scoped, borrowing `work` by reference; per-worker scratch reused
     // across every file the worker touches.
-    let worker_handles: Vec<_> = (0..threads)
+    let worker_handles: Vec<_> = (0..workers)
       .map(|_| {
         let work_rx = work_rx.clone();
         // Each worker owns clones of the committer senders; when the last worker exits, the
@@ -2931,30 +3240,40 @@ where
         scope.spawn(move || {
           let mut scratch = ExtractScratch::default();
           let mut normals_done = false;
+          let mut local_batch: std::vec::IntoIter<(usize, &crate::FileStat)> =
+            Vec::new().into_iter();
           loop {
             let (sequence, entry, reserved, ast_weight, is_cap_giant) =
               if !abort.load(std::sync::atomic::Ordering::Acquire)
                 && let Some((seq, ent, w, g)) = giant_sched.try_take_giant()
               {
                 (seq, ent, 0u64, w, g)
+              } else if let Some((seq, ent)) = local_batch.next() {
+                let res = ent.size.max(1);
+                if abort.load(std::sync::atomic::Ordering::Acquire) {
+                  budget.release(res);
+                  for (_, rem) in local_batch.by_ref() {
+                    budget.release(rem.size.max(1));
+                  }
+                  continue;
+                }
+                (seq, ent, res, 0, false)
               } else if !normals_done {
                 match work_rx.recv() {
-                  Ok((seq, ent)) => {
+                  Ok(batch) => {
+                    local_batch = batch.into_iter();
+                    let Some((seq, ent)) = local_batch.next() else {
+                      continue;
+                    };
                     let res = ent.size.max(1);
                     if abort.load(std::sync::atomic::Ordering::Acquire) {
                       budget.release(res);
+                      for (_, rem) in local_batch.by_ref() {
+                        budget.release(rem.size.max(1));
+                      }
                       continue;
                     }
-                    let w = if ent.size > LARGE_FILE_BYTES {
-                      let Some(w) = giant_sched.acquire_medium_large(ent.size, abort) else {
-                        budget.release(res);
-                        continue;
-                      };
-                      w
-                    } else {
-                      0
-                    };
-                    (seq, ent, res, w, false)
+                    (seq, ent, res, 0, false)
                   }
                   Err(_) => {
                     normals_done = true;
@@ -2972,7 +3291,7 @@ where
               };
 
             // Apply HERE, on the worker: decode (for packed replays), intern, define, and
-            // reference building all run on the wide 18-way side into a private per-file
+            // reference building all run on the wide worker side into a private per-file
             // writer; the committer only splices it in sequence order.
             let apply_one = |go: &mut dyn FnMut(&mut KgWriter, &mut Vec<Reference<'i>>, &mut FlowSidecar),
                              parsed_flag: bool,
@@ -2991,7 +3310,23 @@ where
                 reserved,
               }))
             };
-            let work_outcome = work(entry, &mut scratch);
+            scratch.set_size_hint(entry.size);
+            let mut giant_arena = (entry.size > GIANT_CLEANUP_BYTES).then(GiantArenaGuard::enter);
+            let mut direct_applied: Option<(usize, usize, Slot<'i>)> = None;
+            let work_outcome = with_direct_apply(
+              |parts: &crate::product::ExtractedParts<'_>, buf_ptr: usize, buf_len: usize| {
+                let sizes = apply_sizes(&entry.path, &parts.items, parts.refs.len());
+                let slot = apply_one(
+                  &mut |w, r, f| {
+                    apply_extracted_parts_with_args(interner, &entry.path, parts, w, r, Some(f));
+                  },
+                  true,
+                  sizes,
+                );
+                direct_applied = Some((buf_ptr, buf_len, slot));
+              },
+              || work(entry, &mut scratch),
+            );
             let was_fresh_parse = matches!(
               &work_outcome,
               Ok(StreamWork::Parsed(..) | StreamWork::ParsedEncoded(..))
@@ -3012,16 +3347,29 @@ where
                 }, true, sizes))
               }
               Ok(StreamWork::ParsedEncoded(path, bytes)) => {
-                // Apply from a view borrowed over the encoded bytes, then move the SAME
-                // buffer to the fresh-product sink (the pack) — the encode already
-                // happened inside extraction, so no owned product ever exists.
-                match crate::product::decode_product_view(&bytes) {
-                  Ok(view) => {
+                // Fast path: `encode_parts_into` already applied borrowed `ExtractedParts`
+                // directly into `direct_applied` with zero `.vpb` decode roundtrip.
+                let slot_res = match direct_applied.take() {
+                  Some((ptr, len, slot))
+                    if path == entry.path
+                      && bytes.as_ptr() as usize == ptr
+                      && bytes.len() == len =>
+                  {
+                    Ok(slot)
+                  }
+                  _ => crate::product::decode_product_view(&bytes).map(|view| {
                     let sizes = apply_sizes(&path, &view.items, view.refs.len());
-                    let slot = apply_one(&mut |w, r, f| {
-                      apply_product_view_with_args(interner, &path, &view, w, r, Some(f))
-                    }, true, sizes);
-                    drop(view);
+                    apply_one(
+                      &mut |w, r, f| {
+                        apply_product_view_with_args(interner, &path, &view, w, r, Some(f))
+                      },
+                      true,
+                      sizes,
+                    )
+                  }),
+                };
+                match slot_res {
+                  Ok(slot) => {
                     let shipped = match fresh {
                       Some(fresh) => fresh(path, bytes),
                       None => Err(no_fresh_sink()),
@@ -3096,15 +3444,17 @@ where
               }
             };
             // After any giant file (> 4 MiB) was parsed, drop the worker's cached parser
-            // arenas, release oversized source/encode buffers immediately, and synchronously
-            // return this thread's freed dirty pages to the OS BEFORE releasing the permit
-            // so the next giant file does not stack on top of unpurged dirty pages (while
-            // leaving other active workers' arenas undisturbed).
+            // arenas, release oversized source/encode buffers immediately, and purge ONLY
+            // the isolated giant arena BEFORE releasing the permit so sibling workers'
+            // arenas are undisturbed and giant AST pages never stack.
             if entry.size > GIANT_CLEANUP_BYTES && (was_fresh_parse || scratch.is_oversized()) {
               vorpal_core::tree_sitter::reset_reused_parser();
               scratch.release_oversized();
-              purge_current_thread_arena_sync();
+              if let Some(guard) = giant_arena.as_mut() {
+                guard.mark_purge();
+              }
             }
+            drop(giant_arena);
             if ast_weight > 0 || is_cap_giant {
               giant_sched.release(ast_weight, is_cap_giant);
             }
@@ -3153,25 +3503,61 @@ where
       (writer, sink, holdback, next_absorb, sink_error)
     });
 
-    // Admission, on the calling thread: manifest order for normal files (<= 2 MiB),
-    // budget-gated — giants (> 2 MiB) already started at `t = 0` via `giant_sched` without
-    // stalling normal-file admission or deadlocking `ByteBudget`.
+    // Admission, on the calling thread: manifest order for normal files (<= lpt_threshold),
+    // budget-gated — heavy files (> lpt_threshold) already started at `t = 0` via `giant_sched`
+    // without stalling normal-file admission or deadlocking `ByteBudget`.
     let mut scaling = vorpal_kg::ScalingProbe::new("stream");
     let mut bytes_admitted: u64 = 0;
+    let mut batch: Vec<(usize, &crate::FileStat)> = Vec::with_capacity(max_batch);
+    let mut batch_bytes: u64 = 0;
+    fn flush_batch<'a>(
+      batch: &mut Vec<(usize, &'a crate::FileStat)>,
+      batch_bytes: &mut u64,
+      max_batch: usize,
+      work_tx: &crossbeam_channel::Sender<Vec<(usize, &'a crate::FileStat)>>,
+      budget: &ByteBudget,
+    ) -> bool {
+      if batch.is_empty() {
+        return true;
+      }
+      let send_vec = std::mem::replace(batch, Vec::with_capacity(max_batch));
+      *batch_bytes = 0;
+      if let Err(err) = work_tx.send(send_vec) {
+        for (_, ent) in err.0 {
+          budget.release(ent.size.max(1));
+        }
+        return false;
+      }
+      true
+    }
     for (sequence, entry) in entries.iter().enumerate() {
       if abort.load(std::sync::atomic::Ordering::Acquire) {
         break;
       }
-      if entry.size > LPT_GIANT_BYTES {
+      if entry.size > lpt_threshold {
         continue;
       }
-      budget.reserve(entry.size.max(1));
-      if work_tx.send((sequence, entry)).is_err() {
+      let need = entry.size.max(1);
+      // Flush held batch before blocking on `ByteBudget` or exceeding batch caps so a
+      // starved budget can never deadlock waiting for entries still buffered locally.
+      if !batch.is_empty()
+        && (batch.len() >= max_batch || batch_bytes.saturating_add(need) > batch_byte_cap)
+        && !flush_batch(&mut batch, &mut batch_bytes, max_batch, &work_tx, &budget)
+      {
         break;
       }
-      bytes_admitted += entry.size.max(1);
+      if budget.try_reserve(need).is_none() {
+        if !flush_batch(&mut batch, &mut batch_bytes, max_batch, &work_tx, &budget) {
+          break;
+        }
+        budget.reserve(need);
+      }
+      batch.push((sequence, entry));
+      batch_bytes = batch_bytes.saturating_add(need);
+      bytes_admitted += need;
       scaling.tick(bytes_admitted);
     }
+    let _ = flush_batch(&mut batch, &mut batch_bytes, max_batch, &work_tx, &budget);
     scaling.finish(bytes_admitted);
     drop(work_tx);
     // Drop the caller's sender so the absorber's drain ends when the committers exit.
@@ -3231,4 +3617,112 @@ where
       peak_in_flight_bytes: budget.peak(),
     },
   ))
+}
+
+#[cfg(test)]
+mod stream_scheduler_tests {
+  use super::*;
+
+  #[test]
+  fn byte_budget_fast_release_has_no_lost_wakeups_under_contention() {
+    let budget = ByteBudget::new(100);
+    std::thread::scope(|s| {
+      for _ in 0..8 {
+        s.spawn(|| {
+          for i in 0..250u64 {
+            let want = (i % 70) + 1;
+            let got = budget.reserve(want);
+            assert_eq!(got, want);
+            std::thread::yield_now();
+            budget.release(got);
+          }
+        });
+      }
+    });
+    assert!(budget.peak() <= 100);
+    assert_eq!(budget.used.load(std::sync::atomic::Ordering::Acquire), 0);
+  }
+
+  #[test]
+  fn giant_scheduler_fast_path_disarms_and_rearms_cleanly() {
+    let big_a = crate::FileStat {
+      path: "big_a.c".into(),
+      size: 20 << 20,
+      mtime_ns: 1,
+    };
+    let big_b = crate::FileStat {
+      path: "big_b.c".into(),
+      size: 20 << 20,
+      mtime_ns: 2,
+    };
+    let sched = GiantScheduler::new(vec![(0, &big_a), (1, &big_b)]);
+    // Force budget to admit only one 20 MiB file at a time to test permit-blocked disarm/rearm.
+    {
+      let mut st = sched.state.lock().unwrap();
+      st.max_giants = 1;
+    }
+    let (seq, ent, w, is_g) = sched.try_take_giant().expect("first giant admitted");
+    assert_eq!(seq, 0);
+    assert_eq!(ent.path, "big_a.c");
+    assert!(is_g);
+    assert!(sched.try_take_giant().is_none(), "second giant blocked by max_giants=1");
+    assert!(
+      !sched.can_try_steal.load(std::sync::atomic::Ordering::Acquire),
+      "fast-path flag disarmed while permit-blocked"
+    );
+    sched.release(w, is_g);
+    assert!(
+      sched.can_try_steal.load(std::sync::atomic::Ordering::Acquire),
+      "release re-arms fast-path flag while queue is non-empty"
+    );
+    let (seq2, _, w2, is_g2) = sched.try_take_giant().expect("second giant now admitted");
+    assert_eq!(seq2, 1);
+    assert!(
+      !sched.can_try_steal.load(std::sync::atomic::Ordering::Acquire),
+      "empty queue disarms fast-path permanently"
+    );
+    sched.release(w2, is_g2);
+    assert!(
+      !sched.can_try_steal.load(std::sync::atomic::Ordering::Acquire),
+      "release on empty queue keeps fast-path disarmed"
+    );
+  }
+
+  #[test]
+  fn adaptive_lpt_threshold_bounds_and_scales_by_corpus_and_threads() {
+    // Small repo: clamped to 256 KiB floor.
+    assert_eq!(adaptive_lpt_threshold(2 << 20, 18), MIN_LPT_BYTES);
+    // CPython-class (~81 MB on 18 cores): ~564 KiB, hoisting 1.3-1.5 MB files to t=0.
+    let cpython = adaptive_lpt_threshold(81_314_530, 18);
+    assert!(cpython > MIN_LPT_BYTES && cpython < LARGE_FILE_BYTES);
+    // Linux-class (~1.125 GB on 18 cores): clamped at LARGE_FILE_BYTES (1 MiB).
+    assert_eq!(adaptive_lpt_threshold(1_124_809_157, 18), LARGE_FILE_BYTES);
+  }
+
+  #[test]
+  fn extract_scratch_read_source_handles_hint_growth_and_invalid_utf8() {
+    let dir = std::env::temp_dir().join(format!("vorpal-scratch-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let ok_path = dir.join("ok.rs");
+    let bad_path = dir.join("bad.bin");
+    let payload = "fn main() { println!(\"hello café\"); }\n".repeat(40);
+    std::fs::write(&ok_path, &payload).unwrap();
+    std::fs::write(&bad_path, [0xffu8, 0xfe, 0xfd]).unwrap();
+
+    let mut scratch = ExtractScratch::default();
+    // Exact hint.
+    scratch.set_size_hint(payload.len() as u64);
+    assert_eq!(scratch.read_source(&ok_path).unwrap(), payload);
+    // Underestimated hint (file grew after manifest scan).
+    scratch.set_size_hint(10);
+    assert_eq!(scratch.read_source(&ok_path).unwrap(), payload);
+    // Invalid UTF-8 errors cleanly and keeps scratch usable for subsequent valid reads.
+    scratch.set_size_hint(3);
+    assert!(scratch.read_source(&bad_path).is_err());
+    scratch.set_size_hint(payload.len() as u64);
+    assert_eq!(scratch.read_source(&ok_path).unwrap(), payload);
+
+    let _ = std::fs::remove_dir_all(&dir);
+  }
 }

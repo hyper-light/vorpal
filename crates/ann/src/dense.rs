@@ -161,57 +161,113 @@ pub fn scan_i8(
     return Vec::new();
   }
   let n = scales.len().min(codes.len() / dim);
+  let scan = RowScan {
+    codes,
+    scales,
+    dim,
+    query,
+    query_scale,
+    take,
+  };
   // Per-thread partial top lists over row chunks, merged once: each row's score
   // is a pure function of its own bytes, so the merge order never changes a
   // result. Chunk width balances rayon scheduling against the merge cost.
   let chunk = (n / (rayon::current_num_threads() * 4)).max(1024);
-  let mut partials: Vec<Vec<(f32, usize)>> = (0..n)
+  let partials: Vec<Vec<(f32, usize)>> = (0..n)
     .into_par_iter()
     .step_by(chunk)
-    .map(|start| {
-      let end = (start + chunk).min(n);
-      let mut heap: BinaryHeap<WorstEntry> = BinaryHeap::with_capacity(take.min(end - start));
-      let mut batch_rows = [0usize; 4];
-      let mut batch_len = 0usize;
-      for row in start..end {
-        if !admit(row) {
-          continue;
-        }
-        batch_rows[batch_len] = row;
-        batch_len += 1;
-        if batch_len == 4 {
-          let dots = dot_i8_x4_any(
-            [
-              &codes[batch_rows[0] * dim..(batch_rows[0] + 1) * dim],
-              &codes[batch_rows[1] * dim..(batch_rows[1] + 1) * dim],
-              &codes[batch_rows[2] * dim..(batch_rows[2] + 1) * dim],
-              &codes[batch_rows[3] * dim..(batch_rows[3] + 1) * dim],
-            ],
-            query,
-          );
-          for k in 0..4 {
-            let r = batch_rows[k];
-            let score = dots[k] as f32 * scales[r] * query_scale;
-            push_heap(&mut heap, WorstEntry { score, row: r }, take);
-          }
-          batch_len = 0;
-        }
-      }
-      for &r in &batch_rows[..batch_len] {
-        let dot = dot_i8_any(&codes[r * dim..(r + 1) * dim], query);
-        let score = dot as f32 * scales[r] * query_scale;
-        push_heap(&mut heap, WorstEntry { score, row: r }, take);
-      }
-      heap
-        .into_iter()
-        .map(|entry| (entry.score, entry.row))
-        .collect()
-    })
+    .map(|start| scan.rows(start, (start + chunk).min(n), &admit))
     .collect();
-  let mut merged: Vec<(f32, usize)> = partials.iter_mut().flat_map(std::mem::take).collect();
-  merged.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-  merged.truncate(take);
-  merged.into_iter().map(|(score, row)| (row, score)).collect()
+  scan.merge(partials)
+}
+
+/// [`scan_i8`] on the calling thread: the same scores and the same top list, for callers
+/// that already run one scan per rayon task (outer-parallel probes), where a nested
+/// fork-join per scan only adds barriers.
+pub fn scan_i8_serial(
+  codes: &[i8],
+  scales: &[f32],
+  dim: usize,
+  query: &[i8],
+  query_scale: f32,
+  take: usize,
+  admit: impl Fn(usize) -> bool,
+) -> Vec<(usize, f32)> {
+  if dim == 0 || take == 0 || query.len() != dim {
+    return Vec::new();
+  }
+  let n = scales.len().min(codes.len() / dim);
+  let scan = RowScan {
+    codes,
+    scales,
+    dim,
+    query,
+    query_scale,
+    take,
+  };
+  scan.merge(vec![scan.rows(0, n, &admit)])
+}
+
+/// One query's scan over `[n][dim]` int8 rows, shared by the parallel and serial entry
+/// points so both score every row with identical arithmetic.
+struct RowScan<'a> {
+  codes: &'a [i8],
+  scales: &'a [f32],
+  dim: usize,
+  query: &'a [i8],
+  query_scale: f32,
+  take: usize,
+}
+
+impl RowScan<'_> {
+  /// The `take` best admitted rows of `start..end` as `(score, row)`, unordered.
+  fn rows(&self, start: usize, end: usize, admit: &impl Fn(usize) -> bool) -> Vec<(f32, usize)> {
+    let (codes, dim, take) = (self.codes, self.dim, self.take);
+    let mut heap: BinaryHeap<WorstEntry> = BinaryHeap::with_capacity(take.min(end - start));
+    let mut batch_rows = [0usize; 4];
+    let mut batch_len = 0usize;
+    for row in start..end {
+      if !admit(row) {
+        continue;
+      }
+      batch_rows[batch_len] = row;
+      batch_len += 1;
+      if batch_len == 4 {
+        let dots = dot_i8_x4_any(
+          [
+            &codes[batch_rows[0] * dim..(batch_rows[0] + 1) * dim],
+            &codes[batch_rows[1] * dim..(batch_rows[1] + 1) * dim],
+            &codes[batch_rows[2] * dim..(batch_rows[2] + 1) * dim],
+            &codes[batch_rows[3] * dim..(batch_rows[3] + 1) * dim],
+          ],
+          self.query,
+        );
+        for k in 0..4 {
+          let r = batch_rows[k];
+          let score = dots[k] as f32 * self.scales[r] * self.query_scale;
+          push_heap(&mut heap, WorstEntry { score, row: r }, take);
+        }
+        batch_len = 0;
+      }
+    }
+    for &r in &batch_rows[..batch_len] {
+      let dot = dot_i8_any(&codes[r * dim..(r + 1) * dim], self.query);
+      let score = dot as f32 * self.scales[r] * self.query_scale;
+      push_heap(&mut heap, WorstEntry { score, row: r }, take);
+    }
+    heap
+      .into_iter()
+      .map(|entry| (entry.score, entry.row))
+      .collect()
+  }
+
+  /// Merge partial top lists into the final `(row, score)` list, `(score desc, row asc)`.
+  fn merge(&self, mut partials: Vec<Vec<(f32, usize)>>) -> Vec<(usize, f32)> {
+    let mut merged: Vec<(f32, usize)> = partials.iter_mut().flat_map(std::mem::take).collect();
+    merged.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    merged.truncate(self.take);
+    merged.into_iter().map(|(score, row)| (row, score)).collect()
+  }
 }
 
 /// Exact SIMD int8 scan returning `(top_k, mean, std)` across ALL `n` rows in one pass.
@@ -435,13 +491,16 @@ mod tests {
       expected.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
       expected.truncate(take);
 
-      assert_eq!(actual.len(), expected.len(), "dim={dim}");
-      for ((ar, ascore), (er, escore)) in actual.iter().zip(&expected) {
-        assert_eq!(
-          (*ar, ascore.to_bits()),
-          (*er, escore.to_bits()),
-          "dim={dim} mismatch"
-        );
+      let serial = scan_i8_serial(&codes, &scales, dim, &q_codes, q_scale, take, admit);
+      for (form, got) in [("parallel", &actual), ("serial", &serial)] {
+        assert_eq!(got.len(), expected.len(), "{form} dim={dim}");
+        for ((ar, ascore), (er, escore)) in got.iter().zip(&expected) {
+          assert_eq!(
+            (*ar, ascore.to_bits()),
+            (*er, escore.to_bits()),
+            "{form} dim={dim} mismatch"
+          );
+        }
       }
     }
   }

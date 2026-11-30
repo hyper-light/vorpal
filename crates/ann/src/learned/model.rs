@@ -15,17 +15,61 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::hash::{BuildHasherDefault, Hasher};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 
-use crate::learned::cooc::{CDS_ALPHA, Vocab, smoothed_mass, symmetric_pmi};
+use rayon::prelude::*;
+
+use crate::learned::cooc::{CDS_ALPHA, PpmiTables, smoothed_mass};
 use crate::learned::pip::{
   binomial_half, estimate_noise_sigma_thinned, select_dimension, soft_threshold,
 };
 use crate::learned::pool::{Abtt, SentenceComponents, UsifWeighting};
-use crate::learned::rsvd::{FactorWorkspace, SymmetricCsr, top_symmetric_eigen};
+use crate::learned::rsvd::{
+  FactorWorkspace, SymmetricCsr, rotate_rows_in_place, top_symmetric_eigen,
+};
 use crate::learned::spill::{SpillCounter, buffer_events_for, count_ranges, merge_fan_in};
 use crate::learned::subword::SubwordTokenizer;
+
+/// Fast deterministic non-cryptographic hasher for internal vocabulary/gram maps
+/// (iteration order never reaches persisted bytes or float reduction order).
+#[derive(Default)]
+pub(super) struct FxHasher {
+  hash: u64,
+}
+
+impl Hasher for FxHasher {
+  #[inline]
+  fn write(&mut self, mut bytes: &[u8]) {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    let mut h = self.hash;
+    while bytes.len() >= 8 {
+      let word = u64::from_ne_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+      ]);
+      h = (h.rotate_left(5) ^ word).wrapping_mul(K);
+      bytes = &bytes[8..];
+    }
+    if bytes.len() >= 4 {
+      let word = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as u64;
+      h = (h.rotate_left(5) ^ word).wrapping_mul(K);
+      bytes = &bytes[4..];
+    }
+    for &b in bytes {
+      h = (h.rotate_left(5) ^ b as u64).wrapping_mul(K);
+    }
+    self.hash = h;
+  }
+
+  #[inline]
+  fn finish(&self) -> u64 {
+    self.hash
+  }
+}
+
+pub(super) type FxBuildHasher = BuildHasherDefault<FxHasher>;
+pub(super) type FxMap<K, V> = HashMap<K, V, FxBuildHasher>;
 
 /// fastText's vocabulary floor (Bojanowski et al. 2017, `-minCount 5` default): tokens
 /// rarer than this get no matrix row — their vectors compose from subword grams.
@@ -47,7 +91,7 @@ pub const DIMENSION_CLAMP: (usize, usize) = (64, 256);
 /// How subword grams are addressed in the trained tables.
 pub(super) enum GramTable {
   /// Every observed gram interned exactly — collision-free.
-  Exact(HashMap<String, u32>),
+  Exact(FxMap<String, u32>),
   /// Grams hashed into `GRAM_BUCKET_BOUND` buckets (fnv1a64 % buckets).
   Bucketed(usize),
 }
@@ -77,7 +121,7 @@ pub struct LearnedModel {
   pub dim: usize,
   /// Matrix-vocabulary words in row order.
   pub(super) word_terms: Vec<String>,
-  pub(super) word_ids: HashMap<String, u32>,
+  pub(super) word_ids: FxMap<String, u32>,
   /// Row-major (word_terms.len() × dim). COMPOSED word vectors — factor row + Σ gram
   /// rows, precomputed once at train time: composition per vocab word is invariant,
   /// so neither training's pooling passes nor queries re-derive grams for known words.
@@ -87,7 +131,7 @@ pub struct LearnedModel {
   pub(super) gram_rows: Vec<f32>,
   /// Unigram probabilities over EVERY corpus token (not just matrix vocabulary) — uSIF
   /// weights are defined for rare tokens precisely because they matter most.
-  pub(super) frequencies: HashMap<String, f64>,
+  pub(super) frequencies: FxMap<String, f64>,
   pub(super) usif: UsifWeighting,
   pub(super) abtt: Abtt,
   pub(super) sentence: SentenceComponents,
@@ -108,9 +152,9 @@ pub struct TrainReport {
   pub average_doc_len: f64,
 }
 
-/// Streamed corpus access: the trainer replays the corpus multiple times (frequency
-/// pass, co-occurrence pass, sentence-component pass) through this closure — the caller
-/// re-walks its source each call, nothing is materialized here.
+/// Streamed corpus access: the trainer streams the corpus once in Pass 1 into a
+/// bounded-RAM (auto-spilling) compact `u32` stream reused by co-occurrence and the
+/// sentence pass, so the caller only walks its source once.
 pub type CorpusFn<'a> = &'a dyn Fn(&mut dyn FnMut(&[String]));
 
 /// Bounded-memory training resources: the scratch directory for spill runs and factor
@@ -495,7 +539,7 @@ impl PpmiCacheWriter {
     }
     let file = File::create(&self.scratch_path)
       .map_err(|e| format!("creating ppmi cache {}: {e}", self.scratch_path.display()))?;
-    let mut writer = BufWriter::new(file);
+    let mut writer = BufWriter::with_capacity(1 << 20, file);
     for (pa, pb, pv) in self.mem.drain(..) {
       let mut rec = [0u8; 12];
       rec[0..4].copy_from_slice(&pa.to_le_bytes());
@@ -569,7 +613,7 @@ impl PpmiCache {
         let file = File::open(path)
           .map_err(|e| format!("opening ppmi cache {}: {e}", path.display()))?;
         Ok(PpmiCacheIter::File {
-          reader: BufReader::with_capacity(64 * 1024, file),
+          reader: BufReader::with_capacity(256 * 1024, file),
           remaining: *count,
         })
       }
@@ -580,6 +624,249 @@ impl PpmiCache {
     if let PpmiCache::File { path, .. } = self {
       std::fs::remove_file(&path)
         .map_err(|e| format!("removing ppmi cache {}: {e}", path.display()))?;
+    }
+    Ok(())
+  }
+}
+
+/// Documents per seekable block marker in the compact `u32` corpus stream.
+const DOC_BLOCK_DOCS: usize = 256;
+
+/// Bounded-RAM sequential `u32` stream (in-memory for small corpora, spilled seamlessly to
+/// a sequential scratch file for large corpora — zero mmap RSS bloat, safe parallel range
+/// reads via `BufReader`).
+enum U32Stream {
+  Memory(Vec<u32>),
+  File { path: PathBuf, len: usize },
+}
+
+impl Drop for U32Stream {
+  fn drop(&mut self) {
+    if let U32Stream::File { path, .. } = self
+      && !path.as_os_str().is_empty()
+    {
+      let _ = std::fs::remove_file(path);
+    }
+  }
+}
+
+struct U32StreamWriter {
+  path: PathBuf,
+  mem_limit: usize,
+  mem: Vec<u32>,
+  file: Option<BufWriter<File>>,
+  len: usize,
+}
+
+impl Drop for U32StreamWriter {
+  fn drop(&mut self) {
+    if self.file.take().is_some() {
+      let _ = std::fs::remove_file(&self.path);
+    }
+  }
+}
+
+impl U32StreamWriter {
+  fn new(path: PathBuf, mem_limit: usize) -> Self {
+    Self {
+      path,
+      mem_limit: mem_limit.max(1),
+      mem: Vec::new(),
+      file: None,
+      len: 0,
+    }
+  }
+
+  fn len(&self) -> usize {
+    self.len
+  }
+
+  fn write_u32_slice(writer: &mut BufWriter<File>, vals: &[u32]) -> Result<(), String> {
+    #[cfg(target_endian = "little")]
+    {
+      writer
+        .write_all(bytemuck::cast_slice(vals))
+        .map_err(|e| format!("writing u32 stream: {e}"))
+    }
+    #[cfg(target_endian = "big")]
+    {
+      let mut buf = [0u8; 4096];
+      for chunk in vals.chunks(1024) {
+        let mut at = 0;
+        for &v in chunk {
+          buf[at..at + 4].copy_from_slice(&v.to_le_bytes());
+          at += 4;
+        }
+        writer
+          .write_all(&buf[..at])
+          .map_err(|e| format!("writing u32 stream: {e}"))?;
+      }
+      Ok(())
+    }
+  }
+
+  fn push_slice(&mut self, vals: &[u32]) -> Result<(), String> {
+    if vals.is_empty() {
+      return Ok(());
+    }
+    if let Some(writer) = self.file.as_mut() {
+      Self::write_u32_slice(writer, vals)?;
+      self.len += vals.len();
+      return Ok(());
+    }
+    if self.mem.len().saturating_add(vals.len()) <= self.mem_limit {
+      self.mem.extend_from_slice(vals);
+      self.len += vals.len();
+      return Ok(());
+    }
+    let file = File::create(&self.path)
+      .map_err(|e| format!("creating stream scratch {}: {e}", self.path.display()))?;
+    let mut writer = BufWriter::with_capacity(1 << 20, file);
+    if !self.mem.is_empty() {
+      Self::write_u32_slice(&mut writer, &self.mem)?;
+      self.mem = Vec::new();
+    }
+    Self::write_u32_slice(&mut writer, vals)?;
+    self.file = Some(writer);
+    self.len += vals.len();
+    Ok(())
+  }
+
+  fn finish(mut self) -> Result<U32Stream, String> {
+    if let Some(mut writer) = self.file.take() {
+      if let Err(e) = writer.flush() {
+        drop(writer);
+        let _ = std::fs::remove_file(&self.path);
+        return Err(format!("flushing stream scratch {}: {e}", self.path.display()));
+      }
+      Ok(U32Stream::File {
+        path: self.path.clone(),
+        len: self.len,
+      })
+    } else {
+      Ok(U32Stream::Memory(std::mem::take(&mut self.mem)))
+    }
+  }
+}
+
+struct U32RangeReader<'a> {
+  inner: U32RangeReaderInner<'a>,
+}
+
+enum U32RangeReaderInner<'a> {
+  Memory {
+    slice: &'a [u32],
+    pos: usize,
+  },
+  File {
+    reader: BufReader<File>,
+    remaining: usize,
+    buf: Vec<u32>,
+    buf_pos: usize,
+    buf_len: usize,
+  },
+}
+
+impl<'a> U32RangeReader<'a> {
+  fn open_range(stream: &'a U32Stream, start: usize, end: usize) -> Result<Self, String> {
+    let end = end.min(stream.len());
+    let start = start.min(end);
+    match stream {
+      U32Stream::Memory(vec) => Ok(Self {
+        inner: U32RangeReaderInner::Memory {
+          slice: &vec[start..end],
+          pos: 0,
+        },
+      }),
+      U32Stream::File { path, .. } => {
+        let mut file = File::open(path)
+          .map_err(|e| format!("opening stream scratch {}: {e}", path.display()))?;
+        file
+          .seek(SeekFrom::Start((start as u64) * 4))
+          .map_err(|e| format!("seeking stream scratch {}: {e}", path.display()))?;
+        Ok(Self {
+          inner: U32RangeReaderInner::File {
+            reader: BufReader::with_capacity(256 * 1024, file),
+            remaining: end - start,
+            buf: vec![0u32; 16_384],
+            buf_pos: 0,
+            buf_len: 0,
+          },
+        })
+      }
+    }
+  }
+
+  #[inline]
+  fn next_u32(&mut self) -> Result<Option<u32>, String> {
+    match &mut self.inner {
+      U32RangeReaderInner::Memory { slice, pos } => {
+        if *pos >= slice.len() {
+          return Ok(None);
+        }
+        let v = slice[*pos];
+        *pos += 1;
+        Ok(Some(v))
+      }
+      U32RangeReaderInner::File {
+        reader,
+        remaining,
+        buf,
+        buf_pos,
+        buf_len,
+      } => {
+        if *buf_pos < *buf_len {
+          let v = buf[*buf_pos];
+          *buf_pos += 1;
+          return Ok(Some(v));
+        }
+        if *remaining == 0 {
+          return Ok(None);
+        }
+        let want = (*remaining).min(buf.len());
+        let byte_len = want * 4;
+        #[cfg(target_endian = "little")]
+        {
+          let dst: &mut [u8] = bytemuck::cast_slice_mut(&mut buf[..want]);
+          reader
+            .read_exact(dst)
+            .map_err(|e| format!("reading u32 stream: {e}"))?;
+        }
+        #[cfg(target_endian = "big")]
+        {
+          let mut raw = vec![0u8; byte_len];
+          reader
+            .read_exact(&mut raw)
+            .map_err(|e| format!("reading u32 stream: {e}"))?;
+          for (i, chunk) in raw.chunks_exact(4).enumerate() {
+            buf[i] = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+          }
+        }
+        let _ = byte_len;
+        *remaining -= want;
+        *buf_len = want;
+        *buf_pos = 1;
+        Ok(Some(buf[0]))
+      }
+    }
+  }
+}
+
+impl U32Stream {
+  fn len(&self) -> usize {
+    match self {
+      U32Stream::Memory(v) => v.len(),
+      U32Stream::File { len, .. } => *len,
+    }
+  }
+
+  fn delete(mut self) -> Result<(), String> {
+    if let U32Stream::File { path, .. } = &mut self {
+      let p = std::mem::take(path);
+      if !p.as_os_str().is_empty() {
+        std::fs::remove_file(&p)
+          .map_err(|e| format!("removing stream scratch {}: {e}", p.display()))?;
+      }
     }
     Ok(())
   }
@@ -611,56 +898,128 @@ impl LearnedModel {
     seed: u64,
     resources: &TrainResources,
   ) -> Result<(LearnedModel, TrainReport), String> {
-    // Pass 1 — frequency table, document stats, matrix vocabulary (first-seen order,
-    // min-count floor).
-    let mut token_counts: HashMap<String, u64> = HashMap::new();
-    let mut order: Vec<String> = Vec::new();
+    // Pass 1 (the ONLY call to `corpus` and `cross_pairs`!): intern every distinct token
+    // in exact first-seen order into compact `u32` raw IDs with zero per-hit String clones,
+    // while streaming compact `[doc_len, raw_ids...]` and `[raw_a, raw_b]` to bounded-RAM
+    // sequential streams reused by co-occurrence and the sentence pass.
+    let stream_mem_cap = (resources.arena_chunk_bytes / 4).clamp(1, 4 << 20);
+    let mut raw_ids: FxMap<String, u32> = FxMap::default();
+    let mut raw_terms: Vec<String> = Vec::new();
+    let mut raw_counts: Vec<u64> = Vec::new();
+    let mut doc_writer = U32StreamWriter::new(
+      resources.scratch_dir.join("train-docs-raw.scratch"),
+      stream_mem_cap,
+    );
+    let mut doc_block_offsets: Vec<u64> = Vec::new();
+    let mut doc_buf: Vec<u32> = Vec::with_capacity(64);
     let mut documents = 0usize;
     let mut token_events = 0u64;
+    let mut stream_err: Option<String> = None;
+
     corpus(&mut |doc: &[String]| {
+      if stream_err.is_some() {
+        return;
+      }
+      if documents % DOC_BLOCK_DOCS == 0 {
+        doc_block_offsets.push(doc_writer.len() as u64);
+      }
       documents += 1;
+      doc_buf.clear();
+      doc_buf.push(doc.len() as u32);
       for token in doc {
-        let entry = token_counts.entry(token.clone()).or_insert(0);
-        if *entry == 0 {
-          order.push(token.clone());
-        }
-        *entry += 1;
+        let id = if let Some(&existing) = raw_ids.get(token.as_str()) {
+          raw_counts[existing as usize] += 1;
+          existing
+        } else {
+          let next = raw_terms.len() as u32;
+          let owned = token.clone();
+          raw_ids.insert(owned.clone(), next);
+          raw_terms.push(owned);
+          raw_counts.push(1);
+          next
+        };
+        doc_buf.push(id);
         token_events += 1;
       }
-    });
-    // Also count cross-pair tokens into vocabulary counts (so commit-only English words
-    // clearing MIN_COUNT enter the word matrix) while keeping `documents` and
-    // `average_doc_len` anchored to the definition corpus for uSIF.
-    let mut cross_pair_events = 0u64;
-    cross_pairs(&mut |a: &str, b: &str| {
-      cross_pair_events += 1;
-      for tok in [a, b] {
-        if let Some(entry) = token_counts.get_mut(tok) {
-          *entry += 1;
-        } else {
-          order.push(tok.to_string());
-          token_counts.insert(tok.to_string(), 1);
-        }
+      if let Err(err) = doc_writer.push_slice(&doc_buf) {
+        stream_err = Some(err);
       }
     });
+    if let Some(err) = stream_err {
+      return Err(err);
+    }
+    doc_block_offsets.push(doc_writer.len() as u64);
+    let doc_stream = doc_writer.finish()?;
+
+    // Count cross-pair tokens into the exact same vocabulary while streaming their raw
+    // ID pairs once (keeps `documents` and `average_doc_len` anchored to the definition
+    // corpus for uSIF).
+    let mut cross_writer = U32StreamWriter::new(
+      resources.scratch_dir.join("train-cross-raw.scratch"),
+      stream_mem_cap,
+    );
+    let mut cross_buf: Vec<u32> = Vec::with_capacity(4096);
+    let mut cross_pair_events = 0u64;
+    let mut cross_err: Option<String> = None;
+    cross_pairs(&mut |a: &str, b: &str| {
+      if cross_err.is_some() {
+        return;
+      }
+      cross_pair_events += 1;
+      let mut intern_tok = |tok: &str| -> u32 {
+        if let Some(&existing) = raw_ids.get(tok) {
+          raw_counts[existing as usize] += 1;
+          existing
+        } else {
+          let next = raw_terms.len() as u32;
+          let owned = tok.to_string();
+          raw_ids.insert(owned.clone(), next);
+          raw_terms.push(owned);
+          raw_counts.push(1);
+          next
+        }
+      };
+      let ia = intern_tok(a);
+      let ib = intern_tok(b);
+      cross_buf.push(ia);
+      cross_buf.push(ib);
+      if cross_buf.len() >= 4096 {
+        if let Err(err) = cross_writer.push_slice(&cross_buf) {
+          cross_err = Some(err);
+        }
+        cross_buf.clear();
+      }
+    });
+    if let Some(err) = cross_err {
+      return Err(err);
+    }
+    if !cross_buf.is_empty() {
+      cross_writer.push_slice(&cross_buf)?;
+    }
+    let cross_stream = cross_writer.finish()?;
+    // Release Pass-1 hash table immediately so its RSS never stacks onto cooc/SVD.
+    drop(raw_ids);
+
     if documents == 0 || token_events == 0 {
       return Err("empty corpus — nothing to train (lexical fallback)".to_string());
     }
     let average_doc_len = token_events as f64 / documents as f64;
     let total_tokens = (token_events + 2 * cross_pair_events) as f64;
-    let frequencies: HashMap<String, f64> = token_counts
-      .iter()
-      .map(|(term, &count)| (term.clone(), count as f64 / total_tokens))
-      .collect();
     (resources.progress)("learned: pass1 token counts");
 
-    let mut vocab = Vocab::default();
-    for term in &order {
-      if token_counts.get(term).copied().unwrap_or(0) >= MIN_COUNT {
-        vocab.intern(term);
+    // Matrix vocabulary in exact first-seen order (`raw_id` ascending) for count >= MIN_COUNT.
+    let mut raw_to_word = vec![u32::MAX; raw_terms.len()];
+    let mut word_terms: Vec<String> = Vec::new();
+    let mut word_raw_ids: Vec<u32> = Vec::new();
+    for (raw_id, &cnt) in raw_counts.iter().enumerate() {
+      if cnt >= MIN_COUNT {
+        let wid = word_terms.len() as u32;
+        raw_to_word[raw_id] = wid;
+        word_terms.push(raw_terms[raw_id].clone());
+        word_raw_ids.push(raw_id as u32);
       }
     }
-    let matrix_words = vocab.len();
+    let matrix_words = word_terms.len();
     if matrix_words == 0 {
       return Err(format!(
         "no token reaches the min-count floor ({MIN_COUNT}) — corpus below the learned \
@@ -668,59 +1027,54 @@ impl LearnedModel {
       ));
     }
 
-    // Gram vocabulary over matrix words: exact while it fits, bucketed past the cited
-    // bound. Gram row ids live above the word rows in one shared matrix.
-    let mut exact_grams: HashMap<String, u32> = HashMap::new();
-    let mut word_grams: Vec<Vec<u32>> = Vec::with_capacity(matrix_words);
+    // Zero-alloc gram vocabulary over matrix words stored in a flat CSR (`word_gram_offsets`,
+    // `word_gram_slots`): eliminates `matrix_words` Vec allocations and per-gram String clones.
+    let mut exact_grams: FxMap<String, u32> = FxMap::default();
+    let mut word_gram_offsets: Vec<usize> = Vec::with_capacity(matrix_words + 1);
+    let mut word_gram_slots: Vec<u32> = Vec::with_capacity(matrix_words * 8);
+    word_gram_offsets.push(0);
     let mut distinct_grams = 0u32;
-    for word in vocab.terms() {
-      let mut slots = Vec::new();
-      for gram in SubwordTokenizer::grams(word) {
-        let next_id = distinct_grams;
-        let slot = *exact_grams.entry(gram).or_insert_with(|| {
+    for word in &word_terms {
+      SubwordTokenizer::for_each_gram(word, |gram| {
+        let slot = if let Some(&existing) = exact_grams.get(gram) {
+          existing
+        } else {
+          let next_id = distinct_grams;
           distinct_grams = next_id + 1;
+          exact_grams.insert(gram.to_string(), next_id);
           next_id
-        });
-        slots.push(slot);
-      }
-      word_grams.push(slots);
+        };
+        word_gram_slots.push(slot);
+      });
+      word_gram_offsets.push(word_gram_slots.len());
     }
-    let (gram_table, gram_slots, word_grams) = if (distinct_grams as usize) <= GRAM_BUCKET_BOUND {
-      (
-        GramTable::Exact(exact_grams),
-        distinct_grams as usize,
-        word_grams,
-      )
+    let (gram_table, gram_slots) = if (distinct_grams as usize) <= GRAM_BUCKET_BOUND {
+      (GramTable::Exact(exact_grams), distinct_grams as usize)
     } else {
-      // Rebuild the per-word slots through the bucket map.
+      drop(exact_grams);
       let table = GramTable::Bucketed(GRAM_BUCKET_BOUND);
-      let rebuilt: Vec<Vec<u32>> = vocab
-        .terms()
-        .iter()
-        .map(|word| {
-          SubwordTokenizer::grams(word)
-            .iter()
-            .filter_map(|gram| table.slot(gram))
-            .collect()
-        })
-        .collect();
-      (table, GRAM_BUCKET_BOUND, rebuilt)
+      word_gram_slots.clear();
+      word_gram_offsets.clear();
+      word_gram_offsets.push(0);
+      for word in &word_terms {
+        SubwordTokenizer::for_each_gram(word, |gram| {
+          if let Some(slot) = table.slot(gram) {
+            word_gram_slots.push(slot);
+          }
+        });
+        word_gram_offsets.push(word_gram_slots.len());
+      }
+      (table, GRAM_BUCKET_BOUND)
     };
     let matrix_rows = matrix_words;
     (resources.progress)("learned: gram tables");
 
-    // Pass 2 — word-only co-occurrence events (symmetric window over matrix-vocabulary
-    // tokens; out-of-vocabulary tokens are transparent). Subword grams are NOT expanded
-    // into the co-occurrence matrix — they fold out of the factorized word rows below as
-    // frequency-weighted means, shrinking co-occurrence volume ~20× and SVD rows ~6–10×.
-    // Noise σ comes from deterministic Binomial(c, 1/2) thinning of the SINGLE counter,
-    // eliminating the two half-corpus spill counters completely.
+    // Pass 2 — word-only co-occurrence events straight from the compact `u32` streams
+    // (ZERO second call to `corpus` or `cross_pairs`, ZERO hash lookups!).
     let expected_events =
       (token_events as f64 * COOC_WINDOW as f64) as u64 + cross_pair_events;
     let buffer =
       buffer_events_for(expected_events, resources.page_bytes, resources.arena_chunk_bytes);
-    // ONE event generator serves both feeds below (the streams cannot drift): symmetric
-    // window pairs over a document's in-vocabulary word ids.
     let feed_doc = |ids: &[u32], push: &mut dyn FnMut(u32, u32)| {
       for (position, &center) in ids.iter().enumerate() {
         let end = (position + COOC_WINDOW + 1).min(ids.len());
@@ -734,183 +1088,132 @@ impl LearnedModel {
     let counts = if range_count <= 1 {
       let spill_path = resources.scratch_dir.join("train-cooc-full.spill");
       let mut full = SpillCounter::new(spill_path, buffer, resources.page_bytes);
-      let mut spill_error: Option<String> = None;
-      corpus(&mut |doc: &[String]| {
-        if spill_error.is_some() {
-          return;
-        }
-        let ids: Vec<u32> = doc.iter().filter_map(|t| vocab.get(t)).collect();
-        feed_doc(&ids, &mut |a, b| {
-          if spill_error.is_some() {
-            return;
+      let mut reader = U32RangeReader::open_range(&doc_stream, 0, doc_stream.len())?;
+      let mut ids_buf: Vec<u32> = Vec::with_capacity(64);
+      while let Some(doc_len) = reader.next_u32()? {
+        ids_buf.clear();
+        for _ in 0..doc_len {
+          let raw_id = reader
+            .next_u32()?
+            .ok_or_else(|| "truncated raw doc stream".to_string())?;
+          let wid = raw_to_word[raw_id as usize];
+          if wid != u32::MAX {
+            ids_buf.push(wid);
           }
-          if let Err(error) = full.push(a, b) {
-            spill_error = Some(error);
+        }
+        let mut err: Option<String> = None;
+        feed_doc(&ids_buf, &mut |a, b| {
+          if err.is_none()
+            && let Err(e) = full.push(a, b)
+          {
+            err = Some(e);
           }
         });
-      });
-      cross_pairs(&mut |a: &str, b: &str| {
-        if spill_error.is_some() {
-          return;
+        if let Some(e) = err {
+          return Err(format!("co-occurrence spill failed: {e}"));
         }
-        if let (Some(ia), Some(ib)) = (vocab.get(a), vocab.get(b))
-          && let Err(error) = full.push(ia, ib)
-        {
-          spill_error = Some(error);
+      }
+      if cross_pair_events > 0 {
+        let mut creader = U32RangeReader::open_range(&cross_stream, 0, cross_stream.len())?;
+        while let Some(raw_a) = creader.next_u32()? {
+          let raw_b = creader
+            .next_u32()?
+            .ok_or_else(|| "truncated raw cross stream".to_string())?;
+          let wa = raw_to_word[raw_a as usize];
+          let wb = raw_to_word[raw_b as usize];
+          if wa != u32::MAX && wb != u32::MAX {
+            full
+              .push(wa, wb)
+              .map_err(|e| format!("co-occurrence spill failed: {e}"))?;
+          }
         }
-      });
-      if let Some(error) = spill_error {
-        return Err(format!("co-occurrence spill failed: {error}"));
       }
       (resources.progress)("learned: cooc events fed");
       full.finish()?
     } else {
-      let offsets_scratch_path = resources.scratch_dir.join("train-doc-offsets.scratch");
-      let ids_scratch_path = resources.scratch_dir.join("train-doc-ids.scratch");
-      let mut offsets_scratch = vorpal_mem::ScratchMmap::create(
-        &offsets_scratch_path,
-        (documents + 1) * 8,
-        vorpal_mem::AccessPattern::Sequential,
-      )
-      .map_err(|e| format!("doc-offset scratch: {e}"))?;
-      let mut ids_scratch = vorpal_mem::ScratchMmap::create(
-        &ids_scratch_path,
-        (token_events as usize).max(1) * 4,
-        vorpal_mem::AccessPattern::Sequential,
-      )
-      .map_err(|e| format!("doc-id scratch: {e}"))?;
-      {
-        let offsets: &mut [u64] = bytemuck::try_cast_slice_mut(offsets_scratch.as_mut_bytes())
-          .map_err(|e| format!("scratch alignment: {e}"))?;
-        let ids: &mut [u32] = bytemuck::try_cast_slice_mut(ids_scratch.as_mut_bytes())
-          .map_err(|e| format!("scratch alignment: {e}"))?;
-        let mut doc = 0usize;
-        let mut filled = 0usize;
-        let mut overflow = false;
-        offsets[0] = 0;
-        corpus(&mut |tokens: &[String]| {
-          for token in tokens {
-            if let Some(id) = vocab.get(token) {
-              if filled < ids.len() {
-                ids[filled] = id;
-                filled += 1;
-              } else {
-                overflow = true;
-              }
-            }
-          }
-          doc += 1;
-          if doc < offsets.len() {
-            offsets[doc] = filled as u64;
-          } else {
-            overflow = true;
-          }
-        });
-        if overflow || doc != documents {
-          return Err("corpus changed between passes (not re-streamable)".to_string());
-        }
-      }
-      // Materialize resolved in-vocab cross-pairs into a scratch mmap (8 bytes/pair) so
-      // parallel `count_ranges` feeds them in bounded slices — bit-identical to serial.
-      let cross_scratch_path = resources.scratch_dir.join("train-cross-pairs.scratch");
-      let mut cross_scratch: Option<(vorpal_mem::ScratchMmap, usize)> = None;
-      if cross_pair_events > 0 {
-        let mut scratch = vorpal_mem::ScratchMmap::create(
-          &cross_scratch_path,
-          (cross_pair_events as usize) * 8,
-          vorpal_mem::AccessPattern::Sequential,
-        )
-        .map_err(|e| format!("cross-pair scratch: {e}"))?;
-        let mut filled = 0usize;
-        {
-          let pairs_out: &mut [u32] = bytemuck::try_cast_slice_mut(scratch.as_mut_bytes())
-            .map_err(|e| format!("cross-pair scratch alignment: {e}"))?;
-          cross_pairs(&mut |a: &str, b: &str| {
-            if let (Some(ia), Some(ib)) = (vocab.get(a), vocab.get(b))
-              && filled * 2 + 1 < pairs_out.len()
-            {
-              pairs_out[filled * 2] = ia;
-              pairs_out[filled * 2 + 1] = ib;
-              filled += 1;
-            }
-          });
-        }
-        cross_scratch = Some((scratch, filled));
-      }
-      (resources.progress)("learned: cooc events fed");
-      let docs_per_range = documents.div_ceil(range_count).max(1);
-      let doc_ranges = documents.div_ceil(docs_per_range).max(1);
-      let cross_count = cross_scratch.as_ref().map_or(0, |(_, n)| *n);
+      let num_blocks = doc_block_offsets.len().saturating_sub(1);
+      let blocks_per_range = num_blocks.div_ceil(range_count).max(1);
+      let doc_ranges = num_blocks.div_ceil(blocks_per_range).max(1);
+      let cross_count = cross_pair_events as usize;
       let cross_ranges = if cross_count > 0 {
         cross_count.div_ceil(buffer.max(1)).max(1)
       } else {
         0
       };
+      let cross_per_range = if cross_ranges > 0 {
+        cross_count.div_ceil(cross_ranges).max(1)
+      } else {
+        1
+      };
       let total_ranges = doc_ranges + cross_ranges;
-      let counts = {
-        let offsets: &[u64] = bytemuck::try_cast_slice(offsets_scratch.as_bytes())
-          .map_err(|e| format!("scratch alignment: {e}"))?;
-        let all_ids: &[u32] = bytemuck::try_cast_slice(ids_scratch.as_bytes())
-          .map_err(|e| format!("scratch alignment: {e}"))?;
-        let cross_slice: &[u32] = match &cross_scratch {
-          Some((s, _)) => bytemuck::try_cast_slice(s.as_bytes())
-            .map_err(|e| format!("cross-pair scratch alignment: {e}"))?,
-          None => &[],
-        };
-        let cross_per_range = if cross_ranges > 0 {
-          cross_count.div_ceil(cross_ranges).max(1)
-        } else {
-          1
-        };
-        count_ranges(
-          &resources.scratch_dir,
-          total_ranges,
-          matrix_rows,
-          buffer,
-          resources.page_bytes,
-          |range, push| {
-            if range < doc_ranges {
-              let start_doc = range * docs_per_range;
-              let end_doc = ((range + 1) * docs_per_range).min(documents);
-              for doc in start_doc..end_doc {
-                let (start, end) = (offsets[doc] as usize, offsets[doc + 1] as usize);
-                feed_doc(&all_ids[start..end], &mut |a, b| push(a, b));
+      (resources.progress)("learned: cooc events fed");
+      count_ranges(
+        &resources.scratch_dir,
+        total_ranges,
+        matrix_rows,
+        buffer,
+        resources.page_bytes,
+        |range, push| {
+          if range < doc_ranges {
+            let b_start = range * blocks_per_range;
+            let b_end = ((range + 1) * blocks_per_range).min(num_blocks);
+            if b_start >= b_end {
+              return Ok(());
+            }
+            let u_start = doc_block_offsets[b_start] as usize;
+            let u_end = doc_block_offsets[b_end] as usize;
+            let mut reader = U32RangeReader::open_range(&doc_stream, u_start, u_end)?;
+            let mut ids_buf: Vec<u32> = Vec::with_capacity(64);
+            while let Some(doc_len) = reader.next_u32()? {
+              ids_buf.clear();
+              for _ in 0..doc_len {
+                let raw_id = reader
+                  .next_u32()?
+                  .ok_or_else(|| "truncated raw doc stream".to_string())?;
+                let wid = raw_to_word[raw_id as usize];
+                if wid != u32::MAX {
+                  ids_buf.push(wid);
+                }
               }
-            } else {
-              let cr = range - doc_ranges;
-              let start_p = cr * cross_per_range;
-              let end_p = ((cr + 1) * cross_per_range).min(cross_count);
-              for p in start_p..end_p {
-                push(cross_slice[p * 2], cross_slice[p * 2 + 1]);
+              feed_doc(&ids_buf, &mut |a, b| push(a, b));
+            }
+          } else {
+            let cr = range - doc_ranges;
+            let start_p = cr * cross_per_range;
+            let end_p = ((cr + 1) * cross_per_range).min(cross_count);
+            if start_p >= end_p {
+              return Ok(());
+            }
+            let mut reader = U32RangeReader::open_range(&cross_stream, start_p * 2, end_p * 2)?;
+            while let Some(raw_a) = reader.next_u32()? {
+              let raw_b = reader
+                .next_u32()?
+                .ok_or_else(|| "truncated raw cross stream".to_string())?;
+              let wa = raw_to_word[raw_a as usize];
+              let wb = raw_to_word[raw_b as usize];
+              if wa != u32::MAX && wb != u32::MAX {
+                push(wa, wb);
               }
             }
-          },
-        )?
-      };
-      offsets_scratch
-        .delete()
-        .map_err(|e| format!("removing doc-offset scratch: {e}"))?;
-      ids_scratch
-        .delete()
-        .map_err(|e| format!("removing doc-id scratch: {e}"))?;
-      if let Some((scratch, _)) = cross_scratch {
-        scratch
-          .delete()
-          .map_err(|e| format!("removing cross-pair scratch: {e}"))?;
-      }
-      counts
+          }
+          Ok(())
+        },
+      )?
     };
+    cross_stream.delete()?;
+    drop(doc_block_offsets);
     if counts.total_events() == 0 {
       return Err("no co-occurrence events — documents too short (lexical fallback)".to_string());
     }
     (resources.progress)("learned: cooc spilled+merged");
 
-    // Pass 1 over the aggregated word-pair stream: compute positive PPMI ONCE, size CSR
-    // rows, cache positive (a, b, f32) triples sequentially, AND accumulate deterministic
-    // Binomial(c, 1/2)-thinned half marginals for PIP noise estimation.
+    // Pass 1 over the aggregated word-pair stream: parallel chunked PPMI + Binomial(c, 1/2)
+    // thinning via precomputed `PpmiTables` (zero `powf` per pair!), folded in exact
+    // ascending order into CSR row counts, PPMI cache, and thinned half marginals.
     let full_marginals = counts.marginals();
     let full_total = counts.total_events() as f64;
     let full_mass = smoothed_mass(full_marginals)?;
+    let full_tables = PpmiTables::new(full_marginals, full_total, full_mass);
     let mut row_counts = vec![0usize; matrix_rows];
     let mut marginals_a = vec![0u64; matrix_rows];
     let mut marginals_b = vec![0u64; matrix_rows];
@@ -920,35 +1223,89 @@ impl LearnedModel {
       resources.scratch_dir.join("train-ppmi.scratch"),
       2_000_000,
     );
-    for item in counts.iter()? {
-      let (a, b, count) = item?;
-      let ma = full_marginals.get(a as usize).copied().unwrap_or(0);
-      let mb = full_marginals.get(b as usize).copied().unwrap_or(0);
-      let pmi = symmetric_pmi(a, b, count, ma, mb, full_total, full_mass)?;
-      if pmi > 0.0 {
-        row_counts[a as usize] += 1;
-        if a != b {
-          row_counts[b as usize] += 1;
+    {
+      struct EvaluatedPair {
+        a: u32,
+        b: u32,
+        pos_pmi: f32,
+        c0: u64,
+        c1: u64,
+      }
+      const PPMI_CHUNK: usize = 65_536;
+      let mut pair_iter = counts.iter()?;
+      let mut chunk: Vec<(u32, u32, u64)> = Vec::with_capacity(PPMI_CHUNK);
+      loop {
+        chunk.clear();
+        for _ in 0..PPMI_CHUNK {
+          match pair_iter.next() {
+            Some(Ok(rec)) => chunk.push(rec),
+            Some(Err(err)) => return Err(err),
+            None => break,
+          }
         }
-        ppmi_writer.push(a, b, pmi as f32)?;
-      }
-      let c0 = binomial_half(count, a, b, thin_seed);
-      let c1 = count - c0;
-      if c0 > 0 {
-        marginals_a[a as usize] += c0;
-        marginals_a[b as usize] += c0;
-        total_a += c0;
-      }
-      if c1 > 0 {
-        marginals_b[a as usize] += c1;
-        marginals_b[b as usize] += c1;
-        total_b += c1;
+        if chunk.is_empty() {
+          break;
+        }
+        let evaluated: Vec<Result<EvaluatedPair, String>> = if chunk.len() >= 1024 {
+          chunk
+            .par_iter()
+            .map(|&(a, b, count)| {
+              let pmi = full_tables.symmetric_pmi(a, b, count)?;
+              let pos_pmi = if pmi > 0.0 { pmi as f32 } else { 0.0 };
+              let c0 = binomial_half(count, a, b, thin_seed);
+              Ok(EvaluatedPair {
+                a,
+                b,
+                pos_pmi,
+                c0,
+                c1: count - c0,
+              })
+            })
+            .collect()
+        } else {
+          chunk
+            .iter()
+            .map(|&(a, b, count)| {
+              let pmi = full_tables.symmetric_pmi(a, b, count)?;
+              let pos_pmi = if pmi > 0.0 { pmi as f32 } else { 0.0 };
+              let c0 = binomial_half(count, a, b, thin_seed);
+              Ok(EvaluatedPair {
+                a,
+                b,
+                pos_pmi,
+                c0,
+                c1: count - c0,
+              })
+            })
+            .collect()
+        };
+        for item in evaluated {
+          let EvaluatedPair { a, b, pos_pmi, c0, c1 } = item?;
+          if pos_pmi > 0.0 {
+            row_counts[a as usize] += 1;
+            if a != b {
+              row_counts[b as usize] += 1;
+            }
+            ppmi_writer.push(a, b, pos_pmi)?;
+          }
+          if c0 > 0 {
+            marginals_a[a as usize] += c0;
+            marginals_a[b as usize] += c0;
+            total_a += c0;
+          }
+          if c1 > 0 {
+            marginals_b[a as usize] += c1;
+            marginals_b[b as usize] += c1;
+            total_b += c1;
+          }
+        }
       }
     }
+    drop(full_tables);
     let ppmi_cache = ppmi_writer.finish()?;
 
-    // Pass 2 overlapped: fill SymmetricCsr from cached PPMI triples (no second merge or
-    // ln()) while estimating σ via single-pass Binomial thinning.
+    // Pass 2 overlapped: fill SymmetricCsr from cached PPMI triples while estimating σ via
+    // parallel-evaluated exact-order Binomial thinning.
     let (sigma_result, matrix_result) = rayon::join(
       || {
         estimate_noise_sigma_thinned(
@@ -970,6 +1327,9 @@ impl LearnedModel {
     let cooc_pairs = matrix.nnz();
     ppmi_cache.delete()?;
     counts.delete()?;
+    drop(row_counts);
+    drop(marginals_a);
+    drop(marginals_b);
     (resources.progress)("learned: ppmi csr");
 
     let probe_dim = DIMENSION_CLAMP.1.min(matrix_rows);
@@ -981,10 +1341,7 @@ impl LearnedModel {
         dir: &resources.scratch_dir,
       },
     )?;
-    // Rank-deficient corpora return fewer factors than requested — their ENTIRE
-    // numerical range, exactly (the small-corpus regime). D2's floor applies only when
-    // the rank supports it; the achieved d is recorded in provenance either way, and
-    // the vectors' stride is the returned factor count, never the request.
+    drop(matrix);
     (resources.progress)("learned: eigen");
     let factors = eigen.eigenvalues.len();
     let magnitudes: Vec<f64> = eigen.eigenvalues.iter().map(|v| v.abs()).collect();
@@ -994,23 +1351,22 @@ impl LearnedModel {
 
     // Symmetric Σ^0.5 weighting (TACL: p = 0.5) on word rows.
     let mut word_rows = vec![0.0f32; matrix_words * dim];
-    for row in 0..matrix_words {
-      for column in 0..dim {
-        let scale = magnitudes[column].sqrt() as f32;
-        word_rows[row * dim + column] = eigen.vectors[row * factors + column] * scale;
-      }
-    }
+    let scales_f32: Vec<f32> = magnitudes[..dim].iter().map(|&m| m.sqrt() as f32).collect();
+    word_rows
+      .par_chunks_exact_mut(dim)
+      .zip(eigen.vectors.par_chunks_exact(factors))
+      .for_each(|(dst, src)| {
+        for ((d, &s), &sc) in dst.iter_mut().zip(&src[..dim]).zip(&scales_f32) {
+          *d = s * sc;
+        }
+      });
+    drop(eigen);
 
     // Fold subword gram vectors out of the factorized word rows as the sublinear
-    // frequency-weighted mean v_g = Σ_{w ∋ g} c(w)^α · u_w / Σ_{w ∋ g} c(w)^α
-    // (α = CDS_ALPHA = 0.75). Built via a compact inverted CSR `gram -> ascending words`
-    // so folding parallelizes across grams with ~12 MB overhead and stays bit-identical
-    // at any thread count.
+    // frequency-weighted mean via compact inverted CSR `gram -> ascending words`.
     let mut gram_counts = vec![0usize; gram_slots];
-    for slots in &word_grams {
-      for &g in slots {
-        gram_counts[g as usize] += 1;
-      }
+    for &g in &word_gram_slots {
+      gram_counts[g as usize] += 1;
     }
     let mut gram_offsets = vec![0usize; gram_slots + 1];
     for g in 0..gram_slots {
@@ -1018,69 +1374,77 @@ impl LearnedModel {
     }
     let mut gram_words = vec![0u32; gram_offsets[gram_slots]];
     let mut gram_cursor = gram_offsets.clone();
-    for (word_id, slots) in word_grams.iter().enumerate() {
-      for &g in slots {
+    for word_id in 0..matrix_words {
+      let s = word_gram_offsets[word_id];
+      let e = word_gram_offsets[word_id + 1];
+      for &g in &word_gram_slots[s..e] {
         let pos = gram_cursor[g as usize];
         gram_words[pos] = word_id as u32;
         gram_cursor[g as usize] = pos + 1;
       }
     }
-    let word_weights: Vec<f64> = vocab
-      .terms()
+    drop(word_gram_offsets);
+    drop(word_gram_slots);
+    drop(gram_counts);
+    drop(gram_cursor);
+
+    let word_weights: Vec<f64> = word_raw_ids
       .iter()
-      .map(|w| (token_counts.get(w).copied().unwrap_or(1) as f64).powf(CDS_ALPHA))
+      .map(|&raw_id| (raw_counts[raw_id as usize] as f64).powf(CDS_ALPHA))
       .collect();
     let mut gram_rows = vec![0.0f32; gram_slots * dim];
-    {
-      use rayon::prelude::*;
-      gram_rows
-        .par_chunks_mut(dim)
-        .enumerate()
-        .for_each_init(
-          || vec![0.0f64; dim],
-          |acc, (g, out_row)| {
-            let start = gram_offsets[g];
-            let end = gram_offsets[g + 1];
-            if start == end {
-              return;
-            }
-            acc.fill(0.0);
-            let mut weight_sum = 0.0f64;
-            for &word_id in &gram_words[start..end] {
-              let w = word_weights[word_id as usize];
-              weight_sum += w;
-              let w_row = &word_rows[word_id as usize * dim..(word_id as usize + 1) * dim];
-              for (slot_acc, &val) in acc.iter_mut().zip(w_row) {
-                *slot_acc += w * val as f64;
-              }
-            }
-            if weight_sum > 0.0 {
-              let inv = 1.0 / weight_sum;
-              for (slot_out, &sum) in out_row.iter_mut().zip(acc.iter()) {
-                *slot_out = (sum * inv) as f32;
-              }
-            }
-          },
-        );
-    }
-
-    // ABTT on the word vectors (the vectors queries actually use).
-    let abtt = Abtt::fit(&word_rows, matrix_words, dim)?;
-    let word_ids: HashMap<String, u32> = vocab
-      .terms()
-      .iter()
+    gram_rows
+      .par_chunks_mut(dim)
       .enumerate()
-      .map(|(id, term)| (term.clone(), id as u32))
-      .collect();
+      .for_each_init(
+        || vec![0.0f64; dim],
+        |acc, (g, out_row)| {
+          let start = gram_offsets[g];
+          let end = gram_offsets[g + 1];
+          if start == end {
+            return;
+          }
+          acc.fill(0.0);
+          let mut weight_sum = 0.0f64;
+          for &word_id in &gram_words[start..end] {
+            let w = word_weights[word_id as usize];
+            weight_sum += w;
+            let w_row = &word_rows[word_id as usize * dim..(word_id as usize + 1) * dim];
+            for (slot_acc, &val) in acc.iter_mut().zip(w_row) {
+              *slot_acc += w * val as f64;
+            }
+          }
+          if weight_sum > 0.0 {
+            let inv = 1.0 / weight_sum;
+            for (slot_out, &sum) in out_row.iter_mut().zip(acc.iter()) {
+              *slot_out = (sum * inv) as f32;
+            }
+          }
+        },
+      );
+    drop(gram_offsets);
+    drop(gram_words);
+    drop(word_weights);
+
+    // ABTT on the word vectors.
+    let abtt = Abtt::fit(&word_rows, matrix_words, dim)?;
+    let mut word_ids = FxMap::with_capacity_and_hasher(matrix_words, Default::default());
+    for (id, term) in word_terms.iter().enumerate() {
+      word_ids.insert(term.clone(), id as u32);
+    }
+    let probabilities: Vec<f64> = raw_counts.iter().map(|&c| c as f64 / total_tokens).collect();
+    let usif = UsifWeighting::from_frequencies(&probabilities, average_doc_len)?;
+    drop(probabilities);
+
     let mut prototype = LearnedModel {
       dim,
-      word_terms: vocab.terms().to_vec(),
+      word_terms,
       word_ids,
       word_rows,
       gram_table,
       gram_rows,
-      frequencies,
-      usif: UsifWeighting { a: 1.0 }, // placeholder until fitted below
+      frequencies: FxMap::default(), // populated from (raw_terms, raw_counts) after sentence pass
+      usif,
       abtt,
       sentence: SentenceComponents {
         lambdas: Vec::new(),
@@ -1089,86 +1453,145 @@ impl LearnedModel {
       },
     };
     (resources.progress)("learned: abtt+folded-grams");
-
-    // uSIF: closed-form a from the frequency table + average length; sentence
-    // components from the training documents' embeddings (d×d Gram, fixed order).
-    // uSIF's V is the FULL unigram vocabulary: the paper computes α over the corpus
-    // unigram distribution's support, and the threshold 1 − (1 − 1/|V|)ⁿ is calibrated
-    // against that support — a pruned matrix vocabulary collapses it to nonsense.
-    // (α is a count over the set, so map-iteration order cannot affect the result.)
-    let probabilities: Vec<f64> = prototype.frequencies.values().copied().collect();
-    prototype.usif = UsifWeighting::from_frequencies(&probabilities, average_doc_len)?;
     (resources.progress)("learned: usif fit");
-    // Sentence-PC Gram over every training document, batched: docs buffer in corpus
-    // order, each batch pools in parallel (documents are independent; a failed pool
-    // leaves a zero row, contributing exactly the nothing it contributed before), and
-    // the batch Gram is ONE deterministic `block_gram` (per-doc rank-1 accumulation as
-    // contiguous row sweeps, fixed chunks folded in chunk order). The serial per-doc
-    // d×d loop this replaces was 42% of kernel-scale training (75.7 s: 2.76M docs ×
-    // 249² f64 on one thread). FIXED batch size — boundaries shape the f64 fold order,
-    // so a machine-derived value would break cross-machine bit-determinism; 65,536
-    // rows also cap the batch matrix at 64 MB under the D2 dimension clamp (≤256·4 B
-    // per row).
+
+    // Precompute ABTT + L2-normalized vectors and uSIF weights ONCE for all `matrix_words`
+    // in-vocabulary words so the sentence pass avoids repeating ABTT/norm/weight millions
+    // of times across documents (bit-identical to `token_vector_from_row_via`).
+    let mut word_unit_vecs = vec![0.0f32; matrix_words * dim];
+    let mut word_valid = vec![0u8; matrix_words];
+    let mut word_usif_weights = vec![0.0f32; matrix_words];
+    word_unit_vecs
+      .par_chunks_exact_mut(dim)
+      .zip(word_valid.par_iter_mut())
+      .zip(word_usif_weights.par_iter_mut())
+      .enumerate()
+      .for_each(|(wid, ((out, valid), weight_slot))| {
+        let src = &prototype.word_rows[wid * dim..(wid + 1) * dim];
+        out.copy_from_slice(src);
+        if out.iter().all(|v| *v == 0.0) {
+          return;
+        }
+        prototype.abtt.apply(out);
+        let norm = out.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>().sqrt();
+        if norm <= 0.0 || !norm.is_finite() {
+          return;
+        }
+        let inverse = (1.0 / norm) as f32;
+        for v in out.iter_mut() {
+          *v *= inverse;
+        }
+        *valid = 1;
+        let freq = raw_counts[word_raw_ids[wid] as usize] as f64 / total_tokens;
+        *weight_slot = prototype.usif.weight(freq) as f32;
+      });
+    drop(word_raw_ids);
+
+    // Sentence-PC Gram over every training document read straight from `doc_stream` in
+    // fixed 65,536-doc batches (exact same fold boundaries -> bit-identical, ZERO corpus
+    // re-walk, ZERO Vec<Vec<String>> cloning, ONE reused 64 MiB batch matrix).
     const SENTENCE_BATCH_DOCS: usize = 65_536;
     let mut gram_acc = vec![0.0f64; dim * dim];
-    let mut batch: Vec<Vec<String>> = Vec::with_capacity(SENTENCE_BATCH_DOCS);
-    fn flush_batch(
-      model: &LearnedModel,
-      dim: usize,
-      batch: &mut Vec<Vec<String>>,
-      gram_acc: &mut [f64],
-    ) {
-      use rayon::prelude::*;
-      if batch.is_empty() {
-        return;
+    let mut matrix = vec![0.0f32; SENTENCE_BATCH_DOCS.min(documents) * dim];
+    let mut batch_offsets: Vec<usize> = Vec::with_capacity(SENTENCE_BATCH_DOCS + 1);
+    let mut batch_raw_ids: Vec<u32> = Vec::with_capacity(SENTENCE_BATCH_DOCS * 12);
+    let mut doc_reader = U32RangeReader::open_range(&doc_stream, 0, doc_stream.len())?;
+
+    loop {
+      batch_offsets.clear();
+      batch_raw_ids.clear();
+      batch_offsets.push(0);
+      while batch_offsets.len() <= SENTENCE_BATCH_DOCS {
+        let Some(doc_len) = doc_reader.next_u32()? else {
+          break;
+        };
+        for _ in 0..doc_len {
+          let raw_id = doc_reader
+            .next_u32()?
+            .ok_or_else(|| "truncated raw doc stream in sentence pass".to_string())?;
+          batch_raw_ids.push(raw_id);
+        }
+        batch_offsets.push(batch_raw_ids.len());
       }
-      let mut matrix = vec![0.0f32; batch.len() * dim];
-      matrix
-        .par_chunks_mut(dim)
-        .zip(batch.par_iter())
-        .for_each(|(row, doc)| {
-          // Err leaves the row's entry-fill zeros — a zero row adds zero to the Gram.
-          let _ = model.pooled_document(doc, row);
-        });
+      let batch_docs = batch_offsets.len() - 1;
+      if batch_docs == 0 {
+        break;
+      }
+      let active_mat = &mut matrix[..batch_docs * dim];
+      active_mat
+        .par_chunks_exact_mut(dim)
+        .enumerate()
+        .for_each_init(
+          || (vec![0.0f32; dim], vec![0.0f64; dim]),
+          |(token_vec, gram_acc_buf), (doc_idx, out)| {
+            out.fill(0.0);
+            let s = batch_offsets[doc_idx];
+            let e = batch_offsets[doc_idx + 1];
+            let doc_len = e - s;
+            let mut used = 0usize;
+            for &raw_id in &batch_raw_ids[s..e] {
+              let wid = raw_to_word[raw_id as usize];
+              if wid != u32::MAX {
+                let widx = wid as usize;
+                if word_valid[widx] != 0 {
+                  let weight = word_usif_weights[widx];
+                  let wvec = &word_unit_vecs[widx * dim..(widx + 1) * dim];
+                  for (slot, &val) in out.iter_mut().zip(wvec) {
+                    *slot += weight * val;
+                  }
+                  used += 1;
+                }
+              } else {
+                let tok = raw_terms[raw_id as usize].as_str();
+                if token_vector_from_row_via(&prototype, tok, None, token_vec, gram_acc_buf) {
+                  let freq = raw_counts[raw_id as usize] as f64 / total_tokens;
+                  let weight = prototype.usif.weight(freq) as f32;
+                  for (slot, &val) in out.iter_mut().zip(token_vec.iter()) {
+                    *slot += weight * val;
+                  }
+                  used += 1;
+                }
+              }
+            }
+            if used > 0 {
+              let inverse = 1.0 / doc_len.max(1) as f32;
+              for value in out.iter_mut() {
+                *value *= inverse;
+              }
+            }
+          },
+        );
       for (total, part) in gram_acc
         .iter_mut()
-        .zip(super::rsvd::block_gram_sym(&matrix, dim))
+        .zip(super::rsvd::block_gram_sym(active_mat, dim))
       {
         *total += part;
       }
-      batch.clear();
     }
-    corpus(&mut |doc: &[String]| {
-      batch.push(doc.to_vec());
-      if batch.len() == SENTENCE_BATCH_DOCS {
-        flush_batch(&prototype, dim, &mut batch, &mut gram_acc);
-      }
-    });
-    flush_batch(&prototype, dim, &mut batch, &mut gram_acc);
-    // Free PCA rotation into the post-uSIF-variance-ordered eigenbasis V of `gram_acc`:
-    // an exact orthogonal isometry (VᵀV = I) that commutes with ABTT, unit normalization,
-    // and uSIF pooling, diagonalizes `sentence.remove` into m scalar multiplies, and
-    // packs document variance monotonically into leading coordinates `0..p` for exact
-    // Cauchy–Schwarz early-abandon scans.
+    drop(doc_reader);
+    doc_stream.delete()?;
+    drop(matrix);
+    drop(batch_offsets);
+    drop(batch_raw_ids);
+    drop(word_unit_vecs);
+    drop(word_valid);
+    drop(word_usif_weights);
+    drop(raw_to_word);
+
+    // Move `(raw_terms, raw_counts)` directly into `prototype.frequencies` (zero clones!).
+    let mut frequencies = FxMap::with_capacity_and_hasher(raw_terms.len(), Default::default());
+    for (term, count) in raw_terms.into_iter().zip(raw_counts) {
+      frequencies.insert(term, count as f64 / total_tokens);
+    }
+    prototype.frequencies = frequencies;
+
+    // Free PCA rotation into the post-uSIF-variance-ordered eigenbasis V of `gram_acc`.
     let (sentence, basis_v) = SentenceComponents::from_gram_with_basis(&gram_acc, dim)?;
-    let rotate_vec = |vec: &mut [f32]| {
-      let orig: Vec<f64> = vec.iter().map(|&x| x as f64).collect();
-      for j in 0..dim {
-        let mut acc = 0.0f64;
-        for i in 0..dim {
-          acc += orig[i] * basis_v[i * dim + j];
-        }
-        vec[j] = acc as f32;
-      }
-    };
-    {
-      use rayon::prelude::*;
-      prototype.word_rows.par_chunks_exact_mut(dim).for_each(rotate_vec);
-      prototype.gram_rows.par_chunks_exact_mut(dim).for_each(rotate_vec);
-    }
-    rotate_vec(&mut prototype.abtt.mean);
+    rotate_rows_in_place(&mut prototype.word_rows, dim, &basis_v);
+    rotate_rows_in_place(&mut prototype.gram_rows, dim, &basis_v);
+    rotate_rows_in_place(&mut prototype.abtt.mean, dim, &basis_v);
     for comp in &mut prototype.abtt.components {
-      rotate_vec(comp);
+      rotate_rows_in_place(comp, dim, &basis_v);
     }
     prototype.sentence = sentence;
     (resources.progress)("learned: sentence pass");
@@ -1199,11 +1622,6 @@ impl LearnedModel {
   #[cfg(test)]
   fn token_vector(&self, token: &str, out: &mut [f32]) -> bool {
     token_vector_via(self, token, out)
-  }
-
-  /// [`pooled_document_via`] over this owned model.
-  fn pooled_document(&self, doc: &[String], out: &mut [f32]) -> Result<(), ()> {
-    pooled_document_via(self, doc, out)
   }
 
   /// Embed arbitrary text: tokenize (the system-wide rules) → uSIF pooling → piecewise
@@ -1567,5 +1985,57 @@ mod tests {
 
     let _ = std::fs::remove_dir_all(&res_mem.scratch_dir);
     let _ = std::fs::remove_dir_all(&res_spill.scratch_dir);
+  }
+
+  #[test]
+  fn training_streams_corpus_once_and_is_bit_identical_across_thread_counts() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let corpus_calls = AtomicUsize::new(0);
+    let cross_calls = AtomicUsize::new(0);
+    let counted_corpus = |cb: &mut dyn FnMut(&[String])| {
+      corpus_calls.fetch_add(1, Ordering::SeqCst);
+      corpus_fn(cb);
+    };
+    let counted_cross = |cb: &mut dyn FnMut(&str, &str)| {
+      cross_calls.fetch_add(1, Ordering::SeqCst);
+      for _ in 0..8 {
+        cb("datagram", "buffer");
+        cb("syntaxtree", "grammar");
+      }
+    };
+
+    let mut res_wide = test_resources("thread-det-wide");
+    res_wide.page_bytes = 512;
+    res_wide.arena_chunk_bytes = 512;
+    let (m_wide, _) =
+      LearnedModel::train_with_cross_pairs(&counted_corpus, &counted_cross, 42, &res_wide)
+        .unwrap();
+    assert_eq!(corpus_calls.load(Ordering::SeqCst), 1, "corpus must stream once");
+    assert_eq!(cross_calls.load(Ordering::SeqCst), 1, "cross_pairs must stream once");
+
+    let mut res_one = test_resources("thread-det-one");
+    res_one.page_bytes = 512;
+    res_one.arena_chunk_bytes = 512;
+    let (m_one, _) = rayon::ThreadPoolBuilder::new()
+      .num_threads(1)
+      .build()
+      .unwrap()
+      .install(|| {
+        LearnedModel::train_with_cross_pairs(&counted_corpus, &counted_cross, 42, &res_one)
+          .unwrap()
+      });
+
+    assert_eq!(m_wide.dim, m_one.dim);
+    assert_eq!(
+      m_wide.word_rows.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+      m_one.word_rows.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
+    assert_eq!(
+      m_wide.gram_rows.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+      m_one.gram_rows.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
+    let _ = std::fs::remove_dir_all(&res_wide.scratch_dir);
+    let _ = std::fs::remove_dir_all(&res_one.scratch_dir);
   }
 }

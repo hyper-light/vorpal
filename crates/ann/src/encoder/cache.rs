@@ -12,6 +12,50 @@ pub(super) fn l2_cache_bytes() -> Option<usize> {
   *L2.get_or_init(probe)
 }
 
+/// Bytes of the performance-cluster L2 cache (on Apple Silicon `hw.perflevel0.l2cachesize`
+/// reports the P/Super-core cluster L2, e.g. 16 MiB on M3/M4/M5 Max vs 8 MiB for E-cores).
+/// Falls back to [`l2_cache_bytes`] on all other platforms.
+pub(super) fn perf_l2_cache_bytes() -> Option<usize> {
+  static PERF_L2: OnceLock<Option<usize>> = OnceLock::new();
+  *PERF_L2.get_or_init(probe_perf_l2)
+}
+
+#[cfg(all(not(target_arch = "x86_64"), target_os = "macos"))]
+fn probe_perf_l2() -> Option<usize> {
+  unsafe extern "C" {
+    fn sysctlbyname(
+      name: *const std::ffi::c_char,
+      oldp: *mut std::ffi::c_void,
+      oldlenp: *mut usize,
+      newp: *mut std::ffi::c_void,
+      newlen: usize,
+    ) -> std::ffi::c_int;
+  }
+  let name = c"hw.perflevel0.l2cachesize";
+  let mut value: u64 = 0;
+  let mut len = std::mem::size_of::<u64>();
+  // SAFETY: `name` is NUL-terminated; `value`/`len` are valid locals for read-only sysctl.
+  let rc = unsafe {
+    sysctlbyname(
+      name.as_ptr(),
+      (&mut value as *mut u64).cast(),
+      &mut len,
+      std::ptr::null_mut(),
+      0,
+    )
+  };
+  if rc == 0 && value > 0 {
+    Some(value as usize)
+  } else {
+    l2_cache_bytes()
+  }
+}
+
+#[cfg(not(all(not(target_arch = "x86_64"), target_os = "macos")))]
+fn probe_perf_l2() -> Option<usize> {
+  l2_cache_bytes()
+}
+
 #[cfg(target_arch = "x86_64")]
 fn probe() -> Option<usize> {
   use std::arch::x86_64::{__cpuid, __cpuid_count};

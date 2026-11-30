@@ -20,6 +20,7 @@ pub mod dense;
 mod embed;
 pub mod encoder;
 mod index;
+mod ivf;
 mod kernels;
 pub mod learned;
 pub mod muvera;

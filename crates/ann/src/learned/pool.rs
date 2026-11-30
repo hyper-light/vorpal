@@ -15,9 +15,7 @@
 //! Both PC computations reduce to exact Jacobi eigendecompositions of d×d Gram
 //! matrices, accumulated in f64 in fixed order — no randomized step, bit-deterministic.
 
-use rayon::prelude::*;
-
-use super::rsvd::sym_eigen_tridiag;
+use super::rsvd::{block_gram_centered_sym, sym_eigen_tridiag};
 
 /// uSIF's m: the number of common components removed piecewise — fixed at 5 by the
 /// paper ("We fix m at 5", W18-3012 §3.3).
@@ -85,40 +83,7 @@ impl Abtt {
     for m in mean64.iter_mut() {
       *m /= n as f64;
     }
-    // Centered Gram (upper triangle computed, mirrored once after chunk-order fold):
-    // fixed 4096-row blocks summed serially, block partials combined serially.
-    let block_rows = 4096usize;
-    let partials: Vec<Vec<f64>> = rows
-      .par_chunks(block_rows * d)
-      .map(|block| {
-        let mut gram = vec![0.0f64; d * d];
-        let mut centered = vec![0.0f64; d];
-        for row in block.chunks_exact(d) {
-          for i in 0..d {
-            centered[i] = row[i] as f64 - mean64[i];
-          }
-          for i in 0..d {
-            let ci = centered[i];
-            let gram_row = &mut gram[i * d + i..(i + 1) * d];
-            for (slot, &cj) in gram_row.iter_mut().zip(&centered[i..]) {
-              *slot += ci * cj;
-            }
-          }
-        }
-        gram
-      })
-      .collect();
-    let mut gram = vec![0.0f64; d * d];
-    for partial in &partials {
-      for (g, p) in gram.iter_mut().zip(partial) {
-        *g += p;
-      }
-    }
-    for i in 0..d {
-      for j in (i + 1)..d {
-        gram[j * d + i] = gram[i * d + j];
-      }
-    }
+    let gram = block_gram_centered_sym(rows, d, &mean64);
     let (_, components) = top_gram_components(&gram, d, abtt_component_count(d))?;
     Ok(Abtt {
       mean: mean64.iter().map(|&m| m as f32).collect(),

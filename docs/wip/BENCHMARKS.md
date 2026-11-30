@@ -363,15 +363,21 @@ milliseconds frozen into source). The shipped design:
   machine** and persisted as `ann.calib` (32 bytes: magic VCAL, version, node-segment
   stamp, crossover, xxh3 self-checksum; machine-local like every warm sidecar, excluded
   from byte-identity gates because it is a measurement; absent/stale/torn → the
-  structural floor). Protocol: 3 seeded probe vectors, median of 3 reps; scan reference
-  at take = 1 (the n-driven floor — real scans cost at least this, so the error
-  direction always prefers the exact engine); beam probes on the ×2 ladder stop at the
-  first width that loses. Learned values on this machine: **linux 16,384; cpython
-  2,048** — independently matching the offline sweep's observed crossovers. Calibration
-  cost, paid once per warm: linux 5.77 s (heal-only re-warm, includes the probes),
-  cpython 0.15 s. Routing is a latency decision only — the exact scan is never worse —
-  pinned by `crates/index/tests/calibration.rs` (forged crossovers leave rankings
-  bit-identical).
+  structural floor). Protocol (`calibrate_semantic_cutover`): 3 seeded probe vectors,
+  median across the 3 queries; scan reference at `take = 1` (the n-driven floor — real
+  scans cost at least this, so the error direction always prefers the exact engine).
+  Quantized learned tiers time `AnnIndex::scan_codes` over the persisted i8 codes;
+  lexical and unquantized flat tiers time `exhaustive_semantic` directly up to
+  `262,144` rows (`CUTOVER_SCAN_SAMPLE_ROWS`) and, above `262,144` rows, time a
+  stratified sample of `64` evenly spaced `4,096`-row contiguous blocks (`262,144`
+  rows spanning `[0, rows.len())`) scaled linearly by `total_rows / sample_rows`.
+  Beam probes jump geometrically along power-of-2 widths while well below `scan_floor`
+  and binary-search the crossing bracket to the smallest width that loses. Learned
+  values on this machine (2026-08-30 sweep): **linux 16,384; cpython 2,048** —
+  independently matching the offline sweep's observed crossovers (calibration cost
+  before stratified sampling: linux 5.77 s heal-only re-warm, cpython 0.15 s). Routing
+  is a latency decision only — the exact scan is never worse — pinned by
+  `crates/index/tests/calibration.rs` (forged crossovers leave rankings bit-identical).
 
 #### 2026-08-30 second pass: explicit SIMD kernels + heap-bounded selection
 

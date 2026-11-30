@@ -744,52 +744,60 @@ pub(crate) fn build_slab(
   })
 }
 
-fn build_slab_packed(
+fn encode_slab_packed_into(
   bucket: usize,
   base: u64,
   slab_rows: &[[u32; 9]],
   alt_pool: &[u32],
   nodes: &crate::kg::NodeIdMap,
-) -> io::Result<BuiltSlab> {
-  let mut ordered: Vec<(u32, (u64, u32), &[u32; 9])> = slab_rows
-    .iter()
-    .map(|row| {
-      let from_local = (u64::from(packed_from(row)) - base) as u32;
-      locate(nodes, packed_to(row)).map(|to| (from_local, to, row))
-    })
-    .collect::<io::Result<Vec<_>>>()?;
+  ordered: &mut Vec<(u32, (u64, u32), u32)>,
+  bytes: &mut Vec<u8>,
+) -> io::Result<(u64, u64, u64)> {
+  ordered.clear();
+  ordered.reserve(slab_rows.len());
+  for (idx, row) in slab_rows.iter().enumerate() {
+    let from_local = (u64::from(packed_from(row)) - base) as u32;
+    let to = locate(nodes, packed_to(row))?;
+    ordered.push((from_local, to, idx as u32));
+  }
   ordered.sort_by(|a, b| {
+    let ra = &slab_rows[a.2 as usize];
+    let rb = &slab_rows[b.2 as usize];
     (
       a.0,
       a.1,
-      packed_etype(a.2),
-      packed_span_start(a.2),
-      packed_span_end(a.2),
+      packed_etype(ra),
+      packed_span_start(ra),
+      packed_span_end(ra),
     )
       .cmp(&(
         b.0,
         b.1,
-        packed_etype(b.2),
-        packed_span_start(b.2),
-        packed_span_end(b.2),
+        packed_etype(rb),
+        packed_span_start(rb),
+        packed_span_end(rb),
       ))
-      .then_with(|| packed_name_hash(a.2).cmp(&packed_name_hash(b.2)))
-      .then_with(|| packed_reason(a.2).cmp(&packed_reason(b.2)))
-      .then_with(|| packed_confidence(a.2).cmp(&packed_confidence(b.2)))
-      .then_with(|| packed_outcome_tag(a.2).cmp(&packed_outcome_tag(b.2)))
-      .then_with(|| packed_candidates(a.2).cmp(&packed_candidates(b.2)))
-      .then_with(|| packed_alts(a.2, alt_pool).cmp(packed_alts(b.2, alt_pool)))
+      .then_with(|| packed_name_hash(ra).cmp(&packed_name_hash(rb)))
+      .then_with(|| packed_reason(ra).cmp(&packed_reason(rb)))
+      .then_with(|| packed_confidence(ra).cmp(&packed_confidence(rb)))
+      .then_with(|| packed_outcome_tag(ra).cmp(&packed_outcome_tag(rb)))
+      .then_with(|| packed_candidates(ra).cmp(&packed_candidates(rb)))
+      .then_with(|| packed_alts(ra, alt_pool).cmp(packed_alts(rb, alt_pool)))
   });
-  let pool_entries: usize = ordered.iter().map(|(_, _, r)| packed_alt_len(r)).sum();
-  let mut bytes =
-    Vec::with_capacity(SLAB_HEADER + ordered.len() * ROW_V3 + pool_entries * POOL_V3);
+  let pool_entries: usize = ordered
+    .iter()
+    .map(|&(_, _, idx)| packed_alt_len(&slab_rows[idx as usize]))
+    .sum();
+  bytes.clear();
+  bytes.reserve(SLAB_HEADER + ordered.len() * ROW_V3 + pool_entries * POOL_V3);
   bytes.extend_from_slice(SLAB_MAGIC);
   bytes.extend_from_slice(&V3.to_le_bytes());
   bytes.extend_from_slice(&(bucket as u32).to_le_bytes());
   bytes.extend_from_slice(&(ordered.len() as u64).to_le_bytes());
   bytes.extend_from_slice(&(pool_entries as u64).to_le_bytes());
   let mut alt_off = 0u32;
-  for (from_local, (to_key, to_ord), row) in &ordered {
+  for &(from_local, (to_key, to_ord), idx) in ordered.iter() {
+    let row = &slab_rows[idx as usize];
     let alts = packed_alts(row, alt_pool);
     bytes.extend_from_slice(&from_local.to_le_bytes());
     bytes.extend_from_slice(&to_key.to_le_bytes());
@@ -806,20 +814,23 @@ fn build_slab_packed(
     bytes.extend_from_slice(&alt_off.to_le_bytes());
     alt_off += alts.len() as u32;
   }
-  for (_, _, row) in &ordered {
+  for &(_, _, idx) in ordered.iter() {
+    let row = &slab_rows[idx as usize];
     for &alt in packed_alts(row, alt_pool) {
       let (key, ord) = locate(nodes, alt)?;
       bytes.extend_from_slice(&key.to_le_bytes());
       bytes.extend_from_slice(&ord.to_le_bytes());
     }
   }
-  let digest = xxhash_rust::xxh3::xxh3_64(&bytes);
-  Ok(BuiltSlab {
-    rows: ordered.len() as u64,
-    pool: pool_entries as u64,
-    bytes,
-    digest,
-  })
+  let digest = xxhash_rust::xxh3::xxh3_64(bytes);
+  Ok((ordered.len() as u64, pool_entries as u64, digest))
+}
+
+struct SlabSlice<'a> {
+  rows: u64,
+  pool: u64,
+  bytes: &'a [u8],
+  digest: u64,
 }
 
 /// Land one built evidence slab: hard-link from `prior` when the TOC row matches, else
@@ -832,12 +843,38 @@ fn land_evidence_slab(
   prior_toc: Option<&EvidenceToc>,
   prior_ok: bool,
 ) -> io::Result<EvidenceTocRow> {
+  land_evidence_slab_bytes(
+    evidence_dir,
+    bucket,
+    SlabSlice {
+      rows: slab.rows,
+      pool: slab.pool,
+      bytes: &slab.bytes,
+      digest: slab.digest,
+    },
+    prior,
+    prior_toc,
+    prior_ok,
+  )
+}
+
+fn land_evidence_slab_bytes(
+  evidence_dir: &Path,
+  bucket: usize,
+  slab: SlabSlice<'_>,
+  prior: Option<&Path>,
+  prior_toc: Option<&EvidenceToc>,
+  prior_ok: bool,
+) -> io::Result<EvidenceTocRow> {
   let len = slab.bytes.len() as u64;
   let name = format!("{bucket:04}.bin");
   let carried = prior_ok
     && prior_toc.is_some_and(|toc| {
       let row = &toc.rows[bucket];
-      row.rows == slab.rows && row.pool == slab.pool && row.len == len && row.digest == slab.digest
+      row.rows == slab.rows
+        && row.pool == slab.pool
+        && row.len == len
+        && row.digest == slab.digest
     });
   let mut landed = false;
   if carried {
@@ -856,7 +893,7 @@ fn land_evidence_slab(
   }
   if !landed {
     let tmp = evidence_dir.join(format!("{name}.tmp"));
-    fs::write(&tmp, &slab.bytes)?;
+    fs::write(&tmp, slab.bytes)?;
     fs::rename(&tmp, evidence_dir.join(&name))?;
   }
   Ok(EvidenceTocRow {
@@ -934,16 +971,16 @@ fn save_bucketed(
   let prior_toc = prior.and_then(|p| EvidenceToc::load(&p.join(EVIDENCE_TOC)));
   let prior_ok = prior_toc.as_ref().is_some_and(|toc| toc.rows.len() == buckets);
 
-  // Bounded parallel waves (16 buckets at a time): build, extract deduped usage pairs,
-  // land to disk, and drop each slab buffer immediately so all 256 encoded slabs never
+  // Bounded parallel waves (one bucket per pool thread): build, extract deduped usage
+  // pairs, land to disk, and drop each slab buffer immediately so all encoded slabs never
   // coexist in RAM simultaneously.
   type WaveItem = (EvidenceTocRow, Vec<(u32, u64)>);
-  const SLAB_WAVE: usize = 16;
+  let slab_wave = rayon::current_num_threads().max(1);
   let mut toc_rows: Vec<EvidenceTocRow> = Vec::with_capacity(buckets);
   let mut usage_pairs: Vec<(u32, u64)> = Vec::new();
   crate::phase_stamp("evidence: write start");
-  for wave_start in (0..buckets).step_by(SLAB_WAVE) {
-    let wave_end = (wave_start + SLAB_WAVE).min(buckets);
+  for wave_start in (0..buckets).step_by(slab_wave) {
+    let wave_end = (wave_start + slab_wave).min(buckets);
     let wave: io::Result<Vec<WaveItem>> = (wave_start..wave_end)
       .into_par_iter()
       .map(|bucket| {
@@ -1006,44 +1043,72 @@ fn save_bucketed_packed(
   let prior_toc = prior.and_then(|p| EvidenceToc::load(&p.join(EVIDENCE_TOC)));
   let prior_ok = prior_toc.as_ref().is_some_and(|toc| toc.rows.len() == buckets);
 
-  type WaveItem = (EvidenceTocRow, Vec<(u32, u64)>);
-  const SLAB_WAVE: usize = 16;
-  let mut toc_rows: Vec<EvidenceTocRow> = Vec::with_capacity(buckets);
-  let mut usage_pairs: Vec<(u32, u64)> = Vec::new();
+  // Half-pool worker count reusing one `(ordered, bytes, usage_scratch)` per worker across
+  // all buckets cuts per-thread slab/usage scratch and jemalloc arena dirty pages in half
+  // while `rows` is still live, and defers flattening `usage_pairs` until after `rows` drops.
+  type BucketDone = (usize, EvidenceTocRow, Vec<(u32, u64)>);
+  let workers = (rayon::current_num_threads() / 2).clamp(1, buckets.max(1));
+  let next_bucket = std::sync::atomic::AtomicUsize::new(0);
   crate::phase_stamp("evidence: write start");
-  for wave_start in (0..buckets).step_by(SLAB_WAVE) {
-    let wave_end = (wave_start + SLAB_WAVE).min(buckets);
-    let wave: io::Result<Vec<WaveItem>> = (wave_start..wave_end)
-      .into_par_iter()
-      .map(|bucket| {
+  let worker_outs: io::Result<Vec<Vec<BucketDone>>> = (0..workers)
+    .into_par_iter()
+    .map(|_| -> io::Result<Vec<BucketDone>> {
+      let mut ordered: Vec<(u32, (u64, u32), u32)> = Vec::new();
+      let mut bytes: Vec<u8> = Vec::new();
+      let mut usage_scratch: Vec<(u32, u64)> = Vec::new();
+      let mut done: Vec<BucketDone> = Vec::new();
+      loop {
+        let bucket = next_bucket.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if bucket >= buckets {
+          break;
+        }
         let slice = &rows[starts[bucket]..starts[bucket + 1]];
-        let slab = build_slab_packed(bucket, bases[bucket], slice, &alt_pool, nodes)?;
-        let toc_row = land_evidence_slab(
+        let (slab_rows, slab_pool, digest) = encode_slab_packed_into(
+          bucket,
+          bases[bucket],
+          slice,
+          &alt_pool,
+          nodes,
+          &mut ordered,
+          &mut bytes,
+        )?;
+        let toc_row = land_evidence_slab_bytes(
           &evidence_dir,
           bucket,
-          slab,
+          SlabSlice {
+            rows: slab_rows,
+            pool: slab_pool,
+            bytes: &bytes,
+            digest,
+          },
           prior,
           prior_toc.as_ref(),
           prior_ok,
         )?;
-        let mut bucket_usage: Vec<(u32, u64)> = Vec::with_capacity(slice.len());
+        usage_scratch.clear();
         for row in slice {
           if let Some((file_key, _)) = nodes.locate_bulk(packed_from(row)) {
-            bucket_usage.push((packed_name_hash(row), file_key));
+            usage_scratch.push((packed_name_hash(row), file_key));
           }
         }
-        bucket_usage.sort_unstable();
-        bucket_usage.dedup();
-        Ok((toc_row, bucket_usage))
-      })
-      .collect();
-    for (toc_row, bucket_usage) in wave? {
-      toc_rows.push(toc_row);
-      usage_pairs.extend(bucket_usage);
-    }
-  }
+        usage_scratch.sort_unstable();
+        usage_scratch.dedup();
+        done.push((bucket, toc_row, usage_scratch.to_vec()));
+      }
+      Ok(done)
+    })
+    .collect();
+  let mut completed: Vec<BucketDone> = worker_outs?.into_iter().flatten().collect();
+  completed.sort_unstable_by_key(|&(bucket, _, _)| bucket);
   drop(rows);
   drop(alt_pool);
+  let total_usage: usize = completed.iter().map(|(_, _, u)| u.len()).sum();
+  let mut toc_rows: Vec<EvidenceTocRow> = Vec::with_capacity(buckets);
+  let mut usage_pairs: Vec<(u32, u64)> = Vec::with_capacity(total_usage);
+  for (_, toc_row, bucket_usage) in completed {
+    toc_rows.push(toc_row);
+    usage_pairs.extend(bucket_usage);
+  }
   finalize_bucketed_family(
     dir,
     &evidence_dir,

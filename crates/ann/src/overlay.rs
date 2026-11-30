@@ -40,15 +40,18 @@ pub struct AnnOverlay {
   new_scales: Vec<f32>,
   new_snorm: Vec<f32>,
   new_ids: Vec<u64>,
-  /// Adjacency patches: a row here fully replaces the base row (or defines a new row's list).
+  /// Adjacency patches (Vamana base): replaces the base row or defines a new row's list.
   patched: std::collections::HashMap<u32, Vec<u32>>,
+  /// Per-fine-list appended row patches (IvfI8 base): O(k_coarse + k_fine_bucket) insert,
+  /// zero graph decay across churn.
+  ivf_patches: Vec<Vec<u32>>,
   /// Stable id → merged row, maintained across inserts and deletes.
   id_to_row: std::collections::HashMap<u64, u32>,
 }
 
 impl AnnOverlay {
-  /// Adopt a built (or loaded) Vamana-tier index. Returns `None` for flat tiers — at flat
-  /// scale the full rebuild is milliseconds and an overlay is pure overhead.
+  /// Adopt a built (or loaded) quantized tier (Vamana or IvfI8). Returns `None` for flat
+  /// tiers — at flat scale the full rebuild is milliseconds and an overlay is pure overhead.
   pub fn adopt(base: AnnIndex) -> Option<Self> {
     let ids: Vec<u64> = (0..base.len()).map(|row| base.ids[row]).collect();
     Self::adopt_with_ids(base, ids)
@@ -60,10 +63,14 @@ impl AnnOverlay {
   /// which survives dense-id renumbering across generations. `ids[row]` replaces
   /// `base.ids[row]` everywhere: dedup, deletes, and returned pools.
   pub fn adopt_with_ids(base: AnnIndex, ids: Vec<u64>) -> Option<Self> {
-    base.quant.as_ref()?;
+    let (padded, ivf_lists) = if let Some(q) = base.quant.as_ref() {
+      (q.padded(), 0)
+    } else {
+      let ivf = base.ivf.as_ref()?;
+      (ivf.padded, ivf.k_fine_total)
+    };
     let base_n = base.len();
     debug_assert_eq!(ids.len(), base_n);
-    let padded = base.quant.as_ref().expect("checked").padded();
     let mut id_to_row = std::collections::HashMap::new();
     id_to_row.reserve(base_n);
     for (row, &id) in ids.iter().enumerate() {
@@ -83,6 +90,7 @@ impl AnnOverlay {
       new_snorm: Vec::new(),
       new_ids: Vec::new(),
       patched: std::collections::HashMap::new(),
+      ivf_patches: vec![Vec::new(); ivf_lists],
       id_to_row,
       base,
     })
@@ -113,9 +121,12 @@ impl AnnOverlay {
 
   #[inline]
   fn codes_of(&self, row: u32) -> &[i8] {
-    let quant = self.base.quant.as_ref().expect("vamana tier");
     if (row as usize) < self.base_n {
-      quant.row_codes(row)
+      if let Some(quant) = self.base.quant.as_ref() {
+        quant.row_codes(row)
+      } else {
+        self.base.ivf.as_ref().expect("quantized base").orig_row_codes(row)
+      }
     } else {
       let at = (row as usize - self.base_n) * self.padded;
       &self.new_codes[at..at + self.padded]
@@ -124,9 +135,12 @@ impl AnnOverlay {
 
   #[inline]
   fn scale_of(&self, row: u32) -> f32 {
-    let quant = self.base.quant.as_ref().expect("vamana tier");
     if (row as usize) < self.base_n {
-      quant.scales[row as usize]
+      if let Some(quant) = self.base.quant.as_ref() {
+        quant.scales[row as usize]
+      } else {
+        self.base.ivf.as_ref().expect("quantized base").orig_row_scale(row)
+      }
     } else {
       self.new_scales[row as usize - self.base_n]
     }
@@ -134,9 +148,12 @@ impl AnnOverlay {
 
   #[inline]
   fn snorm_of(&self, row: u32) -> f32 {
-    let quant = self.base.quant.as_ref().expect("vamana tier");
     if (row as usize) < self.base_n {
-      quant.snorm[row as usize]
+      if let Some(quant) = self.base.quant.as_ref() {
+        quant.snorm[row as usize]
+      } else {
+        self.base.ivf.as_ref().expect("quantized base").orig_row_snorm(row)
+      }
     } else {
       self.new_snorm[row as usize - self.base_n]
     }
@@ -416,10 +433,26 @@ impl AnnOverlay {
     let dim = self.base.dim;
     let mut codes = vec![0i8; self.padded];
     let (scale, snorm) = quantize_row(&vector[..dim.min(vector.len())], &mut codes[..dim]);
+    let new_row = self.total_rows() as u32;
+
+    if let Some(ivf) = self.base.ivf.as_ref() {
+      let fid = ivf.assign_fine_centroid(&codes, scale, snorm);
+      self.new_codes.extend_from_slice(&codes);
+      self.new_scales.push(scale);
+      self.new_snorm.push(snorm);
+      self.new_ids.push(id);
+      self.dead.push(false);
+      self.id_to_row.insert(id, new_row);
+      // Without a fine list (empty base) `search_overlay` scans appended rows exactly.
+      if let Some(slot) = fid.and_then(|fid| self.ivf_patches.get_mut(fid)) {
+        slot.push(new_row);
+      }
+      return;
+    }
+
     let q_codes = codes.clone();
 
     let visited = self.beam(&q_codes, scale, snorm, self.l);
-    let new_row = self.total_rows() as u32;
     let candidates: Vec<Scored> = visited.into_iter().filter(|&(v, _)| v != new_row).collect();
     let out = self.prune(candidates);
 
@@ -524,12 +557,32 @@ impl AnnOverlay {
             best.pop();
           }
         }
-        let visited = self.beam(
-          self.codes_of(probe),
-          self.scale_of(probe),
-          self.snorm_of(probe),
-          CALIBRATION_SEARCH_L.min(total),
-        );
+        let visited = if let Some(ivf) = self.base.ivf.as_ref() {
+          let pc = self.codes_of(probe);
+          let ps = self.scale_of(probe);
+          let pn = self.snorm_of(probe);
+          let q = crate::qmatrix::QuantQuery {
+            codes: pc.to_vec(),
+            scale: ps,
+            snorm: pn,
+            suffix_norm: crate::qmatrix::suffix_norm_of(pc, ps, ivf.prefix),
+            prefix_energy_dominant: false,
+          };
+          ivf.search_overlay(
+            &q,
+            CALIBRATION_SEARCH_L.min(total),
+            &self.dead,
+            &self.ivf_patches,
+            |new_row| self.dist_to_query(new_row, &q.codes, q.scale, q.snorm),
+          )
+        } else {
+          self.beam(
+            self.codes_of(probe),
+            self.scale_of(probe),
+            self.snorm_of(probe),
+            CALIBRATION_SEARCH_L.min(total),
+          )
+        };
         let pool: std::collections::HashSet<u32> = visited.iter().map(|&(v, _)| v).collect();
         let hit = best.iter().filter(|(_, row)| pool.contains(row)).count();
         (hit, best.len())
@@ -551,6 +604,23 @@ impl AnnOverlay {
   /// caller reranks/fuses exactly as with the base tier. Tombstoned rows never appear.
   pub fn search_pool(&self, query: &[f32], l: usize) -> Vec<(u64, f32)> {
     let dim = self.base.dim;
+    if let Some(ivf) = self.base.ivf.as_ref() {
+      let mut q_norm = vec![0.0f32; dim];
+      let take = dim.min(query.len());
+      q_norm[..take].copy_from_slice(&query[..take]);
+      let q = ivf.quantize_query(&q_norm);
+      let pool = ivf.search_overlay(
+        &q,
+        l.max(1),
+        &self.dead,
+        &self.ivf_patches,
+        |new_row| self.dist_to_query(new_row, &q.codes, q.scale, q.snorm),
+      );
+      return pool
+        .into_iter()
+        .map(|(row, dist)| (self.id_of(row), dist))
+        .collect();
+    }
     let mut codes = vec![0i8; self.padded];
     let (scale, snorm) = quantize_row(&query[..dim.min(query.len())], &mut codes[..dim]);
     let mut pool = self.beam(&codes, scale, snorm, l.max(1));
@@ -792,5 +862,60 @@ mod tests {
     assert_eq!(top.first().map(|(id, _)| *id), Some(42), "upsert serves the new vector");
     let flat = AnnIndex::build(DIM, vec![(1, vector_for(1, DIM))], Some(AnnConfig::FlatExact));
     assert!(AnnOverlay::adopt(flat).is_none(), "flat tiers rebuild instead");
+  }
+
+  #[test]
+  fn ivf_overlay_survives_churn_tombstones_and_exact_filtered_scans() {
+    let n = 2000u64;
+    let rows: Vec<(u64, Vec<f32>)> = (0..n).map(|id| (id, vector_for(id, DIM))).collect();
+    let base = AnnIndex::build(DIM, rows.clone(), Some(AnnConfig::IvfI8));
+    let mut overlay = AnnOverlay::adopt(base).expect("ivf-i8 tier must be adoptable");
+    let mut live: Vec<(u64, Vec<f32>)> = rows;
+    let probes: Vec<Vec<f32>> = (0..20u64).map(|i| vector_for(2_000_000 + i, DIM)).collect();
+    let start = pool_recall(&overlay, &live, &probes);
+    assert!(start > 0.90, "ivf adopted-base recall sanity: {start}");
+
+    let mut next_id = n;
+    for cycle in 0..5u64 {
+      for k in 0..100u64 {
+        let victim = live[((cycle * 977 + k * 131) as usize * 7919) % live.len()].0;
+        overlay.delete(victim);
+        live.retain(|(id, _)| *id != victim);
+      }
+      for _ in 0..100 {
+        let v = vector_for(next_id, DIM);
+        overlay.insert(next_id, &v);
+        live.push((next_id, v));
+        next_id += 1;
+      }
+    }
+    let end = pool_recall(&overlay, &live, &probes);
+    assert!(end >= start - 0.05, "ivf overlay recall decayed under churn: {start} -> {end}");
+
+    // Tombstones never surface; fresh inserts surface #1; scan_filtered stays exact.
+    let dead_id = live[0].0;
+    let dead_vec = live[0].1.clone();
+    overlay.delete(dead_id);
+    assert!(overlay.search_pool(&dead_vec, 64).iter().all(|(id, _)| *id != dead_id));
+    let fresh = vector_for(8_888_888, DIM);
+    overlay.insert(8_888_888, &fresh);
+    assert_eq!(overlay.search_pool(&fresh, 64).first().map(|(id, _)| *id), Some(8_888_888));
+
+    let probe = vector_for(77_777, DIM);
+    let admit = |row: u32| overlay.stable_id_of(row) % 2 == 0;
+    let got: Vec<u64> = overlay
+      .scan_filtered(&probe, 10, admit)
+      .into_iter()
+      .map(|(row, _)| overlay.stable_id_of(row))
+      .collect();
+    let mut codes = vec![0i8; overlay.padded];
+    let (scale, snorm) = quantize_row(&probe, &mut codes[..DIM]);
+    let mut oracle: Vec<(f32, u64)> = (0..overlay.total_rows() as u32)
+      .filter(|&row| !overlay.dead[row as usize] && admit(row))
+      .map(|row| (overlay.dist_to_query(row, &codes, scale, snorm), overlay.stable_id_of(row)))
+      .collect();
+    oracle.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    let want: Vec<u64> = oracle.into_iter().take(10).map(|(_, id)| id).collect();
+    assert_eq!(got, want);
   }
 }

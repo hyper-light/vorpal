@@ -28,6 +28,7 @@ use std::fs;
 use std::io::Write as _;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rayon::prelude::*;
 use vorpal_mem::PodColumn;
@@ -47,14 +48,21 @@ pub struct QuantizedMatrix {
   scales: PodColumn<f32>,
   /// Per-block code sums: `rows * blocks_per_row` entries (only needed by x86 VNNI).
   sums: PodColumn<i32>,
-  /// Pre-packed contiguous 8-column `smmla` micro-panels (`(rows / 8) * blocks * 256` bytes)
-  /// built once at quantization on aarch64 `i8mm` CPUs.
+  /// Pre-packed contiguous 4-column `smmla` micro-panels (`(rows / 4) * blocks * 128` bytes)
+  /// built once at quantization on aarch64 `i8mm` CPUs for zero-spill `6×4` / `4×4` kernels.
   #[cfg(target_arch = "aarch64")]
   packed_i8mm: PodColumn<i8>,
-  /// Pre-packed contiguous `f32` scale pairs for `packed_i8mm` (`(rows / 8) * blocks * 8`
+  /// Pre-packed contiguous `f32` scale pairs for `packed_i8mm` (`(rows / 4) * blocks * 4`
   /// f32s — half the memory of `f64`, widened to exact `f64` in registers via `vcvt_f64_f32`).
   #[cfg(target_arch = "aarch64")]
   packed_i8mm_scales: PodColumn<f32>,
+  /// Pre-packed 16-column `SME2 SMOPA` panels (`(rows / 16) * blocks * 512` bytes), populated
+  /// on SME2 CPUs when non-compact (cross-kernel tests) or when `ArmSme2` is selected.
+  #[cfg(vorpal_has_sme2)]
+  packed_sme2: PodColumn<i8>,
+  /// Per-panel `f32` scales for `packed_sme2` (`(rows / 16) * blocks * 16` f32s).
+  #[cfg(vorpal_has_sme2)]
+  packed_sme2_scales: PodColumn<f32>,
   rows: usize,
   cols: usize,
   blocks_per_row: usize,
@@ -67,9 +75,10 @@ impl QuantizedMatrix {
     Self::quantize_inner(w, rows, cols, false)
   }
 
-  /// Production runtime quantization: on aarch64 `i8mm` CPUs when `rows % 8 == 0`, drops
-  /// redundant unpacked `codes`/`scales`/`sums` after building the sequential `smmla`
-  /// panels — cutting resident Int8 weight RAM more than 2× (~282 MB → ~127 MB for 137M).
+  /// Production runtime quantization: when the detected kernel is `NeonI8mm` and
+  /// `rows % 4 == 0`, drops redundant unpacked `codes`/`scales`/`sums` after building the
+  /// sequential `smmla` panels — cutting resident Int8 weight RAM more than 2× (~282 MB →
+  /// ~127 MB for 137M). Such a matrix runs only under `NeonI8mm`; other kernels return `Err`.
   pub fn quantize_compact(w: &[f32], rows: usize, cols: usize) -> Result<QuantizedMatrix, String> {
     Self::quantize_inner(w, rows, cols, true)
   }
@@ -80,16 +89,19 @@ impl QuantizedMatrix {
     cols: usize,
     compact: bool,
   ) -> Result<QuantizedMatrix, String> {
-    if rows == 0 || cols == 0 || w.len() != rows * cols {
-      return Err("encoder: int8 quantization shape disagrees with the matrix".to_string());
+    let shape_err = || "encoder: int8 quantization shape disagrees with the matrix".to_string();
+    if rows == 0 || cols == 0 || rows.checked_mul(cols) != Some(w.len()) {
+      return Err(shape_err());
     }
     let blocks_per_row = cols.div_ceil(Q8_BLOCK);
-    let stride = blocks_per_row * Q8_BLOCK;
-    let mut codes = vec![0i8; rows * stride];
-    let mut scales = vec![0.0f32; rows * blocks_per_row];
+    let stride = blocks_per_row.checked_mul(Q8_BLOCK).ok_or_else(shape_err)?;
+    let code_len = rows.checked_mul(stride).ok_or_else(shape_err)?;
+    let scale_len = rows.checked_mul(blocks_per_row).ok_or_else(shape_err)?;
+    let mut codes = vec![0i8; code_len];
+    let mut scales = vec![0.0f32; scale_len];
     let keep_sums = cfg!(target_arch = "x86_64") || !compact;
     let mut sums = if keep_sums {
-      vec![0i32; rows * blocks_per_row]
+      vec![0i32; scale_len]
     } else {
       Vec::new()
     };
@@ -130,10 +142,23 @@ impl QuantizedMatrix {
       (Vec::new(), Vec::new())
     };
 
+    #[cfg(vorpal_has_sme2)]
+    let (packed_sme2, packed_sme2_scales) = if (!compact || detect() == Int8Isa::ArmSme2)
+      && super::gemm_sme2::is_available()
+    {
+      super::gemm_sme2::pack_b_panels_16(&codes, &scales, rows, blocks_per_row)
+    } else {
+      (Vec::new(), Vec::new())
+    };
+
     #[cfg(target_arch = "aarch64")]
-    if compact && rows.is_multiple_of(8) && !packed_i8mm.is_empty() {
-      // Every row `0..rows` is covered by `packed_i8mm` (`tile_i8mm_packed_mx8` handles
-      // all `tile_rows ∈ 1..=4`) — drop redundant unpacked copies immediately!
+    if compact
+      && detect() == Int8Isa::NeonI8mm
+      && rows.is_multiple_of(4)
+      && !packed_i8mm.is_empty()
+    {
+      // Every row `0..rows` is covered by `packed_i8mm` (`tile_i8mm_packed_{6x4,4x4,mx4}`
+      // handles all `tile_rows ∈ 1..=6`), the only weights the detected kernel reads.
       codes = Vec::new();
       scales = Vec::new();
       sums = Vec::new();
@@ -147,6 +172,10 @@ impl QuantizedMatrix {
       packed_i8mm: PodColumn::from_vec(packed_i8mm),
       #[cfg(target_arch = "aarch64")]
       packed_i8mm_scales: PodColumn::from_vec(packed_i8mm_scales),
+      #[cfg(vorpal_has_sme2)]
+      packed_sme2: PodColumn::from_vec(packed_sme2),
+      #[cfg(vorpal_has_sme2)]
+      packed_sme2_scales: PodColumn::from_vec(packed_sme2_scales),
       rows,
       cols,
       blocks_per_row,
@@ -165,13 +194,44 @@ impl QuantizedMatrix {
   pub fn bytes(&self) -> usize {
     let base = self.codes.len() + self.scales.len() * 4 + self.sums.len() * 4;
     #[cfg(target_arch = "aarch64")]
-    {
-      base + self.packed_i8mm.len() + self.packed_i8mm_scales.len() * 4
+    let base = base + self.packed_i8mm.len() + self.packed_i8mm_scales.len() * 4;
+    #[cfg(vorpal_has_sme2)]
+    let base = base + self.packed_sme2.len() + self.packed_sme2_scales.len() * 4;
+    base
+  }
+
+  /// Whether `isa`'s kernel finds every weight it reads here: the unpacked copy serves every
+  /// kernel (VNNI also reads `sums`); a compact matrix serves only `NeonI8mm`'s panels.
+  fn serves(&self, isa: Int8Isa) -> bool {
+    if !self.codes.is_empty() {
+      return !matches!(isa, Int8Isa::Avx512Vnni | Int8Isa::AvxVnni) || !self.sums.is_empty();
     }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-      base
+    #[cfg(target_arch = "aarch64")]
+    if isa == Int8Isa::NeonI8mm {
+      return self.rows.is_multiple_of(4) && !self.packed_i8mm.is_empty();
     }
+    false
+  }
+
+  /// Whether every storage column has the exact length `rows × cols` implies (or is empty
+  /// where that form is optional) — the cache loader's check on mapped bytes.
+  fn is_well_formed(&self, rows: usize, cols: usize) -> bool {
+    let blocks = cols.div_ceil(Q8_BLOCK);
+    let empty_or = |len: usize, want: usize| len == 0 || len == want;
+    let unpacked = self.codes.len() == rows * blocks * Q8_BLOCK
+      && self.scales.len() == rows * blocks
+      && empty_or(self.sums.len(), rows * blocks);
+    let compact = self.codes.is_empty() && self.scales.is_empty() && self.sums.is_empty();
+    let shape = self.rows == rows && self.cols == cols && self.blocks_per_row == blocks;
+    #[cfg(target_arch = "aarch64")]
+    let shape = shape
+      && empty_or(self.packed_i8mm.len(), (rows / 4) * blocks * 128)
+      && self.packed_i8mm_scales.len() == self.packed_i8mm.len() / 32;
+    #[cfg(vorpal_has_sme2)]
+    let shape = shape
+      && empty_or(self.packed_sme2.len(), (rows / 16) * blocks * 512)
+      && self.packed_sme2_scales.len() == self.packed_sme2.len() / 32;
+    shape && (unpacked || compact)
   }
 }
 
@@ -182,13 +242,13 @@ fn pack_i8mm_panels(
   rows: usize,
   blocks: usize,
 ) -> (Vec<i8>, Vec<f32>) {
-  let panels = rows / 8;
+  let panels = rows / 4;
   if panels == 0 {
     return (Vec::new(), Vec::new());
   }
   let stride = blocks * Q8_BLOCK;
-  let panel_code_len = blocks * 256;
-  let panel_scale_len = blocks * 8;
+  let panel_code_len = blocks * 128;
+  let panel_scale_len = blocks * 4;
   let mut packed = vec![0i8; panels * panel_code_len];
   let mut pscales = vec![0.0f32; panels * panel_scale_len];
   packed
@@ -196,26 +256,24 @@ fn pack_i8mm_panels(
     .zip(pscales.par_chunks_exact_mut(panel_scale_len))
     .enumerate()
     .for_each(|(p_idx, (dst_c, dst_s))| {
-      let base_row = p_idx * 8;
+      let base_row = p_idx * 4;
       let mut c_off = 0usize;
       let mut s_off = 0usize;
       for b in 0..blocks {
         let blk_off = b * Q8_BLOCK;
         for half in 0..2 {
           let k = blk_off + half * 16;
-          for q in 0..4 {
+          for q in 0..2 {
             let r0 = (base_row + 2 * q) * stride + k;
             let r1 = (base_row + 2 * q + 1) * stride + k;
-            // w_lo = [r0[0..8], r1[0..8]]
             dst_c[c_off..c_off + 8].copy_from_slice(&codes[r0..r0 + 8]);
             dst_c[c_off + 8..c_off + 16].copy_from_slice(&codes[r1..r1 + 8]);
-            // w_hi = [r0[8..16], r1[8..16]]
             dst_c[c_off + 16..c_off + 24].copy_from_slice(&codes[r0 + 8..r0 + 16]);
             dst_c[c_off + 24..c_off + 32].copy_from_slice(&codes[r1 + 8..r1 + 16]);
             c_off += 32;
           }
         }
-        for q in 0..4 {
+        for q in 0..2 {
           dst_s[s_off] = scales[(base_row + 2 * q) * blocks + b];
           dst_s[s_off + 1] = scales[(base_row + 2 * q + 1) * blocks + b];
           s_off += 2;
@@ -225,12 +283,16 @@ fn pack_i8mm_panels(
   (packed, pscales)
 }
 
-/// Zero-copy mmap cache magic/version for pre-packed `Int8Layer` weights (`VQ8C` v1).
+/// Zero-copy mmap cache magic/version for pre-packed `Int8Layer` weights (`VQ8C` v3: every
+/// matrix carries its `packed_i8mm` and `packed_sme2` panels).
 const Q8_CACHE_MAGIC: &[u8; 4] = b"VQ8C";
-const Q8_CACHE_VERSION: u32 = 1;
+const Q8_CACHE_VERSION: u32 = 3;
+/// `u64` fields in each matrix header.
+const Q8_MATRIX_HEADER_WORDS: usize = 10;
 
 fn isa_cache_tag(isa: Int8Isa) -> u32 {
   match isa {
+    Int8Isa::ArmSme2 => 7,
     Int8Isa::NeonI8mm => 1,
     Int8Isa::NeonDotprod => 2,
     Int8Isa::Avx512Vnni => 3,
@@ -254,7 +316,9 @@ pub(super) fn save_int8_cache(
   inner: usize,
   layers: &[Int8Layer],
 ) -> std::io::Result<()> {
-  let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+  static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+  let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+  let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
   let write_res: std::io::Result<()> = (|| {
     let file = fs::File::create(&tmp)?;
     let mut w = std::io::BufWriter::with_capacity(1 << 20, file);
@@ -288,7 +352,7 @@ pub(super) fn save_int8_cache(
     for layer in layers {
       for mat in [&layer.wqkv, &layer.out_proj, &layer.fc11, &layer.fc12, &layer.fc2] {
         align_to(&mut pos, &mut w, &mut hasher, 8)?;
-        let header: [u64; 8] = [
+        let header: [u64; Q8_MATRIX_HEADER_WORDS] = [
           mat.rows as u64,
           mat.cols as u64,
           mat.blocks_per_row as u64,
@@ -311,6 +375,26 @@ pub(super) fn save_int8_cache(
               mat.packed_i8mm_scales.len() as u64
             }
             #[cfg(not(target_arch = "aarch64"))]
+            {
+              0u64
+            }
+          },
+          {
+            #[cfg(vorpal_has_sme2)]
+            {
+              mat.packed_sme2.len() as u64
+            }
+            #[cfg(not(vorpal_has_sme2))]
+            {
+              0u64
+            }
+          },
+          {
+            #[cfg(vorpal_has_sme2)]
+            {
+              mat.packed_sme2_scales.len() as u64
+            }
+            #[cfg(not(vorpal_has_sme2))]
             {
               0u64
             }
@@ -371,6 +455,12 @@ pub(super) fn save_int8_cache(
           write_pod_f32(&mat.packed_i8mm_scales, &mut pos, &mut w, &mut hasher)?;
           write_pod_i8(&mat.packed_i8mm, &mut pos, &mut w, &mut hasher)?;
         }
+        #[cfg(vorpal_has_sme2)]
+        {
+          align_to(&mut pos, &mut w, &mut hasher, 4)?;
+          write_pod_f32(&mat.packed_sme2_scales, &mut pos, &mut w, &mut hasher)?;
+          write_pod_i8(&mat.packed_sme2, &mut pos, &mut w, &mut hasher)?;
+        }
         write_pod_i8(&mat.codes, &mut pos, &mut w, &mut hasher)?;
       }
     }
@@ -413,10 +503,10 @@ pub(super) fn load_int8_cache(
   }
   let version = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
   let tag = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
-  let n_layers = u32::from_le_bytes(bytes[12..16].try_into().ok()?) as usize;
+  let n_layers = usize::try_from(u32::from_le_bytes(bytes[12..16].try_into().ok()?)).ok()?;
   let ident = u128::from_le_bytes(bytes[16..32].try_into().ok()?);
-  let file_dim = u64::from_le_bytes(bytes[32..40].try_into().ok()?) as usize;
-  let file_inner = u64::from_le_bytes(bytes[40..48].try_into().ok()?) as usize;
+  let file_dim = usize::try_from(u64::from_le_bytes(bytes[32..40].try_into().ok()?)).ok()?;
+  let file_inner = usize::try_from(u64::from_le_bytes(bytes[40..48].try_into().ok()?)).ok()?;
   if version != Q8_CACHE_VERSION
     || tag != isa_cache_tag(detect())
     || n_layers != expected_layers
@@ -436,16 +526,18 @@ pub(super) fn load_int8_cache(
       *at += align - rem;
     }
   };
+  let header_bytes = Q8_MATRIX_HEADER_WORDS * 8;
+  let shapes = [(3 * dim, dim), (dim, dim), (inner, dim), (inner, dim), (dim, inner)];
   let mut layers = Vec::with_capacity(n_layers);
   for _ in 0..n_layers {
-    let mut mats = Vec::with_capacity(5);
-    for _ in 0..5 {
+    let mut mats = Vec::with_capacity(shapes.len());
+    for (want_rows, want_cols) in shapes {
       align_at(&mut at, 8);
-      if at + 64 > payload_end {
+      if at + header_bytes > payload_end {
         return None;
       }
       let take_u64 = |off: usize| -> Option<usize> {
-        Some(u64::from_le_bytes(bytes.get(off..off + 8)?.try_into().ok()?) as usize)
+        usize::try_from(u64::from_le_bytes(bytes.get(off..off + 8)?.try_into().ok()?)).ok()
       };
       let rows = take_u64(at)?;
       let cols = take_u64(at + 8)?;
@@ -455,7 +547,9 @@ pub(super) fn load_int8_cache(
       let sums_len = take_u64(at + 40)?;
       let p_i8mm_len = take_u64(at + 48)?;
       let p_scales_len = take_u64(at + 56)?;
-      at += 64;
+      let p_sme2_len = take_u64(at + 64)?;
+      let p_sme2_scales_len = take_u64(at + 72)?;
+      at += header_bytes;
 
       align_at(&mut at, 4);
       let scales_bytes = scales_len.checked_mul(4)?;
@@ -499,6 +593,30 @@ pub(super) fn load_int8_cache(
           return None;
         }
       }
+      #[cfg(vorpal_has_sme2)]
+      let (packed_sme2, packed_sme2_scales) = {
+        align_at(&mut at, 4);
+        let ps_bytes = p_sme2_scales_len.checked_mul(4)?;
+        let ps = if p_sme2_scales_len == 0 {
+          PodColumn::from_vec(Vec::new())
+        } else {
+          PodColumn::from_mapped_le(&store, at, ps_bytes, f32::from_le_bytes).ok()?
+        };
+        at = at.checked_add(ps_bytes)?;
+        let pc = if p_sme2_len == 0 {
+          PodColumn::from_vec(Vec::new())
+        } else {
+          PodColumn::from_mapped_le(&store, at, p_sme2_len, |b: [u8; 1]| b[0] as i8).ok()?
+        };
+        at = at.checked_add(p_sme2_len)?;
+        (pc, ps)
+      };
+      #[cfg(not(vorpal_has_sme2))]
+      {
+        if p_sme2_scales_len != 0 || p_sme2_len != 0 {
+          return None;
+        }
+      }
 
       let codes = if codes_len == 0 {
         PodColumn::from_vec(Vec::new())
@@ -509,7 +627,7 @@ pub(super) fn load_int8_cache(
       if at > payload_end {
         return None;
       }
-      mats.push(QuantizedMatrix {
+      let mat = QuantizedMatrix {
         codes,
         scales,
         sums,
@@ -517,10 +635,18 @@ pub(super) fn load_int8_cache(
         packed_i8mm,
         #[cfg(target_arch = "aarch64")]
         packed_i8mm_scales,
+        #[cfg(vorpal_has_sme2)]
+        packed_sme2,
+        #[cfg(vorpal_has_sme2)]
+        packed_sme2_scales,
         rows,
         cols,
         blocks_per_row,
-      });
+      };
+      if !mat.is_well_formed(want_rows, want_cols) || !mat.serves(detect()) {
+        return None;
+      }
+      mats.push(mat);
     }
     let mut it = mats.into_iter();
     layers.push(Int8Layer {
@@ -605,7 +731,40 @@ pub(super) struct QuantizedActivations {
   pub blocks: usize,
 }
 
+/// Borrowed view over a contiguous row slice of [`QuantizedActivations`] (zero-copy
+/// row tiling for strip-mined MLP layers).
+#[derive(Clone, Copy)]
+pub(super) struct QuantizedActivationsRef<'a> {
+  pub codes: &'a [i8],
+  pub scales: &'a [f32],
+  pub rows: usize,
+  pub cols: usize,
+  pub blocks: usize,
+}
+
 impl QuantizedActivations {
+  pub(super) fn as_ref(&self) -> QuantizedActivationsRef<'_> {
+    QuantizedActivationsRef {
+      codes: &self.codes,
+      scales: &self.scales,
+      rows: self.rows,
+      cols: self.cols,
+      blocks: self.blocks,
+    }
+  }
+
+  /// Borrow rows `start..start + count` without copying.
+  pub(super) fn slice_rows(&self, start: usize, count: usize) -> QuantizedActivationsRef<'_> {
+    let stride = self.blocks * Q8_BLOCK;
+    QuantizedActivationsRef {
+      codes: &self.codes[start * stride..(start + count) * stride],
+      scales: &self.scales[start * self.blocks..(start + count) * self.blocks],
+      rows: count,
+      cols: self.cols,
+      blocks: self.blocks,
+    }
+  }
+
   pub(super) fn quantize(x: &[f32], rows: usize, cols: usize) -> Self {
     let mut act = Self::default();
     act.quantize_into(x, rows, cols);
@@ -655,6 +814,8 @@ impl QuantizedActivations {
 /// The int8 dot kernel this CPU runs — detected once.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Int8Isa {
+  /// ARMv9 / Apple Silicon SME2 `smopa` (`Q8_BLOCK=32`, 12×16 exact f64 Z-register tile).
+  ArmSme2,
   /// aarch64 `smmla` (ARMv8.6 i8mm: 2×8 × 8×2 matrix multiply; Apple M2+ / Graviton3+).
   NeonI8mm,
   /// aarch64 `sdot` (ARMv8.2 dotprod; every Apple silicon core & modern ARM64).
@@ -673,6 +834,7 @@ impl Int8Isa {
   /// The provenance label a sidecar or cache built under this kernel records.
   pub fn label(self) -> &'static str {
     match self {
+      Int8Isa::ArmSme2 => "int8-q32-arm-sme2",
       Int8Isa::NeonI8mm => "int8-q32-neon-smmla",
       Int8Isa::NeonDotprod => "int8-q32-neon-sdot",
       Int8Isa::Avx512Vnni => "int8-q32-avx512-vnni",
@@ -684,6 +846,11 @@ impl Int8Isa {
 }
 
 /// The best int8 kernel this CPU offers — a process constant.
+///
+/// On Apple M5 Max, per-core zero-spill `6×4` `NeonI8mm` scales across all 18 cores to
+/// ~2.04 TOPS for per-block-32 f64 rescaling, outperforming shared-SME `Q8_BLOCK=32` f64
+/// (~0.48 TOPS); `ArmSme2` remains available in [`present_kernels`] and as fallback on
+/// SME2 CPUs without `i8mm`.
 pub fn detect() -> Int8Isa {
   static ISA: std::sync::OnceLock<Int8Isa> = std::sync::OnceLock::new();
   *ISA.get_or_init(|| {
@@ -693,6 +860,9 @@ pub fn detect() -> Int8Isa {
         && std::arch::is_aarch64_feature_detected!("dotprod")
       {
         return Int8Isa::NeonI8mm;
+      }
+      if super::gemm_sme2::is_available() {
+        return Int8Isa::ArmSme2;
       }
       if std::arch::is_aarch64_feature_detected!("dotprod") {
         return Int8Isa::NeonDotprod;
@@ -749,13 +919,25 @@ const PORTABLE_TILES: Tiles = Tiles {
   corner: tile_portable,
 };
 
+/// Shard geometry only: `shard_driver_cols` runs `ArmSme2` through its own SMOPA panel
+/// path; these 1×1 portable kernels keep any other route through `Tiles` exact.
+#[cfg(vorpal_has_sme2)]
+const SME2_TILES: Tiles = Tiles {
+  mr: 1,
+  nr: 1,
+  full: tile_portable,
+  row_tail: tile_portable,
+  col_tail: tile_portable,
+  corner: tile_portable,
+};
+
 #[cfg(target_arch = "aarch64")]
 const NEON_I8MM_TILES: Tiles = Tiles {
-  mr: 4,
-  nr: 8,
-  full: neon::tile_i8mm::<2, 4>,
-  row_tail: neon::tile::<1, 8>,
-  col_tail: neon::tile::<4, 1>,
+  mr: 6,
+  nr: 4,
+  full: neon::tile_i8mm::<3, 2>,
+  row_tail: neon::tile::<1, 4>,
+  col_tail: neon::tile::<6, 1>,
   corner: neon::tile::<1, 1>,
 };
 
@@ -801,6 +983,8 @@ const AVX2_MADD_TILES: Tiles = Tiles {
 
 fn tiles_for(isa: Int8Isa) -> &'static Tiles {
   match isa {
+    #[cfg(vorpal_has_sme2)]
+    Int8Isa::ArmSme2 => &SME2_TILES,
     #[cfg(target_arch = "aarch64")]
     Int8Isa::NeonI8mm => &NEON_I8MM_TILES,
     #[cfg(target_arch = "aarch64")]
@@ -829,11 +1013,11 @@ pub fn gemm_i8(x: &[f32], w: &QuantizedMatrix, out: &mut [f32]) -> Result<(), St
   gemm_i8_under(detect(), x, w, out)
 }
 
-/// [`gemm_i8`] using already-quantized group-32 activations (`QuantizedActivations`),
+/// [`gemm_i8`] using already-quantized group-32 activations (`QuantizedActivationsRef`),
 /// avoiding redundant activation quantization when `x` feeds multiple projections
 /// (`fc11` + `fc12`) or comes straight out of fused `layer_norm_and_quantize_q8`.
 pub(super) fn gemm_i8_prequant(
-  act: &QuantizedActivations,
+  act: QuantizedActivationsRef<'_>,
   w: &QuantizedMatrix,
   out: &mut [f32],
 ) -> Result<(), String> {
@@ -862,7 +1046,7 @@ pub fn gemm_i8_under(
   ACT_SCRATCH.with(|cell| {
     if let Ok(mut act) = cell.try_borrow_mut() {
       act.quantize_into(x, rows, dim_in);
-      let res = gemm_i8_prequant_under(isa, &act, w, out);
+      let res = gemm_i8_prequant_under(isa, act.as_ref(), w, out);
       // Avoid retaining giant scratch buffers (> 16 MB) after huge doc batches.
       if act.codes.capacity() > 16 * 1024 * 1024 {
         act.codes = Vec::new();
@@ -871,14 +1055,14 @@ pub fn gemm_i8_under(
       res
     } else {
       let act = QuantizedActivations::quantize(x, rows, dim_in);
-      gemm_i8_prequant_under(isa, &act, w, out)
+      gemm_i8_prequant_under(isa, act.as_ref(), w, out)
     }
   })
 }
 
 fn gemm_i8_prequant_under(
   isa: Int8Isa,
-  act: &QuantizedActivations,
+  act: QuantizedActivationsRef<'_>,
   w: &QuantizedMatrix,
   out: &mut [f32],
 ) -> Result<(), String> {
@@ -891,11 +1075,17 @@ fn gemm_i8_prequant_under(
   if isa != Int8Isa::Portable && isa != detect() && !kernel_present(isa) {
     return Err(format!("encoder: int8 kernel {} is not present on this CPU", isa.label()));
   }
+  if !w.serves(isa) {
+    return Err(format!(
+      "encoder: int8 kernel {} needs the unpacked weights this compact matrix dropped",
+      isa.label()
+    ));
+  }
   if rows == 0 {
     return Ok(());
   }
-  let xq = &act.codes;
-  let xs = &act.scales;
+  let xq = act.codes;
+  let xs = act.scales;
 
   let tiles = tiles_for(isa);
   let max_threads = super::forward::throughput_shards().max(1);
@@ -940,12 +1130,15 @@ fn gemm_i8_prequant_under(
       let g = rows_out.div_ceil(align);
       g >= eff_threads && (g.is_multiple_of(eff_threads) || g >= eff_threads.saturating_mul(4))
     };
-    let col_align = if balanced(tiles.nr.max(32)) {
-      tiles.nr.max(32)
-    } else if balanced(tiles.nr.max(16)) {
-      tiles.nr.max(16)
+    // `ArmSme2` shards must stay on 16-column SMOPA panel boundaries, or every shard pays
+    // the portable kernel for its unaligned head and tail.
+    let min_align = if isa == Int8Isa::ArmSme2 { 16 } else { tiles.nr };
+    let col_align = if balanced(min_align.max(32)) {
+      min_align.max(32)
+    } else if balanced(min_align.max(16)) {
+      min_align.max(16)
     } else {
-      tiles.nr
+      min_align
     };
     let n_groups = rows_out.div_ceil(col_align);
     let n_shards = eff_threads.min(n_groups).max(1);
@@ -1038,6 +1231,7 @@ fn gemm_i8_prequant_under(
 fn kernel_present(isa: Int8Isa) -> bool {
   match isa {
     Int8Isa::Portable => true,
+    Int8Isa::ArmSme2 => super::gemm_sme2::is_available(),
     #[cfg(target_arch = "aarch64")]
     Int8Isa::NeonI8mm => {
       std::arch::is_aarch64_feature_detected!("i8mm")
@@ -1063,6 +1257,7 @@ fn kernel_present(isa: Int8Isa) -> bool {
 /// Every kernel this CPU can run — the cross-kernel oracle iterates it.
 pub fn present_kernels() -> Vec<Int8Isa> {
   [
+    Int8Isa::ArmSme2,
     Int8Isa::NeonI8mm,
     Int8Isa::NeonDotprod,
     Int8Isa::Avx512Vnni,
@@ -1102,6 +1297,65 @@ unsafe fn shard_driver_cols(
   let w_scales = &w.scales;
   let w_sums = &w.sums;
   let stride = blocks * Q8_BLOCK;
+
+  #[cfg(vorpal_has_sme2)]
+  if isa == Int8Isa::ArmSme2 {
+    // SMOPA covers the 16-aligned packed panels inside `col_start..col_end`; the exact
+    // portable kernel covers the unaligned head, the ragged tail, and unpacked matrices.
+    let portable_cols = |cols: std::ops::Range<usize>| {
+      for r in 0..rows {
+        let xc_row = &x_codes[r * stride..(r + 1) * stride];
+        let xs_row = &x_scales[r * blocks..(r + 1) * blocks];
+        for col in cols.clone() {
+          let wc_row = &w_codes[col * stride..(col + 1) * stride];
+          let ws_row = &w_scales[col * blocks..(col + 1) * blocks];
+          // SAFETY: `(r, col)` lies inside this shard's exclusive `[0..rows) × [col_start..col_end)`.
+          unsafe {
+            tile_portable(
+              xc_row,
+              xs_row,
+              wc_row,
+              ws_row,
+              &[],
+              blocks,
+              out_base.add(r * ldc + col),
+              ldc,
+            );
+          }
+        }
+      }
+    };
+    let panel_start = if w.packed_sme2.is_empty() {
+      col_end
+    } else {
+      col_start.next_multiple_of(16).min(col_end)
+    };
+    let n_panels = (col_end - panel_start) / 16;
+    let panel_end = panel_start + n_panels * 16;
+    portable_cols(col_start..panel_start);
+    if n_panels > 0 {
+      let p_start = panel_start / 16;
+      let p_end = p_start + n_panels;
+      // SAFETY: `ArmSme2` availability checked before dispatch; `[panel_start..panel_end)` lies
+      // inside this shard's exclusive column range and `packed_sme2` holds `rows / 16 >= p_end` panels.
+      unsafe {
+        super::gemm_sme2::run_q8b32_panels(super::gemm_sme2::Q8b32PanelsArgs {
+          x_codes,
+          x_scales,
+          b_packed: &w.packed_sme2[p_start * blocks * 512..p_end * blocks * 512],
+          b_scales: &w.packed_sme2_scales[p_start * blocks * 16..p_end * blocks * 16],
+          blocks,
+          rows,
+          n_panels,
+          out: out_base.add(panel_start),
+          ldc,
+        });
+      }
+    }
+    portable_cols(panel_end..col_end);
+    return;
+  }
+
   let (mr, nr) = (tiles.mr, tiles.nr);
   let mut col0 = col_start;
   while col0 < col_end {
@@ -1118,17 +1372,17 @@ unsafe fn shard_driver_cols(
         let out_tile_ptr = unsafe { out_row_base.add(col) };
         #[cfg(target_arch = "aarch64")]
         if isa == Int8Isa::NeonI8mm
-          && tile_cols == 8
-          && col.is_multiple_of(8)
+          && tile_cols == 4
+          && col.is_multiple_of(4)
           && !w.packed_i8mm.is_empty()
         {
-          let p_idx = col / 8;
-          let p_codes = &w.packed_i8mm[p_idx * blocks * 256..(p_idx + 1) * blocks * 256];
-          let p_scales = &w.packed_i8mm_scales[p_idx * blocks * 8..(p_idx + 1) * blocks * 8];
-          // SAFETY: `i8mm` verified by caller; `p_codes` / `p_scales` match exact 8-col panel.
+          let p_idx = col / 4;
+          let p_codes = &w.packed_i8mm[p_idx * blocks * 128..(p_idx + 1) * blocks * 128];
+          let p_scales = &w.packed_i8mm_scales[p_idx * blocks * 4..(p_idx + 1) * blocks * 4];
+          // SAFETY: `i8mm` verified by caller; `p_codes` / `p_scales` match exact 4-col panel.
           unsafe {
             match tile_rows {
-              4 => neon::tile_i8mm_packed_4x8(
+              6 => neon::tile_i8mm_packed_6x4(
                 x_c,
                 x_s,
                 p_codes,
@@ -1137,7 +1391,16 @@ unsafe fn shard_driver_cols(
                 out_tile_ptr,
                 ldc,
               ),
-              _ => neon::tile_i8mm_packed_mx8(
+              4 => neon::tile_i8mm_packed_4x4(
+                x_c,
+                x_s,
+                p_codes,
+                p_scales,
+                blocks,
+                out_tile_ptr,
+                ldc,
+              ),
+              _ => neon::tile_i8mm_packed_mx4(
                 x_c,
                 x_s,
                 tile_rows,
@@ -1183,7 +1446,11 @@ unsafe fn shard_driver_cols(
                 for j in 0..tile_cols {
                   let wc_row = &w_c[j * stride..(j + 1) * stride];
                   let ws_row = &w_s[j * blocks..(j + 1) * blocks];
-                  let wm_row = &w_m[j * blocks..(j + 1) * blocks];
+                  let wm_row = if w_m.is_empty() {
+                    &[][..]
+                  } else {
+                    &w_m[j * blocks..(j + 1) * blocks]
+                  };
                   unsafe {
                     (tiles.corner)(
                       xc_row,
@@ -1418,12 +1685,105 @@ mod neon {
     }
   }
 
-  /// Pre-packed 4×8 `smmla` kernel: reads weights from ONE contiguous sequential
-  /// L1-friendly stream with ZERO weight transposes (`vzip`) and compact pre-packed `f32`
-  /// scale pairs widened in-register via `vcvt_f64_f32` (2× less scale traffic, bit-identical!).
+  /// Zero-spill pre-packed `6×4` `smmla` kernel: 12 `float64x2_t` accumulators + 6 `int32x4_t`
+  /// block accumulators + 4 weight vectors + 2 activation vectors = 24–26/32 vregs (eliminating
+  /// the 40-vreg stack spills of `4×8` while increasing weight reuse 1.5× over `4×4`).
   #[allow(clippy::needless_range_loop)]
   #[target_feature(enable = "neon,dotprod,i8mm")]
-  pub(super) unsafe fn tile_i8mm_packed_4x8(
+  pub(super) unsafe fn tile_i8mm_packed_6x4(
+    x_codes: &[i8],
+    x_scales: &[f32],
+    w_packed: &[i8],
+    w_scales_f32: &[f32],
+    blocks: usize,
+    out: *mut f32,
+    ldc: usize,
+  ) {
+    let stride = blocks * Q8_BLOCK;
+    debug_assert!(x_codes.len() >= 6 * stride && x_scales.len() >= 6 * blocks);
+    debug_assert!(w_packed.len() >= blocks * 128 && w_scales_f32.len() >= blocks * 4);
+
+    let mut acc_lo = [[vdupq_n_f64(0.0); 2]; 3];
+    let mut acc_hi = [[vdupq_n_f64(0.0); 2]; 3];
+    let mut w_ptr = w_packed.as_ptr();
+    let mut ws_ptr = w_scales_f32.as_ptr();
+
+    for b in 0..blocks {
+      let off = b * Q8_BLOCK;
+      let mut blk = [[vdupq_n_s32(0); 2]; 3];
+      for half in 0..2 {
+        let k = off + half * 16;
+        // Load all 4 weight vectors for this half once and reuse across 3 activation row-pairs.
+        let (w_lo0, w_hi0, w_lo1, w_hi1) = unsafe {
+          let lo0 = vld1q_s8(w_ptr);
+          let hi0 = vld1q_s8(w_ptr.add(16));
+          let lo1 = vld1q_s8(w_ptr.add(32));
+          let hi1 = vld1q_s8(w_ptr.add(48));
+          w_ptr = w_ptr.add(64);
+          (lo0, hi0, lo1, hi1)
+        };
+        for p in 0..3 {
+          let (r0, r1) = unsafe {
+            (
+              vreinterpretq_s64_s8(vld1q_s8(x_codes.as_ptr().add((2 * p) * stride + k))),
+              vreinterpretq_s64_s8(vld1q_s8(x_codes.as_ptr().add((2 * p + 1) * stride + k))),
+            )
+          };
+          let x_lo = vreinterpretq_s8_s64(vzip1q_s64(r0, r1));
+          let x_hi = vreinterpretq_s8_s64(vzip2q_s64(r0, r1));
+          unsafe {
+            std::arch::asm!(
+              "smmla {acc0:v}.4s, {a0:v}.16b, {b00:v}.16b",
+              "smmla {acc0:v}.4s, {a1:v}.16b, {b01:v}.16b",
+              "smmla {acc1:v}.4s, {a0:v}.16b, {b10:v}.16b",
+              "smmla {acc1:v}.4s, {a1:v}.16b, {b11:v}.16b",
+              acc0 = inout(vreg) blk[p][0],
+              acc1 = inout(vreg) blk[p][1],
+              a0 = in(vreg) x_lo,
+              a1 = in(vreg) x_hi,
+              b00 = in(vreg) w_lo0,
+              b01 = in(vreg) w_hi0,
+              b10 = in(vreg) w_lo1,
+              b11 = in(vreg) w_hi1,
+              options(pure, nomem, nostack)
+            );
+          }
+        }
+      }
+      let sw0 = unsafe { vcvt_f64_f32(vld1_f32(ws_ptr)) };
+      let sw1 = unsafe { vcvt_f64_f32(vld1_f32(ws_ptr.add(2))) };
+      ws_ptr = unsafe { ws_ptr.add(4) };
+
+      for p in 0..3 {
+        let sx0 = vdupq_n_f64(x_scales[(2 * p) * blocks + b] as f64);
+        let sx1 = vdupq_n_f64(x_scales[(2 * p + 1) * blocks + b] as f64);
+
+        let d0_lo = vcvtq_f64_s64(vmovl_s32(vget_low_s32(blk[p][0])));
+        let d0_hi = vcvtq_f64_s64(vmovl_high_s32(blk[p][0]));
+        acc_lo[p][0] = vaddq_f64(acc_lo[p][0], vmulq_f64(d0_lo, vmulq_f64(sx0, sw0)));
+        acc_hi[p][0] = vaddq_f64(acc_hi[p][0], vmulq_f64(d0_hi, vmulq_f64(sx1, sw0)));
+
+        let d1_lo = vcvtq_f64_s64(vmovl_s32(vget_low_s32(blk[p][1])));
+        let d1_hi = vcvtq_f64_s64(vmovl_high_s32(blk[p][1]));
+        acc_lo[p][1] = vaddq_f64(acc_lo[p][1], vmulq_f64(d1_lo, vmulq_f64(sx0, sw1)));
+        acc_hi[p][1] = vaddq_f64(acc_hi[p][1], vmulq_f64(d1_hi, vmulq_f64(sx1, sw1)));
+      }
+    }
+    for p in 0..3 {
+      let r0 = 2 * p;
+      let r1 = r0 + 1;
+      unsafe {
+        vst1_f32(out.add(r0 * ldc), vcvt_f32_f64(acc_lo[p][0]));
+        vst1_f32(out.add(r0 * ldc + 2), vcvt_f32_f64(acc_lo[p][1]));
+        vst1_f32(out.add(r1 * ldc), vcvt_f32_f64(acc_hi[p][0]));
+        vst1_f32(out.add(r1 * ldc + 2), vcvt_f32_f64(acc_hi[p][1]));
+      }
+    }
+  }
+
+  /// Zero-spill pre-packed `4×4` `smmla` kernel (18/32 live vregs).
+  #[target_feature(enable = "neon,dotprod,i8mm")]
+  pub(super) unsafe fn tile_i8mm_packed_4x4(
     x_codes: &[i8],
     x_scales: &[f32],
     w_packed: &[i8],
@@ -1434,103 +1794,95 @@ mod neon {
   ) {
     let stride = blocks * Q8_BLOCK;
     debug_assert!(x_codes.len() >= 4 * stride && x_scales.len() >= 4 * blocks);
-    debug_assert!(w_packed.len() >= blocks * 256 && w_scales_f32.len() >= blocks * 8);
+    debug_assert!(w_packed.len() >= blocks * 128 && w_scales_f32.len() >= blocks * 4);
 
-    let mut acc_lo = [[vdupq_n_f64(0.0); 4]; 2];
-    let mut acc_hi = [[vdupq_n_f64(0.0); 4]; 2];
+    let mut acc_lo = [[vdupq_n_f64(0.0); 2]; 2];
+    let mut acc_hi = [[vdupq_n_f64(0.0); 2]; 2];
     let mut w_ptr = w_packed.as_ptr();
     let mut ws_ptr = w_scales_f32.as_ptr();
 
     for b in 0..blocks {
       let off = b * Q8_BLOCK;
-      let mut blk = [[vdupq_n_s32(0); 4]; 2];
+      let mut blk = [[vdupq_n_s32(0); 2]; 2];
       for half in 0..2 {
         let k = off + half * 16;
-        let mut x_lo = [vdupq_n_s8(0); 2];
-        let mut x_hi = [vdupq_n_s8(0); 2];
-        for p in 0..2 {
-          // SAFETY: k + 16 <= stride and (2*p + 1) < 4.
+        let (w_lo0, w_hi0, w_lo1, w_hi1) = unsafe {
+          let lo0 = vld1q_s8(w_ptr);
+          let hi0 = vld1q_s8(w_ptr.add(16));
+          let lo1 = vld1q_s8(w_ptr.add(32));
+          let hi1 = vld1q_s8(w_ptr.add(48));
+          w_ptr = w_ptr.add(64);
+          (lo0, hi0, lo1, hi1)
+        };
+        for (p, blk_p) in blk.iter_mut().enumerate() {
           let (r0, r1) = unsafe {
             (
               vreinterpretq_s64_s8(vld1q_s8(x_codes.as_ptr().add((2 * p) * stride + k))),
               vreinterpretq_s64_s8(vld1q_s8(x_codes.as_ptr().add((2 * p + 1) * stride + k))),
             )
           };
-          x_lo[p] = vreinterpretq_s8_s64(vzip1q_s64(r0, r1));
-          x_hi[p] = vreinterpretq_s8_s64(vzip2q_s64(r0, r1));
-        }
-        // Sequential contiguous loads from pre-packed panel: 8 × 16B = 128B per half.
-        for q in 0..4 {
-          // SAFETY: `w_ptr` advances 32B × 4 × 2 × blocks = blocks * 256B == w_packed.len().
-          let (w_lo, w_hi) = unsafe {
-            let lo = vld1q_s8(w_ptr);
-            let hi = vld1q_s8(w_ptr.add(16));
-            w_ptr = w_ptr.add(32);
-            (lo, hi)
-          };
-          for p in 0..2 {
-            // SAFETY: `i8mm` verified by caller; register-only `smmla`.
-            unsafe {
-              std::arch::asm!(
-                "smmla {acc:v}.4s, {a0:v}.16b, {b0:v}.16b",
-                "smmla {acc:v}.4s, {a1:v}.16b, {b1:v}.16b",
-                acc = inout(vreg) blk[p][q],
-                a0 = in(vreg) x_lo[p],
-                b0 = in(vreg) w_lo,
-                a1 = in(vreg) x_hi[p],
-                b1 = in(vreg) w_hi,
-                options(pure, nomem, nostack)
-              );
-            }
+          let x_lo = vreinterpretq_s8_s64(vzip1q_s64(r0, r1));
+          let x_hi = vreinterpretq_s8_s64(vzip2q_s64(r0, r1));
+          unsafe {
+            std::arch::asm!(
+              "smmla {acc0:v}.4s, {a0:v}.16b, {b00:v}.16b",
+              "smmla {acc0:v}.4s, {a1:v}.16b, {b01:v}.16b",
+              "smmla {acc1:v}.4s, {a0:v}.16b, {b10:v}.16b",
+              "smmla {acc1:v}.4s, {a1:v}.16b, {b11:v}.16b",
+              acc0 = inout(vreg) blk_p[0],
+              acc1 = inout(vreg) blk_p[1],
+              a0 = in(vreg) x_lo,
+              a1 = in(vreg) x_hi,
+              b00 = in(vreg) w_lo0,
+              b01 = in(vreg) w_hi0,
+              b10 = in(vreg) w_lo1,
+              b11 = in(vreg) w_hi1,
+              options(pure, nomem, nostack)
+            );
           }
         }
       }
-      let sw_pairs: [float64x2_t; 4] = std::array::from_fn(|q| {
-        // SAFETY: `ws_ptr` holds 8 f32s per block (4 pairs), widened to exact f64 in registers.
-        unsafe { vcvt_f64_f32(vld1_f32(ws_ptr.add(q * 2))) }
-      });
-      // SAFETY: advances 8 f32s per block across `blocks`.
-      ws_ptr = unsafe { ws_ptr.add(8) };
+      let sw0 = unsafe { vcvt_f64_f32(vld1_f32(ws_ptr)) };
+      let sw1 = unsafe { vcvt_f64_f32(vld1_f32(ws_ptr.add(2))) };
+      ws_ptr = unsafe { ws_ptr.add(4) };
 
-      for p in 0..2 {
+      for (p, ((lo_p, hi_p), blk_p)) in acc_lo
+        .iter_mut()
+        .zip(acc_hi.iter_mut())
+        .zip(blk.iter())
+        .enumerate()
+      {
         let sx0 = vdupq_n_f64(x_scales[(2 * p) * blocks + b] as f64);
         let sx1 = vdupq_n_f64(x_scales[(2 * p + 1) * blocks + b] as f64);
-        for q in 0..4 {
-          let d_lo = vcvtq_f64_s64(vmovl_s32(vget_low_s32(blk[p][q])));
-          let d_hi = vcvtq_f64_s64(vmovl_high_s32(blk[p][q]));
-          let scale0 = vmulq_f64(sx0, sw_pairs[q]);
-          let scale1 = vmulq_f64(sx1, sw_pairs[q]);
-          acc_lo[p][q] = vaddq_f64(acc_lo[p][q], vmulq_f64(d_lo, scale0));
-          acc_hi[p][q] = vaddq_f64(acc_hi[p][q], vmulq_f64(d_hi, scale1));
-        }
+
+        let d0_lo = vcvtq_f64_s64(vmovl_s32(vget_low_s32(blk_p[0])));
+        let d0_hi = vcvtq_f64_s64(vmovl_high_s32(blk_p[0]));
+        lo_p[0] = vaddq_f64(lo_p[0], vmulq_f64(d0_lo, vmulq_f64(sx0, sw0)));
+        hi_p[0] = vaddq_f64(hi_p[0], vmulq_f64(d0_hi, vmulq_f64(sx1, sw0)));
+
+        let d1_lo = vcvtq_f64_s64(vmovl_s32(vget_low_s32(blk_p[1])));
+        let d1_hi = vcvtq_f64_s64(vmovl_high_s32(blk_p[1]));
+        lo_p[1] = vaddq_f64(lo_p[1], vmulq_f64(d1_lo, vmulq_f64(sx0, sw1)));
+        hi_p[1] = vaddq_f64(hi_p[1], vmulq_f64(d1_hi, vmulq_f64(sx1, sw1)));
       }
     }
-    for p in 0..2 {
+    for (p, (lo_p, hi_p)) in acc_lo.iter().zip(acc_hi.iter()).enumerate() {
       let r0 = 2 * p;
       let r1 = r0 + 1;
-      for q in 0..4 {
-        let c0 = 2 * q;
-        let c1 = c0 + 1;
-        let mut lo = [0.0f64; 2];
-        let mut hi = [0.0f64; 2];
-        unsafe {
-          vst1q_f64(lo.as_mut_ptr(), acc_lo[p][q]);
-          vst1q_f64(hi.as_mut_ptr(), acc_hi[p][q]);
-          *out.add(r0 * ldc + c0) = lo[0] as f32;
-          *out.add(r0 * ldc + c1) = lo[1] as f32;
-          *out.add(r1 * ldc + c0) = hi[0] as f32;
-          *out.add(r1 * ldc + c1) = hi[1] as f32;
-        }
+      unsafe {
+        vst1_f32(out.add(r0 * ldc), vcvt_f32_f64(lo_p[0]));
+        vst1_f32(out.add(r0 * ldc + 2), vcvt_f32_f64(lo_p[1]));
+        vst1_f32(out.add(r1 * ldc), vcvt_f32_f64(hi_p[0]));
+        vst1_f32(out.add(r1 * ldc + 2), vcvt_f32_f64(hi_p[1]));
       }
     }
   }
 
-  /// Pre-packed `1..=3 × 8` `smmla` tail kernel: handles small-M query tail rows (e.g.
-  /// 14-token queries = `4 + 4 + 4 + 2`) directly on `packed_i8mm` with ZERO unpacked
-  /// weight copy needed! Bit-identical to [`tile_i8mm`] and [`tile_portable`].
+  /// Pre-packed `1..=5 × 4` `smmla` tail kernel directly on 4-col `packed_i8mm` with zero
+  /// unpacked weight copy needed. Bit-identical to [`tile_i8mm`] and [`tile_portable`].
   #[allow(clippy::needless_range_loop, clippy::too_many_arguments)]
   #[target_feature(enable = "neon,dotprod,i8mm")]
-  pub(super) unsafe fn tile_i8mm_packed_mx8(
+  pub(super) unsafe fn tile_i8mm_packed_mx4(
     x_codes: &[i8],
     x_scales: &[f32],
     tile_rows: usize,
@@ -1540,22 +1892,28 @@ mod neon {
     out: *mut f32,
     ldc: usize,
   ) {
-    debug_assert!((1..=3).contains(&tile_rows));
+    debug_assert!((1..=5).contains(&tile_rows));
     let stride = blocks * Q8_BLOCK;
     let pairs = tile_rows.div_ceil(2);
-    let mut acc_lo = [[vdupq_n_f64(0.0); 4]; 2];
-    let mut acc_hi = [[vdupq_n_f64(0.0); 4]; 2];
+    let mut acc_lo = [[vdupq_n_f64(0.0); 2]; 3];
+    let mut acc_hi = [[vdupq_n_f64(0.0); 2]; 3];
     let mut w_ptr = w_packed.as_ptr();
     let mut ws_ptr = w_scales_f32.as_ptr();
     let zero_s64 = vdupq_n_s64(0);
 
     for b in 0..blocks {
       let off = b * Q8_BLOCK;
-      let mut blk = [[vdupq_n_s32(0); 4]; 2];
+      let mut blk = [[vdupq_n_s32(0); 2]; 3];
       for half in 0..2 {
         let k = off + half * 16;
-        let mut x_lo = [vdupq_n_s8(0); 2];
-        let mut x_hi = [vdupq_n_s8(0); 2];
+        let (w_lo0, w_hi0, w_lo1, w_hi1) = unsafe {
+          let lo0 = vld1q_s8(w_ptr);
+          let hi0 = vld1q_s8(w_ptr.add(16));
+          let lo1 = vld1q_s8(w_ptr.add(32));
+          let hi1 = vld1q_s8(w_ptr.add(48));
+          w_ptr = w_ptr.add(64);
+          (lo0, hi0, lo1, hi1)
+        };
         for p in 0..pairs {
           let r0_idx = 2 * p;
           let r1_idx = r0_idx + 1;
@@ -1565,74 +1923,59 @@ mod neon {
           } else {
             zero_s64
           };
-          x_lo[p] = vreinterpretq_s8_s64(vzip1q_s64(r0, r1));
-          x_hi[p] = vreinterpretq_s8_s64(vzip2q_s64(r0, r1));
-        }
-        for q in 0..4 {
-          let (w_lo, w_hi) = unsafe {
-            let lo = vld1q_s8(w_ptr);
-            let hi = vld1q_s8(w_ptr.add(16));
-            w_ptr = w_ptr.add(32);
-            (lo, hi)
-          };
-          for p in 0..pairs {
-            unsafe {
-              std::arch::asm!(
-                "smmla {acc:v}.4s, {a0:v}.16b, {b0:v}.16b",
-                "smmla {acc:v}.4s, {a1:v}.16b, {b1:v}.16b",
-                acc = inout(vreg) blk[p][q],
-                a0 = in(vreg) x_lo[p],
-                b0 = in(vreg) w_lo,
-                a1 = in(vreg) x_hi[p],
-                b1 = in(vreg) w_hi,
-                options(pure, nomem, nostack)
-              );
-            }
+          let x_lo = vreinterpretq_s8_s64(vzip1q_s64(r0, r1));
+          let x_hi = vreinterpretq_s8_s64(vzip2q_s64(r0, r1));
+          unsafe {
+            std::arch::asm!(
+              "smmla {acc0:v}.4s, {a0:v}.16b, {b00:v}.16b",
+              "smmla {acc0:v}.4s, {a1:v}.16b, {b01:v}.16b",
+              "smmla {acc1:v}.4s, {a0:v}.16b, {b10:v}.16b",
+              "smmla {acc1:v}.4s, {a1:v}.16b, {b11:v}.16b",
+              acc0 = inout(vreg) blk[p][0],
+              acc1 = inout(vreg) blk[p][1],
+              a0 = in(vreg) x_lo,
+              a1 = in(vreg) x_hi,
+              b00 = in(vreg) w_lo0,
+              b01 = in(vreg) w_hi0,
+              b10 = in(vreg) w_lo1,
+              b11 = in(vreg) w_hi1,
+              options(pure, nomem, nostack)
+            );
           }
         }
       }
-      let sw_pairs: [float64x2_t; 4] =
-        std::array::from_fn(|q| unsafe { vcvt_f64_f32(vld1_f32(ws_ptr.add(q * 2))) });
-      ws_ptr = unsafe { ws_ptr.add(8) };
+      let sw0 = unsafe { vcvt_f64_f32(vld1_f32(ws_ptr)) };
+      let sw1 = unsafe { vcvt_f64_f32(vld1_f32(ws_ptr.add(2))) };
+      ws_ptr = unsafe { ws_ptr.add(4) };
 
       for p in 0..pairs {
         let r0_idx = 2 * p;
         let r1_idx = r0_idx + 1;
         let sx0 = vdupq_n_f64(x_scales[r0_idx * blocks + b] as f64);
-        let sx1 = if r1_idx < tile_rows {
-          vdupq_n_f64(x_scales[r1_idx * blocks + b] as f64)
-        } else {
-          vdupq_n_f64(0.0)
-        };
-        for q in 0..4 {
-          let d_lo = vcvtq_f64_s64(vmovl_s32(vget_low_s32(blk[p][q])));
-          let d_hi = vcvtq_f64_s64(vmovl_high_s32(blk[p][q]));
-          acc_lo[p][q] = vaddq_f64(acc_lo[p][q], vmulq_f64(d_lo, vmulq_f64(sx0, sw_pairs[q])));
-          if r1_idx < tile_rows {
-            acc_hi[p][q] = vaddq_f64(acc_hi[p][q], vmulq_f64(d_hi, vmulq_f64(sx1, sw_pairs[q])));
-          }
+        let d0_lo = vcvtq_f64_s64(vmovl_s32(vget_low_s32(blk[p][0])));
+        let d1_lo = vcvtq_f64_s64(vmovl_s32(vget_low_s32(blk[p][1])));
+        acc_lo[p][0] = vaddq_f64(acc_lo[p][0], vmulq_f64(d0_lo, vmulq_f64(sx0, sw0)));
+        acc_lo[p][1] = vaddq_f64(acc_lo[p][1], vmulq_f64(d1_lo, vmulq_f64(sx0, sw1)));
+        if r1_idx < tile_rows {
+          let sx1 = vdupq_n_f64(x_scales[r1_idx * blocks + b] as f64);
+          let d0_hi = vcvtq_f64_s64(vmovl_high_s32(blk[p][0]));
+          let d1_hi = vcvtq_f64_s64(vmovl_high_s32(blk[p][1]));
+          acc_hi[p][0] = vaddq_f64(acc_hi[p][0], vmulq_f64(d0_hi, vmulq_f64(sx1, sw0)));
+          acc_hi[p][1] = vaddq_f64(acc_hi[p][1], vmulq_f64(d1_hi, vmulq_f64(sx1, sw1)));
         }
       }
     }
     for p in 0..pairs {
       let r0 = 2 * p;
       let r1 = r0 + 1;
-      for q in 0..4 {
-        let c0 = 2 * q;
-        let c1 = c0 + 1;
-        let mut lo = [0.0f64; 2];
+      unsafe {
+        vst1_f32(out.add(r0 * ldc), vcvt_f32_f64(acc_lo[p][0]));
+        vst1_f32(out.add(r0 * ldc + 2), vcvt_f32_f64(acc_lo[p][1]));
+      }
+      if r1 < tile_rows {
         unsafe {
-          vst1q_f64(lo.as_mut_ptr(), acc_lo[p][q]);
-          *out.add(r0 * ldc + c0) = lo[0] as f32;
-          *out.add(r0 * ldc + c1) = lo[1] as f32;
-        }
-        if r1 < tile_rows {
-          let mut hi = [0.0f64; 2];
-          unsafe {
-            vst1q_f64(hi.as_mut_ptr(), acc_hi[p][q]);
-            *out.add(r1 * ldc + c0) = hi[0] as f32;
-            *out.add(r1 * ldc + c1) = hi[1] as f32;
-          }
+          vst1_f32(out.add(r1 * ldc), vcvt_f32_f64(acc_hi[p][0]));
+          vst1_f32(out.add(r1 * ldc + 2), vcvt_f32_f64(acc_hi[p][1]));
         }
       }
     }
@@ -1866,9 +2209,20 @@ mod tests {
     let mut seed = 0x2545_F491_4F6C_DD1Du64;
     let kernels = present_kernels();
     eprintln!("int8 group-32 kernels present: {kernels:?} (default {:?})", detect());
-    for &(rows, dim_in, rows_out) in
-      &[(8, 64, 8), (7, 64, 9), (9, 37, 6), (1, 5, 1), (13, 768, 30), (3, 3072, 5), (5, 130, 3)]
-    {
+    for &(rows, dim_in, rows_out) in &[
+      (8, 64, 8),
+      (7, 64, 9),
+      (9, 37, 6),
+      (1, 5, 1),
+      (13, 768, 30),
+      (3, 3072, 5),
+      (5, 130, 3),
+      (29, 128, 37),
+      (12, 768, 64),
+      (12, 64, 1),
+      (25, 64, 1),
+      (2, 30_000, 150),
+    ] {
       let mut x = vec![0.0f32; rows * dim_in];
       let mut wf = vec![0.0f32; rows_out * dim_in];
       fill(&mut seed, &mut x);
@@ -1966,5 +2320,95 @@ mod tests {
     gemm_i8(&x, &loaded[0].fc11, &mut mmap_out).unwrap();
     assert_eq!(bits(&mem_out), bits(&mmap_out), "mmap cached i8 diverged from in-memory");
     let _ = fs::remove_file(&path);
+  }
+
+  #[test]
+  fn compact_matrix_runs_exactly_or_refuses_under_every_present_kernel() {
+    let mut seed = 0x0C0A_11AC_7E57_0001u64;
+    let dim_in = 64usize;
+    let ragged = [1usize, 2, 13]
+      .into_iter()
+      .flat_map(|rows| [1usize, 2, 3, 5, 15].map(|rows_out| (rows, rows_out)));
+    for (rows, rows_out) in std::iter::once((4usize, 20usize)).chain(ragged) {
+      let shape = format!("{rows}×{dim_in}×{rows_out}");
+      let mut x = vec![0.0f32; rows * dim_in];
+      let mut wf = vec![0.0f32; rows_out * dim_in];
+      fill(&mut seed, &mut x);
+      fill(&mut seed, &mut wf);
+      let full = QuantizedMatrix::quantize(&wf, rows_out, dim_in).unwrap();
+      let compact = QuantizedMatrix::quantize_compact(&wf, rows_out, dim_in).unwrap();
+      let want = reference(&x, &full);
+
+      let mut got = vec![f32::NAN; rows * rows_out];
+      gemm_i8(&x, &compact, &mut got).unwrap();
+      assert_eq!(bits(&got), bits(&want), "detected kernel on the compact {shape} matrix");
+
+      for isa in present_kernels() {
+        let mut got = vec![f32::NAN; rows * rows_out];
+        match gemm_i8_under(isa, &x, &compact, &mut got) {
+          Ok(()) => assert_eq!(bits(&got), bits(&want), "{isa:?} on the compact {shape} matrix"),
+          Err(_) => assert_ne!(isa, detect(), "the detected kernel must run its compact {shape} matrix"),
+        }
+      }
+      let mut got = vec![f32::NAN; rows * rows_out];
+      let portable = gemm_i8_under(Int8Isa::Portable, &x, &compact, &mut got);
+      if compact.codes.is_empty() {
+        assert!(
+          portable.is_err(),
+          "the portable kernel reads only the unpacked codes this compact {shape} matrix dropped"
+        );
+      } else {
+        portable.unwrap();
+        assert_eq!(bits(&got), bits(&want), "portable on the compact {shape} matrix that kept its codes");
+      }
+    }
+  }
+
+  #[test]
+  fn every_present_kernel_runs_a_cache_reloaded_full_layer_bit_identically() {
+    let mut seed = 0x5AE2_CAC4_E000_0003u64;
+    // Ragged shapes: 120/40/72 output rows end mid-SME2 panel; fc2's 72 inputs end mid-block.
+    let (dim, inner) = (40usize, 72usize);
+    let mut mk = |rows: usize, cols: usize| {
+      let mut v = vec![0.0f32; rows * cols];
+      fill(&mut seed, &mut v);
+      QuantizedMatrix::quantize(&v, rows, cols).unwrap()
+    };
+    let layer = Int8Layer {
+      wqkv: mk(3 * dim, dim),
+      out_proj: mk(dim, dim),
+      fc11: mk(inner, dim),
+      fc12: mk(inner, dim),
+      fc2: mk(dim, inner),
+    };
+    let path =
+      std::env::temp_dir().join(format!("vorpal-q8-cache-full-{}.bin", std::process::id()));
+    let ident = 0x0F0E_0D0C_0B0A_0908_0706_0504_0302_0100u128;
+    save_int8_cache(&path, ident, dim, inner, std::slice::from_ref(&layer)).unwrap();
+    let loaded = load_int8_cache(&path, ident, 1, dim, inner);
+    let _ = fs::remove_file(&path);
+    let loaded = loaded.expect("full-layer cache loads");
+
+    let pick: [fn(&Int8Layer) -> &QuantizedMatrix; 5] =
+      [|l| &l.wqkv, |l| &l.out_proj, |l| &l.fc11, |l| &l.fc12, |l| &l.fc2];
+    for rows in [1usize, 12, 13, 25] {
+      for get in pick {
+        let (mem, mapped) = (get(&layer), get(&loaded[0]));
+        let mut x = vec![0.0f32; rows * mem.cols()];
+        fill(&mut seed, &mut x);
+        let want = reference(&x, mem);
+        for isa in present_kernels() {
+          let mut got = vec![f32::NAN; rows * mem.rows()];
+          gemm_i8_under(isa, &x, mapped, &mut got).unwrap();
+          assert_eq!(
+            bits(&got),
+            bits(&want),
+            "{isa:?} on the reloaded {}×{} matrix, {rows} rows",
+            mem.rows(),
+            mem.cols()
+          );
+        }
+      }
+    }
   }
 }

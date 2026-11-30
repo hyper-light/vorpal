@@ -60,6 +60,34 @@ pub(crate) struct QuantQuery {
   pub prefix_energy_dominant: bool,
 }
 
+/// Relative error bound of the f32 score `snorm + q.snorm - 2·scale·q.scale·dot`, plus the
+/// f64-to-f32 cast of a bound on it: at most five roundings of unit `u = 2⁻²⁴` against the sum
+/// of the term magnitudes (Higham, *Accuracy and Stability of Numerical Algorithms*, §3.1),
+/// so `8u` is a strict cover.
+const F32_SCORE_ROUNDING: f64 = 8.0 * (f32::EPSILON as f64 / 2.0);
+
+/// Lower bound on the f32 score `snorm + query.snorm - 2·scale·query.scale·dot` of a row
+/// whose dot over the first `prefix` coordinates is `dot_pre`. Cauchy-Schwarz bounds the
+/// suffix cross term by `suffix_norm · query.suffix_norm` (`2.000_02` absorbs the stored
+/// norms' own rounding), and [`F32_SCORE_ROUNDING`] keeps the bound at or below the f32
+/// score, so pruning on `lb > worst` skips only rows strictly worse than `worst`, never a
+/// tie or a closer row.
+#[inline]
+pub(crate) fn prefix_lower_bound(
+  snorm: f32,
+  scale: f32,
+  suffix_norm: f32,
+  dot_pre: i32,
+  query: &QuantQuery,
+) -> f32 {
+  let snorm = snorm as f64;
+  let q_snorm = query.snorm as f64;
+  let cross_pre = 2.0 * scale as f64 * query.scale as f64 * dot_pre as f64;
+  let cross_suf = 2.000_02 * suffix_norm as f64 * query.suffix_norm as f64;
+  let magnitude = snorm.abs() + q_snorm.abs() + cross_pre.abs() + cross_suf;
+  (snorm + q_snorm - cross_pre - cross_suf - F32_SCORE_ROUNDING * magnitude) as f32
+}
+
 /// Quantize one row: `scale = max|x| / 127`, codes rounded to nearest. Exactly reversible
 /// ordering-wise for the common case; the all-zero row gets scale 0 and a zero self term.
 /// Deterministic random rotation (RaBitQ-style fast JL transform): three rounds of
@@ -211,14 +239,17 @@ impl QuantMatrix {
       .zip(snorm.par_iter_mut())
       .zip(suffix_norm.par_iter_mut())
       .enumerate()
-      .for_each(|(i, (((row_codes, scale), self_term), suf))| {
-        let mut row = vec![0.0f32; dim];
-        fill(i, &mut row);
-        let (s, sn) = quantize_row(&row, &mut row_codes[..dim]);
-        *scale = s;
-        *self_term = sn;
-        *suf = suffix_norm_of(row_codes, s, prefix);
-      });
+      .for_each_init(
+        || vec![0.0f32; dim],
+        |row, (i, (((row_codes, scale), self_term), suf))| {
+          row.fill(0.0);
+          fill(i, row);
+          let (s, sn) = quantize_row(row, &mut row_codes[..dim]);
+          *scale = s;
+          *self_term = sn;
+          *suf = suffix_norm_of(row_codes, s, prefix);
+        },
+      );
     Self {
       dim,
       padded,
@@ -365,9 +396,9 @@ impl QuantMatrix {
     self.snorm[i as usize] + query.snorm - 2.0 * self.scales[i as usize] * query.scale * dot as f32
   }
 
-  /// Four-row batched prefix dot + proven Cauchy–Schwarz lower bound on `dist_to_query`.
-  /// Guaranteed `lb[k] <= dist_to_query(rows[k], query)` (with 1e-5 rounding headroom in
-  /// f64), so any row with `lb[k] > heap_threshold` is strictly impossible to enter top-k.
+  /// Four-row batched prefix dot + [`prefix_lower_bound`] per row: `lb[k]` never exceeds
+  /// `dist_to_query(rows[k], query)`, so any row with `lb[k] > heap_threshold` is strictly
+  /// impossible to enter top-k.
   #[inline]
   pub fn dist_to_query_prefix_lb_x4(&self, rows: [u32; 4], query: &QuantQuery) -> ([i32; 4], [f32; 4]) {
     let p = self.prefix;
@@ -381,30 +412,22 @@ impl QuantMatrix {
       ],
       qp,
     );
-    let qn = query.snorm as f64;
-    let qs = query.scale as f64;
-    let q_suf = query.suffix_norm as f64;
     let mut lbs = [0.0f32; 4];
     for k in 0..4 {
       let i = rows[k] as usize;
-      let lb = self.snorm[i] as f64 + qn
-        - 2.0 * self.scales[i] as f64 * qs * dots[k] as f64
-        - 2.000_02 * self.suffix_norm[i] as f64 * q_suf;
-      lbs[k] = lb as f32;
+      lbs[k] = prefix_lower_bound(self.snorm[i], self.scales[i], self.suffix_norm[i], dots[k], query);
     }
     (dots, lbs)
   }
 
-  /// Single-row prefix dot + proven Cauchy–Schwarz lower bound on `dist_to_query`.
+  /// Single-row prefix dot + [`prefix_lower_bound`] on `dist_to_query`.
   #[inline]
   pub fn dist_to_query_prefix_lb(&self, row: u32, query: &QuantQuery) -> (i32, f32) {
     let p = self.prefix;
     let dot_pre = dot_i8(&self.row_codes(row)[..p], &query.codes[..p]);
     let i = row as usize;
-    let lb = self.snorm[i] as f64 + query.snorm as f64
-      - 2.0 * self.scales[i] as f64 * query.scale as f64 * dot_pre as f64
-      - 2.000_02 * self.suffix_norm[i] as f64 * query.suffix_norm as f64;
-    (dot_pre, lb as f32)
+    let lb = prefix_lower_bound(self.snorm[i], self.scales[i], self.suffix_norm[i], dot_pre, query);
+    (dot_pre, lb)
   }
 
   /// Complete an exact `dist_to_query` evaluation from a survivor's prefix dot `dot_pre`.
@@ -428,6 +451,20 @@ pub(crate) trait QuantSpace: Sync {
   fn dist_sq(&self, a: u32, b: u32) -> f32;
   fn dist_sq_x4(&self, rows: [u32; 4], q: u32) -> [f32; 4];
   fn prefetch_row(&self, i: u32);
+  /// Hash of row `i`'s stored representation: its codes plus every per-row scalar the
+  /// distance reads. Equal rows hash equal.
+  fn row_hash(&self, i: u32) -> u64;
+  /// Whether rows `a` and `b` store identical representations (so every distance from
+  /// either is identical).
+  fn same_row(&self, a: u32, b: u32) -> bool;
+}
+
+fn hash_row(codes: &[impl std::hash::Hash], scalars: [f32; 2]) -> u64 {
+  use std::hash::{Hash, Hasher};
+  let mut h = std::hash::DefaultHasher::new();
+  codes.hash(&mut h);
+  scalars.map(f32::to_bits).hash(&mut h);
+  h.finish()
 }
 
 impl QuantSpace for QuantMatrix {
@@ -474,6 +511,18 @@ impl QuantSpace for QuantMatrix {
   #[inline]
   fn prefetch_row(&self, i: u32) {
     QuantMatrix::prefetch_row(self, i);
+  }
+
+  fn row_hash(&self, i: u32) -> u64 {
+    let i = i as usize;
+    hash_row(self.row_codes(i as u32), [self.scales[i], self.snorm[i]])
+  }
+
+  fn same_row(&self, a: u32, b: u32) -> bool {
+    let (ai, bi) = (a as usize, b as usize);
+    self.row_codes(a) == self.row_codes(b)
+      && self.scales[ai].to_bits() == self.scales[bi].to_bits()
+      && self.snorm[ai].to_bits() == self.snorm[bi].to_bits()
   }
 }
 
@@ -541,14 +590,17 @@ impl QuantMatrixQ4 {
       .zip(scales.par_iter_mut())
       .zip(snorm.par_iter_mut())
       .enumerate()
-      .for_each(|(i, ((row_codes, scale), self_term))| {
-        let mut row = vec![0.0f32; padded];
-        fill(i, &mut row[..dim]);
-        rotate_row(&mut row);
-        let (s, sn) = quantize_rotated_row_q4(&row, row_codes);
-        *scale = s;
-        *self_term = sn;
-      });
+      .for_each_init(
+        || vec![0.0f32; padded],
+        |row, (i, ((row_codes, scale), self_term))| {
+          row.fill(0.0);
+          fill(i, &mut row[..dim]);
+          rotate_row(row);
+          let (s, sn) = quantize_rotated_row_q4(row, row_codes);
+          *scale = s;
+          *self_term = sn;
+        },
+      );
     Self {
       dim,
       padded,
@@ -773,6 +825,18 @@ impl QuantSpace for QuantMatrixQ4 {
   fn prefetch_row(&self, i: u32) {
     QuantMatrixQ4::prefetch_row(self, i);
   }
+
+  fn row_hash(&self, i: u32) -> u64 {
+    let i = i as usize;
+    hash_row(self.row_codes(i as u32), [self.scales[i], self.snorm[i]])
+  }
+
+  fn same_row(&self, a: u32, b: u32) -> bool {
+    let (ai, bi) = (a as usize, b as usize);
+    self.row_codes(a) == self.row_codes(b)
+      && self.scales[ai].to_bits() == self.scales[bi].to_bits()
+      && self.snorm[ai].to_bits() == self.snorm[bi].to_bits()
+  }
 }
 
 /// Exact unique analytical Lloyd-Max fixed point `t*` for the 2-bit odd-integer symmetric
@@ -956,15 +1020,18 @@ impl QuantMatrixRBQ2 {
       .zip(inv_y_norm.par_iter_mut())
       .zip(err_norm.par_iter_mut())
       .enumerate()
-      .for_each(|(i, (((row_codes, ody), iyn), err))| {
-        let mut row = vec![0.0f32; padded];
-        fill(i, &mut row[..dim]);
-        rotate_row(&mut row);
-        let (c, inv, e) = quantize_rotated_row_rbq2(&row, row_codes);
-        *ody = c;
-        *iyn = inv;
-        *err = e;
-      });
+      .for_each_init(
+        || vec![0.0f32; padded],
+        |row, (i, (((row_codes, ody), iyn), err))| {
+          row.fill(0.0);
+          fill(i, &mut row[..dim]);
+          rotate_row(row);
+          let (c, inv, e) = quantize_rotated_row_rbq2(row, row_codes);
+          *ody = c;
+          *iyn = inv;
+          *err = e;
+        },
+      );
     Self {
       dim,
       padded,
@@ -1194,6 +1261,18 @@ impl QuantSpace for QuantMatrixRBQ2 {
   fn prefetch_row(&self, i: u32) {
     QuantMatrixRBQ2::prefetch_row(self, i);
   }
+
+  fn row_hash(&self, i: u32) -> u64 {
+    let i = i as usize;
+    hash_row(self.row_codes(i as u32), [self.o_dot_y[i], self.inv_y_norm[i]])
+  }
+
+  fn same_row(&self, a: u32, b: u32) -> bool {
+    let (ai, bi) = (a as usize, b as usize);
+    self.row_codes(a) == self.row_codes(b)
+      && self.o_dot_y[ai].to_bits() == self.o_dot_y[bi].to_bits()
+      && self.inv_y_norm[ai].to_bits() == self.inv_y_norm[bi].to_bits()
+  }
 }
 
 /// Co-Located **Starling** 2-bit RaBitQ+ Node Store (`ANN8`, Wave C2):
@@ -1422,7 +1501,8 @@ unsafe fn dot_rbq2_i8_sdot(packed: &[u8], q_lanes: [&[i8]; 4], q_sum: i32) -> i3
   let mut pq3 = q_lanes[3].as_ptr();
   let mut steps = packed.len() / 16;
   let acc: i32;
-  // SAFETY: pointers stay within equal 16-multiple slices; loads only, no stack use.
+  // SAFETY: pointers stay within equal 16-multiple slices (zero steps load nothing);
+  // loads only, no stack use.
   unsafe {
     std::arch::asm!(
       ".arch_extension dotprod",
@@ -1431,6 +1511,7 @@ unsafe fn dot_rbq2_i8_sdot(packed: &[u8], q_lanes: [&[i8]; 4], q_sum: i32) -> i3
       "movi v2.4s, #0",
       "movi v3.4s, #0",
       "movi v20.16b, #3",
+      "cbz {steps}, 3f",
       "2:",
       "ldr q4, [{pa}], #16",
       "ldr q5, [{pq0}], #16",
@@ -1449,6 +1530,7 @@ unsafe fn dot_rbq2_i8_sdot(packed: &[u8], q_lanes: [&[i8]; 4], q_sum: i32) -> i3
       "sdot v3.4s, v21.16b, v16.16b",
       "subs {steps}, {steps}, #1",
       "b.ne 2b",
+      "3:",
       "add v0.4s, v0.4s, v1.4s",
       "add v2.4s, v2.4s, v3.4s",
       "add v0.4s, v0.4s, v2.4s",
@@ -1485,7 +1567,8 @@ unsafe fn dot_rbq2_i8_sdot_x4(packed: [&[u8]; 4], q_lanes: [&[i8]; 4], q_sum: i3
   let mut pq3 = q_lanes[3].as_ptr();
   let mut steps = q_lanes[0].len() / 16;
   let (a0, a1, a2, a3): (i32, i32, i32, i32);
-  // SAFETY: pointers stay within equal 16-multiple slices; loads only, no stack use.
+  // SAFETY: pointers stay within equal 16-multiple slices (zero steps load nothing);
+  // loads only, no stack use.
   unsafe {
     std::arch::asm!(
       ".arch_extension dotprod",
@@ -1494,6 +1577,7 @@ unsafe fn dot_rbq2_i8_sdot_x4(packed: [&[u8]; 4], q_lanes: [&[i8]; 4], q_sum: i3
       "movi v2.4s, #0",
       "movi v3.4s, #0",
       "movi v20.16b, #3",
+      "cbz {steps}, 3f",
       "2:",
       "ldr q4, [{pq0}], #16",
       "ldr q5, [{pq1}], #16",
@@ -1549,6 +1633,7 @@ unsafe fn dot_rbq2_i8_sdot_x4(packed: [&[u8]; 4], q_lanes: [&[i8]; 4], q_sum: i3
       "sdot v3.4s, v24.16b, v7.16b",
       "subs {steps}, {steps}, #1",
       "b.ne 2b",
+      "3:",
       "addv s0, v0.4s",
       "addv s1, v1.4s",
       "addv s2, v2.4s",
@@ -1827,7 +1912,8 @@ unsafe fn dot_q4_i8_sdot(packed: &[u8], q_even: &[i8], q_odd: &[i8]) -> i32 {
   let mut po = q_odd.as_ptr();
   let mut steps = packed.len() / 16;
   let acc: i32;
-  // SAFETY: pointers stay within equal 16-multiple slices; loads only, no stack use.
+  // SAFETY: pointers stay within equal 16-multiple slices (zero steps load nothing);
+  // loads only, no stack use.
   unsafe {
     std::arch::asm!(
       ".arch_extension dotprod",
@@ -1835,6 +1921,7 @@ unsafe fn dot_q4_i8_sdot(packed: &[u8], q_even: &[i8], q_odd: &[i8]) -> i32 {
       "movi v1.4s, #0",
       "movi v20.16b, #15",
       "movi v21.16b, #8",
+      "cbz {steps}, 3f",
       "2:",
       "ldr q4, [{pa}], #16",
       "ldr q5, [{pe}], #16",
@@ -1847,6 +1934,7 @@ unsafe fn dot_q4_i8_sdot(packed: &[u8], q_even: &[i8], q_odd: &[i8]) -> i32 {
       "sdot v1.4s, v8.16b, v6.16b",
       "subs {steps}, {steps}, #1",
       "b.ne 2b",
+      "3:",
       "add v0.4s, v0.4s, v1.4s",
       "addv s0, v0.4s",
       "fmov {acc:w}, s0",
@@ -1875,7 +1963,8 @@ unsafe fn dot_q4_i8_sdot_x4(packed: [&[u8]; 4], q_even: &[i8], q_odd: &[i8]) -> 
   let mut po = q_odd.as_ptr();
   let mut steps = q_even.len() / 16;
   let (a0, a1, a2, a3): (i32, i32, i32, i32);
-  // SAFETY: pointers stay within equal 16-multiple slices; loads only, no stack use.
+  // SAFETY: pointers stay within equal 16-multiple slices (zero steps load nothing);
+  // loads only, no stack use.
   unsafe {
     std::arch::asm!(
       ".arch_extension dotprod",
@@ -1885,6 +1974,7 @@ unsafe fn dot_q4_i8_sdot_x4(packed: [&[u8]; 4], q_even: &[i8], q_odd: &[i8]) -> 
       "movi v3.4s, #0",
       "movi v20.16b, #15",
       "movi v21.16b, #8",
+      "cbz {steps}, 3f",
       "2:",
       "ldr q4, [{pe}], #16",
       "ldr q5, [{po}], #16",
@@ -1922,6 +2012,7 @@ unsafe fn dot_q4_i8_sdot_x4(packed: [&[u8]; 4], q_even: &[i8], q_odd: &[i8]) -> 
       "sdot v3.4s, v19.16b, v5.16b",
       "subs {steps}, {steps}, #1",
       "b.ne 2b",
+      "3:",
       "addv s0, v0.4s",
       "addv s1, v1.4s",
       "addv s2, v2.4s",
@@ -2004,7 +2095,8 @@ unsafe fn dot_i8_sdot_x4(a: [&[i8]; 4], b: &[i8]) -> [i32; 4] {
   let mut pb = b.as_ptr();
   let mut steps = b.len() / 16;
   let (acc0, acc1, acc2, acc3): (i32, i32, i32, i32);
-  // SAFETY: pointers stay within the equal-length slices (steps·16 == len); loads only.
+  // SAFETY: pointers stay within the equal-length slices (steps·16 == len; zero steps load
+  // nothing); loads only.
   unsafe {
     std::arch::asm!(
       ".arch_extension dotprod",
@@ -2012,6 +2104,7 @@ unsafe fn dot_i8_sdot_x4(a: [&[i8]; 4], b: &[i8]) -> [i32; 4] {
       "movi v1.4s, #0",
       "movi v2.4s, #0",
       "movi v3.4s, #0",
+      "cbz {steps}, 3f",
       "2:",
       "ldr q4, [{pb}], #16",
       "ldr q5, [{p0}], #16",
@@ -2024,6 +2117,7 @@ unsafe fn dot_i8_sdot_x4(a: [&[i8]; 4], b: &[i8]) -> [i32; 4] {
       "sdot v3.4s, v16.16b, v4.16b",
       "subs {steps}, {steps}, #1",
       "b.ne 2b",
+      "3:",
       "addv s0, v0.4s",
       "addv s1, v1.4s",
       "addv s2, v2.4s",
@@ -2253,6 +2347,54 @@ unsafe fn dot_i8_neon(a: &[i8], b: &[i8]) -> i32 {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn every_dot_kernel_returns_zero_on_zero_length_rows() {
+    let codes: &[i8] = &[];
+    let packed: &[u8] = &[];
+    assert_eq!(dot_i8(codes, codes), 0);
+    assert_eq!(dot_i8_x4([codes; 4], codes), [0; 4]);
+    assert_eq!(dot_q4_i8(packed, codes, codes), 0);
+    assert_eq!(dot_q4_i8_x4([packed; 4], codes, codes), [0; 4]);
+    assert_eq!(dot_rbq2_i8(packed, [codes; 4], 0), 0);
+    assert_eq!(dot_rbq2_i8_x4([packed; 4], [codes; 4], 0), [0; 4]);
+  }
+
+  /// Rows that differ from the query by a few ULPs in one prefix coordinate: the exact
+  /// score sits within f32 rounding of the bound, where an unmargined bound overshoots.
+  #[test]
+  fn prefix_lower_bound_never_exceeds_the_f32_score_on_near_ties() {
+    let (dim, n) = (128usize, 512usize);
+    let mut violations = Vec::new();
+    for trial in 0..8u64 {
+      let mut state = trial + 233;
+      let mut query = vec![0.0f32; dim];
+      for x in &mut query[..dim / 2] {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        *x = (state >> 40) as f32 / 16_777_216.0 - 0.5;
+      }
+      let quant = QuantMatrix::from_rows(n, dim, |i, row: &mut [f32]| {
+        row.copy_from_slice(&query);
+        let c = i % (dim / 2);
+        row[c] = f32::from_bits(row[c].to_bits().wrapping_add((i * 197 % 2000) as u32));
+      });
+      assert!(quant.prefix_len() > 0, "fixture must exercise the prefix bound");
+      let q = quant.quantize_query(&query);
+      for start in (0..n as u32).step_by(4) {
+        let rows = [start, start + 1, start + 2, start + 3];
+        let (dots, lbs) = quant.dist_to_query_prefix_lb_x4(rows, &q);
+        for k in 0..4 {
+          let (dot_pre, lb) = quant.dist_to_query_prefix_lb(rows[k], &q);
+          assert_eq!((dot_pre, lb.to_bits()), (dots[k], lbs[k].to_bits()));
+          let score = quant.dist_to_query(rows[k], &q);
+          if lb > score {
+            violations.push((trial, rows[k], lb, score));
+          }
+        }
+      }
+    }
+    assert!(violations.is_empty(), "bound above the f32 score: {violations:?}");
+  }
 
   #[test]
   fn simd_and_scalar_agree_exactly() {

@@ -96,5 +96,12 @@ migration, policy #1). The format is a property of a generation, never mixed wit
 The ANN tier itself (`ann.bin` + `ann.files` + `ann.stamp`) is freshness-gated by the
 node-segment stamp and the persisted model provenance rather than a standalone format
 version: any mismatch routes queries to the exact fallback until a re-warm rebuilds it.
+`ann.bin` carries an explicit 4-byte format magic in its 48-byte header:
+
+- `ANN6` (`0x414E4E36`) — `FlatExact`, `FlatQuantized`, and `Vamana` (per-row i8 codes + CSR graph + CSLS hubness + suffix norms)
+- `ANN7` (`0x414E4E37`) — `VamanaQ4` (4-bit RaBitQ-rotated packed codes + BFS/community order)
+- `ANN8` (`0x414E4E38`) — `VamanaRBQ2` (co-located Starling 2-bit RaBitQ+ node records + oracle-verified patience early stop)
+- `ANN9` (`0x414E4E39`) — `IvfI8` (streaming 2-level hierarchical IVF over contiguous per-row i8 posting lists, ascending `ids` + O(1) `orig_to_posting`, build-calibrated `default_nprobe` and `default_probe_coarse` measured against in-distribution and midpoint out-of-distribution probes at the production `take = 100` depth, optional SOAR boundary replication)
+
 The reference spill (`.refs.spill`) is process-private scratch — created, read once, and
 deleted within a single build; it is deliberately unversioned and never persisted.

@@ -4706,6 +4706,7 @@ name = "vorpal-ann"
 version = "0.11.0"
 dependencies = [
  "bytemuck",
+ "cc",
  "rayon",
  "serde_json",
  "unicode-normalization",
