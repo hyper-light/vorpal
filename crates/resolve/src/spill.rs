@@ -29,6 +29,10 @@ pub(crate) const RECORD: usize = 39;
 /// References per read chunk (~1 MB in flight per chunk).
 pub const SPILL_CHUNK: usize = 32_768;
 
+/// Buffer bytes for spill reads and writes: one read chunk of records, so each side moves
+/// a chunk per syscall.
+const SPILL_IO_BYTES: usize = SPILL_CHUNK * RECORD;
+
 fn kind_tag(kind: RefKind) -> u8 {
   match kind {
     RefKind::Call => 0,
@@ -119,7 +123,7 @@ impl<'i> RefSpillWriter<'i> {
   pub fn create(interner: &'i Interner, path: &Path) -> io::Result<Self> {
     Ok(Self {
       interner,
-      out: BufWriter::new(File::create(path)?),
+      out: BufWriter::with_capacity(SPILL_IO_BYTES, File::create(path)?),
       path: path.to_path_buf(),
       count: 0,
       qualified_imports: Vec::new(),
@@ -183,7 +187,7 @@ impl<'i> RefSpill<'i> {
   /// but sequential `read_exact`s.
   pub fn raw_chunks(&self) -> io::Result<RefSpillRawChunks> {
     Ok(RefSpillRawChunks {
-      reader: BufReader::with_capacity(1 << 20, File::open(&self.path)?),
+      reader: BufReader::with_capacity(SPILL_IO_BYTES, File::open(&self.path)?),
       remaining: self.count,
     })
   }
@@ -202,7 +206,7 @@ impl<'i> RefSpill<'i> {
   pub fn chunks(&self) -> io::Result<RefSpillChunks<'i>> {
     Ok(RefSpillChunks {
       interner: self.interner,
-      reader: BufReader::with_capacity(1 << 20, File::open(&self.path)?),
+      reader: BufReader::with_capacity(SPILL_IO_BYTES, File::open(&self.path)?),
       remaining: self.count,
     })
   }
