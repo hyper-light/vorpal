@@ -501,6 +501,13 @@ pub(crate) fn encode_parts_into(
     push_str(buf, &req.method);
     push_str(buf, &req.path);
   }
+  // When running inside a streaming worker with an armed direct-apply hook, apply the
+  // borrowed parts straight to the per-file KgWriter while they are live so the worker
+  // skips the redundant `decode_product_view(&bytes)` roundtrip. Gated on `error_nodes == 0`
+  // so `ParseHealthMode::Exclude` can never intern symbols from an excluded unhealthy file.
+  if rollback == 0 && !buf.is_empty() && parts.error_nodes == 0 {
+    crate::pipeline::try_direct_apply_encoded(parts, buf.as_ptr() as usize, buf.len());
+  }
 }
 
 /// Filename-safe cache key for a source path (`.vpb` = vorpal product binary; files with
@@ -983,6 +990,7 @@ pub struct RefView<'a> {
 enum ArgsSrc<'a> {
   Encoded { bytes: &'a [u8], count: u16 },
   Owned(&'a [ProductArg]),
+  Raw(&'a [crate::references::RawArg<'a>]),
 }
 
 /// One decoded argument view.
@@ -995,6 +1003,25 @@ pub struct ArgView<'a> {
 }
 
 impl<'a> RefView<'a> {
+  /// Borrow directly from freshly extracted [`RefParts`] without encoding/decoding.
+  pub(crate) fn from_ref_parts(r: &'a RefParts<'a>) -> Self {
+    Self {
+      from_entity_index: r.from_entity_index,
+      name: r.name.as_ref(),
+      kind: r.kind,
+      start: r.start,
+      end: r.end,
+      qualifier: r.qualifier.as_deref(),
+      form: r.form,
+      alias: r.alias.as_deref(),
+      receiver: r.receiver.as_deref(),
+      receiver_type: r.receiver_type,
+      receiver_type_origin: r.receiver_type_origin,
+      call_shape: r.call_shape,
+      args: ArgsSrc::Raw(&r.args),
+    }
+  }
+
   /// Bridge an owned ref into the shared apply path, argument records included (borrowed).
   #[allow(clippy::too_many_arguments)]
   pub(crate) fn bridge(
@@ -1033,9 +1060,15 @@ impl<'a> RefView<'a> {
   /// the eager decoder guarantee well-formed bytes; a torn read yields fewer records, never
   /// junk).
   pub fn args(&self) -> impl Iterator<Item = ArgView<'a>> + 'a {
-    let (bytes, count, owned): (&'a [u8], u16, &'a [ProductArg]) = match self.args {
-      ArgsSrc::Encoded { bytes, count } => (bytes, count, &[]),
-      ArgsSrc::Owned(records) => (&[], 0, records),
+    let (bytes, count, owned, raw): (
+      &'a [u8],
+      u16,
+      &'a [ProductArg],
+      &'a [crate::references::RawArg<'a>],
+    ) = match self.args {
+      ArgsSrc::Encoded { bytes, count } => (bytes, count, &[], &[]),
+      ArgsSrc::Owned(records) => (&[], 0, records, &[]),
+      ArgsSrc::Raw(records) => (&[], 0, &[], records),
     };
     let mut r = Reader { bytes, off: 0 };
     let encoded = (0..count).map_while(move |_| {
@@ -1058,18 +1091,26 @@ impl<'a> RefView<'a> {
         expr,
       })
     });
-    encoded.chain(owned.iter().map(|arg| ArgView {
-      index: arg.index,
-      class: arg.class,
-      kw_name: arg.kw_name.as_deref(),
-      expr: arg.expr.as_deref(),
-    }))
+    encoded
+      .chain(owned.iter().map(|arg| ArgView {
+        index: arg.index,
+        class: arg.class,
+        kw_name: arg.kw_name.as_deref(),
+        expr: arg.expr.as_deref(),
+      }))
+      .chain(raw.iter().map(|arg| ArgView {
+        index: arg.index,
+        class: arg.class as u8,
+        kw_name: arg.kw_name.as_deref(),
+        expr: arg.expr.as_deref(),
+      }))
   }
 
   pub fn args_len(&self) -> usize {
     match self.args {
       ArgsSrc::Encoded { count, .. } => count as usize,
       ArgsSrc::Owned(records) => records.len(),
+      ArgsSrc::Raw(records) => records.len(),
     }
   }
 }
