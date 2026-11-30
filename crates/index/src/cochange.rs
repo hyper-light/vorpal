@@ -67,10 +67,39 @@ fn commits_from_env() -> usize {
     .unwrap_or(DEFAULT_COMMITS)
 }
 
-fn git_output_with(git_bin: &OsStr, src: &Path, args: &[&str]) -> Result<String, String> {
-  let out = Command::new(git_bin)
+/// A `git` invocation rooted at `src`. `LC_ALL=C` without `LANGUAGE` keeps git's
+/// diagnostics untranslated, so failures classify identically under every caller locale.
+fn git_command(git_bin: &OsStr, src: &Path) -> Command {
+  let mut cmd = Command::new(git_bin);
+  cmd
+    .env("LC_ALL", "C")
+    .env_remove("LANGUAGE")
     .arg("-C")
-    .arg(src)
+    .arg(src);
+  cmd
+}
+
+/// Emit paths verbatim (`core.quotePath=false`) so non-ASCII names match the index's path
+/// strings. The setting travels as a command-scope config pair (`GIT_CONFIG_COUNT`, git
+/// 2.31+) appended after any pairs the caller's environment already carries; a malformed
+/// inherited count is left for git itself to report.
+fn verbatim_paths(cmd: &mut Command) -> &mut Command {
+  let inherited = match std::env::var("GIT_CONFIG_COUNT") {
+    Ok(count) if count.trim().is_empty() => 0,
+    Ok(count) => match count.trim().parse::<usize>() {
+      Ok(n) => n,
+      Err(_) => return cmd,
+    },
+    Err(_) => 0,
+  };
+  cmd
+    .env("GIT_CONFIG_COUNT", (inherited + 1).to_string())
+    .env(format!("GIT_CONFIG_KEY_{inherited}"), "core.quotePath")
+    .env(format!("GIT_CONFIG_VALUE_{inherited}"), "false")
+}
+
+fn git_output(src: &Path, args: &[&str]) -> Result<String, String> {
+  let out = git_command(OsStr::new("git"), src)
     .args(args)
     .output()
     .map_err(|err| format!("git unavailable: {err}"))?;
@@ -85,8 +114,70 @@ fn git_output_with(git_bin: &OsStr, src: &Path, args: &[&str]) -> Result<String,
   Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-fn git_output(src: &Path, args: &[&str]) -> Result<String, String> {
-  git_output_with(OsStr::new("git"), src, args)
+/// Why the commit-pair miner got no history from `git`.
+#[derive(Debug)]
+enum GitFailure {
+  /// Persistent for this tree: no repository, an owner git refuses (`safe.directory`), a
+  /// partial clone whose promisor remote is unreachable, or no `git` binary. The miner
+  /// yields nothing and the warm still publishes.
+  Unavailable(&'static str),
+  /// Everything else, including a configured repository (`GIT_DIR`, a `.git` entry) whose
+  /// storage is unreachable: fails closed so the next warm retries.
+  Failed(String),
+}
+
+impl GitFailure {
+  fn spawn(step: &str, err: std::io::Error) -> Self {
+    if err.kind() == std::io::ErrorKind::NotFound {
+      Self::Unavailable("git not installed")
+    } else {
+      Self::Failed(format!("spawn {step}: {err}"))
+    }
+  }
+
+  /// Classify a failed `git` exit by its untranslated stderr (see [`git_command`]).
+  fn exited(step: &str, src: &Path, status: std::process::ExitStatus, stderr: &[u8]) -> Self {
+    let stderr = String::from_utf8_lossy(stderr);
+    let detail = stderr.trim();
+    if status.code() == Some(128) {
+      if detail.contains("not a git repository (or any") && no_configured_repository(src) {
+        return Self::Unavailable("not a git repository");
+      }
+      if detail.contains("detected dubious ownership") {
+        return Self::Unavailable("repository owned by another user");
+      }
+      if detail.contains("from promisor remote") {
+        return Self::Unavailable("promisor remote unreachable");
+      }
+    }
+    Self::Failed(if detail.is_empty() {
+      format!("{step} exited with {status}")
+    } else {
+      format!("{step} ({status}): {detail}")
+    })
+  }
+}
+
+/// Git reports "not a git repository (or any of the parent directories)" (or "... any parent
+/// up to mount point") only after discovery found nothing; an unreachable `GIT_DIR` or `.git`
+/// gitfile is reported by its path instead. Both must also be absent for the tree to count
+/// as non-git.
+fn no_configured_repository(src: &Path) -> bool {
+  std::env::var_os("GIT_DIR").is_none()
+    && matches!(
+      std::fs::symlink_metadata(src.join(".git")),
+      Err(err) if err.kind() == std::io::ErrorKind::NotFound
+    )
+}
+
+/// Run one miner `git` step to completion: stdout, or the classified failure.
+fn git_stdout(cmd: &mut Command, step: &str, src: &Path) -> Result<String, GitFailure> {
+  let out = cmd.output().map_err(|err| GitFailure::spawn(step, err))?;
+  if out.status.success() {
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+  } else {
+    Err(GitFailure::exited(step, src, out.status, &out.stderr))
+  }
 }
 
 /// The pass in flight: either a cache hit already holding the edges, an early refusal, or
@@ -198,9 +289,7 @@ pub fn start(src: &Path, cache_path: &Path) -> Pending {
     }
   }
   let count_arg = commits.to_string();
-  match Command::new("git")
-    .arg("-C")
-    .arg(src)
+  match git_command(OsStr::new("git"), src)
     .args([
       "log",
       "--name-only",
@@ -517,9 +606,9 @@ fn clean_subject_tokens(subject: &str) -> Vec<String> {
 /// Warm-time parallel text from git history (Item 15): pairs commit subject words with
 /// the tokens of definitions modified in that commit (via `-U0` hunk headers verified
 /// against `kg` definitions in the touched file). Returns `Ok(Vec::new())` on non-git
-/// trees, repos with no commits, missing `git`, or `VORPAL_NO_COMMIT_PAIRS=1`, and
-/// `Err(reason)` on real or transient `git` failures so callers never publish a degraded
-/// model as fresh. Deterministic for a fixed `HEAD`.
+/// trees, repos with no commits, persistently unavailable history ([`GitFailure::Unavailable`]),
+/// or `VORPAL_NO_COMMIT_PAIRS=1`, and `Err(reason)` on every other `git` failure so callers
+/// never publish a degraded model as fresh. Deterministic for a fixed `HEAD`.
 pub(crate) fn commit_symbol_pairs_checked(
   src: &Path,
   kg: &vorpal_kg::Kg,
@@ -538,62 +627,43 @@ fn commit_symbol_pairs_with_git(
   if !src.is_dir() {
     return Ok(Vec::new());
   }
-  let toplevel_out = match Command::new(git_bin)
-    .arg("-C")
-    .arg(src)
-    .args(["rev-parse", "--show-toplevel"])
-    .output()
-  {
-    Ok(out) => out,
-    Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-    Err(err) => {
-      let reason = format!("spawn git rev-parse: {err}");
+  match mine_commit_symbol_pairs(git_bin, src, kg) {
+    Ok(pairs) => Ok(pairs),
+    Err(GitFailure::Unavailable(reason)) => {
+      vorpal_kg::phase_stamp(&format!("cochange: commit pairs unavailable ({reason})"));
+      Ok(Vec::new())
+    }
+    Err(GitFailure::Failed(reason)) => {
       vorpal_kg::phase_stamp(&format!("cochange: commit_symbol_pairs failed closed ({reason})"));
-      return Err(reason);
+      Err(reason)
     }
-  };
-  if !toplevel_out.status.success() {
-    let stderr = String::from_utf8_lossy(&toplevel_out.stderr);
-    if stderr.to_ascii_lowercase().contains("not a git repository") {
-      return Ok(Vec::new());
-    }
-    let trimmed = stderr.trim();
-    let reason = if trimmed.is_empty() {
-      format!("git rev-parse --show-toplevel exited with {}", toplevel_out.status)
-    } else {
-      format!("git rev-parse --show-toplevel ({}): {trimmed}", toplevel_out.status)
-    };
-    vorpal_kg::phase_stamp(&format!("cochange: commit_symbol_pairs failed closed ({reason})"));
-    return Err(reason);
   }
-  let toplevel = String::from_utf8_lossy(&toplevel_out.stdout).into_owned();
-  let head_out = match Command::new(git_bin)
-    .arg("-C")
-    .arg(src)
+}
+
+fn mine_commit_symbol_pairs(
+  git_bin: &OsStr,
+  src: &Path,
+  kg: &vorpal_kg::Kg,
+) -> Result<Vec<(String, String)>, GitFailure> {
+  let toplevel = git_stdout(
+    git_command(git_bin, src).args(["rev-parse", "--show-toplevel"]),
+    "git rev-parse --show-toplevel",
+    src,
+  )?;
+  let head_out = git_command(git_bin, src)
     .args(["rev-parse", "--verify", "--quiet", "HEAD"])
     .output()
-  {
-    Ok(out) => out,
-    Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-    Err(err) => {
-      let reason = format!("spawn git rev-parse HEAD: {err}");
-      vorpal_kg::phase_stamp(&format!("cochange: commit_symbol_pairs failed closed ({reason})"));
-      return Err(reason);
-    }
-  };
+    .map_err(|err| GitFailure::spawn("git rev-parse HEAD", err))?;
   if !head_out.status.success() {
-    let stderr = String::from_utf8_lossy(&head_out.stderr);
-    if head_out.status.code() == Some(1) && stderr.trim().is_empty() {
+    if head_out.status.code() == Some(1) && head_out.stderr.trim_ascii().is_empty() {
       return Ok(Vec::new());
     }
-    let trimmed = stderr.trim();
-    let reason = if trimmed.is_empty() {
-      format!("git rev-parse --verify HEAD exited with {}", head_out.status)
-    } else {
-      format!("git rev-parse --verify HEAD ({}): {trimmed}", head_out.status)
-    };
-    vorpal_kg::phase_stamp(&format!("cochange: commit_symbol_pairs failed closed ({reason})"));
-    return Err(reason);
+    return Err(GitFailure::exited(
+      "git rev-parse --verify HEAD",
+      src,
+      head_out.status,
+      &head_out.stderr,
+    ));
   }
 
   let toplevel_canon = Path::new(toplevel.trim())
@@ -612,10 +682,8 @@ fn commit_symbol_pairs_with_git(
   // Pass 1: fast tree-only log (`--raw` reads tree objects without generating patches)
   // to collect commit subjects, SHAs, and content-modified paths (`old_oid != new_oid`).
   let limit = COMMIT_TEXT_LIMIT.to_string();
-  let raw_log = match git_output_with(
-    git_bin,
-    src,
-    &[
+  let raw_log = git_stdout(
+    verbatim_paths(git_command(git_bin, src).args([
       "log",
       "--no-merges",
       "--format=%x01%H%x02%s",
@@ -624,15 +692,10 @@ fn commit_symbol_pairs_with_git(
       "--no-renames",
       "-n",
       &limit,
-    ],
-  ) {
-    Ok(log) => log,
-    Err(reason) => {
-      let reason = format!("git log --raw: {reason}");
-      vorpal_kg::phase_stamp(&format!("cochange: commit_symbol_pairs failed closed ({reason})"));
-      return Err(reason);
-    }
-  };
+    ])),
+    "git log --raw",
+    src,
+  )?;
 
   struct RawCommit<'a> {
     sha: &'a str,
@@ -840,47 +903,56 @@ fn commit_symbol_pairs_with_git(
   // Pass 3: fan out `git diff-tree -U0 -p --stdin` across parallel chunks while preserving
   // exact commit log order and avoiding pipe deadlocks via scoped stdin writer threads.
   let diff_chunk_size = candidates.len().div_ceil(nthreads).max(1);
-  let per_chunk_symbols: Vec<Vec<(usize, Vec<String>)>> = match candidates
+  let per_chunk_symbols: Vec<Vec<(usize, Vec<String>)>> = candidates
     .par_chunks(diff_chunk_size)
-    .map(|chunk| -> Result<Vec<(usize, Vec<String>)>, String> {
+    .map(|chunk| -> Result<Vec<(usize, Vec<String>)>, GitFailure> {
       let sha_to_idx: FastMap<&str, usize> = chunk
         .iter()
         .enumerate()
         .map(|(i, c)| (c.sha, i))
         .collect();
-      let bytes = std::thread::scope(|scope| -> Result<Vec<u8>, String> {
-        let child = Command::new(git_bin)
-          .arg("-C")
-          .arg(src)
-          .args([
-            "diff-tree",
-            "--stdin",
-            "--format=%x01%H",
-            "-r",
-            "--diff-filter=M",
-            "--unified=0",
-            "--no-color",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-renames",
-            "-p",
-          ])
-          .stdin(Stdio::piped())
-          .stdout(Stdio::piped())
-          .stderr(Stdio::null())
-          .spawn()
-          .map_err(|e| format!("spawn git diff-tree: {e}"))?;
+      let bytes = std::thread::scope(|scope| -> Result<Vec<u8>, GitFailure> {
+        let child = verbatim_paths(git_command(git_bin, src).args([
+          "diff-tree",
+          "--stdin",
+          "--format=%x01%H",
+          "-r",
+          "--diff-filter=M",
+          "--unified=0",
+          "--no-color",
+          "--no-ext-diff",
+          "--no-textconv",
+          "--no-renames",
+          "-p",
+        ]))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| GitFailure::spawn("git diff-tree", e))?;
         let mut reaper = ChildReaper(Some(child));
+        let missing_pipe =
+          |pipe: &str| GitFailure::Failed(format!("git diff-tree missing {pipe} pipe"));
         let mut stdin = reaper
           .0
           .as_mut()
           .and_then(|c| c.stdin.take())
-          .ok_or_else(|| "git diff-tree missing stdin pipe".to_string())?;
+          .ok_or_else(|| missing_pipe("stdin"))?;
         let mut stdout = reaper
           .0
           .as_mut()
           .and_then(|c| c.stdout.take())
-          .ok_or_else(|| "git diff-tree missing stdout pipe".to_string())?;
+          .ok_or_else(|| missing_pipe("stdout"))?;
+        let mut stderr = reaper
+          .0
+          .as_mut()
+          .and_then(|c| c.stderr.take())
+          .ok_or_else(|| missing_pipe("stderr"))?;
+        let stderr_drain = scope.spawn(move || {
+          use std::io::Read;
+          let mut diagnostics = Vec::new();
+          stderr.read_to_end(&mut diagnostics).map(|_| diagnostics)
+        });
         scope.spawn(move || {
           use std::io::Write;
           let mut bw = std::io::BufWriter::new(&mut stdin);
@@ -895,13 +967,31 @@ fn commit_symbol_pairs_with_git(
         use std::io::Read;
         stdout
           .read_to_end(&mut bytes)
-          .map_err(|e| format!("read git diff-tree stdout: {e}"))?;
+          .map_err(|e| GitFailure::Failed(format!("read git diff-tree stdout: {e}")))?;
         drop(stdout);
         let status = reaper
           .wait()
-          .map_err(|e| format!("wait git diff-tree: {e}"))?;
+          .map_err(|e| GitFailure::Failed(format!("wait git diff-tree: {e}")))?;
+        let diagnostics = match stderr_drain.join() {
+          Ok(Ok(diagnostics)) => diagnostics,
+          Ok(Err(e)) => {
+            return Err(GitFailure::Failed(format!(
+              "read git diff-tree stderr: {e}"
+            )));
+          }
+          Err(_) => {
+            return Err(GitFailure::Failed(
+              "git diff-tree stderr reader panicked".to_string(),
+            ));
+          }
+        };
         if !status.success() {
-          return Err(format!("git diff-tree exited with {status}"));
+          return Err(GitFailure::exited(
+            "git diff-tree",
+            src,
+            status,
+            &diagnostics,
+          ));
         }
         Ok(bytes)
       })?;
@@ -964,14 +1054,7 @@ fn commit_symbol_pairs_with_git(
       finish_one(cur_idx, commit_files, &mut commit_symbols, &mut results);
       Ok(results)
     })
-    .collect::<Result<Vec<_>, _>>()
-  {
-    Ok(chunks) => chunks,
-    Err(reason) => {
-      vorpal_kg::phase_stamp(&format!("cochange: commit_symbol_pairs failed closed ({reason})"));
-      return Err(reason);
-    }
-  };
+    .collect::<Result<Vec<_>, _>>()?;
 
   // Pass 4: emit pairs in exact original commit-log order up to `MAX_COMMIT_TEXT_PAIRS`.
   let mut out: Vec<(String, String)> = Vec::new();
@@ -1464,5 +1547,230 @@ mod commit_text_tests {
     }
 
     let _ = std::fs::remove_dir_all(&base);
+  }
+
+  struct Scratch(std::path::PathBuf);
+
+  impl Scratch {
+    fn new(tag: &str) -> Self {
+      let dir = std::env::temp_dir().join(format!("vorpal-cochange-{tag}-{}", std::process::id()));
+      let _ = std::fs::remove_dir_all(&dir);
+      std::fs::create_dir_all(&dir).unwrap();
+      Self(dir)
+    }
+  }
+
+  impl Drop for Scratch {
+    fn drop(&mut self) {
+      let _ = std::fs::remove_dir_all(&self.0);
+    }
+  }
+
+  fn run_git(repo: &Path, args: &[&str]) -> std::process::Output {
+    Command::new("git")
+      .arg("-C")
+      .arg(repo)
+      .args(args)
+      .env("GIT_AUTHOR_NAME", "test")
+      .env("GIT_AUTHOR_EMAIL", "test@example.com")
+      .env("GIT_COMMITTER_NAME", "test")
+      .env("GIT_COMMITTER_EMAIL", "test@example.com")
+      .env("LC_ALL", "C")
+      .output()
+      .expect("git runs")
+  }
+
+  fn git_ok(repo: &Path, args: &[&str]) {
+    let out = run_git(repo, args);
+    assert!(
+      out.status.success(),
+      "git {args:?} failed: {}",
+      String::from_utf8_lossy(&out.stderr)
+    );
+  }
+
+  /// A repository whose `file` gains a hunk inside `handshake_recovery` in a commit titled
+  /// "tls: repair stalled socket".
+  fn seed_handshake_repo(repo: &Path, file: &str) {
+    std::fs::create_dir_all(repo).unwrap();
+    git_ok(repo, &["init", "-q"]);
+    let path = repo.join(file);
+    std::fs::write(
+      &path,
+      "pub fn handshake_recovery(x: u32) -> u32 {\n  let a = x + 1;\n  let b = a + 2;\n  b\n}\n",
+    )
+    .unwrap();
+    git_ok(repo, &["add", "."]);
+    git_ok(repo, &["commit", "-q", "-m", "init: seed"]);
+    std::fs::write(
+      &path,
+      "pub fn handshake_recovery(x: u32) -> u32 {\n  let a = x + 99;\n  let b = a + 2;\n  b\n}\n",
+    )
+    .unwrap();
+    git_ok(repo, &["commit", "-q", "-am", "tls: repair stalled socket"]);
+  }
+
+  fn indexed_kg(src: &Path, out: &Path) -> vorpal_kg::Kg {
+    unsafe { std::env::set_var("VORPAL_NO_AUTOWARM", "1") };
+    crate::build_index(src, out).unwrap();
+    vorpal_kg::Kg::load(&vorpal_kg::resolve_index_dir(out)).unwrap()
+  }
+
+  #[cfg(unix)]
+  fn git_shim(dir: &Path, name: &str, body: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let shim = dir.join(name);
+    std::fs::write(&shim, format!("#!/bin/sh\n{body}\n")).unwrap();
+    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+    shim
+  }
+
+  #[test]
+  fn commit_symbol_pairs_mines_non_ascii_paths_git_would_quote() {
+    let scratch = Scratch::new("quoted");
+    let mine = |label: &str, file: &str| {
+      let repo = scratch.0.join(label);
+      seed_handshake_repo(&repo, file);
+      git_ok(&repo, &["config", "core.quotePath", "true"]);
+      let kg = indexed_kg(&repo, &scratch.0.join(format!("{label}-index")));
+      (
+        repo.clone(),
+        commit_symbol_pairs_checked(&repo, &kg).expect("mining succeeds"),
+      )
+    };
+    let (_, ascii) = mine("ascii", "cafe client.rs");
+    let (accented_repo, accented) = mine("accented", "caf\u{e9} client.rs");
+    let plain_log = run_git(&accented_repo, &["log", "--raw", "--format=", "-n", "1"]);
+    assert!(
+      String::from_utf8_lossy(&plain_log.stdout).contains("\"caf\\303\\251 client.rs\""),
+      "precondition: git's own log quotes the accented path"
+    );
+
+    assert!(ascii.contains(&("repair".to_string(), "handshake".to_string())));
+    assert!(ascii.contains(&("stalled".to_string(), "recovery".to_string())));
+    assert_eq!(
+      accented, ascii,
+      "an accented filename must mine like its ASCII spelling"
+    );
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn commit_symbol_pairs_classifies_non_git_trees_under_any_caller_locale() {
+    let scratch = Scratch::new("locale");
+    let nongit = scratch.0.join("nongit");
+    std::fs::create_dir_all(&nongit).unwrap();
+    let localized = git_shim(
+      &scratch.0,
+      "git-de",
+      "if [ \"$LC_ALL\" != C ] || [ -n \"$LANGUAGE\" ]; then\n  echo 'fatal: Kein Git-Repository (oder irgendeines der Elternverzeichnisse): .git' >&2\n  exit 128\nfi\nexec git \"$@\"",
+    );
+    let kg = vorpal_kg::KgWriter::new().seal();
+
+    assert_eq!(
+      commit_symbol_pairs_with_git(localized.as_os_str(), &nongit, &kg),
+      Ok(Vec::new()),
+      "a non-git tree must mine nothing whatever language git would speak"
+    );
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn commit_symbol_pairs_fails_closed_on_unreachable_configured_repository() {
+    let scratch = Scratch::new("configured");
+    let kg = vorpal_kg::KgWriter::new().seal();
+    let gitfile_tree = scratch.0.join("gitfile");
+    std::fs::create_dir_all(&gitfile_tree).unwrap();
+    std::fs::write(
+      gitfile_tree.join(".git"),
+      format!("gitdir: {}\n", scratch.0.join("offline-admin").display()),
+    )
+    .unwrap();
+    let plain_tree = scratch.0.join("plain");
+    std::fs::create_dir_all(&plain_tree).unwrap();
+    let git_dir_env = git_shim(
+      &scratch.0,
+      "git-dir-env",
+      &format!(
+        "GIT_DIR='{}' exec git \"$@\"",
+        scratch.0.join("offline-git-dir").display()
+      ),
+    );
+
+    assert!(
+      commit_symbol_pairs_checked(&gitfile_tree, &kg).is_err(),
+      "a .git gitfile naming unreachable storage must fail closed"
+    );
+    assert!(
+      commit_symbol_pairs_with_git(git_dir_env.as_os_str(), &plain_tree, &kg).is_err(),
+      "an unreachable GIT_DIR must fail closed"
+    );
+    assert_eq!(
+      commit_symbol_pairs_checked(&plain_tree, &kg),
+      Ok(Vec::new()),
+      "control: the same tree without repository configuration is plainly non-git"
+    );
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn commit_symbol_pairs_treats_refused_repository_owner_as_unavailable() {
+    let scratch = Scratch::new("owner");
+    let repo = scratch.0.join("repo");
+    seed_handshake_repo(&repo, "net.rs");
+    let kg = indexed_kg(&repo, &scratch.0.join("index"));
+    let foreign_owner = git_shim(
+      &scratch.0,
+      "git-foreign-owner",
+      "GIT_TEST_ASSUME_DIFFERENT_OWNER=1 exec git \"$@\"",
+    );
+    let refused = Command::new(&foreign_owner)
+      .arg("-C")
+      .arg(&repo)
+      .args(["rev-parse", "--show-toplevel"])
+      .env("LC_ALL", "C")
+      .output()
+      .unwrap();
+    assert!(
+      String::from_utf8_lossy(&refused.stderr).contains("detected dubious ownership"),
+      "precondition: this git refuses the repository's owner"
+    );
+
+    assert_eq!(
+      commit_symbol_pairs_with_git(foreign_owner.as_os_str(), &repo, &kg),
+      Ok(Vec::new())
+    );
+    assert!(
+      !commit_symbol_pairs_checked(&repo, &kg)
+        .expect("control: the owner's own git mines")
+        .is_empty()
+    );
+  }
+
+  #[test]
+  fn commit_symbol_pairs_treats_unreachable_promisor_remote_as_unavailable() {
+    let scratch = Scratch::new("promisor");
+    let origin = scratch.0.join("origin");
+    seed_handshake_repo(&origin, "net.rs");
+    git_ok(&origin, &["config", "uploadpack.allowFilter", "true"]);
+    git_ok(&origin, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+    let clone = scratch.0.join("clone");
+    let url = format!("file://{}", origin.display());
+    let cloned = Command::new("git")
+      .args(["clone", "-q", "--filter=blob:none", &url])
+      .arg(&clone)
+      .output()
+      .unwrap();
+    assert!(cloned.status.success(), "blobless clone");
+    std::fs::rename(&origin, scratch.0.join("origin-offline")).unwrap();
+    let kg = indexed_kg(&clone, &scratch.0.join("index"));
+    let offline = run_git(&clone, &["log", "-p", "-n", "2"]);
+    assert!(
+      !offline.status.success()
+        && String::from_utf8_lossy(&offline.stderr).contains("from promisor remote"),
+      "precondition: historical blobs are only on the unreachable promisor"
+    );
+
+    assert_eq!(commit_symbol_pairs_checked(&clone, &kg), Ok(Vec::new()));
   }
 }
