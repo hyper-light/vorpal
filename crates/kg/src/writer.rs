@@ -30,11 +30,28 @@ pub struct NodeDef<'a> {
   pub span: (u32, u32),
 }
 
+/// One definition row yielded by [`KgWriter::visit_table_rows`] during symbol-table build.
+pub struct TableRow<'a> {
+  pub id: NodeId,
+  pub name: &'a str,
+  pub path: &'a str,
+  /// `(path_off, path_len)` in the writer heap: equal keys identify identical file paths.
+  pub path_key: (u32, u32),
+  pub kind: SymbolKind,
+  pub exported: bool,
+  /// `Some((src, None))` means `src` matches the prior visited owner row so the caller can
+  /// reuse its memoized owner id; `Some((src, Some(name)))` supplies the owner's name.
+  pub owner: Option<(u32, Option<&'a str>)>,
+}
+
 /// Where the writer's string heap lives. Shard writers and small trees build in RAM; the
 /// merged writer of a streaming commit writes **through to disk** as shards absorb — the
-/// concatenated heap (~140 MB at kernel scale) never occupies anonymous memory, and the
-/// link pass reads it back through a zero-copy map. `Streaming` is write-only by
-/// construction: every read happens after `finalize_streamed_heap` flips it to `Mapped`.
+/// concatenated heap (~935 MB at kernel scale) never occupies anonymous memory, and after
+/// `finalize_streamed_heap` stays as an unmapped read-only file descriptor (`Disk`) so
+/// cold builds read bounded ranges via positional `pread` without pinning 935 MB of
+/// resident file-backed pages across `table -> resolve -> seal -> evidence -> kg save`.
+/// Callers needing `&str` slices borrowing `&self` lazily materialize the mapping on first
+/// slice access via `OnceLock`.
 enum HeapStore {
   Ram(Vec<u8>),
   Streaming {
@@ -42,10 +59,80 @@ enum HeapStore {
     len: u64,
     path: std::path::PathBuf,
   },
-  Mapped {
-    column: vorpal_mem::PodColumn<u8>,
+  Disk {
+    file: std::fs::File,
+    len: u64,
     path: std::path::PathBuf,
+    mapped: std::sync::OnceLock<vorpal_mem::PodColumn<u8>>,
   },
+}
+
+/// Positional exact read without mutating the file cursor, safe for concurrent `&File`
+/// readers across worker threads.
+pub(crate) fn read_exact_at(file: &std::fs::File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::FileExt;
+    while !buf.is_empty() {
+      let n = file.read_at(buf, offset)?;
+      if n == 0 {
+        return Err(std::io::Error::new(
+          std::io::ErrorKind::UnexpectedEof,
+          "unexpected EOF reading string heap",
+        ));
+      }
+      offset += n as u64;
+      buf = &mut buf[n..];
+    }
+    Ok(())
+  }
+  #[cfg(windows)]
+  {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+      let n = file.seek_read(buf, offset)?;
+      if n == 0 {
+        return Err(std::io::Error::new(
+          std::io::ErrorKind::UnexpectedEof,
+          "unexpected EOF reading string heap",
+        ));
+      }
+      offset += n as u64;
+      buf = &mut buf[n..];
+    }
+    Ok(())
+  }
+}
+
+pub(crate) fn map_heap_file(path: &std::path::Path, len: usize) -> std::io::Result<vorpal_mem::PodColumn<u8>> {
+  if len == 0 {
+    return Ok(vorpal_mem::PodColumn::from_vec(Vec::new()));
+  }
+  let store = std::sync::Arc::new(vorpal_mem::MappedStore::map_file(
+    path,
+    vorpal_mem::StoreKind::VectorsFull,
+    vorpal_mem::AccessPattern::Random,
+    vorpal_mem::Hotness::Cold,
+    &vorpal_mem::ResourcePolicy::probe(vorpal_mem::CorpusProbe::new(0, 0)),
+  )?);
+  vorpal_mem::PodColumn::from_mapped_le(&store, 0, len, u8::from_le_bytes)
+}
+
+/// Grow `vec` for `extra` additional elements using 1.25× geometric steps once large
+/// (≥ 64K elements), avoiding 2× doubling spikes on the merged writer's 13 columns.
+#[inline]
+fn reserve_merged<T>(vec: &mut Vec<T>, extra: usize) {
+  let needed = vec.len().saturating_add(extra);
+  if needed <= vec.capacity() {
+    return;
+  }
+  let cap = vec.capacity();
+  if cap >= (1 << 16) {
+    let step = (cap / 4).max(extra);
+    vec.reserve_exact(step);
+  } else {
+    vec.reserve(extra);
+  }
 }
 
 impl Default for HeapStore {
@@ -55,7 +142,7 @@ impl Default for HeapStore {
 }
 
 impl HeapStore {
-  /// Clear a RAM heap keeping capacity; non-RAM stores (streaming/mapped — merged-writer
+  /// Clear a RAM heap keeping capacity; non-RAM stores (streaming/disk — merged-writer
   /// only, never per-file) become a fresh RAM store.
   fn reset_ram(&mut self) {
     match self {
@@ -67,8 +154,7 @@ impl HeapStore {
   fn len(&self) -> u64 {
     match self {
       HeapStore::Ram(bytes) => bytes.len() as u64,
-      HeapStore::Streaming { len, .. } => *len,
-      HeapStore::Mapped { column, .. } => column.len() as u64,
+      HeapStore::Streaming { len, .. } | HeapStore::Disk { len, .. } => *len,
     }
   }
 
@@ -85,14 +171,33 @@ impl HeapStore {
         out.write_all(bytes).expect("streamed heap write failed");
         *len += bytes.len() as u64;
       }
-      HeapStore::Mapped { .. } => panic!("append to a finalized writer heap"),
+      HeapStore::Disk { .. } => panic!("append to a finalized writer heap"),
     }
   }
 
   fn bytes(&self) -> &[u8] {
     match self {
       HeapStore::Ram(heap) => heap,
-      HeapStore::Mapped { column, .. } => column,
+      HeapStore::Disk {
+        path,
+        len,
+        mapped,
+        ..
+      } => mapped.get_or_init(|| {
+        map_heap_file(path, *len as usize).expect("lazy mmap of streamed string heap failed")
+      }),
+      HeapStore::Streaming { .. } => {
+        panic!("read from a streaming writer heap before finalize_streamed_heap")
+      }
+    }
+  }
+
+  /// Borrow bytes directly if already resident in RAM or already mapped; `None` for an
+  /// unmapped `Disk` heap so streaming readers can use positional `pread` instead.
+  fn resident_bytes(&self) -> Option<&[u8]> {
+    match self {
+      HeapStore::Ram(heap) => Some(heap),
+      HeapStore::Disk { mapped, .. } => mapped.get().map(|c| &c[..]),
       HeapStore::Streaming { .. } => {
         panic!("read from a streaming writer heap before finalize_streamed_heap")
       }
@@ -228,7 +333,8 @@ impl KgWriter {
     path: &str,
     items: &[OutlineItem<'_>],
   ) -> Vec<(Range<usize>, NodeId)> {
-    let mut spans = Vec::new();
+    let total_nodes = 1 + items.iter().map(|i| 1 + i.members.len()).sum::<usize>();
+    let mut spans = Vec::with_capacity(total_nodes);
     // Intern the path bytes once for this whole file: every node of the file shares one heap
     // copy via identical (offset, len) column entries — reader-compatible, and it removes the
     // dominant heap duplication (at kernel scale, ~130 MB of repeated path strings for
@@ -333,26 +439,27 @@ impl KgWriter {
     Ok(())
   }
 
-  /// Flush the streamed heap and reopen it as a zero-copy map, making reads (the link
-  /// pass's `definition` lookups) legal again. No-op for RAM heaps.
+  /// Flush the streamed heap and reopen it as a read-only disk handle without mapping it
+  /// into process RSS. Bounded positional `pread` readers (`for_each_file`,
+  /// `visit_table_rows`, `Kg::save_nodes_bucketed`, `Kg::write_names_index`) read only the
+  /// spans they need; slice-borrowing APIs (`definition`, `Kg::node`) lazily map on demand.
+  /// No-op for RAM heaps.
   pub fn finalize_streamed_heap(&mut self) -> std::io::Result<()> {
     if let HeapStore::Streaming { out, len, path } = &mut self.heap {
       use std::io::Write;
       out.flush()?;
       let path = std::mem::take(path);
-      let len = *len as usize;
-      // Drop the writer handle before mapping.
+      let len = *len;
+      // Drop the writer handle before reopening read-only.
       let placeholder = HeapStore::Ram(Vec::new());
       drop(std::mem::replace(&mut self.heap, placeholder));
-      let store = std::sync::Arc::new(vorpal_mem::MappedStore::map_file(
-        &path,
-        vorpal_mem::StoreKind::VectorsFull,
-        vorpal_mem::AccessPattern::Random,
-        vorpal_mem::Hotness::Hot,
-        &vorpal_mem::ResourcePolicy::probe(vorpal_mem::CorpusProbe::new(0, 0)),
-      )?);
-      let column = vorpal_mem::PodColumn::from_mapped_le(&store, 0, len, u8::from_le_bytes)?;
-      self.heap = HeapStore::Mapped { column, path };
+      let file = std::fs::File::open(&path)?;
+      self.heap = HeapStore::Disk {
+        file,
+        len,
+        path,
+        mapped: std::sync::OnceLock::new(),
+      };
     }
     Ok(())
   }
@@ -399,7 +506,21 @@ impl KgWriter {
   pub fn absorb(&mut self, other: &mut KgWriter) -> u64 {
     let id_base = self.kind.len() as u64;
     let heap_base = self.heap.len() as u32;
+    let extra = other.kind.len();
     self.heap.append(other.heap.bytes());
+    reserve_merged(&mut self.kind, extra);
+    reserve_merged(&mut self.name_off, extra);
+    reserve_merged(&mut self.name_len, extra);
+    reserve_merged(&mut self.path_off, extra);
+    reserve_merged(&mut self.path_len, extra);
+    reserve_merged(&mut self.sig_off, extra);
+    reserve_merged(&mut self.sig_len, extra);
+    reserve_merged(&mut self.content_hash, extra);
+    reserve_merged(&mut self.eid_lo, extra);
+    reserve_merged(&mut self.eid_hi, extra);
+    reserve_merged(&mut self.flags, extra);
+    reserve_merged(&mut self.span_start, extra);
+    reserve_merged(&mut self.span_end, extra);
     self.kind.extend_from_slice(&other.kind);
     self
       .name_off
@@ -425,6 +546,29 @@ impl KgWriter {
         .push(src + id_base as u32, dst + id_base as u32, etype);
     }
     id_base
+  }
+
+  /// Approximate retained heap + column capacity in bytes — lets the streaming husk pool
+  /// drop oversized giant-file writers instead of pinning them across the whole stream.
+  pub fn retained_capacity_bytes(&self) -> usize {
+    let heap_cap = match &self.heap {
+      HeapStore::Ram(v) => v.capacity(),
+      HeapStore::Streaming { .. } | HeapStore::Disk { .. } => 0,
+    };
+    let cols_cap = self.kind.capacity()
+      + self.flags.capacity()
+      + (self.name_off.capacity()
+        + self.name_len.capacity()
+        + self.path_off.capacity()
+        + self.path_len.capacity()
+        + self.sig_off.capacity()
+        + self.sig_len.capacity()
+        + self.span_start.capacity()
+        + self.span_end.capacity())
+        * std::mem::size_of::<u32>()
+      + (self.content_hash.capacity() + self.eid_lo.capacity() + self.eid_hi.capacity())
+        * std::mem::size_of::<u64>();
+    heap_cap + cols_cap
   }
 
   /// Empty every store keeping allocated capacity — the husk half of the recycling
@@ -476,14 +620,290 @@ impl KgWriter {
 
   /// Visit every File node with its path — the kind column gates the string decode, so a
   /// pass that relates files (co-change) touches 76k rows' strings at kernel scale, not 2.7M.
+  /// On an unmapped disk-backed heap, reads each file's path via positional `pread` into one
+  /// reused buffer so `strings.heap.tmp` is never mapped into RSS.
   pub fn for_each_file<F: FnMut(NodeId, &str)>(&self, mut visit: F) {
     let file_tag = SymbolKind::File.tag();
+    if let Some(bytes) = self.heap.resident_bytes() {
+      for row in 0..self.kind.len() {
+        if self.kind[row] == file_tag {
+          let off = self.path_off[row] as usize;
+          let len = self.path_len[row] as usize;
+          let path = std::str::from_utf8(&bytes[off..off + len]).unwrap_or("");
+          visit(NodeId::new(row as u64), path);
+        }
+      }
+      return;
+    }
+    let HeapStore::Disk { file, .. } = &self.heap else {
+      unreachable!("resident_bytes handles Ram and Streaming");
+    };
+    let mut buf = Vec::new();
     for row in 0..self.kind.len() {
       if self.kind[row] == file_tag {
-        visit(
-          NodeId::new(row as u64),
-          self.heap_str(self.path_off[row], self.path_len[row]),
-        );
+        let off = self.path_off[row];
+        let len = self.path_len[row] as usize;
+        buf.resize(len, 0);
+        if len > 0 {
+          read_exact_at(file, &mut buf, u64::from(off)).expect("disk heap read failed");
+        }
+        let path = std::str::from_utf8(&buf).unwrap_or("");
+        visit(NodeId::new(row as u64), path);
+      }
+    }
+  }
+
+  /// Read one node's display name as an owned `String` without triggering a full-heap mmap
+  /// on disk-backed heaps (used by sparse passes such as Route/Channel request matching).
+  pub fn node_name_owned(&self, row: usize) -> Option<String> {
+    if row >= self.kind.len() {
+      return None;
+    }
+    let off = self.name_off[row];
+    let len = self.name_len[row] as usize;
+    if let Some(bytes) = self.heap.resident_bytes() {
+      let s = std::str::from_utf8(&bytes[off as usize..off as usize + len]).unwrap_or("");
+      return Some(s.to_owned());
+    }
+    let HeapStore::Disk { file, .. } = &self.heap else {
+      unreachable!("resident_bytes handles Ram and Streaming");
+    };
+    let mut buf = vec![0u8; len];
+    if len > 0 {
+      read_exact_at(file, &mut buf, u64::from(off)).expect("disk heap read failed");
+    }
+    Some(String::from_utf8(buf).unwrap_or_default())
+  }
+
+  /// Visit definitions in `ranges` for symbol-table construction without mapping a disk-backed
+  /// string heap into RSS. Skips `Import` rows (never inserted into the symbol table).
+  pub fn visit_table_rows<F>(
+    &self,
+    ranges: &[Range<usize>],
+    owner_of: &[Option<u32>],
+    mut visit: F,
+  ) where
+    F: FnMut(TableRow<'_>),
+  {
+    let import_tag = SymbolKind::Import.tag();
+    let file_tag = SymbolKind::File.tag();
+    let mut last_owner_src: Option<u32> = None;
+
+    if let Some(bytes) = self.heap.resident_bytes() {
+      for row in ranges.iter().flat_map(Clone::clone) {
+        let tag = self.kind[row];
+        if tag == import_tag {
+          continue;
+        }
+        let kind = SymbolKind::from_tag(tag);
+        let id = NodeId::new(row as u64);
+        let p_off = self.path_off[row];
+        let p_len = self.path_len[row];
+        let path = std::str::from_utf8(&bytes[p_off as usize..(p_off + p_len) as usize]).unwrap_or("");
+        if tag == file_tag {
+          visit(TableRow {
+            id,
+            name: "",
+            path,
+            path_key: (p_off, p_len),
+            kind,
+            exported: self.flags[row] & 1 != 0,
+            owner: None,
+          });
+          continue;
+        }
+        let n_off = self.name_off[row];
+        let n_len = self.name_len[row];
+        let name = std::str::from_utf8(&bytes[n_off as usize..(n_off + n_len) as usize]).unwrap_or("");
+        let owner = match owner_of[row] {
+          None => None,
+          Some(src) if (src as usize) >= self.kind.len() => None,
+          Some(src) if last_owner_src == Some(src) => Some((src, None)),
+          Some(src) => {
+            last_owner_src = Some(src);
+            let o_off = self.name_off[src as usize];
+            let o_len = self.name_len[src as usize];
+            let owner_name =
+              std::str::from_utf8(&bytes[o_off as usize..(o_off + o_len) as usize]).unwrap_or("");
+            Some((src, Some(owner_name)))
+          }
+        };
+        visit(TableRow {
+          id,
+          name,
+          path,
+          path_key: (p_off, p_len),
+          kind,
+          exported: self.flags[row] & 1 != 0,
+          owner,
+        });
+      }
+      return;
+    }
+
+    let HeapStore::Disk { file, len, .. } = &self.heap else {
+      unreachable!("resident_bytes handles Ram and Streaming");
+    };
+    let threads = rayon::current_num_threads().max(1) as u64;
+    // Scale per-thread read window to the heap and thread count so concurrent shards stay
+    // bounded (~58 MiB total across 18 threads on a 935 MiB heap).
+    let window_bytes = ((*len) / (threads * 16)).clamp(256 << 10, 4 << 20) as usize;
+    let mut win_buf: Vec<u8> = Vec::new();
+    let mut fallback_name: Vec<u8> = Vec::new();
+    let mut cached_path_key: Option<(u32, u32)> = None;
+    let mut cached_path_buf: Vec<u8> = Vec::new();
+    let mut fallback_owner: Vec<u8> = Vec::new();
+
+    for range in ranges {
+      let mut cursor = range.start;
+      while cursor < range.end {
+        let mut win_start = u64::MAX;
+        let mut win_end = 0u64;
+        let mut chunk_end = cursor;
+        // Window strictly on `name_off..name_off+name_len` (plus File rows' `path_off`):
+        // non-File rows share one `path_off` written at the start of their file, which in a
+        // multi-MB giant file sits megabytes behind `name_off` — merging `path_off` into the
+        // window would collapse giant files into per-row fallback `pread`s. Instead, `path`
+        // is cached per `(path_off, path_len)` (at most once per file).
+        while chunk_end < range.end {
+          let tag = self.kind[chunk_end];
+          if tag == import_tag {
+            chunk_end += 1;
+            continue;
+          }
+          let mut row_start = win_start;
+          let mut row_end = win_end;
+          if tag == file_tag {
+            let p_len = self.path_len[chunk_end];
+            if p_len > 0 {
+              let s = u64::from(self.path_off[chunk_end]);
+              let e = s + u64::from(p_len);
+              row_start = row_start.min(s);
+              row_end = row_end.max(e);
+            }
+          } else {
+            let n_len = self.name_len[chunk_end];
+            if n_len > 0 {
+              let s = u64::from(self.name_off[chunk_end]);
+              let e = s + u64::from(n_len);
+              row_start = row_start.min(s);
+              row_end = row_end.max(e);
+            }
+          }
+          let span = if row_start <= row_end {
+            (row_end - row_start) as usize
+          } else {
+            0
+          };
+          if span > window_bytes {
+            if chunk_end == cursor {
+              chunk_end += 1;
+            }
+            break;
+          }
+          win_start = row_start;
+          win_end = row_end;
+          chunk_end += 1;
+        }
+
+        let has_win = win_start < win_end;
+        if has_win {
+          let win_len = (win_end - win_start) as usize;
+          win_buf.resize(win_len, 0);
+          read_exact_at(file, &mut win_buf, win_start).expect("disk heap window read failed");
+        }
+
+        for (row, &owner_row) in owner_of.iter().enumerate().take(chunk_end).skip(cursor) {
+          let tag = self.kind[row];
+          if tag == import_tag {
+            continue;
+          }
+          let kind = SymbolKind::from_tag(tag);
+          let id = NodeId::new(row as u64);
+          let p_off = self.path_off[row];
+          let p_len = self.path_len[row];
+          let p_key = (p_off, p_len);
+          let path: &str = if p_len == 0 {
+            ""
+          } else if cached_path_key == Some(p_key) {
+            std::str::from_utf8(&cached_path_buf).unwrap_or("")
+          } else {
+            let s = u64::from(p_off);
+            let e = s + u64::from(p_len);
+            cached_path_buf.resize(p_len as usize, 0);
+            if has_win && s >= win_start && e <= win_end {
+              let lo = (s - win_start) as usize;
+              cached_path_buf.copy_from_slice(&win_buf[lo..lo + p_len as usize]);
+            } else {
+              read_exact_at(file, &mut cached_path_buf, s).expect("disk heap path read failed");
+            }
+            cached_path_key = Some(p_key);
+            std::str::from_utf8(&cached_path_buf).unwrap_or("")
+          };
+          if tag == file_tag {
+            visit(TableRow {
+              id,
+              name: "",
+              path,
+              path_key: p_key,
+              kind,
+              exported: self.flags[row] & 1 != 0,
+              owner: None,
+            });
+            continue;
+          }
+          let n_off = self.name_off[row];
+          let n_len = self.name_len[row];
+          let name: &str = if n_len == 0 {
+            ""
+          } else {
+            let s = u64::from(n_off);
+            let e = s + u64::from(n_len);
+            if has_win && s >= win_start && e <= win_end {
+              let lo = (s - win_start) as usize;
+              std::str::from_utf8(&win_buf[lo..lo + n_len as usize]).unwrap_or("")
+            } else {
+              fallback_name.resize(n_len as usize, 0);
+              read_exact_at(file, &mut fallback_name, s).expect("disk heap name read failed");
+              std::str::from_utf8(&fallback_name).unwrap_or("")
+            }
+          };
+          let owner = match owner_row {
+            None => None,
+            Some(src) if (src as usize) >= self.kind.len() => None,
+            Some(src) if last_owner_src == Some(src) => Some((src, None)),
+            Some(src) => {
+              last_owner_src = Some(src);
+              let o_off = self.name_off[src as usize];
+              let o_len = self.name_len[src as usize];
+              let owner_name: &str = if o_len == 0 {
+                ""
+              } else {
+                let s = u64::from(o_off);
+                let e = s + u64::from(o_len);
+                if has_win && s >= win_start && e <= win_end {
+                  let lo = (s - win_start) as usize;
+                  std::str::from_utf8(&win_buf[lo..lo + o_len as usize]).unwrap_or("")
+                } else {
+                  fallback_owner.resize(o_len as usize, 0);
+                  read_exact_at(file, &mut fallback_owner, s).expect("disk heap owner read failed");
+                  std::str::from_utf8(&fallback_owner).unwrap_or("")
+                }
+              };
+              Some((src, Some(owner_name)))
+            }
+          };
+          visit(TableRow {
+            id,
+            name,
+            path,
+            path_key: p_key,
+            kind,
+            exported: self.flags[row] & 1 != 0,
+            owner,
+          });
+        }
+        cursor = chunk_end;
       }
     }
   }
@@ -615,9 +1035,12 @@ impl KgWriter {
 
     match self.heap {
       HeapStore::Ram(heap) => Kg::new(nodes, heap, graph, directory),
-      HeapStore::Mapped { column, path } => {
-        Kg::with_heap_column(nodes, column, Some(path), graph, directory)
-      }
+      HeapStore::Disk {
+        file,
+        len,
+        path,
+        mapped,
+      } => Kg::with_disk_heap(nodes, file, len as usize, path, mapped, graph, directory),
       HeapStore::Streaming { .. } => {
         unreachable!("finalize_streamed_heap runs before seal on the streaming path")
       }
@@ -1073,5 +1496,162 @@ mod entity_identity_tests {
       assert_eq!(got, rendered, "reconstruction drifted from the rendered path {path:?}");
       assert_eq!(got.as_deref(), want, "segment spec changed for path {path:?}");
     }
+  }
+
+  /// Disk-backed `HeapStore::Disk` and `HeapSlab::Disk` produce bit-identical `for_each_file`,
+  /// `node_name_owned`, `visit_table_rows` (including giant path-to-name offsets spanning
+  /// multiple windows and cross-window owners), bucketed save, and `names.idx` without
+  /// triggering a full-file mmap.
+  #[test]
+  fn disk_backed_heap_matches_ram_heap_without_mapping() {
+    let dir = std::env::temp_dir().join(format!(
+      "vorpal-disk-heap-test-{}-{}",
+      std::process::id(),
+      std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos()
+    ));
+    let ram_out = dir.join("ram");
+    let disk_out = dir.join("disk");
+    std::fs::create_dir_all(&ram_out).unwrap();
+    std::fs::create_dir_all(&disk_out).unwrap();
+
+    let populate = |w: &mut KgWriter| {
+      let mut shard = KgWriter::new();
+      let path_a = "/repo/a.c";
+      shard.shared_path_for(path_a);
+      let file_a = shard.define(NodeDef {
+        kind: SymbolKind::File,
+        name: path_a,
+        entity_path: "",
+        path: path_a,
+        signature: "",
+        exported: true,
+        content_hash: 1,
+        span: (0, 0),
+      });
+      let owner_a = shard.define(NodeDef {
+        kind: SymbolKind::Struct,
+        name: "BigOwner",
+        entity_path: "BigOwner",
+        path: path_a,
+        signature: &"x".repeat(300_000),
+        exported: true,
+        content_hash: 2,
+        span: (1, 100),
+      });
+      shard.add_edge(file_a, owner_a, EdgeType::DEFINES);
+      // Push enough signature bytes to push the next member's name past a 256 KiB window from
+      // both `path_a` and `BigOwner`.
+      let member_a = shard.define(NodeDef {
+        kind: SymbolKind::Method,
+        name: "distant_member",
+        entity_path: "BigOwner.distant_member",
+        path: path_a,
+        signature: "(int)",
+        exported: true,
+        content_hash: 3,
+        span: (10, 20),
+      });
+      shard.add_edge(owner_a, member_a, EdgeType::HAS_METHOD);
+      let route_a = shard.define(NodeDef {
+        kind: SymbolKind::Route,
+        name: "GET /health",
+        entity_path: "GET /health",
+        path: path_a,
+        signature: "",
+        exported: false,
+        content_hash: 4,
+        span: (30, 40),
+      });
+      shard.add_edge(file_a, route_a, EdgeType::DEFINES);
+      w.absorb(&mut shard);
+    };
+
+    let mut ram_w = KgWriter::new();
+    populate(&mut ram_w);
+
+    let heap_tmp = disk_out.join("strings.heap.tmp");
+    let mut disk_w = KgWriter::new();
+    disk_w.stream_heap_to(&heap_tmp).unwrap();
+    populate(&mut disk_w);
+    disk_w.finalize_streamed_heap().unwrap();
+
+    // Verify `for_each_file` parity.
+    let mut ram_files = Vec::new();
+    ram_w.for_each_file(|id, p| ram_files.push((id.raw(), p.to_owned())));
+    let mut disk_files = Vec::new();
+    disk_w.for_each_file(|id, p| disk_files.push((id.raw(), p.to_owned())));
+    assert_eq!(disk_files, ram_files);
+
+    // Verify `node_name_owned` parity.
+    for row in 0..ram_w.node_count() {
+      assert_eq!(disk_w.node_name_owned(row), ram_w.node_name_owned(row));
+    }
+
+    // Verify `visit_table_rows` parity (including cross-window owner lookup).
+    let owner_of = vec![None, None, Some(1u32), None];
+    let collect_rows = |w: &KgWriter| {
+      let mut out = Vec::new();
+      let mut last_owner: Option<(u32, String)> = None;
+      w.visit_table_rows(std::slice::from_ref(&(0..w.node_count())), &owner_of, |r| {
+        let owner_resolved = match r.owner {
+          None => None,
+          Some((src, None)) => last_owner
+            .as_ref()
+            .filter(|(s, _)| *s == src)
+            .map(|(_, n)| n.clone()),
+          Some((src, Some(name))) => {
+            last_owner = Some((src, name.to_owned()));
+            Some(name.to_owned())
+          }
+        };
+        out.push((
+          r.id.raw(),
+          r.name.to_owned(),
+          r.path.to_owned(),
+          r.path_key,
+          r.kind,
+          r.exported,
+          owner_resolved,
+        ));
+      });
+      out
+    };
+    assert_eq!(collect_rows(&disk_w), collect_rows(&ram_w));
+
+    // Confirm `HeapStore::Disk` stayed unmapped across every cold-path read above.
+    assert!(
+      disk_w.heap.resident_bytes().is_none(),
+      "cold writer reads must not trigger lazy full-heap mmap"
+    );
+
+    // Verify sealed bucketed save + names.idx are byte-identical to RAM seal.
+    let layout = crate::kg::SegmentLayout::Bucketed {
+      tree_root: "/repo".to_owned(),
+      prior: None,
+      live_files: 1,
+    };
+    let ram_kg = ram_w.seal();
+    let disk_kg = disk_w.seal();
+    ram_kg.save_with(&ram_out, &layout).unwrap();
+    disk_kg.save_with(&disk_out, &layout).unwrap();
+
+    for rel in ["nodes/toc.bin", "nodes/0000.vseg", "nodes/0000.heap", "names.idx"] {
+      assert_eq!(
+        std::fs::read(disk_out.join(rel)).unwrap(),
+        std::fs::read(ram_out.join(rel)).unwrap(),
+        "bucketed artifact {rel} diverged between disk and RAM heap"
+      );
+    }
+
+    // Verify lazy query fallback still works after save.
+    assert_eq!(
+      disk_kg.node_name(NodeId::new(2)),
+      ram_kg.node_name(NodeId::new(2))
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
   }
 }

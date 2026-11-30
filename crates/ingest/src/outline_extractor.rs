@@ -643,20 +643,10 @@ impl OutlineExtractor {
     let (error_nodes, error_bytes, error_spans) = if root.has_error()
       || injected.iter().any(|sub| sub.root().has_error())
     {
-      let mut error_ranges: Vec<(u32, u32)> = root
-        .dfs()
-        .filter(|node| node.is_error())
-        .map(|node| {
-          let range = node.range();
-          (range.start as u32, range.end as u32)
-        })
-        .collect();
+      let mut error_ranges: Vec<(u32, u32)> = Vec::new();
+      collect_error_ranges(&root, &mut error_ranges);
       for sub in &injected {
-        let sub_root = sub.root();
-        error_ranges.extend(sub_root.dfs().filter(|node| node.is_error()).map(|node| {
-          let range = node.range();
-          (range.start as u32, range.end as u32)
-        }));
+        collect_error_ranges(&sub.root(), &mut error_ranges);
       }
       let error_nodes = error_ranges.len() as u32;
       error_ranges.sort_unstable();
@@ -681,7 +671,9 @@ impl OutlineExtractor {
     static WALK_REUSE: OnceLock<bool> = OnceLock::new();
     let reuse_enabled = *WALK_REUSE
       .get_or_init(|| !std::env::var_os("VORPAL_WALK_REUSE").is_some_and(|v| v == "0"));
-    let trace_reuse = std::env::var_os("VORPAL_WALK_REUSE_TRACE").is_some();
+    static WALK_REUSE_TRACE: OnceLock<bool> = OnceLock::new();
+    let trace_reuse = *WALK_REUSE_TRACE
+      .get_or_init(|| std::env::var_os("VORPAL_WALK_REUSE_TRACE").is_some());
     // Eligibility (C first): no injections in this file, no typefact captures (bindings
     // provably stay empty), no request specs (the snapshot doesn't carry request rows),
     // no nested item rules (their pass is full-tree by design) — exactly the shapes
@@ -1142,38 +1134,34 @@ impl OutlineExtractor {
       // normalize); untouched for injection-free files.
       raw.sort_by_key(|r| (r.start, r.end));
     }
-    // File-local type knowledge (G-M1): fold captured bindings into name → (type, origin),
-    // poisoning any name bound to disagreeing types — conservative by design. Binding order
-    // never matters (a use-before-assign types identically), so the map is order-free.
     let mut typed: HashMap<&str, Option<(&str, crate::typefacts::BindOrigin)>> = HashMap::new();
-    for binding in &bindings {
-      // Return bindings key a FUNCTION's name to its return type — they feed the chained-
-      // call ledger below and must never type a same-named receiver variable.
-      if binding.origin == crate::typefacts::BindOrigin::Return {
-        continue;
-      }
-      let Some(ty) = binding.ty.as_deref() else {
-        continue;
-      };
-      typed
-        .entry(binding.name.as_ref())
-        .and_modify(|slot| {
-          if let Some((existing, origin)) = slot {
-            if *existing != ty {
-              *slot = None; // disagreement → no type, ever
-            } else if binding.origin < *origin {
-              *origin = binding.origin; // stronger origin wins the label (Annotated < …)
-            }
-          }
-        })
-        .or_insert(Some((ty, binding.origin)));
-    }
-
-    // Per-entity parameter lists: every Param binding attributed to its innermost enclosing
-    // definition span, in file order (dfs order is file order). Borrowed — the finish
-    // decides whether the strings are copied (owned product) or encoded in place.
     let mut entity_params: product::EntityParamsView<'_> = Vec::new();
-    {
+    let mut returns: Vec<(&str, &str)> = Vec::new();
+    if !bindings.is_empty() {
+      for binding in &bindings {
+        if binding.origin == crate::typefacts::BindOrigin::Return {
+          if let Some(ty) = binding.ty.as_deref() {
+            returns.push((binding.name.as_ref(), ty));
+          }
+          continue;
+        }
+        let Some(ty) = binding.ty.as_deref() else {
+          continue;
+        };
+        typed
+          .entry(binding.name.as_ref())
+          .and_modify(|slot| {
+            if let Some((existing, origin)) = slot {
+              if *existing != ty {
+                *slot = None; // disagreement → no type, ever
+              } else if binding.origin < *origin {
+                *origin = binding.origin; // stronger origin wins the label (Annotated < …)
+              }
+            }
+          })
+          .or_insert(Some((ty, binding.origin)));
+      }
+
       let mut cursor = crate::references::SpanCursor::new(&spans);
       let mut by_entity: std::collections::BTreeMap<u32, Vec<(&str, Option<&str>)>> =
         std::collections::BTreeMap::new();
@@ -1191,23 +1179,19 @@ impl OutlineExtractor {
       entity_params.extend(by_entity);
     }
 
-    // The chained-call return ledger (v15): function name → declared return type, file-
-    // local rows; the link-time map poisons cross-file disagreements.
-    let returns: Vec<(&str, &str)> = bindings
-      .iter()
-      .filter(|b| b.origin == crate::typefacts::BindOrigin::Return)
-      .filter_map(|b| Some((b.name.as_ref(), b.ty.as_deref()?)))
-      .collect();
-
     // References stay borrowed; receiver typing is resolved HERE, once, so the owning and
     // encoding finishes see identical evidence.
+    let has_typed = !typed.is_empty();
     let refs: Vec<product::RefParts<'_>> = raw
       .into_iter()
       .map(|r| {
-        let receiver_typing = r
-          .receiver
-          .as_deref()
-          .and_then(|name| typed.get(name).copied().flatten());
+        let receiver_typing = if has_typed {
+          r.receiver
+            .as_deref()
+            .and_then(|name| typed.get(name).copied().flatten())
+        } else {
+          None
+        };
         product::RefParts {
           from_entity_index: r.from.raw() as u32,
           name: r.name,
@@ -1246,6 +1230,38 @@ impl OutlineExtractor {
   }
 }
 
+/// Collect `(start_byte, end_byte)` of every `ERROR` node under `root` in a single pruned
+/// `TreeCursor` walk: any subtree whose O(1) tree-sitter `has_error` flag is false has
+/// provably zero `ERROR` descendants and is skipped outright. Nested `ERROR` nodes inside an
+/// `ERROR` node are still descended into, preserving exact error-node counts and merged spans.
+fn collect_error_ranges(
+  root: &vorpal_core::Node<'_, vorpal_core::tree_sitter::StrDoc<SgLang>>,
+  out: &mut Vec<(u32, u32)>,
+) {
+  let ts_root = root.get_inner_node();
+  if !ts_root.has_error() {
+    return;
+  }
+  let mut cursor = ts_root.walk();
+  loop {
+    let node = cursor.node();
+    // Check `is_error()` before `has_error()`: inline leaf ERROR tokens (unexpected chars
+    // inside an ERROR node) have `ts_subtree_error_cost == 0` (`has_error() == false`) while
+    // every enclosing ancestor has `error_cost > 0` (`has_error() == true`).
+    if node.is_error() {
+      out.push((node.start_byte() as u32, node.end_byte() as u32));
+    }
+    if node.has_error() && cursor.goto_first_child() {
+      continue;
+    }
+    while !cursor.goto_next_sibling() {
+      if !cursor.goto_parent() {
+        return;
+      }
+    }
+  }
+}
+
 /// `(start byte, has_error)` of every direct child of the parse root, ascending (product v21
 /// `cuts`). Every named and anonymous child counts except comments — each is a complete node, so a
 /// parse of the text from one cut to the next reproduces that child exactly; a comment
@@ -1254,21 +1270,28 @@ impl OutlineExtractor {
 /// still recognizes that edit as extraction-identical. Empty past
 /// [`product::MAX_PRODUCT_CUTS`] children (the consumer then parses the whole file).
 fn top_level_cuts(root: &vorpal_core::Node<'_, vorpal_core::tree_sitter::StrDoc<SgLang>>) -> Vec<(u32, bool)> {
-  let mut cuts: Vec<(u32, bool)> = Vec::with_capacity(root.children().count().min(product::MAX_PRODUCT_CUTS));
-  for child in root.children() {
-    if child.kind().contains("comment") {
-      continue;
+  let ts_root = root.get_inner_node();
+  let mut cuts: Vec<(u32, bool)> = Vec::with_capacity(ts_root.child_count().min(product::MAX_PRODUCT_CUTS));
+  let mut cursor = ts_root.walk();
+  if cursor.goto_first_child() {
+    loop {
+      let child = cursor.node();
+      if !child.kind().contains("comment") {
+        if cuts.len() >= product::MAX_PRODUCT_CUTS {
+          return Vec::new();
+        }
+        let start = child.start_byte() as u32;
+        if cuts.last().is_some_and(|&(last, _)| start < last) {
+          // Children are in document order; a regression would make the section unusable.
+          return Vec::new();
+        }
+        // `has_error` is tree-sitter's O(1) subtree flag: an ERROR or MISSING anywhere below.
+        cuts.push((start, child.has_error()));
+      }
+      if !cursor.goto_next_sibling() {
+        break;
+      }
     }
-    if cuts.len() >= product::MAX_PRODUCT_CUTS {
-      return Vec::new();
-    }
-    let start = child.range().start as u32;
-    if cuts.last().is_some_and(|&(last, _)| start < last) {
-      // Children are in document order; a regression would make the section unusable.
-      return Vec::new();
-    }
-    // `has_error` is tree-sitter's O(1) subtree flag: an ERROR or MISSING anywhere below.
-    cuts.push((start, child.has_error()));
   }
   cuts
 }
@@ -1442,6 +1465,52 @@ mod identity_tests {
       assert_eq!(owned_buf, text, "source text must be restored verbatim for {path}");
       assert_eq!(owned_buf.as_ptr(), orig_ptr, "owned buffer must move without reallocating for {path}");
       assert_eq!(owned_buf.capacity(), orig_cap, "owned buffer capacity must be preserved for {path}");
+    }
+  }
+
+  #[test]
+  fn pruned_error_scan_and_single_pass_cuts_match_full_traversals() {
+    use vorpal_core::tree_sitter::LanguageExt;
+    use vorpal_lang_registry::SgLang;
+    use vorpal_language::SupportLang;
+
+    let cases: &[(SgLang, &str)] = &[
+      (
+        SgLang::Builtin(SupportLang::C),
+        "/* lead */\nint ok(int x) { return x + 1; }\n// mid\nint tail(void) { return 0; }\n",
+      ),
+      (
+        SgLang::Builtin(SupportLang::C),
+        "int a(void) { return 1; }\nint bad( { int y = ; }\nint b(void) { return 2; }\nvoid bad2(@@@) { }\n",
+      ),
+      (
+        SgLang::Builtin(SupportLang::Rust),
+        "fn good() -> i32 { 1 }\nfn broken( { let x = ; }\nfn also_good() { let y = (1 + ); }\n",
+      ),
+    ];
+    for &(lang, src) in cases {
+      let grep = lang.grep(src);
+      let root = grep.root();
+      let mut expected_errors: Vec<(u32, u32)> = root
+        .dfs()
+        .filter(|n| n.is_error())
+        .map(|n| {
+          let r = n.range();
+          (r.start as u32, r.end as u32)
+        })
+        .collect();
+      let mut actual_errors = Vec::new();
+      super::collect_error_ranges(&root, &mut actual_errors);
+      expected_errors.sort_unstable();
+      actual_errors.sort_unstable();
+      assert_eq!(actual_errors, expected_errors, "error spans diverged");
+
+      let expected_cuts: Vec<(u32, bool)> = root
+        .children()
+        .filter(|c| !c.kind().contains("comment"))
+        .map(|c| (c.range().start as u32, c.has_error()))
+        .collect();
+      assert_eq!(super::top_level_cuts(&root), expected_cuts, "top_level_cuts diverged");
     }
   }
 }
