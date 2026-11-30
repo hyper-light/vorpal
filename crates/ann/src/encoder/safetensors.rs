@@ -17,7 +17,7 @@ use std::io::Read;
 use std::path::Path;
 use std::sync::OnceLock;
 
-use crate::encoder::f16::{f16_bits_to_f32, f32_to_f16_bits};
+use crate::encoder::f16::{decode_f16_le_to_f32, f16_bits_to_f32, f32_to_f16_bits};
 
 /// Homogeneous element dtype stored in a validated safetensors file.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -263,9 +263,7 @@ impl SafeTensors {
             out.len()
           ));
         }
-        for (slot, pair) in out.iter_mut().zip(raw.chunks_exact(2)) {
-          *slot = f16_bits_to_f32(u16::from_le_bytes([pair[0], pair[1]]));
-        }
+        decode_f16_le_to_f32(raw, out);
       }
     }
     Ok(())
@@ -318,6 +316,31 @@ impl SafeTensors {
       .ok_or_else(|| format!("safetensors: {name} matrix shape overflows"))?;
     out.resize(cells, 0.0);
     self.decode_raw_into(name, raw, out)
+  }
+
+  /// Advise the OS kernel that resident clean pages backing the safetensors mmap can be
+  /// reclaimed (`madvise(MADV_DONTNEED)`). Keeps peak RSS from stacking the F16 safetensors
+  /// mapping against the quantized Int8 model cache when transitioning phases.
+  pub fn advise_dontneed(&self) {
+    #[cfg(unix)]
+    {
+      let bytes = self.store.as_bytes();
+      if bytes.is_empty() {
+        return;
+      }
+      #[cfg(target_os = "macos")]
+      const MADV_DONTNEED: std::ffi::c_int = 4;
+      #[cfg(not(target_os = "macos"))]
+      const MADV_DONTNEED: std::ffi::c_int = 4;
+      unsafe extern "C" {
+        fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: std::ffi::c_int) -> std::ffi::c_int;
+      }
+      // SAFETY: `bytes` is a valid file-backed mapping owned by `self.store`; `MADV_DONTNEED`
+      // on a read-only file mapping only hints page reclamation without modifying data.
+      unsafe {
+        let _ = madvise(bytes.as_ptr() as *mut std::ffi::c_void, bytes.len(), MADV_DONTNEED);
+      }
+    }
   }
 
   /// Decode a shape-checked `[rows, cols]` matrix directly from the mmap into a `Vec<f32>`.

@@ -21,18 +21,17 @@
 //! Strictly iterative (zero runtime recursion), zero arbitrary constants (self-gated by
 //! requiring `q̂ < mean_query_signal_range`), and atomic checksum-sealed persistence.
 
-use std::cell::RefCell;
 use std::fs;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use rayon::prelude::*;
-use vorpal_ann::encoder::CodeEncoder;
+use vorpal_ann::encoder::{CodeEncoder, GemmPath};
 use vorpal_kg::{Kg, NodeId};
 
 use crate::dense::{
-  BATCH_SEQUENCES, DenseSidecar, ForwardScratchGuard, SURFACE_TOKEN_CAP, SurfaceBuilder,
-  active_surface_pair, fit_cap_tokens, slice_token_batches, target_batch_tokens,
+  DenseSidecar, ForwardScratchGuard, fast_query_surface_tokens, slice_token_batches,
+  target_batch_tokens,
 };
 use crate::distill::FULL_RANK_LAMBDA_GRID;
 use crate::sketch::SketchSidecar;
@@ -45,87 +44,15 @@ pub(crate) const VERSION: u32 = 2;
 const HEADER_BYTES: usize = 64;
 /// Maximum covered anchors sampled for warm-time probe fitting + conformal calibration
 /// (matches `bm25_self_probe_verdict::PROBES = 512`).
-pub(crate) const MAX_PROBE_ANCHORS: usize = 512;
+const MAX_PROBE_ANCHORS: usize = 512;
 /// Structural minimum anchors required for stable Ridge fit + held-out calibration.
-pub(crate) const MIN_EXIT_ANCHORS: usize = 128;
+const MIN_EXIT_ANCHORS: usize = 128;
 /// Maximum synthesized calibration queries for exact `(prefixed_query, doc)` residuals.
 const MAX_CAL_QUERIES: usize = 64;
 /// Standard 95% finite-sample split-conformal coverage (`α = 0.05`).
 const CONFORMAL_ALPHA: f64 = 0.05;
 /// Intercept regularization matching `distill::solve_ridge_with_exact_loo` (`diag_reg[dim]`).
 const BIAS_REG: f64 = 1e-9;
-
-struct CapturedExitCheckpoints {
-  dir: PathBuf,
-  stamp: u64,
-  model_identity: u128,
-  gemm_label: String,
-  checkpoints: Vec<usize>,
-  sampled_ids: Vec<u64>,
-  cp_rows: Vec<Vec<Vec<f32>>>,
-  full_rows: Vec<Vec<f32>>,
-}
-
-thread_local! {
-  static CAPTURED_CHECKPOINTS: RefCell<Option<CapturedExitCheckpoints>> =
-    const { RefCell::new(None) };
-}
-
-/// Deposit in-flight L4/L6/L8/L12 CLS checkpoints captured by `dense::fill` on the warm
-/// thread so the immediately following [`ensure_built`] pays zero extra transformer FLOPs
-/// whenever `dense::fill` ran on the same GEMM path and sampled identical anchors.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn stash_captured(
-  dir: &Path,
-  stamp: u64,
-  model_identity: u128,
-  gemm_label: &str,
-  checkpoints: Vec<usize>,
-  sampled_ids: Vec<u64>,
-  cp_rows: Vec<Vec<Vec<f32>>>,
-  full_rows: Vec<Vec<f32>>,
-) {
-  CAPTURED_CHECKPOINTS.with(|cell| {
-    *cell.borrow_mut() = Some(CapturedExitCheckpoints {
-      dir: dir.to_path_buf(),
-      stamp,
-      model_identity,
-      gemm_label: gemm_label.to_string(),
-      checkpoints,
-      sampled_ids,
-      cp_rows,
-      full_rows,
-    });
-  });
-}
-
-#[allow(clippy::type_complexity)]
-fn take_captured(
-  dir: &Path,
-  stamp: u64,
-  model_identity: u128,
-  gemm_label: &str,
-  checkpoints: &[usize],
-  expected_ids: &[u64],
-) -> Option<(Vec<Vec<Vec<f32>>>, Vec<Vec<f32>>)> {
-  CAPTURED_CHECKPOINTS.with(|cell| {
-    let cap = cell.borrow_mut().take()?;
-    if cap.dir == dir
-      && cap.stamp == stamp
-      && cap.model_identity == model_identity
-      && cap.gemm_label == gemm_label
-      && cap.checkpoints == checkpoints
-      && cap.sampled_ids == expected_ids
-      && cap.cp_rows.len() == checkpoints.len()
-      && cap.full_rows.len() == expected_ids.len()
-      && cap.cp_rows.iter().all(|c| c.len() == expected_ids.len())
-    {
-      Some((cap.cp_rows, cap.full_rows))
-    } else {
-      None
-    }
-  })
-}
 
 /// Structural candidate exit depths: `L/3`, `L/2`, and `2L/3` (`4, 6, 8` for 12-layer NomicBert).
 /// All three are snapshotted in ONE single forward pass at warm time and the layer minimizing
@@ -1107,47 +1034,34 @@ pub(crate) fn ensure_built(
     return Ok(());
   }
 
-  let (cp_rows, full_rows) = if let Some(captured) = take_captured(
-    dir,
-    stamp,
-    encoder.model_identity(),
-    gemm_path.label(),
-    &checkpoints,
-    &sampled_ids,
-  ) {
-    captured
-  } else {
-    let surfaces = active_surface_pair();
-    let mut builder = SurfaceBuilder::new(dir, surfaces.sidecar, sketch);
-    let reads_source = builder.recipe().reads_source();
-    let raw_pairs: Vec<(String, String)> = sampled_ids
-      .iter()
-      .map(|&id| builder.prepare_raw_surface(kg, id))
-      .collect();
-    let tokenized: Vec<Vec<u32>> = raw_pairs
-      .into_par_iter()
-      .map(|(head, extra)| {
-        if reads_source && !extra.is_empty() {
-          fit_cap_tokens(encoder, head, extra, SURFACE_TOKEN_CAP).1
-        } else {
-          encoder.clamped_token_ids(&head)
-        }
-      })
-      .collect();
-    let mut order_by_len: Vec<(usize, usize)> = tokenized
-      .iter()
-      .enumerate()
-      .map(|(idx, seq)| (seq.len(), idx))
-      .collect();
+  // Calibrate on the exact zero-I/O `surface_fast_query` distribution that query-time
+  // conformal early exit encodes (matching `Searcher` cold-miss rerank), prepared and
+  // tokenized in parallel across Rayon threads and sliced into length-sorted token batches.
+  //
+  // Split-conformal validity requires ONLY that the held-out calibration split (`idx % 4 == 3`)
+  // and calibration queries come from the exact query-time `query_gemm_path()` (`Int8`); the
+  // 384-anchor Ridge training split (`idx % 4 != 3`) encodes through the fast `Throughput`
+  // path, then evicts clean safetensors pages before `Int8` runs so the two weight sets never
+  // stack in RSS.
+  let tokenized: Vec<Vec<u32>> = sampled_ids
+    .par_iter()
+    .map(|&id| fast_query_surface_tokens(kg, sketch, id, encoder).1)
+    .collect();
+  let mut cp_rows: Vec<Vec<Vec<f32>>> = checkpoints
+    .iter()
+    .map(|_| vec![Vec::new(); sampled_ids.len()])
+    .collect();
+  let mut full_rows: Vec<Vec<f32>> = vec![Vec::new(); sampled_ids.len()];
+
+  const PROBE_BATCH_MAX_SEQS: usize = 256;
+  let encode_split = |order_by_len: &mut Vec<(usize, usize)>,
+                      path: GemmPath<'_>,
+                      cp_rows: &mut [Vec<Vec<f32>>],
+                      full_rows: &mut [Vec<f32>]|
+   -> Result<(), String> {
     order_by_len.sort_unstable();
     let batch_ranges =
-      slice_token_batches(&order_by_len, target_batch_tokens(dim), BATCH_SEQUENCES);
-
-    let mut cp_rows: Vec<Vec<Vec<f32>>> = checkpoints
-      .iter()
-      .map(|_| vec![Vec::new(); sampled_ids.len()])
-      .collect();
-    let mut full_rows: Vec<Vec<f32>> = vec![Vec::new(); sampled_ids.len()];
+      slice_token_batches(order_by_len, target_batch_tokens(dim), PROBE_BATCH_MAX_SEQS);
     for range in batch_ranges {
       let chunk = &order_by_len[range];
       let seq_slices: Vec<&[u32]> = chunk
@@ -1155,7 +1069,7 @@ pub(crate) fn ensure_built(
         .map(|&(_, orig)| tokenized[orig].as_slice())
         .collect();
       let (snaps, full) =
-        encoder.embed_token_batch_checkpoints_and_full(&seq_slices, &checkpoints, gemm_path)?;
+        encoder.embed_token_batch_checkpoints_and_full(&seq_slices, &checkpoints, path)?;
       for (local, &(_, orig)) in chunk.iter().enumerate() {
         for (cp_idx, snap) in snaps.iter().enumerate() {
           cp_rows[cp_idx][orig] = snap[local].clone();
@@ -1163,8 +1077,32 @@ pub(crate) fn ensure_built(
         full_rows[orig] = full[local].clone();
       }
     }
-    (cp_rows, full_rows)
+    Ok(())
   };
+
+  let mut train_order: Vec<(usize, usize)> = tokenized
+    .iter()
+    .enumerate()
+    .filter(|(idx, _)| idx % 4 != 3)
+    .map(|(idx, seq)| (seq.len(), idx))
+    .collect();
+  let mut cal_order: Vec<(usize, usize)> = tokenized
+    .iter()
+    .enumerate()
+    .filter(|(idx, _)| idx % 4 == 3)
+    .map(|(idx, seq)| (seq.len(), idx))
+    .collect();
+
+  let train_path = if GemmPath::throughput_is_native() {
+    GemmPath::Throughput
+  } else {
+    gemm_path
+  };
+  encode_split(&mut train_order, train_path, &mut cp_rows, &mut full_rows)?;
+  if train_path != gemm_path {
+    encoder.release_weight_pages();
+  }
+  encode_split(&mut cal_order, gemm_path, &mut cp_rows, &mut full_rows)?;
 
   // Synthesize real prefixed calibration queries from held-out calibration anchors (`i % 4 == 3`)
   // so the conformal quantile reflects the exact query-prefix distribution!
