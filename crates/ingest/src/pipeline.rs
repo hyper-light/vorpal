@@ -1883,18 +1883,18 @@ thread_local! {
 }
 
 /// Stack-scoped guard arming direct-apply on the current worker thread across `work()`.
-struct DirectApplyGuard;
+struct DirectApplyGuard<'a>(std::marker::PhantomData<(&'a mut (), *const ())>);
 
-impl DirectApplyGuard {
-  fn arm<F: FnMut(&crate::product::ExtractedParts<'_>, usize, usize)>(f: &mut F) -> Self {
+impl<'a> DirectApplyGuard<'a> {
+  fn arm<F: FnMut(&crate::product::ExtractedParts<'_>, usize, usize) + 'a>(f: &'a mut F) -> Self {
     unsafe fn trampoline<F: FnMut(&crate::product::ExtractedParts<'_>, usize, usize)>(
       ctx: *mut (),
       parts: &crate::product::ExtractedParts<'_>,
       buf_ptr: usize,
       buf_len: usize,
     ) {
-      // SAFETY: `ctx` points to the live stack closure `f` for the lifetime of
-      // `DirectApplyGuard`, and `try_direct_apply_encoded` takes the hook before invoking.
+      // SAFETY: `ctx` points to the live stack closure `f` for `'a` while
+      // `DirectApplyGuard<'a>` is live, and `try_direct_apply_encoded` takes the hook before invoking.
       unsafe { (&mut *ctx.cast::<F>())(parts, buf_ptr, buf_len) };
     }
     DIRECT_APPLY.with(|slot| {
@@ -1903,11 +1903,11 @@ impl DirectApplyGuard {
         invoke: trampoline::<F>,
       }));
     });
-    Self
+    Self(std::marker::PhantomData)
   }
 }
 
-impl Drop for DirectApplyGuard {
+impl Drop for DirectApplyGuard<'_> {
   fn drop(&mut self) {
     DIRECT_APPLY.with(|slot| slot.set(None));
   }

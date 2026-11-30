@@ -538,7 +538,6 @@ impl NodeColumns {
 pub(crate) enum HeapSlab {
   InMemory(vorpal_mem::PodColumn<u8>),
   Disk {
-    path: PathBuf,
     file: fs::File,
     len: usize,
     mapped: std::sync::OnceLock<vorpal_mem::PodColumn<u8>>,
@@ -563,13 +562,8 @@ impl HeapSlab {
   fn as_bytes(&self) -> &[u8] {
     match self {
       HeapSlab::InMemory(col) => &col[..],
-      HeapSlab::Disk {
-        path,
-        len,
-        mapped,
-        ..
-      } => mapped.get_or_init(|| {
-        crate::writer::map_heap_file(path, *len).expect("lazy mmap of streamed string heap failed")
+      HeapSlab::Disk { file, len, mapped } => mapped.get_or_init(|| {
+        crate::writer::map_heap_file(file, *len).expect("lazy mmap of streamed string heap failed")
       }),
     }
   }
@@ -693,12 +687,7 @@ impl Kg {
     graph: Graph,
     directory: SegmentDirectory,
   ) -> Result<Self, SegmentError> {
-    let heap = HeapSlab::Disk {
-      path: path.clone(),
-      file,
-      len,
-      mapped,
-    };
+    let heap = HeapSlab::Disk { file, len, mapped };
     Self::with_slabs(vec![nodes], vec![heap], Some(path), None, graph, directory)
   }
 
@@ -946,6 +935,15 @@ impl Kg {
   /// without a reload. One-shot: a graph that already carries evidence keeps it (`false`).
   pub fn attach_evidence(&self, dir: &Path) -> bool {
     crate::evidence::EvidenceStore::open(dir).is_some_and(|store| self.evidence.set(store).is_ok())
+  }
+
+  /// Whether this graph has materialized an mmap for any disk-backed string heap slab.
+  #[cfg(test)]
+  pub(crate) fn disk_heap_is_mapped(&self) -> bool {
+    self
+      .heaps
+      .iter()
+      .any(|h| matches!(h, HeapSlab::Disk { mapped, .. } if mapped.get().is_some()))
   }
 
   /// Whether this graph carries an evidence family (loaded or attached).
@@ -1584,12 +1582,13 @@ impl Kg {
     write_via_tmp(dir, "nodes.vseg", |out| out.write_all(self.segments[0].bytes()))?;
     let heap_final = dir.join("strings.heap");
     match &self.heap_file {
-      // Streamed commit: the bytes are already in the tmp file — publish it.
-      Some(existing) if *existing == dir.join("strings.heap.tmp") => {
+      // Streamed commit: publish the existing tmp file when still present; if already renamed
+      // or unlinked (e.g. repeated save), fall through to copy from the open fd.
+      Some(existing) if *existing == dir.join("strings.heap.tmp") && existing.exists() => {
         replace_file(existing, &heap_final)
       }
       // Loaded from this very directory: identical bytes are already in place.
-      Some(existing) if *existing == heap_final => Ok(()),
+      Some(existing) if *existing == heap_final && existing.exists() => Ok(()),
       _ => write_via_tmp(dir, "strings.heap", |out| self.heaps[0].copy_to(out)),
     }?;
     // One truth per directory: a format downgrade must retire the bucketed layout, or the
