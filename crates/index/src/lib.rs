@@ -46,7 +46,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
-use vorpal_ann::learned::{LearnedModel, LearnedStaticEmbedder, TrainResources, save_model};
+use vorpal_ann::learned::{
+  BulkLearnedEmbedder, LearnedModel, LearnedStaticEmbedder, TrainResources, for_each_token,
+  save_model,
+};
 use vorpal_ann::{AnnIndex, Embedder, LexicalEmbedder, ModelProvenance, tokenize};
 use vorpal_ingest::{
   ExtractScratch, Manifest, OutlineExtractor, PackMsg, PackReader, PackWriter, Resolver,
@@ -2208,6 +2211,56 @@ pub(crate) fn embed_node_into(
   embed_node_with_sketch(kg, embedder, id, row, root, None);
 }
 
+struct NodeEmbedContext<'a> {
+  kg: &'a Kg,
+  embedder: &'a ActiveEmbedder,
+  bulk: Option<&'a BulkLearnedEmbedder<'a>>,
+  root: &'a str,
+  sketch: Option<&'a sketch::SketchSidecar>,
+  max_sketch_bytes: usize,
+}
+
+impl NodeEmbedContext<'_> {
+  fn embed(&self, id: u64, row: &mut [f32]) {
+    if let Some(view) = self.kg.node(NodeId::new(id)) {
+      // File nodes are NAMED by their stored (canonical, absolute) path — strip the tree
+      // root so only tree-relative tokens reach the vector (see `embedding_root`).
+      let name = view.name.strip_prefix(self.root).unwrap_or(view.name);
+      let basename = view.path.rsplit('/').next().unwrap_or(view.path);
+      if matches!(self.embedder, ActiveEmbedder::Learned(_))
+        && let Some(sk) = self.sketch.map(|s| s.sketch(id)).filter(|s| !s.is_empty())
+      {
+        let sk_slice = if sk.len() > self.max_sketch_bytes {
+          let mut cut = self.max_sketch_bytes;
+          while cut > 0 && !sk.is_char_boundary(cut) {
+            cut -= 1;
+          }
+          sk[..cut]
+            .rsplit_once(char::is_whitespace)
+            .map_or(&sk[..cut], |(prefix, _)| prefix)
+        } else {
+          sk
+        };
+        let parts = [name, name, view.signature, basename, sk_slice];
+        if let Some(prepared) = self.bulk {
+          prepared.embed_parts_into(&parts, row);
+        } else {
+          self.embedder.embed_node_parts(&parts, row);
+        }
+        return;
+      }
+      let parts = [name, name, view.signature, basename];
+      if let Some(prepared) = self.bulk {
+        prepared.embed_parts_into(&parts, row);
+      } else {
+        self.embedder.embed_node_parts(&parts, row);
+      }
+    } else {
+      row.fill(0.0);
+    }
+  }
+}
+
 /// Embed one node with optional behaviour-sketch enrichment (Item 14). Under the lexical
 /// hashing tier the surface stays `[name, name, signature, basename]` byte-for-byte; under
 /// the learned tier (where uSIF downweights frequent prose terms) any non-empty behaviour
@@ -2220,7 +2273,15 @@ pub(crate) fn embed_node_with_sketch(
   root: &str,
   sketch: Option<&sketch::SketchSidecar>,
 ) {
-  embed_node_with_sketch_cap(kg, embedder, id, row, root, sketch, usize::MAX);
+  NodeEmbedContext {
+    kg,
+    embedder,
+    bulk: None,
+    root,
+    sketch,
+    max_sketch_bytes: usize::MAX,
+  }
+  .embed(id, row);
 }
 
 fn embed_node_with_sketch_cap(
@@ -2232,34 +2293,15 @@ fn embed_node_with_sketch_cap(
   sketch: Option<&sketch::SketchSidecar>,
   max_sketch_bytes: usize,
 ) {
-  if let Some(view) = kg.node(NodeId::new(id)) {
-    // File nodes are NAMED by their stored (canonical, absolute) path — strip the tree
-    // root so only tree-relative tokens reach the vector (see `embedding_root`).
-    let name = view.name.strip_prefix(root).unwrap_or(view.name);
-    let basename = view.path.rsplit('/').next().unwrap_or(view.path);
-    if matches!(embedder, ActiveEmbedder::Learned(_))
-      && let Some(sk) = sketch.map(|s| s.sketch(id)).filter(|s| !s.is_empty())
-    {
-      let sk_slice = if sk.len() > max_sketch_bytes {
-        let mut cut = max_sketch_bytes;
-        while cut > 0 && !sk.is_char_boundary(cut) {
-          cut -= 1;
-        }
-        sk[..cut]
-          .rsplit_once(char::is_whitespace)
-          .map_or(&sk[..cut], |(prefix, _)| prefix)
-      } else {
-        sk
-      };
-      let parts = [name, name, view.signature, basename, sk_slice];
-      embedder.embed_node_parts(&parts, row);
-      return;
-    }
-    let parts = [name, name, view.signature, basename];
-    embedder.embed_node_parts(&parts, row);
-  } else {
-    row.fill(0.0);
+  NodeEmbedContext {
+    kg,
+    embedder,
+    bulk: None,
+    root,
+    sketch,
+    max_sketch_bytes,
   }
+  .embed(id, row);
 }
 
 /// Which of `phrase_token_sets` share at least one real token with node `id`'s embedded
@@ -2340,18 +2382,24 @@ impl ActiveEmbedder {
   }
 
   /// Embed one node's parts (the [`embed_node_into`] recipe) using zero-alloc token
-  /// streaming on both lexical and learned embedders (no `parts.join(" ")` allocation).
+  /// streaming on lexical and flat-arena token streaming on learned embedders.
   fn embed_node_parts(&self, parts: &[&str], out: &mut [f32]) {
     match self {
       ActiveEmbedder::Lexical(lexical) => lexical.embed_parts_into(parts, out),
       ActiveEmbedder::Learned(learned) => {
-        let mut toks: Vec<String> = Vec::with_capacity(32);
-        for part in parts {
+        let mut arena = String::with_capacity(256);
+        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(32);
+        for &part in parts {
           if !part.is_empty() {
-            toks.extend(vorpal_ann::tokenize(part));
+            for_each_token(part, |tok| {
+              let start = arena.len();
+              arena.push_str(tok);
+              ranges.push((start, arena.len()));
+            });
           }
         }
-        learned.embed_tokens_into(&toks, out);
+        let slices: Vec<&str> = ranges.iter().map(|&(s, e)| &arena[s..e]).collect();
+        learned.embed_tokens_into(&slices, out);
       }
     }
   }
@@ -3918,25 +3966,54 @@ fn ensure_ann(
     if cancelled() {
       return Ok(WarmOutcome::Cancelled);
     }
-    ensure_communities(&kg, index_dir, current)?;
     // The engine calibration heals independently too (older warms never measured one)
     // — probing through the embedder the persisted tier was actually built with.
+    // Drop `ann`, `embedder`, and `sketch` before `communities` so mapped tiers never stack.
     if load_ann_calibration(index_dir, current, kg.node_count()).is_none()
       && let Ok(ann) = AnnIndex::load(&index_dir.join("ann.bin"))
       && let Some(embedder) = coherent_persisted_embedder(index_dir, current)
     {
       let crossover = calibrate_semantic_cutover(&kg, &ann, &embedder, sketch.as_ref());
+      drop(ann);
+      drop(embedder);
+      vorpal_ingest::release_freed_pages();
       write_ann_calibration(index_dir, current, crossover)?;
+    }
+    drop(sketch);
+    vorpal_ingest::release_freed_pages();
+    ensure_communities(&kg, index_dir, current)?;
+    vorpal_ingest::release_freed_pages();
+    // On macOS XNU only munmap (dropping `MappedStore`) reduces file-backed RSS.
+    // When no dense encoder is selected, `kg` is unused after `communities` and can be
+    // unmapped before `ensure_bm25_gate` opens its own `Searcher` and `trigrams::heal` runs.
+    if dense_encoder.is_none() {
+      drop(kg);
+      vorpal_ingest::release_freed_pages();
+      ensure_bm25_gate(index_dir, current)?;
+      vorpal_ingest::release_freed_pages();
+      if std::env::var("VORPAL_FUSION_MODE").ok().as_deref() == Some("fisher") {
+        ensure_fusion_calib(index_dir, current, None);
+      }
+      if cancelled() {
+        return Ok(WarmOutcome::Cancelled);
+      }
+      if text_index {
+        let _ = trigrams::heal(index_dir);
+      }
+      return Ok(WarmOutcome::Completed);
     }
     // The per-corpus BM25 gate heals independently too (pre-gate records carry no
     // verdict) — deterministic from content, so healing converges in one pass.
     ensure_bm25_gate(index_dir, current)?;
+    vorpal_ingest::release_freed_pages();
     if cancelled() {
       return Ok(WarmOutcome::Cancelled);
     }
     // The dense sidecar heals independently (stamp-gated; budget- and
     // encoder-conditional — see `dense.rs`).
     ensure_dense(index_dir, &kg, current, dense_encoder, dense_budget);
+    drop(kg);
+    vorpal_ingest::release_freed_pages();
     if cancelled() {
       return Ok(WarmOutcome::Cancelled);
     }
@@ -3992,6 +4069,7 @@ fn ensure_ann(
     },
   };
   drop(abbrev);
+  vorpal_ingest::release_freed_pages();
   // Stage 2: relation-aware retrofit of the learned rows over the graph's typed,
   // grade-passed, hub-pruned edges — learned tier only. ANY problem states itself in
   // the provenance note and the build proceeds unrefined (the auto-disable law).
@@ -4015,21 +4093,15 @@ fn ensure_ann(
     // Before the vector build: the retrofit scratch is swept at the next retrofit entry.
     return Ok(WarmOutcome::Cancelled);
   }
-  build_ann(&kg, index_dir, current, &embedder, retrofitted.as_ref(), sketch.as_ref())
+  // `build_ann` consumes `retrofitted` (dropping/unmapping `refined.q8` immediately after
+  // `AnnIndex::build_rows` and before `ann.save`), calibrates the semantic cutover on the
+  // resident `AnnIndex`, and drops `ann` before returning so it never stacks onto later phases.
+  let crossover = build_ann(&kg, index_dir, current, &embedder, retrofitted, sketch.as_ref())
     .map_err(|err| err as Box<dyn Error>)?;
-  if let Some(rows) = retrofitted {
-    // The tier has consumed the refined rows; scratch is done (crash residue is
-    // swept at the next retrofit entry).
-    rows
-      .delete()
-      .map_err(|e| format!("removing retrofit scratch: {e}"))?;
-    let _ = fs::remove_dir_all(index_dir.join("retrofit.scratch"));
-  }
-  vorpal_ingest::release_freed_pages();
   // Commit order: ann.bin → ann.files (both inside build_ann) → ann.model.bin →
-  // ann.model.json → ann.stamp. The stamp is the commit point (a committed tier always
-  // has a readable record); a crash anywhere earlier leaves a mismatch that routes
-  // searches to the exhaustive fallback until the next warm heals it.
+  // ann.model.json → ann.stamp → ann.calib. The stamp is the commit point (a committed
+  // tier always has a readable record); a crash anywhere earlier leaves a mismatch that
+  // routes searches to the exhaustive fallback until the next warm heals it.
   let weights_hash = match &embedder {
     ActiveEmbedder::Learned(learned) => {
       // The build side always constructs its embedder from the freshly trained OWNED
@@ -4060,36 +4132,52 @@ fn ensure_ann(
     None,
     note.as_deref(),
   )?;
+  drop(embedder);
+  vorpal_ingest::release_freed_pages();
   let stamp_path = index_dir.join("ann.stamp");
   let stamp_tmp = index_dir.join("ann.stamp.tmp");
   fs::write(&stamp_tmp, current.to_le_bytes())?;
   fs::rename(&stamp_tmp, &stamp_path)?;
+  write_ann_calibration(index_dir, current, crossover)?;
   // The lexical tier warms alongside (IMPROVEMENTS #9): same stamp discipline, same
   // fallback correctness — a search whose postings are stale takes the exhaustive
   // name scan and stays exact.
   if !postings::postings_are_fresh(index_dir, current) {
     postings::build_postings(&kg, index_dir, current, sketch.as_ref())?;
   }
+  drop(sketch);
+  vorpal_ingest::release_freed_pages();
   if cancelled() {
     return Ok(WarmOutcome::Cancelled);
   }
   ensure_communities(&kg, index_dir, current)?;
-  // Calibrate the semantic-engine crossover on the just-built tier — measured on this
-  // machine over this index's rows, through the tier's own embedder. The probe tier,
-  // the embedder and the sketches die here: the gate and dense phases open their own.
-  let crossover = {
-    let ann = AnnIndex::load(&index_dir.join("ann.bin"))?;
-    calibrate_semantic_cutover(&kg, &ann, &embedder, sketch.as_ref())
-  };
-  drop(sketch);
-  drop(embedder);
   vorpal_ingest::release_freed_pages();
-  write_ann_calibration(index_dir, current, crossover)?;
+  // Drop/unmap `kg` before `ensure_bm25_gate` (which opens its own `Searcher`) whenever
+  // no dense encoder is selected so two `Kg` mappings never coexist in RSS.
+  if dense_encoder.is_none() {
+    drop(kg);
+    vorpal_ingest::release_freed_pages();
+    ensure_bm25_gate(index_dir, current)?;
+    vorpal_ingest::release_freed_pages();
+    if std::env::var("VORPAL_FUSION_MODE").ok().as_deref() == Some("fisher") {
+      ensure_fusion_calib(index_dir, current, None);
+    }
+    if cancelled() {
+      return Ok(WarmOutcome::Cancelled);
+    }
+    if text_index {
+      let _ = trigrams::heal(index_dir);
+    }
+    return Ok(WarmOutcome::Completed);
+  }
   // Gate the per-corpus BM25 fourth list on the now-fully-servable generation and
   // rewrite the record with the verdict (deterministic — see `ensure_bm25_gate`).
   ensure_bm25_gate(index_dir, current)?;
+  vorpal_ingest::release_freed_pages();
   // Last: the dense sidecar + its gate, over the committed tier (`dense.rs`).
   ensure_dense(index_dir, &kg, current, dense_encoder, dense_budget);
+  drop(kg);
+  vorpal_ingest::release_freed_pages();
   if cancelled() {
     return Ok(WarmOutcome::Cancelled);
   }
@@ -4187,23 +4275,92 @@ fn train_learned_model(
       }
     }
   };
+  // Pre-collect admitted node ids once in ascending order so both `corpus` and
+  // `cross_pairs` skip unadmitted nodes and can tokenize bounded chunks in parallel.
+  let mut seen_per_kind: [u64; 256] = [0; 256];
+  let mut admitted_ids: Vec<u64> = Vec::new();
+  for id in 0..kg.node_count() as u64 {
+    let Some(view) = kg.node(NodeId::new(id)) else {
+      continue;
+    };
+    if admit_doc(view.kind, &mut seen_per_kind) {
+      admitted_ids.push(id);
+    }
+  }
+  let chunk_docs = rayon::current_num_threads().saturating_mul(512).max(512);
+
+  #[derive(Default)]
+  struct ReusableDoc {
+    buf: Vec<String>,
+    len: usize,
+  }
+  impl ReusableDoc {
+    fn clear(&mut self) {
+      self.len = 0;
+    }
+    fn push(&mut self, tok: &str) {
+      if self.len < self.buf.len() {
+        let slot = &mut self.buf[self.len];
+        slot.clear();
+        slot.push_str(tok);
+      } else {
+        self.buf.push(tok.to_string());
+      }
+      self.len += 1;
+    }
+    fn as_slice(&self) -> &[String] {
+      &self.buf[..self.len]
+    }
+  }
+
+  let fill_corpus_chunk = |ids: &[u64], docs: &mut [ReusableDoc]| {
+    use rayon::prelude::*;
+    docs[..ids.len()]
+      .par_iter_mut()
+      .zip(ids.par_iter())
+      .for_each(|(doc, &id)| {
+        doc.clear();
+        let Some(view) = kg.node(NodeId::new(id)) else {
+          return;
+        };
+        let basename = view.path.rsplit('/').next().unwrap_or(view.path);
+        for_each_token(view.name, |t| doc.push(t));
+        for_each_token(view.signature, |t| doc.push(t));
+        for_each_token(basename, |t| doc.push(t));
+        if let Some(sk) = sketch.map(|s| s.sketch(id)).filter(|s| !s.is_empty()) {
+          for_each_token(sk, |t| doc.push(t));
+        }
+      });
+  };
+
   let corpus = |callback: &mut dyn FnMut(&[String])| {
-    let mut seen_per_kind: Vec<u64> = vec![0; 256];
-    for id in 0..kg.node_count() as u64 {
-      let Some(view) = kg.node(NodeId::new(id)) else {
-        continue;
-      };
-      if !admit_doc(view.kind, &mut seen_per_kind) {
-        continue;
+    let chunks: Vec<&[u64]> = admitted_ids.chunks(chunk_docs).collect();
+    if chunks.is_empty() {
+      return;
+    }
+    let slot_count = chunk_docs.min(admitted_ids.len());
+    let mut cur: Vec<ReusableDoc> = (0..slot_count).map(|_| ReusableDoc::default()).collect();
+    let mut next_buf: Vec<ReusableDoc> = if chunks.len() > 1 {
+      (0..slot_count).map(|_| ReusableDoc::default()).collect()
+    } else {
+      Vec::new()
+    };
+    fill_corpus_chunk(chunks[0], &mut cur);
+    for (idx, chunk) in chunks.iter().enumerate() {
+      let cur_len = chunk.len();
+      if let Some(&next_chunk) = chunks.get(idx + 1) {
+        rayon::in_place_scope(|s| {
+          s.spawn(|_| fill_corpus_chunk(next_chunk, &mut next_buf));
+          for doc in &cur[..cur_len] {
+            callback(doc.as_slice());
+          }
+        });
+        std::mem::swap(&mut cur, &mut next_buf);
+      } else {
+        for doc in &cur[..cur_len] {
+          callback(doc.as_slice());
+        }
       }
-      let basename = view.path.rsplit('/').next().unwrap_or(view.path);
-      let mut doc = tokenize(view.name);
-      doc.extend(tokenize(view.signature));
-      doc.extend(tokenize(basename));
-      if let Some(sk) = sketch.map(|s| s.sketch(id)).filter(|s| !s.is_empty()) {
-        doc.extend(tokenize(sk));
-      }
-      callback(&doc);
     }
   };
   if !commit_pairs.is_empty() {
@@ -4215,36 +4372,106 @@ fn train_learned_model(
   // Item 14 + 15 cross-field pairs: bypass COOC_WINDOW = 2 by directly pairing each
   // definition's identifier tokens with its behaviour-sketch tokens, plus git commit
   // subject tokens with the modified definitions' name tokens.
-  let cross_pairs = |emit: &mut dyn FnMut(&str, &str)| {
-    if let Some(sidecar) = sketch {
-      let mut seen_per_kind: Vec<u64> = vec![0; 256];
-      for id in 0..kg.node_count() as u64 {
-        let Some(view) = kg.node(NodeId::new(id)) else {
-          continue;
-        };
-        if !admit_doc(view.kind, &mut seen_per_kind) {
-          continue;
-        }
+  #[derive(Default)]
+  struct ReusableCrossDoc {
+    arena: String,
+    name_ranges: Vec<(usize, usize)>,
+    sk_ranges: Vec<(usize, usize)>,
+  }
+
+  let fill_cross_chunk = |sidecar: &sketch::SketchSidecar, ids: &[u64], out: &mut [ReusableCrossDoc]| {
+    use rayon::prelude::*;
+    out[..ids.len()]
+      .par_iter_mut()
+      .zip(ids.par_iter())
+      .for_each(|(doc, &id)| {
+        doc.arena.clear();
+        doc.name_ranges.clear();
+        doc.sk_ranges.clear();
         let sk = sidecar.sketch(id);
         if sk.is_empty() {
-          continue;
+          return;
         }
-        let mut name_toks = tokenize(view.name);
-        name_toks.retain(|t| t.len() >= 2);
-        name_toks.sort_unstable();
-        name_toks.dedup();
-        if name_toks.is_empty() {
-          continue;
+        let Some(view) = kg.node(NodeId::new(id)) else {
+          return;
+        };
+        for_each_token(view.name, |t| {
+          if t.len() >= 2 {
+            let s = doc.arena.len();
+            doc.arena.push_str(t);
+            doc.name_ranges.push((s, doc.arena.len()));
+          }
+        });
+        if doc.name_ranges.is_empty() {
+          return;
         }
-        let mut sk_toks = tokenize(sk);
-        sk_toks.retain(|t| t.len() >= 3);
-        sk_toks.sort_unstable();
-        sk_toks.dedup();
-        for nt in &name_toks {
-          for st in &sk_toks {
-            if nt != st {
-              emit(nt, st);
+        let arena_ref = doc.arena.as_str();
+        doc
+          .name_ranges
+          .sort_unstable_by(|&(a0, a1), &(b0, b1)| arena_ref[a0..a1].cmp(&arena_ref[b0..b1]));
+        doc
+          .name_ranges
+          .dedup_by(|&mut (a0, a1), &mut (b0, b1)| arena_ref[a0..a1] == arena_ref[b0..b1]);
+
+        for_each_token(sk, |t| {
+          if t.len() >= 3 {
+            let s = doc.arena.len();
+            doc.arena.push_str(t);
+            doc.sk_ranges.push((s, doc.arena.len()));
+          }
+        });
+        if doc.sk_ranges.is_empty() {
+          return;
+        }
+        let arena_ref = doc.arena.as_str();
+        doc
+          .sk_ranges
+          .sort_unstable_by(|&(a0, a1), &(b0, b1)| arena_ref[a0..a1].cmp(&arena_ref[b0..b1]));
+        doc
+          .sk_ranges
+          .dedup_by(|&mut (a0, a1), &mut (b0, b1)| arena_ref[a0..a1] == arena_ref[b0..b1]);
+      });
+  };
+
+  let cross_pairs = |emit: &mut dyn FnMut(&str, &str)| {
+    if let Some(sidecar) = sketch {
+      let chunks: Vec<&[u64]> = admitted_ids.chunks(chunk_docs).collect();
+      if !chunks.is_empty() {
+        let slot_count = chunk_docs.min(admitted_ids.len());
+        let mut cur: Vec<ReusableCrossDoc> =
+          (0..slot_count).map(|_| ReusableCrossDoc::default()).collect();
+        let mut next_buf: Vec<ReusableCrossDoc> = if chunks.len() > 1 {
+          (0..slot_count).map(|_| ReusableCrossDoc::default()).collect()
+        } else {
+          Vec::new()
+        };
+        let emit_chunk = |docs: &[ReusableCrossDoc], emit: &mut dyn FnMut(&str, &str)| {
+          for doc in docs {
+            if doc.name_ranges.is_empty() || doc.sk_ranges.is_empty() {
+              continue;
             }
+            for &(ns, ne) in &doc.name_ranges {
+              let nt = &doc.arena[ns..ne];
+              for &(ss, se) in &doc.sk_ranges {
+                let st = &doc.arena[ss..se];
+                if nt != st {
+                  emit(nt, st);
+                }
+              }
+            }
+          }
+        };
+        fill_cross_chunk(sidecar, chunks[0], &mut cur);
+        for (idx, chunk) in chunks.iter().enumerate() {
+          let cur_len = chunk.len();
+          if let Some(&next_chunk) = chunks.get(idx + 1) {
+            rayon::in_place_scope(|s| {
+              s.spawn(|_| fill_cross_chunk(sidecar, next_chunk, &mut next_buf));
+              emit_chunk(&cur[..cur_len], emit);
+            });
+            std::mem::swap(&mut cur, &mut next_buf);
+          } else {
+            emit_chunk(&cur[..cur_len], emit);
           }
         }
       }
@@ -4274,6 +4501,7 @@ fn train_learned_model(
     LEARNED_TRAIN_SEED,
     &resources,
   )?;
+  drop(admitted_ids);
   vorpal_kg::phase_stamp("ann: train done");
   let _ = fs::remove_dir_all(&scratch);
   Ok(LearnedStaticEmbedder::new(model))
@@ -4433,6 +4661,10 @@ impl RetrofittedRows {
       None => out.fill(0.0),
     }
     true
+  }
+
+  fn has_unrefined_rows(&self) -> bool {
+    self.active_of.contains(&u32::MAX)
   }
 
   fn delete(self) -> std::io::Result<()> {
@@ -4902,9 +5134,26 @@ fn retrofit_learned_rows(
   sketch: Option<&sketch::SketchSidecar>,
 ) -> Result<RetrofittedRows, String> {
   let embed_root = embedding_root(kg);
-  retrofit_active_rows(kg, &index_dir.join("retrofit.scratch"), embedder.dim(), &|id, row| {
-    embed_node_with_sketch(kg, embedder, id, row, &embed_root, sketch)
-  })
+  let bulk = match embedder {
+    ActiveEmbedder::Learned(learned) => learned.model().map(BulkLearnedEmbedder::new),
+    ActiveEmbedder::Lexical(_) => None,
+  };
+  retrofit_active_rows(
+    kg,
+    &index_dir.join("retrofit.scratch"),
+    embedder.dim(),
+    move |id, row| {
+      NodeEmbedContext {
+        kg,
+        embedder,
+        bulk: bulk.as_ref(),
+        root: &embed_root,
+        sketch,
+        max_sketch_bytes: usize::MAX,
+      }
+      .embed(id, row);
+    },
+  )
 }
 
 /// The scratch law: a retrofit scratch file is checked against free space before it
@@ -4957,40 +5206,107 @@ impl AnchorStripes<'_> {
     self.dir.join(format!("anchors.{stripe}.f32"))
   }
 
-  /// Embed `ids` (one row each, in order) in fixed blocks and append every block's
-  /// components to their stripe files. Returns which rows carry signal.
+  /// Hardware-derived block row count for `write`: keeps the embedded row block within
+  /// base-page L2 STLB reach (`HardwareProbe::stlb_reach_base_bytes`) so every stripe write
+  /// is a multi-megabyte sequential syscall while working RAM stays tightly bounded.
+  fn write_chunk_rows(&self, total_rows: usize) -> usize {
+    if total_rows == 0 {
+      return 0;
+    }
+    let hw = vorpal_mem::HardwareProbe::detect();
+    let row_bytes = self.dim.saturating_mul(std::mem::size_of::<f32>()).max(1);
+    let target = (hw.stlb_reach_base_bytes as usize) / row_bytes;
+    target.clamp(RETRO_CHUNK_ROWS.min(total_rows), total_rows)
+  }
+
+  /// Hardware-derived block row count for `gather`: reads ~128 native pages per sequential
+  /// syscall (~2 MiB on 16 KiB Apple Silicon, ~512 KiB on 4 KiB x86-64).
+  fn gather_chunk_rows(&self, width: usize) -> usize {
+    if self.rows == 0 {
+      return 0;
+    }
+    let hw = vorpal_mem::HardwareProbe::detect();
+    let row_bytes = width.saturating_mul(std::mem::size_of::<f32>()).max(1);
+    let target = hw.base_page_bytes.saturating_mul(128) / row_bytes;
+    target.clamp(RETRO_CHUNK_ROWS.min(self.rows), self.rows)
+  }
+
+  /// Embed `ids` (one row each, in order) in fixed blocks, transpose each block into
+  /// contiguous per-stripe buffers in parallel, and issue one `write_all` per stripe per
+  /// block across independent per-stripe `File` handles. Returns which rows carry signal.
   fn write(&self, ids: &[u64], embed: &(dyn Fn(u64, &mut [f32]) + Sync)) -> Result<Vec<bool>, String> {
     use rayon::prelude::*;
     use std::io::Write;
-    let mut files = (0..self.count())
+    let stripe_count = self.count();
+    let mut files = (0..stripe_count)
       .map(|stripe| {
         let path = self.path(stripe);
-        fs::File::create(&path)
-          .map(io::BufWriter::new)
-          .map_err(|e| format!("creating {}: {e}", path.display()))
+        fs::File::create(&path).map_err(|e| format!("creating {}: {e}", path.display()))
       })
       .collect::<Result<Vec<_>, String>>()?;
-    let mut live = Vec::with_capacity(ids.len());
-    let mut block = vec![0.0f32; RETRO_CHUNK_ROWS.min(ids.len()) * self.dim];
-    for chunk in ids.chunks(RETRO_CHUNK_ROWS) {
-      let rows = &mut block[..chunk.len() * self.dim];
-      rows
-        .par_chunks_mut(self.dim)
-        .zip(chunk.par_iter())
-        .for_each(|(values, &id)| embed(id, values));
-      for values in rows.chunks_exact(self.dim) {
-        live.push(values.iter().any(|v| *v != 0.0));
-        for (stripe, file) in files.iter_mut().enumerate() {
-          file
-            .write_all(bytemuck::cast_slice(&values[self.range(stripe)]))
-            .map_err(|e| format!("writing {}: {e}", self.path(stripe).display()))?;
-        }
-      }
+    if ids.is_empty() {
+      return Ok(Vec::new());
     }
-    for (stripe, file) in files.into_iter().enumerate() {
-      file
-        .into_inner()
-        .map_err(|e| format!("flushing {}: {}", self.path(stripe).display(), e.error()))?;
+    let chunk_rows = self.write_chunk_rows(ids.len());
+    let mut live = Vec::with_capacity(ids.len());
+    let mut block = vec![0.0f32; chunk_rows * self.dim];
+    let mut chunk_live = vec![false; chunk_rows];
+
+    if stripe_count == 1 {
+      let path = self.path(0);
+      let file = &mut files[0];
+      for chunk in ids.chunks(chunk_rows) {
+        let n = chunk.len();
+        let rows = &mut block[..n * self.dim];
+        let live_slice = &mut chunk_live[..n];
+        rows
+          .par_chunks_exact_mut(self.dim)
+          .zip(chunk.par_iter())
+          .zip(live_slice.par_iter_mut())
+          .for_each(|((values, &id), is_live)| {
+            embed(id, values);
+            *is_live = values.iter().any(|v| *v != 0.0);
+          });
+        file
+          .write_all(bytemuck::cast_slice(rows))
+          .map_err(|e| format!("writing {}: {e}", path.display()))?;
+        live.extend_from_slice(live_slice);
+      }
+      return Ok(live);
+    }
+
+    let mut stripe_bufs: Vec<Vec<f32>> = (0..stripe_count)
+      .map(|stripe| vec![0.0f32; chunk_rows * self.range(stripe).len()])
+      .collect();
+    for chunk in ids.chunks(chunk_rows) {
+      let n = chunk.len();
+      let rows = &mut block[..n * self.dim];
+      let live_slice = &mut chunk_live[..n];
+      rows
+        .par_chunks_exact_mut(self.dim)
+        .zip(chunk.par_iter())
+        .zip(live_slice.par_iter_mut())
+        .for_each(|((values, &id), is_live)| {
+          embed(id, values);
+          *is_live = values.iter().any(|v| *v != 0.0);
+        });
+      let rows_ro: &[f32] = rows;
+      files
+        .par_iter_mut()
+        .zip(stripe_bufs.par_iter_mut())
+        .enumerate()
+        .try_for_each(|(stripe, (file, buf))| -> Result<(), String> {
+          let range = self.range(stripe);
+          let w = range.len();
+          let dst = &mut buf[..n * w];
+          for (r, row) in rows_ro.chunks_exact(self.dim).enumerate() {
+            dst[r * w..(r + 1) * w].copy_from_slice(&row[range.start..range.end]);
+          }
+          file
+            .write_all(bytemuck::cast_slice(dst))
+            .map_err(|e| format!("writing {}: {e}", self.path(stripe).display()))
+        })?;
+      live.extend_from_slice(live_slice);
     }
     Ok(live)
   }
@@ -5007,16 +5323,17 @@ impl AnchorStripes<'_> {
   }
 
   /// The rows `keep` (ascending) of one stripe, packed into `out`
-  /// (`keep.len() × range(stripe).len()`), streaming the file in fixed row blocks.
+  /// (`keep.len() × range(stripe).len()`), streaming the file in large sequential blocks.
   fn gather(&self, stripe: usize, keep: &[usize], out: &mut [f32]) -> Result<(), String> {
     use std::io::Read;
     let width = self.range(stripe).len();
     let path = self.path(stripe);
     let mut file = fs::File::open(&path).map_err(|e| format!("opening {}: {e}", path.display()))?;
-    let mut block = vec![0.0f32; RETRO_CHUNK_ROWS.min(self.rows) * width];
+    let chunk_rows = self.gather_chunk_rows(width);
+    let mut block = vec![0.0f32; chunk_rows * width];
     let (mut first, mut next) = (0usize, 0usize);
     while next < keep.len() && first < self.rows {
-      let rows = RETRO_CHUNK_ROWS.min(self.rows - first);
+      let rows = chunk_rows.min(self.rows - first);
       let block = &mut block[..rows * width];
       file
         .read_exact(bytemuck::cast_slice_mut(block))
@@ -5129,6 +5446,7 @@ impl AnchorStripes<'_> {
     drop(stripe_buf);
     drop(inv_block);
     self.remove()?;
+    vorpal_ingest::release_freed_pages();
 
     let store = vorpal_mem::MappedStore::map_file(
       &q8_path,
@@ -5163,23 +5481,29 @@ impl AnchorStripes<'_> {
 /// solver copies edgeless rows), so it never materializes here. Each scratch region
 /// is checked against free space before it exists (the scratch law) and released as
 /// soon as its phase ends; only the refined active rows outlive the call.
-fn retrofit_active_rows(
+fn retrofit_active_rows<F>(
   kg: &Kg,
   scratch_dir: &Path,
   dim: usize,
-  embed: &(dyn Fn(u64, &mut [f32]) + Sync),
-) -> Result<RetrofittedRows, String> {
+  embed: F,
+) -> Result<RetrofittedRows, String>
+where
+  F: Fn(u64, &mut [f32]) + Sync,
+{
   retrofit_active_rows_with_handoff(kg, scratch_dir, dim, embed, None, None)
 }
 
-fn retrofit_active_rows_with_handoff(
+fn retrofit_active_rows_with_handoff<F>(
   kg: &Kg,
   scratch_dir: &Path,
   dim: usize,
-  embed: &(dyn Fn(u64, &mut [f32]) + Sync),
+  embed: F,
   handoff_override: Option<RefinedHandoff>,
   q8_block_rows_override: Option<usize>,
-) -> Result<RetrofittedRows, String> {
+) -> Result<RetrofittedRows, String>
+where
+  F: Fn(u64, &mut [f32]) + Sync,
+{
   let ids = semantic_row_ids(kg);
   let n = ids.len();
   if n == 0 || dim == 0 {
@@ -5233,7 +5557,9 @@ fn retrofit_active_rows_with_handoff(
     },
   };
   check_scratch_space(scratch_dir, "anchor stripes", origin.len().saturating_mul(row_bytes))?;
-  let live = stripes.write(&candidate_ids, embed)?;
+  let live = stripes.write(&candidate_ids, &embed)?;
+  drop(embed);
+  vorpal_ingest::release_freed_pages();
   vorpal_kg::phase_stamp(&format!(
     "retrofit: anchors embedded into {} stripe(s) of {} components",
     stripes.count(),
@@ -5417,34 +5743,67 @@ fn build_ann(
   out: &Path,
   base_stamp: u64,
   embedder: &ActiveEmbedder,
-  retrofitted: Option<&RetrofittedRows>,
+  retrofitted: Option<RetrofittedRows>,
   sketch: Option<&sketch::SketchSidecar>,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
+) -> Result<usize, Box<dyn Error + Send + Sync>> {
   vorpal_kg::phase_stamp("ann: build start");
   let dim = embedder.dim();
   let root = embedding_root(kg);
   let ids = semantic_row_ids(kg);
   let row_ids = ids.clone();
+  let need_unrefined_embeds = retrofitted
+    .as_ref()
+    .is_none_or(RetrofittedRows::has_unrefined_rows);
+  let bulk = if need_unrefined_embeds {
+    match embedder {
+      ActiveEmbedder::Learned(learned) => learned.model().map(BulkLearnedEmbedder::new),
+      ActiveEmbedder::Lexical(_) => None,
+    }
+  } else {
+    None
+  };
   // Rows embed straight into the index's storage (i8 codes at scale, in parallel): the
   // full-precision matrix never materializes — 2.9 GB of pure transient at kernel scale.
   // Under Stage 2 the active rows come from the retrofit's refined scratch matrix (same
   // row universe by construction); every other row's refined value is its anchor, so
   // it embeds here exactly as the retrofit would have.
-  let index = match retrofitted {
-    Some(rows) => AnnIndex::build_rows(dim, ids, |i, row| {
-      if !rows.fill_refined_row(i, row) {
-        embed_node_with_sketch(kg, embedder, row_ids[i], row, &root, sketch);
-      }
-    }),
-    None => AnnIndex::build_rows(dim, ids, |i, row| {
-      embed_node_with_sketch(kg, embedder, row_ids[i], row, &root, sketch)
-    }),
+  let index = {
+    let embed_ctx = NodeEmbedContext {
+      kg,
+      embedder,
+      bulk: bulk.as_ref(),
+      root: &root,
+      sketch,
+      max_sketch_bytes: usize::MAX,
+    };
+    match retrofitted.as_ref() {
+      Some(rows) => AnnIndex::build_rows(dim, ids, |i, row| {
+        if !rows.fill_refined_row(i, row) {
+          embed_ctx.embed(row_ids[i], row);
+        }
+      }),
+      None => AnnIndex::build_rows(dim, ids, |i, row| {
+        embed_ctx.embed(row_ids[i], row);
+      }),
+    }
   };
+  // Drop the precomputed word table, unmap/unlink `refined.q8` immediately after
+  // `AnnIndex::build_rows` finishes (BEFORE `ann.save`, `postings`, `communities`,
+  // `trigrams`), and return freed heap pages so macOS RSS drops at the phase seam.
+  drop(bulk);
+  drop(row_ids);
+  if let Some(rows) = retrofitted {
+    rows
+      .delete()
+      .map_err(|e| format!("removing retrofit scratch: {e}"))?;
+    let _ = fs::remove_dir_all(out.join("retrofit.scratch"));
+  }
+  vorpal_ingest::release_freed_pages();
+
   let calibration = index.calibration();
   vorpal_kg::phase_stamp("ann: save start");
-  index
-    .with_base_stamp(base_stamp)
-    .save(&out.join("ann.bin"))?;
+  let index = index.with_base_stamp(base_stamp);
+  index.save(&out.join("ann.bin"))?;
   // Persist the Phase-2a calibration beside the tier so provenance survives the process:
   // a sidecar line the model-provenance reader ignores and humans/tools can read.
   if let Some((l_build, recall)) = calibration {
@@ -5457,7 +5816,12 @@ fn build_ann(
   // unchanged files and overlay changed ones instead of rebuilding (§ overlay).
   annfiles::save(out, base_stamp, &annfiles::file_runs_of(kg))?;
   vorpal_kg::phase_stamp("ann: done");
-  Ok(())
+  // Calibrate on the already-resident `AnnIndex` (no second mmap of `ann.bin`), then drop
+  // `index` immediately so `ann` never coexists in RSS with `postings`/`communities`/`trigrams`.
+  let crossover = calibrate_semantic_cutover(kg, &index, embedder, sketch);
+  drop(index);
+  vorpal_ingest::release_freed_pages();
+  Ok(crossover)
 }
 
 /// A discovered `.vorpal/index` a search can bank products into: where its products live, and
@@ -5787,11 +6151,56 @@ fn find_cutover_width(
   (1usize << hi).clamp(1, node_count)
 }
 
+/// Stratified contiguous-block sample budget for timing `exhaustive_semantic` during
+/// cutover calibration: 64 evenly spaced `RETRO_CHUNK_ROWS` (4,096-row) blocks = 262,144
+/// rows. Small/medium corpora (`<= 262,144` rows, including Vorpal and CPython) take the
+/// exact full scan; larger corpora time 64 contiguous blocks spanning the full KG so
+/// sequential cache-prefetch behavior and identifier-length distribution match the full
+/// O(n) scan, then scale linearly by `total_rows / sample_rows`.
+const CUTOVER_SCAN_SAMPLE_STRATA: usize = 64;
+const CUTOVER_SCAN_SAMPLE_ROWS: usize = CUTOVER_SCAN_SAMPLE_STRATA * RETRO_CHUNK_ROWS;
+
+/// Select up to `max_sample_rows` rows in evenly-spaced contiguous blocks of `block_rows`
+/// spanning `[0, rows.len())`. Returns `Cow::Borrowed(rows)` verbatim when
+/// `rows.len() <= max_sample_rows`.
+fn sample_cutover_rows(
+  rows: &[u64],
+  max_sample_rows: usize,
+  block_rows: usize,
+) -> std::borrow::Cow<'_, [u64]> {
+  if rows.len() <= max_sample_rows || max_sample_rows == 0 {
+    return std::borrow::Cow::Borrowed(rows);
+  }
+  let block = block_rows.clamp(1, max_sample_rows);
+  let strata = (max_sample_rows / block).max(1);
+  let mut sampled = Vec::with_capacity(strata * block);
+  if strata == 1 {
+    sampled.extend_from_slice(&rows[..block]);
+    return std::borrow::Cow::Owned(sampled);
+  }
+  let span = rows.len() - block;
+  for s in 0..strata {
+    let start = ((s as u128 * span as u128) / (strata - 1) as u128) as usize;
+    sampled.extend_from_slice(&rows[start..start + block]);
+  }
+  std::borrow::Cow::Owned(sampled)
+}
+
+/// Scale a sampled linear `exhaustive_semantic` floor back to the full corpus row count.
+fn scale_scan_floor(sample_elapsed: f64, total_rows: usize, sample_rows: usize) -> f64 {
+  if sample_rows == 0 || sample_rows >= total_rows {
+    sample_elapsed
+  } else {
+    sample_elapsed * (total_rows as f64 / sample_rows as f64)
+  }
+}
+
 /// Measure this index's beam→scan semantic crossover on the running machine: the smallest
 /// beam width whose 3-query median `AnnIndex::search` time exceeds the 3-query median
 /// exhaustive scan time. Probe vectors are seeded deterministically (any fixed set defines
-/// a valid protocol). The scan reference is `exhaustive_semantic` at take = 1 (or
-/// `ann.scan_codes` on quantized learned tiers) — the n-driven floor. Beam probes jump
+/// a valid protocol). The scan reference is `exhaustive_semantic` at take = 1 (linearly
+/// scaled from a stratified contiguous sample above [`CUTOVER_SCAN_SAMPLE_ROWS`]) or
+/// `ann.scan_codes` on quantized learned tiers — the n-driven floor. Beam probes jump
 /// geometrically while far below `scan_floor` and binary-search the winning power-of-2
 /// bracket; no crossing before `node_count` leaves the structural floor in place.
 fn calibrate_semantic_cutover(
@@ -5834,6 +6243,8 @@ fn calibrate_semantic_cutover(
     samples.get(samples.len() / 2).copied().unwrap_or(0.0)
   };
   let embed_root = embedding_root(kg);
+  let scan_rows = sample_cutover_rows(&rows, CUTOVER_SCAN_SAMPLE_ROWS, RETRO_CHUNK_ROWS);
+  let mut used_sampled_exhaustive = false;
   let mut scan_samples = Vec::with_capacity(queries.len());
   for query in &queries {
     let started = std::time::Instant::now();
@@ -5846,10 +6257,11 @@ fn calibrate_semantic_cutover(
       ActiveEmbedder::Lexical(_) => None,
     };
     if code_walk.is_none() {
+      used_sampled_exhaustive = true;
       std::hint::black_box(vorpal_ann::exhaustive_semantic(
         dim,
-        &rows,
-        |i, row| embed_node_with_sketch(kg, embedder, rows[i], row, &embed_root, sketch),
+        &scan_rows,
+        |i, row| embed_node_with_sketch(kg, embedder, scan_rows[i], row, &embed_root, sketch),
         query,
         1,
       ));
@@ -5857,7 +6269,12 @@ fn calibrate_semantic_cutover(
     std::hint::black_box(code_walk);
     scan_samples.push(started.elapsed().as_secs_f64());
   }
-  let scan_floor = median(&mut scan_samples);
+  let raw_scan_floor = median(&mut scan_samples);
+  let scan_floor = if used_sampled_exhaustive {
+    scale_scan_floor(raw_scan_floor, rows.len(), scan_rows.len())
+  } else {
+    raw_scan_floor
+  };
   let point_samples = queries.len();
   let above_decides = point_samples - point_samples / 2;
   let below_decides = point_samples / 2 + 1;
@@ -12234,7 +12651,7 @@ pub fn report_disk_usage(bytes: u64) -> u64 { bytes / 1024 }
     for threads in [1, 4] {
       let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
       let rows = pool
-        .install(|| super::retrofit_active_rows(&kg, &base.join("scratch"), dim, &embed))
+        .install(|| super::retrofit_active_rows(&kg, &base.join("scratch"), dim, embed))
         .unwrap();
       assert_rows_match(&rows, &expected, &anchors, dim, threads);
       rows.delete().unwrap();
@@ -12289,7 +12706,7 @@ pub fn report_disk_usage(bytes: u64) -> u64 { bytes / 1024 }
     for threads in [1, 4] {
       let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
       let rows = pool
-        .install(|| super::retrofit_active_rows(&kg, &base.join("scratch"), dim, &embed))
+        .install(|| super::retrofit_active_rows(&kg, &base.join("scratch"), dim, embed))
         .unwrap();
       assert_rows_match(&rows, &expected, &anchors, dim, threads);
       rows.delete().unwrap();
@@ -12537,7 +12954,7 @@ pub fn detached_b(x: u32) -> u32 { x * 2 }
       &kg,
       &base.join("scratch-f32"),
       dim,
-      &embed,
+      embed,
       Some(super::RefinedHandoff::F32),
       None,
     )
@@ -12565,7 +12982,7 @@ pub fn detached_b(x: u32) -> u32 { x * 2 }
             &kg,
             &scratch,
             dim,
-            &embed,
+            embed,
             Some(super::RefinedHandoff::Q8),
             Some(3),
           )
@@ -12804,5 +13221,155 @@ pub fn detached_b(x: u32) -> u32 { x * 2 }
     let got = super::bucket_major_order(&entries, root);
     let paths = |list: &[vorpal_ingest::FileStat]| list.iter().map(|e| e.path.clone()).collect::<Vec<_>>();
     assert_eq!(paths(&got), paths(&expected));
+  }
+
+  /// Parallel block-transposed `AnchorStripes::write` and large-block `gather` must match
+  /// row-by-row stripe layout bit-for-bit across single-stripe, multi-stripe (with tail
+  /// partial stripe), zero rows, and thread counts [1, 4].
+  #[test]
+  fn parallel_anchor_stripes_write_matches_row_major_reference_bit_for_bit() {
+    use std::fs;
+    let base = std::env::temp_dir().join(format!("vorpal-stripes-par-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+
+    let cases = [
+      ("multi-stripe-tail", 5003usize, 70usize, 32usize),
+      ("single-stripe", 4201usize, 16usize, 16usize),
+      ("zero-rows", 0usize, 70usize, 32usize),
+    ];
+    let embed = |id: u64, row: &mut [f32]| {
+      if id % 11 == 0 {
+        row.fill(0.0);
+        return;
+      }
+      for (c, slot) in row.iter_mut().enumerate() {
+        let h = xxhash_rust::xxh3::xxh3_64_with_seed(&(id * 131 + c as u64).to_le_bytes(), 19);
+        *slot = ((h >> 40) as f32) / ((1u64 << 24) as f32) - 0.5;
+      }
+    };
+
+    for (label, n, dim, width) in cases {
+      let ids: Vec<u64> = (0..n as u64).map(|i| i * 3 + 1).collect();
+      let mut ref_matrix = vec![0.0f32; n * dim];
+      let mut ref_live = Vec::with_capacity(n);
+      for (r, &id) in ids.iter().enumerate() {
+        let slice = &mut ref_matrix[r * dim..(r + 1) * dim];
+        embed(id, slice);
+        ref_live.push(slice.iter().any(|v| *v != 0.0));
+      }
+      let keep: Vec<usize> = (0..n).filter(|r| r % 7 == 0).collect();
+
+      for threads in [1, 4] {
+        let dir = base.join(format!("{label}-t{threads}"));
+        fs::create_dir_all(&dir).unwrap();
+        let stripes = super::AnchorStripes {
+          dir: &dir,
+          rows: n,
+          dim,
+          width,
+        };
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+        let live = pool.install(|| stripes.write(&ids, &embed)).unwrap();
+        assert_eq!(live, ref_live, "{label} t={threads}: live mask mismatch");
+
+        for s in 0..stripes.count() {
+          let range = stripes.range(s);
+          let w = range.len();
+          let mut expected_stripe = Vec::with_capacity(n * w);
+          for r in 0..n {
+            expected_stripe.extend_from_slice(&ref_matrix[r * dim + range.start..r * dim + range.end]);
+          }
+          let got_bytes = fs::read(stripes.path(s)).unwrap();
+          assert_eq!(
+            got_bytes,
+            bytemuck::cast_slice::<f32, u8>(&expected_stripe),
+            "{label} t={threads} stripe={s}: raw file bytes mismatch"
+          );
+          let read_back = stripes.read(s).unwrap();
+          assert_eq!(
+            read_back.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            expected_stripe.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "{label} t={threads} stripe={s}: read() mismatch"
+          );
+
+          let mut gathered = vec![0.0f32; keep.len() * w];
+          stripes.gather(s, &keep, &mut gathered).unwrap();
+          let mut expected_gather = Vec::with_capacity(keep.len() * w);
+          for &r in &keep {
+            expected_gather.extend_from_slice(&ref_matrix[r * dim + range.start..r * dim + range.end]);
+          }
+          assert_eq!(
+            gathered.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            expected_gather.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "{label} t={threads} stripe={s}: gather() mismatch"
+          );
+        }
+        stripes.remove().unwrap();
+        let remaining: Vec<_> = fs::read_dir(&dir).unwrap().flatten().collect();
+        assert!(remaining.is_empty(), "{label} t={threads}: stripe files leaked");
+      }
+    }
+    let _ = fs::remove_dir_all(&base);
+  }
+
+  /// Stratified cutover scan sampling keeps small/medium corpora on the exact full scan,
+  /// spans `[0, n)` in contiguous blocks for large corpora, and scales linear `scan_floor`
+  /// so `find_cutover_width` selects the exact same crossover width.
+  #[test]
+  fn cutover_sampled_scan_floor_scales_linearly_and_preserves_crossover() {
+    let small: Vec<u64> = (0..145_498).collect();
+    let small_sample = super::sample_cutover_rows(
+      &small,
+      super::CUTOVER_SCAN_SAMPLE_ROWS,
+      super::RETRO_CHUNK_ROWS,
+    );
+    assert!(matches!(small_sample, std::borrow::Cow::Borrowed(_)));
+    assert_eq!(small_sample.len(), small.len());
+
+    let large: Vec<u64> = (0..1_000_000).collect();
+    let sample = super::sample_cutover_rows(&large, 4096, 256);
+    assert!(matches!(sample, std::borrow::Cow::Owned(_)));
+    assert_eq!(sample.len(), 4096);
+    assert_eq!(sample[0], 0);
+    assert_eq!(*sample.last().unwrap(), 999_999);
+    assert!(
+      sample.windows(2).all(|w| w[0] < w[1]),
+      "sampled row ids must remain strictly ascending and unique"
+    );
+    for block in sample.chunks_exact(256) {
+      assert!(
+        block.windows(2).all(|w| w[1] == w[0] + 1),
+        "each stratum must be a contiguous block for sequential cache locality"
+      );
+    }
+
+    let per_row_secs = 5.4e-7;
+    for total_rows in [145_498usize, 1_000_000, 8_482_685] {
+      let sampled_rows = total_rows.min(super::CUTOVER_SCAN_SAMPLE_ROWS);
+      let exact_floor = per_row_secs * total_rows as f64;
+      let scaled_floor = super::scale_scan_floor(
+        per_row_secs * sampled_rows as f64,
+        total_rows,
+        sampled_rows,
+      );
+      assert!(
+        (scaled_floor - exact_floor).abs() <= exact_floor * 1e-12,
+        "total={total_rows}: scaled={scaled_floor} exact={exact_floor}"
+      );
+      let beam_cost = |w: usize| 1e-4 + (w as f64) * 3.5e-5;
+      let exact_width = super::find_cutover_width(
+        total_rows,
+        exact_floor,
+        beam_cost,
+        |w, first| first > exact_floor && beam_cost(w) > exact_floor,
+      );
+      let scaled_width = super::find_cutover_width(
+        total_rows,
+        scaled_floor,
+        beam_cost,
+        |w, first| first > scaled_floor && beam_cost(w) > scaled_floor,
+      );
+      assert_eq!(scaled_width, exact_width, "crossover diverged at total_rows={total_rows}");
+    }
   }
 }

@@ -41,3 +41,349 @@ pub use pool::{Abtt, SentenceComponents, USIF_COMPONENTS, UsifWeighting, abtt_co
 pub use rsvd::{FactorWorkspace, SymmetricCsr, TopEigen, top_symmetric_eigen};
 pub use spill::{PairIter, SpillCounter, SpilledCounts, buffer_events_for};
 pub use subword::SubwordTokenizer;
+
+/// Stream lowercased tokens using the exact same boundary rules as [`crate::tokenize`]
+/// (non-alphanumeric splits + lower/digit-to-Upper camel humps) without per-token heap
+/// allocations on ASCII text.
+pub fn for_each_token(text: &str, mut visit: impl FnMut(&str)) {
+  if text.is_ascii() {
+    let bytes = text.as_bytes();
+    let mut stack = [0u8; 256];
+    let mut start = 0usize;
+    let mut in_token = false;
+    let mut has_upper = false;
+    let mut prev_lower = false;
+
+    let emit_ascii =
+      |from: usize, to: usize, upper: bool, stack: &mut [u8; 256], visit: &mut dyn FnMut(&str)| {
+        if !upper {
+          visit(&text[from..to]);
+          return;
+        }
+        let slice = &bytes[from..to];
+        if slice.len() <= stack.len() {
+          for (dst, &b) in stack[..slice.len()].iter_mut().zip(slice) {
+            *dst = b.to_ascii_lowercase();
+          }
+          if let Ok(s) = std::str::from_utf8(&stack[..slice.len()]) {
+            visit(s);
+          }
+        } else {
+          let mut owned = Vec::with_capacity(slice.len());
+          owned.extend(slice.iter().map(|b| b.to_ascii_lowercase()));
+          if let Ok(s) = std::str::from_utf8(&owned) {
+            visit(s);
+          }
+        }
+      };
+
+    for (i, &b) in bytes.iter().enumerate() {
+      if b.is_ascii_alphanumeric() {
+        let is_upper = b.is_ascii_uppercase();
+        if is_upper && prev_lower && in_token {
+          emit_ascii(start, i, has_upper, &mut stack, &mut visit);
+          start = i;
+          has_upper = true;
+        } else if !in_token {
+          start = i;
+          in_token = true;
+          has_upper = is_upper;
+        } else {
+          has_upper |= is_upper;
+        }
+        prev_lower = b.is_ascii_lowercase() || b.is_ascii_digit();
+      } else {
+        if in_token {
+          emit_ascii(start, i, has_upper, &mut stack, &mut visit);
+          in_token = false;
+          has_upper = false;
+        }
+        prev_lower = false;
+      }
+    }
+    if in_token {
+      emit_ascii(start, bytes.len(), has_upper, &mut stack, &mut visit);
+    }
+    return;
+  }
+
+  let mut current = String::new();
+  let mut prev_lower = false;
+  for c in text.chars() {
+    if c.is_alphanumeric() {
+      if c.is_uppercase() && prev_lower && !current.is_empty() {
+        visit(&current);
+        current.clear();
+      }
+      current.extend(c.to_lowercase());
+      prev_lower = c.is_lowercase() || c.is_numeric();
+    } else {
+      if !current.is_empty() {
+        visit(&current);
+        current.clear();
+      }
+      prev_lower = false;
+    }
+  }
+  if !current.is_empty() {
+    visit(&current);
+  }
+}
+
+/// Precomputed post-ABTT uSIF-weighted word table for high-throughput bulk embedding during
+/// warm builds (`AnchorStripes::write`, `AnnIndex::build_rows`). Produces bit-identical
+/// vectors to [`LearnedModel::embed_tokens_into`] while avoiding repeated ABTT, L2-norm,
+/// frequency-map lookup, and per-token string allocation on every row.
+pub struct BulkLearnedEmbedder<'a> {
+  model: &'a LearnedModel,
+  /// Row-major `matrix_words × dim`: `usif_weight(w) * unit(abtt(word_row[w]))`.
+  word_weighted_vecs: Vec<f32>,
+  /// `1` when word `w` survived ABTT + L2-normalization, `0` otherwise.
+  word_valid: Vec<u8>,
+}
+
+impl<'a> BulkLearnedEmbedder<'a> {
+  pub fn new(model: &'a LearnedModel) -> Self {
+    use rayon::prelude::*;
+
+    let dim = model.dim;
+    let matrix_words = model.word_terms.len();
+    let mut word_weighted_vecs = vec![0.0f32; matrix_words * dim];
+    let mut word_valid = vec![0u8; matrix_words];
+
+    if dim > 0 && matrix_words > 0 {
+      word_weighted_vecs
+        .par_chunks_exact_mut(dim)
+        .zip(word_valid.par_iter_mut())
+        .enumerate()
+        .for_each(|(wid, (out, valid))| {
+          let src = &model.word_rows[wid * dim..(wid + 1) * dim];
+          out.copy_from_slice(src);
+          if out.iter().all(|v| *v == 0.0) {
+            return;
+          }
+          model.abtt.apply(out);
+          let norm = out
+            .iter()
+            .map(|v| (*v as f64) * (*v as f64))
+            .sum::<f64>()
+            .sqrt();
+          if norm <= 0.0 || !norm.is_finite() {
+            return;
+          }
+          let inverse = (1.0 / norm) as f32;
+          let freq = model
+            .frequencies
+            .get(&model.word_terms[wid])
+            .copied()
+            .unwrap_or(0.0);
+          let weight = model.usif.weight(freq) as f32;
+          for v in out.iter_mut() {
+            let unit = *v * inverse;
+            *v = weight * unit;
+          }
+          *valid = 1;
+        });
+    }
+
+    Self {
+      model,
+      word_weighted_vecs,
+      word_valid,
+    }
+  }
+
+  /// Embed the concatenation of `parts` into `out`, bit-identical to tokenizing each part
+  /// and calling [`LearnedModel::embed_tokens_into`].
+  pub fn embed_parts_into(&self, parts: &[&str], out: &mut [f32]) {
+    let dim = self.model.dim;
+    if dim == 0 || out.len() != dim {
+      out.fill(0.0);
+      return;
+    }
+    if dim <= DIMENSION_CLAMP.1 {
+      let mut token_stack = [0.0f32; DIMENSION_CLAMP.1];
+      let mut gram_stack = [0.0f64; DIMENSION_CLAMP.1];
+      self.embed_parts_with_scratch(parts, out, &mut token_stack[..dim], &mut gram_stack[..dim]);
+    } else {
+      let mut token_vec = vec![0.0f32; dim];
+      let mut gram_acc = vec![0.0f64; dim];
+      self.embed_parts_with_scratch(parts, out, &mut token_vec, &mut gram_acc);
+    }
+  }
+
+  fn embed_parts_with_scratch(
+    &self,
+    parts: &[&str],
+    out: &mut [f32],
+    token_vec: &mut [f32],
+    gram_acc: &mut [f64],
+  ) {
+    let dim = self.model.dim;
+    out.fill(0.0);
+    let mut total_tokens = 0usize;
+    let mut used = 0usize;
+
+    for &part in parts {
+      if part.is_empty() {
+        continue;
+      }
+      for_each_token(part, |tok| {
+        total_tokens += 1;
+        if let Some(&wid) = self.model.word_ids.get(tok) {
+          let widx = wid as usize;
+          if self.word_valid[widx] != 0 {
+            let wvec = &self.word_weighted_vecs[widx * dim..(widx + 1) * dim];
+            for (slot, &val) in out.iter_mut().zip(wvec) {
+              *slot += val;
+            }
+            used += 1;
+          }
+          return;
+        }
+        gram_acc.fill(0.0);
+        let mut matched = 0usize;
+        SubwordTokenizer::for_each_gram(tok, |gram| {
+          if let Some(slot) = self.model.gram_table.slot(gram) {
+            let start = slot as usize * dim;
+            if let Some(row) = self.model.gram_rows.get(start..start + dim) {
+              matched += 1;
+              for (slot_acc, &value) in gram_acc.iter_mut().zip(row) {
+                *slot_acc += value as f64;
+              }
+            }
+          }
+        });
+        if matched == 0 {
+          return;
+        }
+        let inv = 1.0 / matched as f64;
+        for (slot, &sum) in token_vec.iter_mut().zip(gram_acc.iter()) {
+          *slot = (sum * inv) as f32;
+        }
+        if token_vec.iter().all(|v| *v == 0.0) {
+          return;
+        }
+        self.model.abtt.apply(token_vec);
+        let norm = token_vec
+          .iter()
+          .map(|v| (*v as f64) * (*v as f64))
+          .sum::<f64>()
+          .sqrt();
+        if norm <= 0.0 || !norm.is_finite() {
+          return;
+        }
+        let inverse = (1.0 / norm) as f32;
+        let freq = self.model.frequencies.get(tok).copied().unwrap_or(0.0);
+        let weight = self.model.usif.weight(freq) as f32;
+        for (slot, &value) in out.iter_mut().zip(token_vec.iter()) {
+          let unit = value * inverse;
+          *slot += weight * unit;
+        }
+        used += 1;
+      });
+    }
+
+    if total_tokens == 0 || used == 0 {
+      out.fill(0.0);
+      return;
+    }
+    let inverse = 1.0 / total_tokens.max(1) as f32;
+    for value in out.iter_mut() {
+      *value *= inverse;
+    }
+    self.model.sentence.remove(out);
+    let norm = out
+      .iter()
+      .map(|v| (*v as f64) * (*v as f64))
+      .sum::<f64>()
+      .sqrt();
+    if norm > 0.0 && norm.is_finite() {
+      let inverse = (1.0 / norm) as f32;
+      for value in out.iter_mut() {
+        *value *= inverse;
+      }
+    } else {
+      out.fill(0.0);
+    }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::learned::model::tests_support;
+
+  #[test]
+  fn fast_for_each_token_matches_reference_tokenize_on_all_edge_cases() {
+    let long_upper = format!("Alpha{}Beta", "X".repeat(300));
+    let long_lower = "a".repeat(300);
+    let cases = [
+      "",
+      "   ___---   ",
+      "resolveImportPath_v2",
+      "HTTPServer2Config",
+      "ONLYCAPS",
+      "a__b--c9",
+      "socket_alloc_send_skb",
+      "a__b--c9 ÎмяȘİx",
+      "ΣΊΣΥΦΟΣ dès Straße",
+      "CamelCase9NextWord",
+      long_upper.as_str(),
+      long_lower.as_str(),
+    ];
+    for text in cases {
+      let mut got = Vec::new();
+      for_each_token(text, |t| got.push(t.to_string()));
+      let want = crate::tokenize(text);
+      assert_eq!(got, want, "mismatch for {text:?}");
+    }
+  }
+
+  #[test]
+  fn bulk_learned_embedder_matches_embed_tokens_into_bit_for_bit() {
+    let dir = std::env::temp_dir().join(format!("vorpal-bulk-learned-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let resources = TrainResources {
+      scratch_dir: dir.clone(),
+      page_bytes: 4096,
+      arena_chunk_bytes: 64 * 1024,
+      progress: |_| {},
+    };
+    let (model, _) = LearnedModel::train(&tests_support::corpus, 42, &resources).unwrap();
+    let dim = model.dim;
+    let bulk = BulkLearnedEmbedder::new(&model);
+
+    let samples: [&[&str]; 6] = [
+      &["socket", "socket", "fn alloc_buffer(packet)", "net.c"],
+      &["sockets", "sockets", "unknown_OOV_symbol", "noise0"],
+      &["", "", ""],
+      &["resolveImportPath", "mutex_futex", "sched_inode", "vfs.rs"],
+      &["noise1", "packet", "BufferAlloc2", "crypto_nonce"],
+      &["zzzzzzzz", "yyyyyyyy"],
+    ];
+
+    for parts in samples {
+      let mut toks = Vec::new();
+      for part in parts {
+        if !part.is_empty() {
+          toks.extend(crate::tokenize(part));
+        }
+      }
+      let mut expected = vec![0.0f32; dim];
+      model.embed_tokens_into(&toks, &mut expected);
+
+      let mut got = vec![0.0f32; dim];
+      bulk.embed_parts_into(parts, &mut got);
+
+      assert_eq!(
+        got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        "bit mismatch for parts={parts:?}"
+      );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+  }
+}
