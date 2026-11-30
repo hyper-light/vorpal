@@ -25,10 +25,30 @@ use std::fs;
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
 
-use vorpal_ann::tokenize;
+use rayon::prelude::*;
 use vorpal_kg::{Kg, NodeId, SymbolKind};
 
-use crate::sketch::SketchSidecar;
+use crate::sketch::{FastBuildHasher, FastMap, SketchSidecar, for_each_token};
+
+/// Bijectively pack a `MIN_ABBR_LEN..=MAX_ABBR_LEN` (2..=8 byte) alphanumeric token into a
+/// zero-padded `u64` (alphanumeric UTF-8 tokens never contain NUL bytes).
+#[inline]
+fn pack_short_token(tok: &str) -> Option<u64> {
+  let b = tok.as_bytes();
+  if b.len() < MIN_ABBR_LEN || b.len() > MAX_ABBR_LEN {
+    return None;
+  }
+  let mut buf = [0u8; 8];
+  buf[..b.len()].copy_from_slice(b);
+  Some(u64::from_le_bytes(buf))
+}
+
+#[inline]
+fn unpack_short_token(key: u64, buf: &mut [u8; 8]) -> &str {
+  *buf = key.to_le_bytes();
+  let len = buf.iter().position(|&b| b == 0).unwrap_or(8);
+  std::str::from_utf8(&buf[..len]).unwrap_or("")
+}
 
 const MAGIC: &[u8; 4] = b"VABR";
 pub(crate) const VERSION: u32 = 1;
@@ -191,51 +211,84 @@ pub(crate) fn matches_phrase_skeleton(abbr: &str, phrase: &[&str]) -> bool {
   match_rec(ab, 0, phrase, 0)
 }
 
-/// Extract Schwartz-Hearst parenthetical `(ABBR)` definitions from raw English text `text`.
-/// Returns `(abbr_lower, phrase_words_lower, is_all_caps)`.
-pub(crate) fn extract_parenthetical_defs(text: &str) -> Vec<(String, Vec<String>, bool)> {
-  let mut out = Vec::new();
+fn extract_parenthetical_defs_into(
+  text: &str,
+  tok_scratch: &mut String,
+  before_buf: &mut String,
+  before_spans: &mut Vec<(usize, usize)>,
+  mut emit: impl FnMut(&str, &[&str], bool),
+) {
   let bytes = text.as_bytes();
   let mut i = 0usize;
   while i < bytes.len() {
-    if bytes[i] != b'(' {
-      i += 1;
-      continue;
-    }
-    let Some(rel_close) = bytes[i + 1..].iter().position(|&b| b == b')') else {
+    let Some(rel_open) = memchr::memchr(b'(', &bytes[i..]) else {
+      break;
+    };
+    i += rel_open;
+    let Some(rel_close) = memchr::memchr(b')', &bytes[i + 1..]) else {
       break;
     };
     let close = i + 1 + rel_close;
     let inner = text[i + 1..close].trim();
-    // Single-token candidate inside parentheses.
     if inner.len() >= MIN_ABBR_LEN
       && inner.len() <= MAX_ABBR_LEN
       && inner.bytes().all(|b| b.is_ascii_alphabetic())
     {
       let all_caps = inner.bytes().all(|b| b.is_ascii_uppercase());
-      let abbr = inner.to_ascii_lowercase();
-      if !is_stop_word(&abbr) {
+      let mut abbr_buf = [0u8; MAX_ABBR_LEN];
+      for (slot, &b) in abbr_buf.iter_mut().zip(inner.as_bytes()) {
+        *slot = b.to_ascii_lowercase();
+      }
+      let abbr = std::str::from_utf8(&abbr_buf[..inner.len()]).unwrap_or("");
+      if !is_stop_word(abbr) {
         let before = &text[..i];
-        let words = tokenize(before);
-        let max_back = words.len().min(MAX_PHRASE_WORDS + 2);
-        let tail = &words[words.len() - max_back..];
-        // Try shortest valid phrase ending immediately before `(` (2..=4 words).
-        let mut matched = None;
+        before_buf.clear();
+        before_spans.clear();
+        for_each_token(before, tok_scratch, |tok| {
+          let s = before_buf.len();
+          before_buf.push_str(tok);
+          before_spans.push((s, before_buf.len()));
+        });
+        let max_back = before_spans.len().min(MAX_PHRASE_WORDS + 2);
+        let tail = &before_spans[before_spans.len() - max_back..];
+        let mut refs = [""; MAX_PHRASE_WORDS];
         for len in 2..=MAX_PHRASE_WORDS.min(tail.len()) {
           let slice = &tail[tail.len() - len..];
-          let refs: Vec<&str> = slice.iter().map(String::as_str).collect();
-          if matches_phrase_skeleton(&abbr, &refs) {
-            matched = Some(slice.to_vec());
+          for (slot, &(s, e)) in refs.iter_mut().zip(slice.iter()) {
+            *slot = &before_buf[s..e];
+          }
+          if matches_phrase_skeleton(abbr, &refs[..len]) {
+            emit(abbr, &refs[..len], all_caps);
             break;
           }
-        }
-        if let Some(phrase) = matched {
-          out.push((abbr, phrase, all_caps));
         }
       }
     }
     i = close + 1;
   }
+}
+
+/// Extract Schwartz-Hearst parenthetical `(ABBR)` definitions from raw English text `text`.
+/// Returns `(abbr_lower, phrase_words_lower, is_all_caps)`.
+#[cfg(test)]
+pub(crate) fn extract_parenthetical_defs(text: &str) -> Vec<(String, Vec<String>, bool)> {
+  let mut out = Vec::new();
+  let mut tok_scratch = String::new();
+  let mut before_buf = String::new();
+  let mut before_spans = Vec::new();
+  extract_parenthetical_defs_into(
+    text,
+    &mut tok_scratch,
+    &mut before_buf,
+    &mut before_spans,
+    |abbr, phrase, all_caps| {
+      out.push((
+        abbr.to_string(),
+        phrase.iter().map(|w| (*w).to_string()).collect(),
+        all_caps,
+      ));
+    },
+  );
   out
 }
 
@@ -400,159 +453,320 @@ impl AbbrevTable {
     sketch: Option<&SketchSidecar>,
   ) -> io::Result<AbbrevTable> {
     vorpal_kg::phase_stamp("abbrev: mine start");
-    let mut id_df: HashMap<String, u32> = HashMap::new();
-    let mut doc_df: HashMap<String, u32> = HashMap::new();
+    let node_count = kg.node_count();
+    let nthreads = rayon::current_num_threads().max(1);
+    let chunk_size = node_count.div_ceil(nthreads * 4).max(1);
+    let chunk_count = node_count.div_ceil(chunk_size);
+    let kind_lookup = kg.kind_tag_lookup();
+    let file_tag = SymbolKind::File.tag();
+    let import_tag = SymbolKind::Import.tag();
+    let macro_tag = SymbolKind::Macro.tag();
 
     // Pass 1: identifier token document frequency vs doc-comment token document frequency.
-    // Needed to distinguish true code abbreviations (`skb`, `vma`, `bio`, `rb`, `mro`)
-    // from ordinary English words.
-    let mut seen_toks: HashSet<String> = HashSet::new();
-    for id in 0..kg.node_count() as u64 {
-      let node = NodeId::new(id);
-      let Some(view) = kg.node(node) else {
-        continue;
-      };
-      if matches!(view.kind, SymbolKind::File | SymbolKind::Import) {
-        continue;
-      }
-      seen_toks.clear();
-      for tok in tokenize(view.name) {
-        if tok.len() >= MIN_ABBR_LEN && tok.len() <= MAX_ABBR_LEN && seen_toks.insert(tok.clone()) {
-          *id_df.entry(tok).or_insert(0) += 1;
-        }
-      }
-      if let Some(sk) = sketch {
-        let doc = sk.doc_sentence(id);
-        if !doc.is_empty() {
-          seen_toks.clear();
-          for tok in tokenize(doc) {
-            if tok.len() >= MIN_ABBR_LEN
-              && tok.len() <= MAX_ABBR_LEN
-              && seen_toks.insert(tok.clone())
-            {
-              *doc_df.entry(tok).or_insert(0) += 1;
-            }
-          }
-        }
-      }
-    }
-
-    // Pass 2: mine parenthetical Schwartz-Hearst definitions + parallel identifier ↔ doc
-    // phrase subsequence alignments.
-    let mut paren_counts: HashMap<(String, Vec<String>), (u32, bool)> = HashMap::new();
-    let mut align_counts: HashMap<(String, Vec<String>), u32> = HashMap::new();
-    let mut abbr_align_totals: HashMap<String, u32> = HashMap::new();
-
-    if let Some(sk) = sketch {
-      let mut name_set: Vec<String> = Vec::new();
-      let mut doc_set: HashSet<String> = HashSet::new();
-      let mut emitted_pairs: HashSet<(String, Vec<String>)> = HashSet::new();
-      for id in 0..kg.node_count() as u64 {
-        let node = NodeId::new(id);
-        let Some(view) = kg.node(node) else {
-          continue;
-        };
-        if matches!(view.kind, SymbolKind::File | SymbolKind::Import | SymbolKind::Macro) {
-          continue;
-        }
-        let doc = sk.doc_sentence(id);
-        if doc.is_empty() {
-          continue;
-        }
-        // Extractor 1: Schwartz-Hearst parenthetical definitions in `doc`.
-        for (abbr, phrase, all_caps) in extract_parenthetical_defs(doc) {
-          let entry = paren_counts.entry((abbr, phrase)).or_insert((0, false));
-          entry.0 = entry.0.saturating_add(1);
-          entry.1 |= all_caps;
-        }
-
-        // Extractor 2: parallel identifier ↔ doc-phrase alignment.
-        let doc_toks = tokenize(doc);
-        if doc_toks.len() < 2 {
-          continue;
-        }
-        doc_set.clear();
-        for t in &doc_toks {
-          doc_set.insert(t.clone());
-        }
-        name_set.clear();
-        for tok in tokenize(view.name) {
-          if tok.len() >= MIN_ABBR_LEN
-            && tok.len() <= MAX_ABBR_LEN
-            && tok.bytes().all(|b| b.is_ascii_lowercase())
-            && !is_stop_word(&tok)
-            && !doc_set.contains(&tok)
-          {
-            name_set.push(tok);
-          }
-        }
-        if name_set.is_empty() {
-          continue;
-        }
-        name_set.sort_unstable();
-        name_set.dedup();
-        emitted_pairs.clear();
-        let doc_refs: Vec<&str> = doc_toks.iter().map(String::as_str).collect();
-        for abbr in &name_set {
-          // Only consider tokens that look genuinely code-heavy (avoid aligning ordinary
-          // English verbs/nouns like "add", "run", "read", "list", "init", "free").
-          let id_c = id_df.get(abbr).copied().unwrap_or(0);
-          let doc_c = doc_df.get(abbr).copied().unwrap_or(0);
-          if id_c < 2 {
-            continue;
-          }
-          // Ordinary prose words appear heavily in doc comments relative to identifiers;
-          // code abbreviations (`skb`, `vma`, `bio`, `rb`, `mro`, `cwnd`, `hrtimer`, `lru`)
-          // appear predominantly in identifiers (or rarely in prose).
-          if doc_c > id_c.saturating_mul(2) && abbr.len() >= 3 {
-            continue;
-          }
-          for start in 0..doc_refs.len() {
-            if doc_refs[start].as_bytes()[0] != abbr.as_bytes()[0] {
+    let (id_df, doc_df): (FastMap<u64, u32>, FastMap<u64, u32>) = (0..chunk_count)
+      .into_par_iter()
+      .fold(
+        || {
+          (
+            FastMap::<u64, u32>::default(),
+            FastMap::<u64, u32>::default(),
+            String::with_capacity(64),
+            Vec::<u64>::with_capacity(32),
+          )
+        },
+        |(mut local_id_df, mut local_doc_df, mut scratch, mut seen), chunk_idx| {
+          let lo = chunk_idx * chunk_size;
+          let hi = (lo + chunk_size).min(node_count);
+          for id in lo as u64..hi as u64 {
+            let node = NodeId::new(id);
+            let skip = match &kind_lookup {
+              Some(kl) => match kl.get(id) {
+                Some(tag) => tag == file_tag || tag == import_tag,
+                None => true,
+              },
+              None => match kg.node_kind(node) {
+                Some(kind) => matches!(kind, SymbolKind::File | SymbolKind::Import),
+                None => true,
+              },
+            };
+            if skip {
               continue;
             }
-            let max_len = MAX_PHRASE_WORDS.min(doc_refs.len() - start);
-            for len in 2..=max_len {
-              let window = &doc_refs[start..start + len];
-              if matches_phrase_skeleton(abbr, window) {
-                let phrase: Vec<String> = window.iter().map(|s| (*s).to_string()).collect();
-                if emitted_pairs.insert((abbr.clone(), phrase.clone())) {
-                  *align_counts.entry((abbr.clone(), phrase)).or_insert(0) += 1;
-                  *abbr_align_totals.entry(abbr.clone()).or_insert(0) += 1;
+            let Some(name) = kg.node_name(node) else {
+              continue;
+            };
+            seen.clear();
+            for_each_token(name, &mut scratch, |tok| {
+              if let Some(key) = pack_short_token(tok)
+                && !seen.contains(&key)
+              {
+                seen.push(key);
+                *local_id_df.entry(key).or_insert(0) += 1;
+              }
+            });
+            if let Some(sk) = sketch {
+              let doc = sk.doc_sentence(id);
+              if !doc.is_empty() {
+                seen.clear();
+                for_each_token(doc, &mut scratch, |tok| {
+                  if let Some(key) = pack_short_token(tok) {
+                    seen.push(key);
+                  }
+                });
+                if !seen.is_empty() {
+                  seen.sort_unstable();
+                  seen.dedup();
+                  for &key in &seen {
+                    *local_doc_df.entry(key).or_insert(0) += 1;
+                  }
                 }
-                break;
               }
             }
           }
-        }
-      }
-    }
+          (local_id_df, local_doc_df, scratch, seen)
+        },
+      )
+      .map(|(a, b, _, _)| (a, b))
+      .reduce(
+        || (FastMap::default(), FastMap::default()),
+        |(mut a_id, mut a_doc), (mut b_id, mut b_doc)| {
+          if a_id.len() < b_id.len() {
+            std::mem::swap(&mut a_id, &mut b_id);
+          }
+          for (k, v) in b_id {
+            *a_id.entry(k).or_insert(0) += v;
+          }
+          if a_doc.len() < b_doc.len() {
+            std::mem::swap(&mut a_doc, &mut b_doc);
+          }
+          for (k, v) in b_doc {
+            *a_doc.entry(k).or_insert(0) += v;
+          }
+          (a_id, a_doc)
+        },
+      );
+
+    // Pass 2: mine parenthetical Schwartz-Hearst definitions + parallel identifier ↔ doc
+    // phrase subsequence alignments.
+    type ParenMap = FastMap<(u64, Vec<String>), (u32, bool)>;
+    type AlignMap = FastMap<(u64, Vec<String>), u32>;
+    type TotalsMap = FastMap<u64, u32>;
+
+    let (paren_counts, align_counts, abbr_align_totals): (ParenMap, AlignMap, TotalsMap) =
+      if let Some(sk) = sketch {
+        (0..chunk_count)
+          .into_par_iter()
+          .fold(
+            || {
+              (
+                ParenMap::default(),
+                AlignMap::default(),
+                TotalsMap::default(),
+                String::with_capacity(64),
+                String::with_capacity(256),
+                Vec::<(usize, usize)>::with_capacity(64),
+                String::with_capacity(512),
+                Vec::<(usize, usize)>::with_capacity(64),
+                Vec::<u64>::with_capacity(64),
+                Vec::<u64>::with_capacity(16),
+                HashSet::<(u64, Vec<String>), FastBuildHasher>::default(),
+              )
+            },
+            |(
+              mut paren,
+              mut align,
+              mut totals,
+              mut tok_scratch,
+              mut before_buf,
+              mut before_spans,
+              mut doc_buf,
+              mut doc_spans,
+              mut doc_short,
+              mut name_set,
+              mut emitted_pairs,
+            ),
+             chunk_idx| {
+              let lo = chunk_idx * chunk_size;
+              let hi = (lo + chunk_size).min(node_count);
+              let mut abbr_buf = [0u8; MAX_ABBR_LEN];
+              for id in lo as u64..hi as u64 {
+                let doc = sk.doc_sentence(id);
+                if doc.is_empty() {
+                  continue;
+                }
+                let node = NodeId::new(id);
+                let skip = match &kind_lookup {
+                  Some(kl) => match kl.get(id) {
+                    Some(tag) => tag == file_tag || tag == import_tag || tag == macro_tag,
+                    None => true,
+                  },
+                  None => match kg.node_kind(node) {
+                    Some(kind) => {
+                      matches!(kind, SymbolKind::File | SymbolKind::Import | SymbolKind::Macro)
+                    }
+                    None => true,
+                  },
+                };
+                if skip {
+                  continue;
+                }
+                let Some(name) = kg.node_name(node) else {
+                  continue;
+                };
+
+                // Extractor 1: Schwartz-Hearst parenthetical definitions in `doc`.
+                if memchr::memchr(b'(', doc.as_bytes()).is_some() {
+                  extract_parenthetical_defs_into(
+                    doc,
+                    &mut tok_scratch,
+                    &mut before_buf,
+                    &mut before_spans,
+                    |abbr, phrase, all_caps| {
+                      if let Some(abbr_key) = pack_short_token(abbr) {
+                        let phrase_owned: Vec<String> =
+                          phrase.iter().map(|w| (*w).to_string()).collect();
+                        let entry = paren.entry((abbr_key, phrase_owned)).or_insert((0, false));
+                        entry.0 = entry.0.saturating_add(1);
+                        entry.1 |= all_caps;
+                      }
+                    },
+                  );
+                }
+
+                // Extractor 2: filter candidate identifier tokens before tokenizing `doc`.
+                name_set.clear();
+                for_each_token(name, &mut tok_scratch, |tok| {
+                  if let Some(key) = pack_short_token(tok)
+                    && tok.bytes().all(|b| b.is_ascii_lowercase())
+                    && !is_stop_word(tok)
+                  {
+                    let id_c = id_df.get(&key).copied().unwrap_or(0);
+                    if id_c >= 2 {
+                      let doc_c = doc_df.get(&key).copied().unwrap_or(0);
+                      if !(doc_c > id_c.saturating_mul(2) && tok.len() >= 3) {
+                        name_set.push(key);
+                      }
+                    }
+                  }
+                });
+                if name_set.is_empty() {
+                  continue;
+                }
+
+                doc_buf.clear();
+                doc_spans.clear();
+                doc_short.clear();
+                for_each_token(doc, &mut tok_scratch, |tok| {
+                  let s = doc_buf.len();
+                  doc_buf.push_str(tok);
+                  doc_spans.push((s, doc_buf.len()));
+                  if let Some(key) = pack_short_token(tok) {
+                    doc_short.push(key);
+                  }
+                });
+                if doc_spans.len() < 2 {
+                  continue;
+                }
+                doc_short.sort_unstable();
+                name_set.retain(|k| doc_short.binary_search(k).is_err());
+                if name_set.is_empty() {
+                  continue;
+                }
+                name_set.sort_unstable();
+                name_set.dedup();
+                emitted_pairs.clear();
+                for &abbr_key in &name_set {
+                  let abbr = unpack_short_token(abbr_key, &mut abbr_buf);
+                  let first_byte = abbr.as_bytes()[0];
+                  for start in 0..doc_spans.len() {
+                    if doc_buf.as_bytes()[doc_spans[start].0] != first_byte {
+                      continue;
+                    }
+                    let max_len = MAX_PHRASE_WORDS.min(doc_spans.len() - start);
+                    let mut window = [""; MAX_PHRASE_WORDS];
+                    for len in 2..=max_len {
+                      for (slot, &(s, e)) in
+                        window.iter_mut().zip(doc_spans[start..start + len].iter())
+                      {
+                        *slot = &doc_buf[s..e];
+                      }
+                      if matches_phrase_skeleton(abbr, &window[..len]) {
+                        let phrase: Vec<String> =
+                          window[..len].iter().map(|s| (*s).to_string()).collect();
+                        if emitted_pairs.insert((abbr_key, phrase.clone())) {
+                          *align.entry((abbr_key, phrase)).or_insert(0) += 1;
+                          *totals.entry(abbr_key).or_insert(0) += 1;
+                        }
+                        break;
+                      }
+                    }
+                  }
+                }
+              }
+              (
+                paren,
+                align,
+                totals,
+                tok_scratch,
+                before_buf,
+                before_spans,
+                doc_buf,
+                doc_spans,
+                doc_short,
+                name_set,
+                emitted_pairs,
+              )
+            },
+          )
+          .map(|(p, a, t, _, _, _, _, _, _, _, _)| (p, a, t))
+          .reduce(
+            || (ParenMap::default(), AlignMap::default(), TotalsMap::default()),
+            |(mut ap, mut aa, mut at), (bp, ba, bt)| {
+              for (k, (cnt, caps)) in bp {
+                let e = ap.entry(k).or_insert((0, false));
+                e.0 = e.0.saturating_add(cnt);
+                e.1 |= caps;
+              }
+              for (k, cnt) in ba {
+                *aa.entry(k).or_insert(0) += cnt;
+              }
+              for (k, cnt) in bt {
+                *at.entry(k).or_insert(0) += cnt;
+              }
+              (ap, aa, at)
+            },
+          )
+      } else {
+        (ParenMap::default(), AlignMap::default(), TotalsMap::default())
+      };
 
     // Merge & filter candidates with strict precision gates.
-    let mut merged: HashMap<(String, Vec<String>), u32> = HashMap::new();
-    for ((abbr, phrase), (cnt, all_caps)) in paren_counts {
-      let in_code = id_df.get(&abbr).copied().unwrap_or(0) >= 1;
-      if cnt >= 2 || (in_code && all_caps) || (in_code && cnt >= 1 && abbr.len() >= 3) {
-        // Parenthetical definitions are explicit author declarations → give 4× weight.
-        *merged.entry((abbr, phrase)).or_insert(0) += cnt.saturating_mul(4);
+    let mut merged: FastMap<(u64, Vec<String>), u32> = FastMap::default();
+    let mut abbr_buf = [0u8; MAX_ABBR_LEN];
+    for ((abbr_key, phrase), (cnt, all_caps)) in paren_counts {
+      let in_code = id_df.get(&abbr_key).copied().unwrap_or(0) >= 1;
+      let abbr_len = unpack_short_token(abbr_key, &mut abbr_buf).len();
+      if cnt >= 2 || (in_code && all_caps) || (in_code && cnt >= 1 && abbr_len >= 3) {
+        *merged.entry((abbr_key, phrase)).or_insert(0) += cnt.saturating_mul(4);
       }
     }
-    for ((abbr, phrase), cnt) in align_counts {
-      let total = abbr_align_totals.get(&abbr).copied().unwrap_or(cnt);
-      let id_c = id_df.get(&abbr).copied().unwrap_or(0);
-      let doc_c = doc_df.get(&abbr).copied().unwrap_or(0);
-      // Require ≥ 3 corroborating definitions AND dominance (≥ 20% of all alignments for
-      // `abbr`) AND code-skewed frequency (`id_c >= doc_c` or strong support `>= 6`).
+    for ((abbr_key, phrase), cnt) in align_counts {
+      let total = abbr_align_totals.get(&abbr_key).copied().unwrap_or(cnt);
+      let id_c = id_df.get(&abbr_key).copied().unwrap_or(0);
+      let doc_c = doc_df.get(&abbr_key).copied().unwrap_or(0);
       let dominant = cnt.saturating_mul(5) >= total;
       let code_skewed = id_c >= doc_c || cnt >= 6;
       if cnt >= 3 && dominant && code_skewed {
-        *merged.entry((abbr, phrase)).or_insert(0) += cnt;
+        *merged.entry((abbr_key, phrase)).or_insert(0) += cnt;
       }
     }
 
     let mut ranked: Vec<AbbrevEntry> = merged
       .into_iter()
-      .map(|((abbr, phrase), count)| AbbrevEntry { abbr, phrase, count })
+      .map(|((abbr_key, phrase), count)| {
+        let abbr = unpack_short_token(abbr_key, &mut abbr_buf).to_string();
+        AbbrevEntry { abbr, phrase, count }
+      })
       .collect();
     ranked.sort_by(|a, b| {
       b.count
@@ -778,6 +992,198 @@ mod tests {
     raw[last] ^= 0xFF;
     fs::write(&path, &raw).unwrap();
     assert!(AbbrevTable::load(&gen_dir, stamp).is_none());
+    let _ = fs::remove_dir_all(&base);
+  }
+
+  #[test]
+  fn streaming_tokenizer_matches_vorpal_ann_tokenize_exactly() {
+    for sample in [
+      "",
+      "alloc_skb",
+      "resolveImportPath",
+      "HTTPServer2Config",
+      "a__b--c9 ÎмяȘİx",
+      "  leading and trailing  ",
+      "ONLYCAPS",
+      "ΣΊΣΥΦΟΣ dès Straße",
+      "foo2Bar3baz_QUX",
+    ] {
+      let mut got = Vec::new();
+      let mut scratch = String::new();
+      for_each_token(sample, &mut scratch, |t| got.push(t.to_string()));
+      assert_eq!(got, vorpal_ann::tokenize(sample), "sample: {sample:?}");
+    }
+  }
+
+  #[test]
+  fn build_is_byte_identical_across_thread_counts_and_matches_serial_oracle() {
+    let base = std::env::temp_dir().join(format!("vorpal-abbrev-parity-{}", std::process::id()));
+    let src = base.join("src");
+    let out = base.join("index");
+    let out_single = base.join("single");
+    let out_multi = base.join("multi");
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&src).unwrap();
+    fs::create_dir_all(&out_single).unwrap();
+    fs::create_dir_all(&out_multi).unwrap();
+    fs::write(
+      src.join("net.rs"),
+      "/// Allocate a socket buffer (skb) for incoming packets.\n\
+       pub fn alloc_skb(n: usize) -> usize { n }\n\
+       /// Clone an existing socket buffer.\n\
+       pub fn clone_skb(n: usize) -> usize { n }\n\
+       /// Free a socket buffer when refcount drops.\n\
+       pub fn free_skb(n: usize) -> usize { n }\n\
+       /// Send a socket buffer over the ring.\n\
+       pub fn send_skb(n: usize) -> usize { n }\n",
+    )
+    .unwrap();
+    fs::write(
+      src.join("mm.rs"),
+      "/// Find the virtual memory area (VMA) covering addr.\n\
+       pub fn find_vma(a: usize) -> usize { a }\n\
+       /// Split a virtual memory area at boundary.\n\
+       pub fn split_vma(a: usize) -> usize { a }\n\
+       /// Merge adjacent virtual memory area spans.\n\
+       pub fn merge_vma(a: usize) -> usize { a }\n\
+       /// Track congestion window updates.\n\
+       pub fn update_cwnd(a: usize) -> usize { a }\n\
+       /// Reset congestion window on loss.\n\
+       pub fn reset_cwnd(a: usize) -> usize { a }\n\
+       /// Clamp congestion window ceiling.\n\
+       pub fn clamp_cwnd(a: usize) -> usize { a }\n\
+       /// Ordinary add helper that adds two numbers.\n\
+       pub fn add_num(a: usize) -> usize { a }\n",
+    )
+    .unwrap();
+    unsafe { std::env::set_var("VORPAL_NO_AUTOWARM", "1") };
+    crate::build_index(&src, &out).unwrap();
+    let gen_dir = vorpal_kg::resolve_index_dir(&out);
+    let kg = Kg::load(&gen_dir).unwrap();
+    let stamp = crate::stamp_of(&kg);
+    let sketch = SketchSidecar::build(&kg, &gen_dir, stamp).unwrap();
+
+    let single_table = rayon::ThreadPoolBuilder::new()
+      .num_threads(1)
+      .build()
+      .unwrap()
+      .install(|| AbbrevTable::build(&kg, &out_single, stamp, Some(&sketch)).unwrap());
+    let multi_table = AbbrevTable::build(&kg, &out_multi, stamp, Some(&sketch)).unwrap();
+
+    let single_bytes = fs::read(out_single.join(FILE_NAME)).unwrap();
+    let multi_bytes = fs::read(out_multi.join(FILE_NAME)).unwrap();
+    assert_eq!(single_bytes, multi_bytes, "abbrev.bin must be byte-identical across thread counts");
+    assert_eq!(single_table.entries(), multi_table.entries());
+
+    // Independent serial oracle using vorpal_ann::tokenize directly.
+    let mut id_df: HashMap<String, u32> = HashMap::new();
+    let mut doc_df: HashMap<String, u32> = HashMap::new();
+    for id in 0..kg.node_count() as u64 {
+      let Some(view) = kg.node(NodeId::new(id)) else { continue };
+      if matches!(view.kind, SymbolKind::File | SymbolKind::Import) {
+        continue;
+      }
+      let mut seen: HashSet<String> = HashSet::new();
+      for tok in vorpal_ann::tokenize(view.name) {
+        if (MIN_ABBR_LEN..=MAX_ABBR_LEN).contains(&tok.len()) && seen.insert(tok.clone()) {
+          *id_df.entry(tok).or_insert(0) += 1;
+        }
+      }
+      let doc = sketch.doc_sentence(id);
+      if !doc.is_empty() {
+        seen.clear();
+        for tok in vorpal_ann::tokenize(doc) {
+          if (MIN_ABBR_LEN..=MAX_ABBR_LEN).contains(&tok.len()) && seen.insert(tok.clone()) {
+            *doc_df.entry(tok).or_insert(0) += 1;
+          }
+        }
+      }
+    }
+    let mut paren: HashMap<(String, Vec<String>), (u32, bool)> = HashMap::new();
+    let mut align: HashMap<(String, Vec<String>), u32> = HashMap::new();
+    let mut totals: HashMap<String, u32> = HashMap::new();
+    for id in 0..kg.node_count() as u64 {
+      let Some(view) = kg.node(NodeId::new(id)) else { continue };
+      if matches!(view.kind, SymbolKind::File | SymbolKind::Import | SymbolKind::Macro) {
+        continue;
+      }
+      let doc = sketch.doc_sentence(id);
+      if doc.is_empty() {
+        continue;
+      }
+      for (abbr, phrase, all_caps) in extract_parenthetical_defs(doc) {
+        let e = paren.entry((abbr, phrase)).or_insert((0, false));
+        e.0 = e.0.saturating_add(1);
+        e.1 |= all_caps;
+      }
+      let doc_toks = vorpal_ann::tokenize(doc);
+      if doc_toks.len() < 2 {
+        continue;
+      }
+      let doc_set: HashSet<&str> = doc_toks.iter().map(String::as_str).collect();
+      let mut name_set: Vec<String> = vorpal_ann::tokenize(view.name)
+        .into_iter()
+        .filter(|t| {
+          (MIN_ABBR_LEN..=MAX_ABBR_LEN).contains(&t.len())
+            && t.bytes().all(|b| b.is_ascii_lowercase())
+            && !is_stop_word(t)
+            && !doc_set.contains(t.as_str())
+        })
+        .collect();
+      name_set.sort_unstable();
+      name_set.dedup();
+      let mut emitted: HashSet<(String, Vec<String>)> = HashSet::new();
+      let doc_refs: Vec<&str> = doc_toks.iter().map(String::as_str).collect();
+      for abbr in &name_set {
+        let id_c = id_df.get(abbr).copied().unwrap_or(0);
+        let doc_c = doc_df.get(abbr).copied().unwrap_or(0);
+        if id_c < 2 || (doc_c > id_c.saturating_mul(2) && abbr.len() >= 3) {
+          continue;
+        }
+        for start in 0..doc_refs.len() {
+          if doc_refs[start].as_bytes()[0] != abbr.as_bytes()[0] {
+            continue;
+          }
+          for len in 2..=MAX_PHRASE_WORDS.min(doc_refs.len() - start) {
+            let window = &doc_refs[start..start + len];
+            if matches_phrase_skeleton(abbr, window) {
+              let phrase: Vec<String> = window.iter().map(|s| (*s).to_string()).collect();
+              if emitted.insert((abbr.clone(), phrase.clone())) {
+                *align.entry((abbr.clone(), phrase)).or_insert(0) += 1;
+                *totals.entry(abbr.clone()).or_insert(0) += 1;
+              }
+              break;
+            }
+          }
+        }
+      }
+    }
+    let mut merged: HashMap<(String, Vec<String>), u32> = HashMap::new();
+    for ((abbr, phrase), (cnt, all_caps)) in paren {
+      let in_code = id_df.get(&abbr).copied().unwrap_or(0) >= 1;
+      if cnt >= 2 || (in_code && all_caps) || (in_code && cnt >= 1 && abbr.len() >= 3) {
+        *merged.entry((abbr, phrase)).or_insert(0) += cnt.saturating_mul(4);
+      }
+    }
+    for ((abbr, phrase), cnt) in align {
+      let total = totals.get(&abbr).copied().unwrap_or(cnt);
+      let id_c = id_df.get(&abbr).copied().unwrap_or(0);
+      let doc_c = doc_df.get(&abbr).copied().unwrap_or(0);
+      if cnt >= 3 && cnt.saturating_mul(5) >= total && (id_c >= doc_c || cnt >= 6) {
+        *merged.entry((abbr, phrase)).or_insert(0) += cnt;
+      }
+    }
+    let mut oracle: Vec<AbbrevEntry> = merged
+      .into_iter()
+      .map(|((abbr, phrase), count)| AbbrevEntry { abbr, phrase, count })
+      .collect();
+    oracle.sort_by(|a, b| {
+      b.count
+        .cmp(&a.count)
+        .then_with(|| a.abbr.cmp(&b.abbr))
+        .then_with(|| a.phrase.cmp(&b.phrase))
+    });
+    assert_eq!(multi_table.entries(), oracle.as_slice());
     let _ = fs::remove_dir_all(&base);
   }
 }

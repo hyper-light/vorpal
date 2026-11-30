@@ -18,7 +18,11 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
+
+use rayon::prelude::*;
+
+use crate::sketch::{FastMap, FastSet};
 
 /// Default history window.
 pub const DEFAULT_COMMITS: usize = 2_000;
@@ -525,51 +529,17 @@ pub(crate) fn commit_symbol_pairs(src: &Path, kg: &vorpal_kg::Kg) -> Vec<(String
     .map(|rest| rest.trim_start_matches('/').to_string())
     .unwrap_or_default();
 
-  // Map git-relative file paths -> set of known definition names in `kg`.
-  let mut file_defs: HashMap<String, HashSet<String>> = HashMap::new();
-  for id in 0..kg.node_count() as u64 {
-    let Some(view) = kg.node(vorpal_kg::NodeId::new(id)) else {
-      continue;
-    };
-    if matches!(
-      view.kind,
-      vorpal_kg::SymbolKind::File | vorpal_kg::SymbolKind::Import | vorpal_kg::SymbolKind::Macro
-    ) || view.name.is_empty()
-    {
-      continue;
-    }
-    let rel = view
-      .path
-      .strip_prefix(&toplevel_canon)
-      .or_else(|| view.path.strip_prefix(&src_canon))
-      .map(|r| r.trim_start_matches('/'))
-      .unwrap_or(view.path);
-    let git_rel = if prefix.is_empty() || rel.starts_with(&prefix) {
-      rel.to_string()
-    } else {
-      format!("{prefix}/{rel}")
-    };
-    file_defs
-      .entry(git_rel)
-      .or_default()
-      .insert(view.name.to_string());
-  }
-  if file_defs.is_empty() {
-    return Vec::new();
-  }
-
+  // Pass 1: fast tree-only log (`--raw` reads tree objects without generating patches)
+  // to collect commit subjects, SHAs, and content-modified paths (`old_oid != new_oid`).
   let limit = COMMIT_TEXT_LIMIT.to_string();
-  let Ok(stdout) = git_output(
+  let Ok(raw_log) = git_output(
     src,
     &[
       "log",
       "--no-merges",
-      "--format=%x01%s",
+      "--format=%x01%H%x02%s",
+      "--raw",
       "--diff-filter=M",
-      "--unified=0",
-      "--no-color",
-      "--no-ext-diff",
-      "--no-textconv",
       "--no-renames",
       "-n",
       &limit,
@@ -578,71 +548,334 @@ pub(crate) fn commit_symbol_pairs(src: &Path, kg: &vorpal_kg::Kg) -> Vec<(String
     return Vec::new();
   };
 
-  let mut out: Vec<(String, String)> = Vec::new();
-  let mut subject_tokens: Vec<String> = Vec::new();
-  let mut commit_files: usize = 0;
-  let mut current_file: Option<String> = None;
-  let mut commit_symbols: Vec<String> = Vec::new();
+  struct RawCommit<'a> {
+    sha: &'a str,
+    subject_tokens: Vec<String>,
+    files: Vec<&'a str>,
+  }
 
-  let flush_commit = |subj: &[String], syms: &[String], out: &mut Vec<(String, String)>| {
-    if subj.is_empty() || syms.is_empty() {
-      return;
+  let mut raw_commits: Vec<RawCommit<'_>> = Vec::new();
+  let mut cur_sha: Option<&str> = None;
+  let mut cur_subj: Vec<String> = Vec::new();
+  let mut cur_files: Vec<&str> = Vec::new();
+
+  fn flush_raw<'a>(
+    sha: Option<&'a str>,
+    subj: &mut Vec<String>,
+    files: &mut Vec<&'a str>,
+    dst: &mut Vec<RawCommit<'a>>,
+  ) {
+    if let Some(sha) = sha
+      && !subj.is_empty()
+      && !files.is_empty()
+    {
+      dst.push(RawCommit {
+        sha,
+        subject_tokens: std::mem::take(subj),
+        files: std::mem::take(files),
+      });
+    } else {
+      subj.clear();
+      files.clear();
     }
-    let mut uniq_sym_toks: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    for sym in syms {
-      for dt in vorpal_ann::tokenize(sym) {
-        if dt.len() >= 2 {
-          uniq_sym_toks.insert(dt);
-        }
+  }
+
+  for line in raw_log.lines() {
+    if let Some(rest) = line.strip_prefix('\x01') {
+      flush_raw(cur_sha, &mut cur_subj, &mut cur_files, &mut raw_commits);
+      if let Some((sha, subj)) = rest.split_once('\x02') {
+        cur_sha = Some(sha);
+        cur_subj = clean_subject_tokens(subj);
+      } else {
+        cur_sha = None;
+        cur_subj.clear();
+      }
+      cur_files.clear();
+      continue;
+    }
+    if cur_subj.is_empty() {
+      continue;
+    }
+    if let Some(meta_and_path) = line.strip_prefix(':')
+      && let Some((meta, path)) = meta_and_path.split_once('\t')
+    {
+      let mut parts = meta.split_whitespace();
+      let _old_mode = parts.next();
+      let _new_mode = parts.next();
+      let old_oid = parts.next();
+      let new_oid = parts.next();
+      // Mode-only (`chmod`) changes share identical blob OIDs and emit no `+++ b/` diff.
+      if old_oid.is_some() && old_oid != new_oid {
+        cur_files.push(path);
       }
     }
-    for st in subj {
-      for dt in &uniq_sym_toks {
-        if st != dt {
-          out.push((st.clone(), dt.clone()));
-          if out.len() >= MAX_COMMIT_TEXT_PAIRS {
-            return;
+  }
+  flush_raw(cur_sha, &mut cur_subj, &mut cur_files, &mut raw_commits);
+  if raw_commits.is_empty() {
+    return Vec::new();
+  }
+
+  let mut touched_paths: FastSet<&str> = FastSet::default();
+  for c in &raw_commits {
+    for &p in &c.files {
+      touched_paths.insert(p);
+    }
+  }
+
+  // Pass 2: build `file_defs` in parallel ONLY for git-relative paths actually modified
+  // by candidate commits, skipping File/Import/Macro via the flat kind-tag stripe and
+  // caching path checks across contiguous per-file node runs (zero String clones).
+  let node_count = kg.node_count();
+  let nthreads = rayon::current_num_threads().max(1);
+  let chunk_size = node_count.div_ceil(nthreads * 4).max(1);
+  let chunk_count = node_count.div_ceil(chunk_size);
+  let kind_lookup = kg.kind_tag_lookup();
+  let file_tag = vorpal_kg::SymbolKind::File.tag();
+  let import_tag = vorpal_kg::SymbolKind::Import.tag();
+  let macro_tag = vorpal_kg::SymbolKind::Macro.tag();
+
+  let file_defs: FastMap<&str, FastSet<&str>> = (0..chunk_count)
+    .into_par_iter()
+    .fold(
+      || (FastMap::<&str, FastSet<&str>>::default(), String::with_capacity(128)),
+      |(mut defs, mut rel_buf), chunk_idx| {
+        let lo = chunk_idx * chunk_size;
+        let hi = (lo + chunk_size).min(node_count);
+        let mut last_path: Option<&str> = None;
+        let mut last_git_rel: Option<&str> = None;
+        for id in lo as u64..hi as u64 {
+          let node = vorpal_kg::NodeId::new(id);
+          let skip = match &kind_lookup {
+            Some(kl) => match kl.get(id) {
+              Some(tag) => tag == file_tag || tag == import_tag || tag == macro_tag,
+              None => true,
+            },
+            None => match kg.node_kind(node) {
+              Some(kind) => matches!(
+                kind,
+                vorpal_kg::SymbolKind::File
+                  | vorpal_kg::SymbolKind::Import
+                  | vorpal_kg::SymbolKind::Macro
+              ),
+              None => true,
+            },
+          };
+          if skip {
+            continue;
+          }
+          let Some(path) = kg.node_path(node) else {
+            continue;
+          };
+          let git_rel = if last_path == Some(path) {
+            last_git_rel
+          } else {
+            last_path = Some(path);
+            let rel = path
+              .strip_prefix(&toplevel_canon)
+              .or_else(|| path.strip_prefix(&src_canon))
+              .map(|r| r.trim_start_matches('/'))
+              .unwrap_or(path);
+            let matched = if prefix.is_empty() || rel.starts_with(&prefix) {
+              touched_paths.get(rel).copied()
+            } else {
+              rel_buf.clear();
+              rel_buf.push_str(&prefix);
+              rel_buf.push('/');
+              rel_buf.push_str(rel);
+              touched_paths.get(rel_buf.as_str()).copied()
+            };
+            last_git_rel = matched;
+            matched
+          };
+          let Some(git_rel) = git_rel else {
+            continue;
+          };
+          let Some(name) = kg.node_name(node) else {
+            continue;
+          };
+          if !name.is_empty() {
+            defs.entry(git_rel).or_default().insert(name);
+          }
+        }
+        (defs, rel_buf)
+      },
+    )
+    .map(|(defs, _)| defs)
+    .reduce(FastMap::default, |mut a, b| {
+      for (k, names) in b {
+        let slot = a.entry(k).or_default();
+        if slot.is_empty() {
+          *slot = names;
+        } else {
+          slot.extend(names);
+        }
+      }
+      a
+    });
+  if file_defs.is_empty() {
+    return Vec::new();
+  }
+
+  // Keep only commits touching `1..=MAX_COMMIT_TEXT_FILES` indexed source files.
+  // Commits touching `> MAX_COMMIT_TEXT_FILES` indexed text files are guaranteed to exceed
+  // `MAX_COMMIT_TEXT_FILES` `+++ b/` headers; commits with `1..=MAX_COMMIT_TEXT_FILES`
+  // indexed files plus extra non-indexed files (e.g. binaries) are checked exactly by
+  // `diff-tree`'s `+++ b/` counter below.
+  let candidates: Vec<RawCommit<'_>> = raw_commits
+    .into_iter()
+    .filter(|c| {
+      let in_kg = c.files.iter().filter(|&&p| file_defs.contains_key(p)).count();
+      (1..=MAX_COMMIT_TEXT_FILES).contains(&in_kg)
+    })
+    .collect();
+  if candidates.is_empty() {
+    return Vec::new();
+  }
+
+  // Pass 3: fan out `git diff-tree -U0 -p --stdin` across parallel chunks while preserving
+  // exact commit log order and avoiding pipe deadlocks via scoped stdin writer threads.
+  let diff_chunk_size = candidates.len().div_ceil(nthreads).max(1);
+  let per_chunk_symbols: Vec<Vec<(usize, Vec<String>)>> = candidates
+    .par_chunks(diff_chunk_size)
+    .map(|chunk| {
+      let sha_to_idx: FastMap<&str, usize> = chunk
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.sha, i))
+        .collect();
+      let stdout_bytes = std::thread::scope(|scope| -> Option<Vec<u8>> {
+        let mut child = Command::new("git")
+          .arg("-C")
+          .arg(src)
+          .args([
+            "diff-tree",
+            "--stdin",
+            "--format=%x01%H",
+            "-r",
+            "--diff-filter=M",
+            "--unified=0",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "-p",
+          ])
+          .stdin(Stdio::piped())
+          .stdout(Stdio::piped())
+          .stderr(Stdio::null())
+          .spawn()
+          .ok()?;
+        let mut stdin = child.stdin.take()?;
+        let mut stdout = child.stdout.take()?;
+        scope.spawn(move || {
+          use std::io::Write;
+          let mut bw = std::io::BufWriter::new(&mut stdin);
+          for c in chunk {
+            let _ = bw.write_all(c.sha.as_bytes());
+            let _ = bw.write_all(b"\n");
+          }
+          let _ = bw.flush();
+        });
+        let mut bytes = Vec::new();
+        use std::io::Read;
+        stdout.read_to_end(&mut bytes).ok()?;
+        let status = child.wait().ok()?;
+        status.success().then_some(bytes)
+      });
+      let Some(bytes) = stdout_bytes else {
+        return Vec::new();
+      };
+      let stdout = String::from_utf8_lossy(&bytes);
+      let mut results: Vec<(usize, Vec<String>)> = Vec::new();
+      let mut cur_idx: Option<usize> = None;
+      let mut commit_files: usize = 0;
+      let mut current_defs: Option<&FastSet<&str>> = None;
+      let mut commit_symbols: Vec<String> = Vec::new();
+
+      let finish_one = |idx: Option<usize>,
+                        files: usize,
+                        syms: &mut Vec<String>,
+                        out: &mut Vec<(usize, Vec<String>)>| {
+        if let Some(i) = idx
+          && files <= MAX_COMMIT_TEXT_FILES
+          && !syms.is_empty()
+        {
+          out.push((i, std::mem::take(syms)));
+        } else {
+          syms.clear();
+        }
+      };
+
+      for line in stdout.lines() {
+        if let Some(sha) = line.strip_prefix('\x01') {
+          finish_one(cur_idx, commit_files, &mut commit_symbols, &mut results);
+          cur_idx = sha_to_idx.get(sha).copied();
+          commit_files = 0;
+          current_defs = None;
+          continue;
+        }
+        if cur_idx.is_none() {
+          continue;
+        }
+        if let Some(path) = line.strip_prefix("+++ b/") {
+          commit_files += 1;
+          current_defs = if commit_files <= MAX_COMMIT_TEXT_FILES {
+            file_defs.get(path)
+          } else {
+            None
+          };
+          continue;
+        }
+        if commit_files > MAX_COMMIT_TEXT_FILES {
+          continue;
+        }
+        if line.starts_with("@@ ")
+          && let Some(defs) = current_defs
+          && let Some(after_second) =
+            line.get(3..).and_then(|rest| rest.find("@@").map(|at| &rest[at + 2..]))
+          && let Some(sym) = extract_hunk_symbol(after_second)
+          && defs.contains(sym)
+          && !commit_symbols.iter().any(|s| s == sym)
+        {
+          commit_symbols.push(sym.to_string());
+        }
+      }
+      finish_one(cur_idx, commit_files, &mut commit_symbols, &mut results);
+      results
+    })
+    .collect();
+
+  // Pass 4: emit pairs in exact original commit-log order up to `MAX_COMMIT_TEXT_PAIRS`.
+  let mut out: Vec<(String, String)> = Vec::new();
+  let mut uniq_sym_toks: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+  for (chunk, chunk_syms) in candidates.chunks(diff_chunk_size).zip(per_chunk_symbols) {
+    for (local_idx, syms) in chunk_syms {
+      if out.len() >= MAX_COMMIT_TEXT_PAIRS {
+        return out;
+      }
+      let subj = &chunk[local_idx].subject_tokens;
+      if subj.is_empty() || syms.is_empty() {
+        continue;
+      }
+      uniq_sym_toks.clear();
+      for sym in &syms {
+        for dt in vorpal_ann::tokenize(sym) {
+          if dt.len() >= 2 {
+            uniq_sym_toks.insert(dt);
+          }
+        }
+      }
+      for st in subj {
+        for dt in &uniq_sym_toks {
+          if st != dt {
+            out.push((st.clone(), dt.clone()));
+            if out.len() >= MAX_COMMIT_TEXT_PAIRS {
+              return out;
+            }
           }
         }
       }
     }
-  };
-
-  for line in stdout.lines() {
-    if out.len() >= MAX_COMMIT_TEXT_PAIRS {
-      break;
-    }
-    if let Some(subj) = line.strip_prefix('\x01') {
-      if commit_files <= MAX_COMMIT_TEXT_FILES {
-        flush_commit(&subject_tokens, &commit_symbols, &mut out);
-      }
-      subject_tokens = clean_subject_tokens(subj);
-      commit_files = 0;
-      current_file = None;
-      commit_symbols.clear();
-      continue;
-    }
-    if let Some(path) = line.strip_prefix("+++ b/") {
-      commit_files += 1;
-      current_file = (commit_files <= MAX_COMMIT_TEXT_FILES).then(|| path.to_string());
-      continue;
-    }
-    if commit_files > MAX_COMMIT_TEXT_FILES {
-      continue;
-    }
-    if line.starts_with("@@ ") {
-      if let Some(after_second) = line.get(3..).and_then(|rest| rest.find("@@").map(|at| &rest[at + 2..]))
-        && let Some(sym) = extract_hunk_symbol(after_second)
-        && let Some(ref file) = current_file
-        && file_defs.get(file).is_some_and(|defs| defs.contains(sym))
-        && !commit_symbols.iter().any(|s| s == sym)
-      {
-        commit_symbols.push(sym.to_string());
-      }
-    }
-  }
-  if out.len() < MAX_COMMIT_TEXT_PAIRS && commit_files <= MAX_COMMIT_TEXT_FILES {
-    flush_commit(&subject_tokens, &commit_symbols, &mut out);
   }
   out
 }
@@ -661,5 +894,239 @@ mod commit_text_tests {
     assert!(toks.contains(&"socket".to_string()));
     assert!(toks.contains(&"leak".to_string()));
     assert!(!toks.iter().any(|t| t == "4212" || t == "deadbeef123"));
+  }
+
+  /// Independent serial oracle mirroring the original single-process `git log -U0` pass.
+  fn serial_git_log_oracle(src: &Path, kg: &vorpal_kg::Kg) -> Vec<(String, String)> {
+    let Ok(toplevel) = git_output(src, &["rev-parse", "--show-toplevel"]) else {
+      return Vec::new();
+    };
+    let toplevel_canon = Path::new(toplevel.trim())
+      .canonicalize()
+      .map(|p| p.to_string_lossy().into_owned())
+      .unwrap_or_else(|_| toplevel.trim().to_string());
+    let src_canon = src
+      .canonicalize()
+      .map(|p| p.to_string_lossy().into_owned())
+      .unwrap_or_default();
+    let prefix = src_canon
+      .strip_prefix(&toplevel_canon)
+      .map(|rest| rest.trim_start_matches('/').to_string())
+      .unwrap_or_default();
+    let mut file_defs: HashMap<String, HashSet<String>> = HashMap::new();
+    for id in 0..kg.node_count() as u64 {
+      let Some(view) = kg.node(vorpal_kg::NodeId::new(id)) else {
+        continue;
+      };
+      if matches!(
+        view.kind,
+        vorpal_kg::SymbolKind::File | vorpal_kg::SymbolKind::Import | vorpal_kg::SymbolKind::Macro
+      ) || view.name.is_empty()
+      {
+        continue;
+      }
+      let rel = view
+        .path
+        .strip_prefix(&toplevel_canon)
+        .or_else(|| view.path.strip_prefix(&src_canon))
+        .map(|r| r.trim_start_matches('/'))
+        .unwrap_or(view.path);
+      let git_rel = if prefix.is_empty() || rel.starts_with(&prefix) {
+        rel.to_string()
+      } else {
+        format!("{prefix}/{rel}")
+      };
+      file_defs.entry(git_rel).or_default().insert(view.name.to_string());
+    }
+    let limit = COMMIT_TEXT_LIMIT.to_string();
+    let Ok(stdout) = git_output(
+      src,
+      &[
+        "log",
+        "--no-merges",
+        "--format=%x01%s",
+        "--diff-filter=M",
+        "--unified=0",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-renames",
+        "-n",
+        &limit,
+      ],
+    ) else {
+      return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut subject_tokens = Vec::new();
+    let mut commit_files = 0usize;
+    let mut current_file: Option<String> = None;
+    let mut commit_symbols: Vec<String> = Vec::new();
+    let flush = |subj: &[String], syms: &[String], out: &mut Vec<(String, String)>| {
+      if subj.is_empty() || syms.is_empty() {
+        return;
+      }
+      let mut uniq = std::collections::BTreeSet::new();
+      for sym in syms {
+        for dt in vorpal_ann::tokenize(sym) {
+          if dt.len() >= 2 {
+            uniq.insert(dt);
+          }
+        }
+      }
+      for st in subj {
+        for dt in &uniq {
+          if st != dt {
+            out.push((st.clone(), dt.clone()));
+            if out.len() >= MAX_COMMIT_TEXT_PAIRS {
+              return;
+            }
+          }
+        }
+      }
+    };
+    for line in stdout.lines() {
+      if out.len() >= MAX_COMMIT_TEXT_PAIRS {
+        break;
+      }
+      if let Some(subj) = line.strip_prefix('\x01') {
+        if commit_files <= MAX_COMMIT_TEXT_FILES {
+          flush(&subject_tokens, &commit_symbols, &mut out);
+        }
+        subject_tokens = clean_subject_tokens(subj);
+        commit_files = 0;
+        current_file = None;
+        commit_symbols.clear();
+        continue;
+      }
+      if let Some(path) = line.strip_prefix("+++ b/") {
+        commit_files += 1;
+        current_file = (commit_files <= MAX_COMMIT_TEXT_FILES).then(|| path.to_string());
+        continue;
+      }
+      if commit_files > MAX_COMMIT_TEXT_FILES {
+        continue;
+      }
+      if line.starts_with("@@ ")
+        && let Some(after_second) =
+          line.get(3..).and_then(|rest| rest.find("@@").map(|at| &rest[at + 2..]))
+        && let Some(sym) = extract_hunk_symbol(after_second)
+        && let Some(ref file) = current_file
+        && file_defs.get(file).is_some_and(|defs| defs.contains(sym))
+        && !commit_symbols.iter().any(|s| s == sym)
+      {
+        commit_symbols.push(sym.to_string());
+      }
+    }
+    if out.len() < MAX_COMMIT_TEXT_PAIRS && commit_files <= MAX_COMMIT_TEXT_FILES {
+      flush(&subject_tokens, &commit_symbols, &mut out);
+    }
+    out
+  }
+
+  #[test]
+  fn commit_symbol_pairs_matches_serial_git_log_oracle_and_is_thread_invariant() {
+    let base = std::env::temp_dir().join(format!("vorpal-cochange-parity-{}", std::process::id()));
+    let repo = base.join("repo");
+    let out = base.join("index");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&repo).unwrap();
+
+    let git = |args: &[&str]| {
+      let status = Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        .status()
+        .expect("git runs");
+      assert!(status.success(), "git {args:?} failed");
+    };
+    git(&["init", "-q"]);
+
+    // Initial commit with 6 Rust source files + 2 binary blobs.
+    for i in 0..6 {
+      std::fs::write(
+        repo.join(format!("m{i}.rs")),
+        format!(
+          "pub fn alpha_handler_{i}(x: u32) -> u32 {{\n  let a = x + 1;\n  let b = a + 2;\n  b\n}}\n"
+        ),
+      )
+      .unwrap();
+    }
+    std::fs::write(repo.join("img1.bin"), [0u8, 1, 2, 3, 0, 255]).unwrap();
+    std::fs::write(repo.join("img2.bin"), [9u8, 0, 8, 7, 0, 254]).unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "init: seed modules"]);
+
+    // Commit 1: focused 2-file fix.
+    std::fs::write(
+      repo.join("m0.rs"),
+      "pub fn alpha_handler_0(x: u32) -> u32 {\n  let a = x + 10;\n  let b = a + 2;\n  b\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+      repo.join("m1.rs"),
+      "pub fn alpha_handler_1(x: u32) -> u32 {\n  let a = x + 11;\n  let b = a + 2;\n  b\n}\n",
+    )
+    .unwrap();
+    git(&["commit", "-q", "-am", "net: fix packet timeout leak"]);
+
+    // Commit 2: bulk 6-file sweep (must be skipped because > MAX_COMMIT_TEXT_FILES = 5).
+    for i in 0..6 {
+      std::fs::write(
+        repo.join(format!("m{i}.rs")),
+        format!(
+          "pub fn alpha_handler_{i}(x: u32) -> u32 {{\n  let a = x + 20;\n  let b = a + 2;\n  b\n}}\n"
+        ),
+      )
+      .unwrap();
+    }
+    git(&["commit", "-q", "-am", "chore: bulk reformat sweep"]);
+
+    // Commit 3: 5 text source files + 2 binary files (7 raw files, 5 `+++ b/` headers -> MUST KEEP!).
+    for i in 0..5 {
+      std::fs::write(
+        repo.join(format!("m{i}.rs")),
+        format!(
+          "pub fn alpha_handler_{i}(x: u32) -> u32 {{\n  let a = x + 30;\n  let b = a + 2;\n  b\n}}\n"
+        ),
+      )
+      .unwrap();
+    }
+    std::fs::write(repo.join("img1.bin"), [0u8, 4, 5, 6, 0, 255]).unwrap();
+    std::fs::write(repo.join("img2.bin"), [9u8, 0, 1, 2, 0, 254]).unwrap();
+    git(&["commit", "-q", "-am", "vm: tighten boundary guard"]);
+
+    // Commit 4: single-file commit.
+    std::fs::write(
+      repo.join("m2.rs"),
+      "pub fn alpha_handler_2(x: u32) -> u32 {\n  let a = x + 40;\n  let b = a + 2;\n  b\n}\n",
+    )
+    .unwrap();
+    git(&["commit", "-q", "-am", "sched: avoid deadlock stall"]);
+
+    unsafe { std::env::set_var("VORPAL_NO_AUTOWARM", "1") };
+    crate::build_index(&repo, &out).unwrap();
+    let gen_dir = vorpal_kg::resolve_index_dir(&out);
+    let kg = vorpal_kg::Kg::load(&gen_dir).unwrap();
+
+    let expected = serial_git_log_oracle(&repo, &kg);
+    assert!(!expected.is_empty(), "fixture should produce non-empty commit-symbol pairs");
+    let got_multi = commit_symbol_pairs(&repo, &kg);
+    let got_single = rayon::ThreadPoolBuilder::new()
+      .num_threads(1)
+      .build()
+      .unwrap()
+      .install(|| commit_symbol_pairs(&repo, &kg));
+    assert_eq!(got_multi, expected, "parallel diff-tree must match serial git log -U0 identically");
+    assert_eq!(got_single, expected, "1-thread diff-tree must match serial git log -U0 identically");
+    // Confirm the bulk 6-file commit was skipped while the 5-text+2-binary commit survived.
+    assert!(got_multi.iter().any(|(s, _)| s == "tighten"));
+    assert!(!got_multi.iter().any(|(s, _)| s == "reformat"));
+    let _ = std::fs::remove_dir_all(&base);
   }
 }
