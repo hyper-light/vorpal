@@ -826,11 +826,12 @@ fn fit_ridge_woodbury_exact_loo(
 
 /// Fit an affine Ridge probe `mid -> full` with exact Golub–Heath–Wahba LOO-CV over
 /// `FULL_RANK_LAMBDA_GRID`, calibrate the finite-sample split-conformal quantile `q_hat`
-/// over exact `(prefixed_query, doc)` pairs, and return `(probe, prune_rate, flop_ratio)`.
+/// over hard non-self top-32 `(prefixed_query, doc)` frontier pairs (zero self-doc
+/// shortcut, zero easy-negative inflation), and return `(probe, prune_rate, flop_ratio)`.
 fn fit_and_calibrate_probe(
   mid_rows: &[Vec<f32>],
   full_rows: &[Vec<f32>],
-  cal_queries: &[Vec<f32>],
+  cal_queries: &[(Option<usize>, Vec<f32>)],
   dim: usize,
   exit_layer: usize,
   total_layers: usize,
@@ -897,21 +898,32 @@ fn fit_and_calibrate_probe(
   let mean_cos = cos_sum / cal_n as f64;
 
   // Use real prefixed calibration queries when supplied, else fall back to held-out doc vectors.
-  let query_vecs: Vec<&[f32]> = if !cal_queries.is_empty() {
-    cal_queries.iter().map(Vec::as_slice).collect()
+  // Each entry carries `owner_idx` so the query's own source anchor is ALWAYS excluded.
+  let query_vecs: Vec<(Option<usize>, &[f32])> = if !cal_queries.is_empty() {
+    cal_queries
+      .iter()
+      .map(|(owner, v)| (*owner, v.as_slice()))
+      .collect()
   } else {
     cal_idx
       .iter()
       .take(MAX_CAL_QUERIES)
-      .map(|&i| full_rows[i].as_slice())
+      .map(|&i| (Some(i), full_rows[i].as_slice()))
       .collect()
   };
 
-  let mut residuals: Vec<f64> = Vec::with_capacity(query_vecs.len() * cal_n);
+  // Calibrate conformal residuals and pruning rate strictly on the hard non-self top-32
+  // neighborhood per query (matching the real query-time rerank frontier rather than random
+  // orthogonal easy negatives, and excluding each query's own source anchor).
+  const HARD_FRONTIER: usize = 32;
+  let mut residuals: Vec<f64> = Vec::with_capacity(query_vecs.len() * HARD_FRONTIER.min(cal_n));
   let mut per_query_hats: Vec<Vec<f64>> = Vec::with_capacity(query_vecs.len());
-  for &q in &query_vecs {
-    let mut hats = Vec::with_capacity(cal_n);
+  for &(owner_opt, q) in &query_vecs {
+    let mut pairs: Vec<(f64, f64)> = Vec::with_capacity(cal_n);
     for (slot, &orig) in cal_idx.iter().enumerate() {
+      if owner_opt == Some(orig) {
+        continue;
+      }
       let c_true: f64 = q
         .iter()
         .zip(&full_rows[orig])
@@ -922,6 +934,12 @@ fn fit_and_calibrate_probe(
         .zip(&cal_pred[slot])
         .map(|(&a, &b)| a as f64 * b as f64)
         .sum();
+      pairs.push((c_true, c_hat));
+    }
+    pairs.sort_by(|a, b| b.0.total_cmp(&a.0));
+    pairs.truncate(HARD_FRONTIER);
+    let mut hats = Vec::with_capacity(pairs.len());
+    for (c_true, c_hat) in pairs {
       residuals.push((c_true - c_hat).abs());
       hats.push(c_hat);
     }
@@ -1043,9 +1061,10 @@ pub(crate) fn ensure_built(
   // 384-anchor Ridge training split (`idx % 4 != 3`) encodes through the fast `Throughput`
   // path, then evicts clean safetensors pages before `Int8` runs so the two weight sets never
   // stack in RSS.
+  let embed_root = crate::embedding_root(kg);
   let tokenized: Vec<Vec<u32>> = sampled_ids
     .par_iter()
-    .map(|&id| fast_query_surface_tokens(kg, sketch, id, encoder).1)
+    .map(|&id| fast_query_surface_tokens(kg, sketch, &embed_root, id, encoder).1)
     .collect();
   let mut cp_rows: Vec<Vec<Vec<f32>>> = checkpoints
     .iter()
@@ -1105,7 +1124,8 @@ pub(crate) fn ensure_built(
   encode_split(&mut cal_order, gemm_path, &mut cp_rows, &mut full_rows)?;
 
   // Synthesize real prefixed calibration queries from held-out calibration anchors (`i % 4 == 3`)
-  // so the conformal quantile reflects the exact query-prefix distribution!
+  // recording each query's owner index so the self-pair is strictly excluded during calibration.
+  let mut query_owners: Vec<Option<usize>> = Vec::with_capacity(MAX_CAL_QUERIES);
   let mut query_strings: Vec<String> = Vec::with_capacity(MAX_CAL_QUERIES);
   for (idx, &id) in sampled_ids.iter().enumerate() {
     if idx % 4 != 3 || query_strings.len() >= MAX_CAL_QUERIES {
@@ -1126,14 +1146,16 @@ pub(crate) fn ensure_built(
       }
     };
     if !query.is_empty() {
+      query_owners.push(Some(idx));
       query_strings.push(format!("{}{query}", vorpal_ann::encoder::QUERY_PREFIX));
     }
   }
-  let cal_queries = if query_strings.is_empty() {
+  let cal_queries: Vec<(Option<usize>, Vec<f32>)> = if query_strings.is_empty() {
     Vec::new()
   } else {
     let borrowed: Vec<&str> = query_strings.iter().map(String::as_str).collect();
-    encoder.embed_batch_with(&borrowed, gemm_path)?
+    let vecs = encoder.embed_batch_with(&borrowed, gemm_path)?;
+    query_owners.into_iter().zip(vecs).collect()
   };
 
   let mut best: Option<(ExitProbe, f64, f64)> = None;
@@ -1335,7 +1357,8 @@ mod tests {
       mid_rows.push(mid);
       full_rows.push(full);
     }
-    let cal_queries: Vec<Vec<f32>> = (0..32).map(|_| det_unit_vec(&mut seed, dim)).collect();
+    let cal_queries: Vec<(Option<usize>, Vec<f32>)> =
+      (0..32).map(|_| (None, det_unit_vec(&mut seed, dim))).collect();
     let (probe, prune_rate, flop_ratio) =
       fit_and_calibrate_probe(&mid_rows, &full_rows, &cal_queries, dim, 4, 12)
         .expect("probe fits synthetic data");
@@ -1365,7 +1388,7 @@ mod tests {
         *slot = (*slot as f64 * inv) as f32;
       }
       let pred = probe.predict_unit(&mid);
-      for q in &cal_queries {
+      for (_, q) in &cal_queries {
         let c_true: f64 = q.iter().zip(&full).map(|(&a, &b)| a as f64 * b as f64).sum();
         let c_hat: f64 = q.iter().zip(&pred).map(|(&a, &b)| a as f64 * b as f64).sum();
         if (c_true - c_hat).abs() <= probe.q_hat() {

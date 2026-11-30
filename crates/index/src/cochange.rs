@@ -670,6 +670,10 @@ pub(crate) fn commit_symbol_pairs(src: &Path, kg: &vorpal_kg::Kg) -> Vec<(String
             last_git_rel
           } else {
             last_path = Some(path);
+            if crate::is_non_code_doc_path(path) {
+              last_git_rel = None;
+              continue;
+            }
             let rel = path
               .strip_prefix(&toplevel_canon)
               .or_else(|| path.strip_prefix(&src_canon))
@@ -922,6 +926,7 @@ mod commit_text_tests {
         view.kind,
         vorpal_kg::SymbolKind::File | vorpal_kg::SymbolKind::Import | vorpal_kg::SymbolKind::Macro
       ) || view.name.is_empty()
+        || crate::is_non_code_doc_path(view.path)
       {
         continue;
       }

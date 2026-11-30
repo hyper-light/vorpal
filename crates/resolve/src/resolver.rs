@@ -448,6 +448,7 @@ impl Resolver {
         // `impl Kg` blocks defining `load`) is genuine ambiguity — labeled, tolerated.
         return finish(
           interner,
+          table,
           refined,
           reference,
           edge,
@@ -561,6 +562,7 @@ impl Resolver {
     let guess_on_tie = !matches!(reference.form, RefForm::Method | RefForm::MethodHinted);
     finish(
       interner,
+      table,
       candidates,
       reference,
       edge,
@@ -590,6 +592,14 @@ fn candidate_admissible<'i>(s: &Symbol<'i>, reference: &Reference<'i>) -> bool {
       if reference.form == RefForm::Bare
         && (s.kind == SymbolKind::Field
           || (s.owner.is_some() && s.path != reference.from_path))
+      {
+        return false;
+      }
+      // Unqualified member calls (`x.exists()`, `a.min(b)`) must not hijack a struct
+      // `Field` in another file when no receiver type qualifier matches the field's owner.
+      if s.kind == SymbolKind::Field
+        && reference.qualifier.is_none()
+        && s.path != reference.from_path
       {
         return false;
       }
@@ -623,10 +633,87 @@ struct ResolveScratch<'i> {
   path_buf: String,
 }
 
+/// Whether `path` belongs to a non-primary tooling, test, sample, script, vendored,
+/// fixture, or documentation subtree — used solely for deterministic tie-breaking when
+/// multiple definitions are equally visible (never laundering ambiguity into certainty).
+fn is_demoted_target_path(path: &str) -> bool {
+  let mut parts = path.split('/').peekable();
+  while let Some(seg) = parts.next() {
+    if parts.peek().is_none() {
+      let lower_starts = seg.len() >= 5
+        && seg.as_bytes()[..5].eq_ignore_ascii_case(b"test_");
+      if lower_starts
+        || seg.starts_with("_test")
+        || seg.ends_with("_test.rs")
+        || seg.ends_with("_test.go")
+        || seg.ends_with("_test.py")
+        || seg.ends_with("_test.c")
+        || seg.ends_with("_test.cc")
+        || seg.ends_with("_test.cpp")
+        || seg.ends_with(".test.ts")
+        || seg.ends_with(".test.tsx")
+        || seg.ends_with(".test.js")
+        || seg.ends_with(".test.jsx")
+        || seg.ends_with(".spec.ts")
+        || seg.ends_with(".spec.js")
+        || seg.ends_with("Test.java")
+      {
+        return true;
+      }
+      continue;
+    }
+    if seg.eq_ignore_ascii_case("tools")
+      || seg.eq_ignore_ascii_case("test")
+      || seg.eq_ignore_ascii_case("tests")
+      || seg.eq_ignore_ascii_case("__tests__")
+      || seg.eq_ignore_ascii_case("selftests")
+      || seg.eq_ignore_ascii_case("samples")
+      || seg.eq_ignore_ascii_case("scripts")
+      || seg.eq_ignore_ascii_case("vendor")
+      || seg.eq_ignore_ascii_case("third_party")
+      || seg.eq_ignore_ascii_case("fixtures")
+      || seg.eq_ignore_ascii_case("evals")
+      || seg.eq_ignore_ascii_case("spec")
+      || seg.eq_ignore_ascii_case("specs")
+      || seg.eq_ignore_ascii_case("doc")
+      || seg.eq_ignore_ascii_case("docs")
+      || seg.eq_ignore_ascii_case("documentation")
+    {
+      return true;
+    }
+  }
+  false
+}
+
+/// Number of leading directory components shared by `a` and `b` (excluding their basenames).
+fn shared_dir_components(a: &str, b: &str) -> usize {
+  let da = parent_dir(a);
+  let db = parent_dir(b);
+  if da.is_empty() || db.is_empty() {
+    return 0;
+  }
+  da.split('/')
+    .zip(db.split('/'))
+    .take_while(|(x, y)| x == y)
+    .count()
+}
+
+/// Whether `path` is a C/C++/ObjC implementation source file (`.c`/`.cc`/`.cpp`/`.cxx`/`.m`/`.mm`)
+/// whose stem can correspond to an `#include`d `<stem>.h` / `<stem>.hpp` header.
+fn is_c_impl_path(path: &str) -> bool {
+  matches!(extension(path), Some("c" | "cc" | "cpp" | "cxx" | "m" | "mm"))
+}
+
+fn file_stem(path: &str) -> &str {
+  let file = path.rsplit('/').next().unwrap_or(path);
+  file.rsplit_once('.').map_or(file, |(s, _)| s)
+}
+
 /// Shared tail of resolution: local-first, then cross-file visibility, then pick.
 #[allow(clippy::too_many_arguments)] // resolution kernel: scratch buffers ride as args by design
 fn finish<'i>(
   interner: &'i Interner,
+  table: &SymbolTable<'i>,
   set: &[Symbol<'i>],
   reference: &Reference<'i>,
   edge: EdgeType,
@@ -645,7 +732,18 @@ fn finish<'i>(
       .copied(),
   );
   if !local.is_empty() {
-    return pick(local, edge, Confidence::LOCAL, candidates, guess_on_tie, via_qualifier);
+    return pick(
+      interner,
+      table,
+      local,
+      reference,
+      edge,
+      Confidence::LOCAL,
+      candidates,
+      guess_on_tie,
+      via_qualifier,
+      reach,
+    );
   }
 
   // Resolve the reference's path text once per reference, not once per candidate.
@@ -657,6 +755,7 @@ fn finish<'i>(
   //   sibling `.c` files' `static`s stay masked).
   let private_possible = from_path_text.ends_with(".rs") || from_path_text.ends_with(".java");
   let c_family = is_c_family_path(from_path_text);
+  let from_demoted = is_demoted_target_path(from_path_text);
   visible.clear();
   visible.extend(
     set
@@ -679,25 +778,48 @@ fn finish<'i>(
       alternatives: ([0; MAX_RETAINED_ALTERNATIVES], 0),
     };
   }
-  // For C/C++/ObjC bare calls with multiple surviving cross-file candidates, prefer
-  // include-reachable definitions (headers the translation unit actually includes) over
-  // unrelated cross-file exported ties.
+  // For C/C++/ObjC bare calls with multiple surviving cross-file candidates:
+  // 1. A real external-linkage implementation (`exported == true`, `Function`, non-demoted
+  //    when the caller is non-demoted) ALWAYS takes precedence over `#ifndef CONFIG_*`
+  //    header `static inline` fallback stubs (`exported == false`) in included headers
+  //    (e.g. `fs/sysfs/group.c::sysfs_create_group` beats `include/linux/sysfs.h`'s no-op
+  //    stub; `mm/memory.c::handle_mm_fault` beats `include/linux/mm.h`'s stub!).
+  //    Header-only `static inline` helpers (`fsnotify_access`, `schedule_work`) have NO
+  //    non-demoted exported `.c` `Function` and keep resolving via `IncludeReach`.
+  // 2. When no primary exported `Function` disambiguated the tie (e.g. header-only `static
+  //    inline`s or `#define` macros in multiple headers), narrow to include-reachable headers.
   if visible.len() > 1
     && c_family
     && reference.kind == RefKind::Call
     && reference.form == RefForm::Bare
-    && let Some(r) = reach
-    && visible.iter().any(|s| r.reaches(reference.from_path, s.path))
   {
-    visible.retain(|s| r.reaches(reference.from_path, s.path));
+    let has_exported_fn = visible.iter().any(|s| {
+      s.exported
+        && s.kind == SymbolKind::Function
+        && (from_demoted || !is_demoted_target_path(interner.text_of(s.path)))
+    });
+    if has_exported_fn && visible.iter().any(|s| !s.exported) {
+      visible.retain(|s| s.exported);
+    }
+    if visible.len() > 1
+      && !has_exported_fn
+      && let Some(r) = reach
+      && visible.iter().any(|s| r.reaches(reference.from_path, s.path))
+    {
+      visible.retain(|s| r.reaches(reference.from_path, s.path));
+    }
   }
   pick(
+    interner,
+    table,
     visible,
+    reference,
     edge,
     Confidence::CROSS_FILE,
     candidates,
     guess_on_tie,
     via_qualifier,
+    reach,
   )
 }
 
@@ -933,13 +1055,18 @@ fn extension(path: &str) -> Option<&str> {
 /// slab_is_available, 41 flipped evidence rows). Filtered sets built by iterating the run
 /// keep its order, so `first()` IS the canonical pick, at zero comparisons — this also
 /// removed a measured ~1.3s of hub-name tie-break comparisons per kernel link.
+#[allow(clippy::too_many_arguments)]
 fn pick<'i>(
+  interner: &'i Interner,
+  table: &SymbolTable<'i>,
   set: &[Symbol<'i>],
+  reference: &Reference<'i>,
   edge: EdgeType,
   unique: Confidence,
   candidates: usize,
   guess_on_tie: bool,
   via_qualifier: bool,
+  reach: Option<&IncludeReach<'i>>,
 ) -> Resolution {
   if set.len() == 1 {
     // The reason names the branch that bound the target: qualifier corroboration when it
@@ -967,7 +1094,52 @@ fn pick<'i>(
     } else {
       ResolveReason::VisibleTie
     };
-    let target = set.first().map(|s| s.id);
+    // Deterministic, 100% ID-space-invariant tie-breaking (preserving `Confidence::AMBIGUOUS`
+    // and run-order fallback on symmetric ties so bulk == incremental stays byte-identical):
+    // 1. Primary code ahead of tools/tests/samples/scripts/vendor for non-demoted callers;
+    // 2. Nearest common directory prefix (keeps `tools/perf/*` inside `tools/perf/`);
+    // 3. C/C++ `#include` reachability or matching `<stem>.h` header inclusion
+    //    (`kernel/locking/mutex.c` ↔ `<linux/mutex.h>`, `include/linux/slab.h::kzalloc`);
+    // 4. Primary callable kind (`Function`/`Method`/`Constructor` ahead of debug `Macro`);
+    // 5. Canonical run-order index (`idx`).
+    let from_path_text = interner.text_of(reference.from_path);
+    let from_demoted = is_demoted_target_path(from_path_text);
+    let c_family = is_c_family_path(from_path_text);
+    let is_call = reference.kind == RefKind::Call;
+    let target = set
+      .iter()
+      .enumerate()
+      .min_by_key(|&(idx, s)| {
+        let cand_path = interner.text_of(s.path);
+        let demoted_penalty = u8::from(!from_demoted && is_demoted_target_path(cand_path));
+        let neg_shared = usize::MAX - shared_dir_components(from_path_text, cand_path);
+        let include_miss = if c_family
+          && let Some(r) = reach
+        {
+          let hit = r.reaches(reference.from_path, s.path)
+            || (is_c_impl_path(cand_path)
+              && table.reaches_matching_header(
+                interner,
+                r,
+                reference.from_path,
+                file_stem(cand_path),
+              ));
+          u8::from(!hit)
+        } else {
+          0u8
+        };
+        let kind_rank = if is_call {
+          match s.kind {
+            SymbolKind::Function | SymbolKind::Method | SymbolKind::Constructor => 0u8,
+            SymbolKind::Macro => 1u8,
+            _ => 2u8,
+          }
+        } else {
+          0u8
+        };
+        (demoted_penalty, neg_shared, include_miss, kind_rank, idx)
+      })
+      .map(|(_, s)| s.id);
     // Retain the tie set the pick beat — the alternatives a "why this target?" answer names.
     let mut alts = [0u32; MAX_RETAINED_ALTERNATIVES];
     let mut alt_count = 0u8;
@@ -1669,24 +1841,37 @@ mod tests {
       "sibling_static",
       symbol_kind(2, SymbolKind::Function, "fs/other.c", false, None),
     );
-    // Name collision: an include-reachable header `static inline` + an unrelated exported def
+    // Name collision (macros): an include-reachable header `#define` + an unrelated `tools/` macro
     table.insert(
       itn(),
-      "inc_syscr",
-      symbol_kind(3, SymbolKind::Function, "tools/stub.c", true, None),
+      "access_ok",
+      symbol_kind(3, SymbolKind::Macro, "tools/include/uaccess.h", true, None),
     );
     table.insert(
       itn(),
-      "inc_syscr",
-      symbol_kind(4, SymbolKind::Function, "include/linux/sched/xacct.h", false, None),
+      "access_ok",
+      symbol_kind(4, SymbolKind::Macro, "include/asm-generic/access_ok.h", true, None),
+    );
+    // Name collision (`#ifndef CONFIG_*` header `static inline` stub vs real exported `.c` def):
+    // real external-linkage `.c` function ALWAYS beats the disabled-config header stub!
+    table.insert(
+      itn(),
+      "sysfs_create_group",
+      symbol_kind(5, SymbolKind::Function, "fs/sysfs/group.c", true, None),
+    );
+    table.insert(
+      itn(),
+      "sysfs_create_group",
+      symbol_kind(6, SymbolKind::Function, "include/linux/sysfs.h", false, None),
     );
     table.finalize();
 
-    // fs/read_write.c -> include/linux/fs.h -> include/linux/fsnotify.h & xacct.h
+    // fs/read_write.c -> include/linux/fs.h -> fsnotify.h, access_ok.h, sysfs.h
     let reach = IncludeReach::from_edges(&[
       (itn().intern("fs/read_write.c"), itn().intern("include/linux/fs.h")),
       (itn().intern("include/linux/fs.h"), itn().intern("include/linux/fsnotify.h")),
-      (itn().intern("include/linux/fs.h"), itn().intern("include/linux/sched/xacct.h")),
+      (itn().intern("include/linux/fs.h"), itn().intern("include/asm-generic/access_ok.h")),
+      (itn().intern("include/linux/fs.h"), itn().intern("include/linux/sysfs.h")),
     ]);
 
     // Transitive `#include` makes header `static inline` visible to fs/read_write.c.
@@ -1717,15 +1902,25 @@ mod tests {
     );
     assert_eq!(r.target, None);
 
-    // Among an include-reachable header def and an unrelated exported def, bare C call
+    // Among an include-reachable header macro and an unrelated macro, bare C call
     // prefers the include-reachable candidate uniquely.
     let r = Resolver::new().resolve(
       itn(),
       &table,
-      &call("inc_syscr", "fs/read_write.c"),
+      &call("access_ok", "fs/read_write.c"),
       Some(&reach),
     );
     assert_eq!(r.target, Some(NodeId::new(4)));
+    assert_eq!(r.confidence, Confidence::CROSS_FILE);
+
+    // Real exported `.c` implementation beats `#ifndef CONFIG_*` header `static inline` stub.
+    let r = Resolver::new().resolve(
+      itn(),
+      &table,
+      &call("sysfs_create_group", "fs/read_write.c"),
+      Some(&reach),
+    );
+    assert_eq!(r.target, Some(NodeId::new(5)));
     assert_eq!(r.confidence, Confidence::CROSS_FILE);
   }
 

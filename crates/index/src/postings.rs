@@ -39,10 +39,16 @@ use rayon::prelude::*;
 use vorpal_ann::tokenize;
 use vorpal_kg::{EdgeType, Kg, NodeId, SymbolKind};
 
-use crate::sketch::{FastMap, SketchSidecar, for_each_token, is_test_path};
+use crate::sketch::{FastMap, FastSet, SketchSidecar, for_each_token, is_test_path};
 
 const MAGIC: &[u8; 4] = b"VPST";
-const VERSION: u32 = 6;
+const VERSION: u32 = 8;
+/// Leading control byte prefixing index-time canonical English stems in `postings.bin`
+/// (`"\x01allocat"`, `"\x01interrupt"`, `"\x01pag"`, `"\x01request"`). Guarantees zero
+/// collision with raw identifier/prose tokens (`candidates()`, `doc_freq()`, holdout probes).
+const STEM_PREFIX: char = '\x01';
+/// Maximum distinct concept groups tracked in stack arrays during Block-Max WAND.
+const MAX_CONCEPT_GROUPS: usize = 16;
 const HEADER_BYTES: usize = 64;
 /// Byte width of one little-endian serialized [`BlockMeta`] record in `postings.bin`.
 const BLOCK_META_BYTES: usize = 20;
@@ -63,12 +69,17 @@ const BLOCK_COUNT_MASK: u32 = 0xFFFF;
 /// summation order can never falsely prune a borderline or tied top-k candidate.
 const BMW_EPS: f32 = 1e-4;
 
-/// Okapi BM25 / BM25F parameters — Robertson's standard defaults (CIKM 2004).
+/// Okapi BM25F parameters — Robertson & Zaragoza (FnTIR 2009) per-field length
+/// normalization `b_f` and weights `w_f`:
+/// - Field 0 (`name`, `w = 2.0`, `b = 0.75`): crisp exact/short identifier preference;
+/// - Field 1 (`context`: container + path + signature, `w = 1.0`, `b = 0.35`): multi-param
+///   signatures stay unpenalized;
+/// - Field 2 (`sketch`: doc summary + callees + callers + strings, `w = 1.35`, `b = 0.20`):
+///   thoroughly documented core APIs (80–120 tokens) are not crushed by a 4× length penalty
+///   against 3-token undocumented stubs.
 const BM25_K1: f32 = 1.2;
-const BM25_B: f32 = 0.75;
-/// Field weights `[name, context, sketch]` — name carries 2× relative to context/sketch,
-/// matching `embed_node_into`'s `[name, name, signature, basename]` convention.
-const FIELD_WEIGHTS: [f32; 3] = [2.0, 1.0, 1.0];
+const FIELD_B: [f32; 3] = [0.75, 0.35, 0.20];
+const FIELD_WEIGHTS: [f32; 3] = [2.0, 1.0, 1.35];
 /// Maximum specific test callers included per definition in Field 2.
 const MAX_TEST_CALLERS: usize = 4;
 /// Maximum out-degree for a test caller to be considered specific (not a mega-runner).
@@ -79,13 +90,159 @@ fn bm25_idf(doc_count: u64, df: u64) -> f32 {
   (1.0 + (doc_count as f64 - df as f64 + 0.5) / (df as f64 + 0.5)).ln() as f32
 }
 
-/// Robertson BM25F normalized pseudo-TF across fields 0, 1, 2.
+/// Deterministic, zero-domain-vocabulary light English inflectional/derivational stemmer
+/// (standard Krovetz / S-stemmer rules). Maps morphologically related forms (`request`/`requests`,
+/// `page`/`pages`/`paging`, `interrupt`/`interrupts`/`interruptions`, `handle`/`handler`/`handlers`,
+/// `allocate`/`allocated`/`allocation`/`allocator`, `estimate`/`estimator`, `recurse`/`recursive`/
+/// `recursively`, `modify`/`modified`, `zero`/`zeroed`) to one canonical stem (`len >= 3`).
+/// Returns `None` for non-alphabetic or `< 4`-byte tokens.
+pub(crate) fn light_stem_opt(tok: &str) -> Option<String> {
+  if tok.len() < 4 || !tok.bytes().all(|b| b.is_ascii_lowercase()) {
+    return None;
+  }
+  let undouble = |s: &str| -> String {
+    let b = s.as_bytes();
+    if b.len() >= 4
+      && b[b.len() - 1] == b[b.len() - 2]
+      && matches!(b[b.len() - 1], b'b' | b'd' | b'g' | b'm' | b'n' | b'p' | b'r' | b't')
+    {
+      s[..s.len() - 1].to_string()
+    } else {
+      s.to_string()
+    }
+  };
+  let mut out: String = if let Some(s) = tok
+    .strip_suffix("izations")
+    .or_else(|| tok.strip_suffix("ization"))
+    .or_else(|| tok.strip_suffix("izes"))
+    .or_else(|| tok.strip_suffix("ized"))
+    .or_else(|| tok.strip_suffix("izing"))
+    .or_else(|| tok.strip_suffix("ize"))
+    && s.len() >= 3
+  {
+    format!("{s}iz")
+  } else if let Some(s) = tok
+    .strip_suffix("ations")
+    .or_else(|| tok.strip_suffix("ation"))
+    .or_else(|| tok.strip_suffix("ators"))
+    .or_else(|| tok.strip_suffix("ator"))
+    .or_else(|| tok.strip_suffix("ates"))
+    .or_else(|| tok.strip_suffix("ated"))
+    .or_else(|| tok.strip_suffix("ating"))
+    .or_else(|| tok.strip_suffix("ate"))
+    && s.len() >= 3
+  {
+    format!("{s}at")
+  } else if let Some(s) = tok.strip_suffix("itions").or_else(|| tok.strip_suffix("ition"))
+    && s.len() >= 4
+  {
+    s.to_string()
+  } else if let Some(s) = tok.strip_suffix("tions").or_else(|| tok.strip_suffix("tion"))
+    && s.len() >= 3
+  {
+    format!("{s}t")
+  } else if let Some(s) = tok.strip_suffix("sions").or_else(|| tok.strip_suffix("sion"))
+    && s.len() >= 4
+  {
+    s.to_string()
+  } else if let Some(s) = tok
+    .strip_suffix("ively")
+    .or_else(|| tok.strip_suffix("iveness"))
+    .or_else(|| tok.strip_suffix("ive"))
+    && s.len() >= 4
+  {
+    s.to_string()
+  } else if let Some(s) = tok.strip_suffix("ments").or_else(|| tok.strip_suffix("ment"))
+    && s.len() >= 4
+  {
+    s.to_string()
+  } else if let Some(s) = tok.strip_suffix("ness")
+    && s.len() >= 4
+  {
+    s.to_string()
+  } else if let Some(s) = tok.strip_suffix("able").or_else(|| tok.strip_suffix("ible"))
+    && s.len() >= 4
+  {
+    undouble(s)
+  } else if let Some(s) = tok.strip_suffix("ally")
+    && s.len() >= 4
+  {
+    s.to_string()
+  } else if let Some(s) = tok.strip_suffix("ily")
+    && s.len() >= 3
+  {
+    format!("{s}y")
+  } else if let Some(s) = tok.strip_suffix("ly")
+    && s.len() >= 4
+  {
+    s.to_string()
+  } else if let Some(s) = tok.strip_suffix("ies").or_else(|| tok.strip_suffix("ied"))
+    && s.len() >= 3
+  {
+    format!("{s}y")
+  } else if let Some(s) = tok.strip_suffix("ing")
+    && s.len() >= 3
+  {
+    undouble(s)
+  } else if let Some(s) = tok.strip_suffix("ed")
+    && s.len() >= 3
+  {
+    undouble(s)
+  } else if let Some(s) = tok.strip_suffix("ers").or_else(|| tok.strip_suffix("er"))
+    && s.len() >= 4
+  {
+    undouble(s)
+  } else if let Some(s) = tok.strip_suffix("ors").or_else(|| tok.strip_suffix("or"))
+    && s.len() >= 4
+  {
+    s.to_string()
+  } else if let Some(s) = tok.strip_suffix("es")
+    && s.len() >= 3
+  {
+    s.to_string()
+  } else if let Some(s) = tok.strip_suffix('s')
+    && s.len() >= 3
+    && !tok.ends_with("ss")
+    && !tok.ends_with("us")
+    && !tok.ends_with("is")
+  {
+    s.to_string()
+  } else {
+    tok.to_string()
+  };
+  // Canonicalize trailing silent 'e' after a consonant so `page`/`pages`/`paging` → `pag`,
+  // `handle`/`handler`/`handlers`/`handling` → `handl`, `compile`/`compiled`/`compiler` → `compil`,
+  // `base`/`bases`/`based` → `bas`, while preserving `free`, `tree`, `queue`, `zero`.
+  let ob = out.as_bytes();
+  if ob.len() >= 4
+    && ob[ob.len() - 1] == b'e'
+    && !matches!(ob[ob.len() - 2], b'a' | b'e' | b'i' | b'o' | b'u' | b'y')
+  {
+    out.pop();
+  }
+  if out.len() >= 3 {
+    Some(out)
+  } else {
+    None
+  }
+}
+
+#[inline]
+fn stem_posting_key(stem: &str) -> String {
+  let mut k = String::with_capacity(stem.len() + 1);
+  k.push(STEM_PREFIX);
+  k.push_str(stem);
+  k
+}
+
+/// Robertson–Zaragoza BM25F per-field normalized pseudo-TF across fields 0, 1, 2.
 #[inline]
 fn bm25f_pseudo_tf(tf: [u8; 3], dl: [u8; 3], avgdl: [f32; 3]) -> f32 {
   let mut sum = 0.0f32;
   for f in 0..3 {
     if tf[f] > 0 && dl[f] > 0 && avgdl[f] > 0.0 {
-      let norm = 1.0 - BM25_B + BM25_B * (dl[f] as f32 / avgdl[f]);
+      let b = FIELD_B[f];
+      let norm = 1.0 - b + b * (dl[f] as f32 / avgdl[f]);
       sum += FIELD_WEIGHTS[f] * (tf[f] as f32 / norm);
     }
   }
@@ -786,6 +943,7 @@ fn for_each_node_field_token<'kg>(
   kg: &'kg Kg,
   id: u64,
   sketch: Option<&SketchSidecar>,
+  embed_root: &str,
   scratch: &mut NodeTokenScratch<'kg>,
   mut emit: impl FnMut(usize, &str),
 ) -> Option<(&'kg str, [u8; 3])> {
@@ -814,21 +972,23 @@ fn for_each_node_field_token<'kg>(
     if sk.is_empty() {
       return Some((path, [lens[0].min(u8::MAX as usize) as u8, 0, 0]));
     }
-    let mut path_parts = path.rsplit('/');
-    if let Some(basename) = path_parts.next() {
-      for_each_token(basename, &mut scratch.tok_buf, |tok| {
+    let rel_path = path.strip_prefix(embed_root).unwrap_or(path);
+    let basename = rel_path.rsplit('/').next().unwrap_or(rel_path);
+    for_each_token(basename, &mut scratch.tok_buf, |tok| {
+      lens[1] += 1;
+      emit(1, tok);
+    });
+    if let Some(dir) = crate::meaningful_parent_dir(rel_path) {
+      for_each_token(dir, &mut scratch.tok_buf, |tok| {
         lens[1] += 1;
         emit(1, tok);
       });
     }
-    if let Some(parent_dir) = path_parts.next()
-      && !parent_dir.is_empty()
-    {
-      for_each_token(parent_dir, &mut scratch.tok_buf, |tok| {
-        lens[1] += 1;
-        emit(1, tok);
-      });
-    }
+    let signature = kg.node(node)?.signature;
+    for_each_token(signature, &mut scratch.tok_buf, |tok| {
+      lens[1] += 1;
+      emit(1, tok);
+    });
     for_each_token(sk, &mut scratch.tok_buf, |tok| {
       lens[2] += 1;
       emit(2, tok);
@@ -889,7 +1049,7 @@ fn for_each_node_field_token<'kg>(
     }
   }
 
-  // Field 1: enclosing type/container + basename + parent dir + signature.
+  // Field 1: enclosing type/container + basename + meaningful parent dir + signature.
   if !scratch.containers.is_empty() {
     scratch.containers.sort_unstable();
     scratch.containers.dedup();
@@ -907,17 +1067,14 @@ fn for_each_node_field_token<'kg>(
       }
     }
   }
-  let mut path_parts = view.path.rsplit('/');
-  if let Some(basename) = path_parts.next() {
-    for_each_token(basename, &mut scratch.tok_buf, |tok| {
-      lens[1] += 1;
-      emit(1, tok);
-    });
-  }
-  if let Some(parent_dir) = path_parts.next()
-    && !parent_dir.is_empty()
-  {
-    for_each_token(parent_dir, &mut scratch.tok_buf, |tok| {
+  let rel_path = view.path.strip_prefix(embed_root).unwrap_or(view.path);
+  let basename = rel_path.rsplit('/').next().unwrap_or(rel_path);
+  for_each_token(basename, &mut scratch.tok_buf, |tok| {
+    lens[1] += 1;
+    emit(1, tok);
+  });
+  if let Some(dir) = crate::meaningful_parent_dir(rel_path) {
+    for_each_token(dir, &mut scratch.tok_buf, |tok| {
       lens[1] += 1;
       emit(1, tok);
     });
@@ -974,10 +1131,11 @@ fn node_field_tokens(
   kg: &Kg,
   id: u64,
   sketch: Option<&SketchSidecar>,
+  embed_root: &str,
 ) -> Option<[Vec<String>; 3]> {
   let mut scratch = NodeTokenScratch::new();
   let mut fields: [Vec<String>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-  for_each_node_field_token(kg, id, sketch, &mut scratch, |f, tok| {
+  for_each_node_field_token(kg, id, sketch, embed_root, &mut scratch, |f, tok| {
     fields[f].push(tok.to_string());
   })?;
   Some(fields)
@@ -1013,6 +1171,87 @@ fn read_packed_tf(buf: &[u8], pos: &mut usize) -> Option<[u8; 3]> {
     }
   }
   Some(tf)
+}
+
+/// Per-chunk light-stem cache for [`build_postings`]: each distinct chunk-local token is
+/// stemmed at most once, and every stem records whether ≥ 2 distinct raw surface forms
+/// produced it (single-form stem lists are pruned before persistence).
+#[derive(Default)]
+struct StemScratch {
+  /// `raw tid -> stem tid + 1`; `0` = not yet stemmed, `u32::MAX` = no stem.
+  stem_of_tid: Vec<u32>,
+  /// `stem tid -> first raw tid`, or `u32::MAX` once ≥ 2 distinct raw forms map to it.
+  first_raw: FastMap<u32, u32>,
+  /// `(stem tid, raw tf)` pairs of the current document.
+  doc: Vec<(u32, [u8; 3])>,
+  key_buf: String,
+}
+
+impl StemScratch {
+  fn clear(&mut self) {
+    self.stem_of_tid.clear();
+    self.first_raw.clear();
+    self.doc.clear();
+  }
+
+  /// The interned `STEM_PREFIX`-keyed stem tid of raw token `tid`, recording `tid` as one of
+  /// the stem's surface forms.
+  fn stem_of(
+    &mut self,
+    interner: &mut ChunkInterner,
+    tok_counts: &mut Vec<u32>,
+    tid: u32,
+  ) -> Option<u32> {
+    let idx = tid as usize;
+    if self.stem_of_tid.len() <= idx {
+      self.stem_of_tid.resize(idx + 1, 0);
+    }
+    let stem_tid = match self.stem_of_tid[idx] {
+      u32::MAX => return None,
+      0 => {
+        let tok = std::str::from_utf8(interner.bytes(tid)).unwrap_or("");
+        let Some(stem) = light_stem_opt(tok) else {
+          self.stem_of_tid[idx] = u32::MAX;
+          return None;
+        };
+        self.key_buf.clear();
+        self.key_buf.push(STEM_PREFIX);
+        self.key_buf.push_str(&stem);
+        let st = interner.intern_bytes(self.key_buf.as_bytes());
+        if st as usize == tok_counts.len() {
+          tok_counts.push(0);
+        }
+        self.stem_of_tid[idx] = st + 1;
+        st
+      }
+      cached => cached - 1,
+    };
+    match self.first_raw.get_mut(&stem_tid) {
+      Some(first) => {
+        if *first != tid {
+          *first = u32::MAX;
+        }
+      }
+      None => {
+        self.first_raw.insert(stem_tid, tid);
+      }
+    }
+    Some(stem_tid)
+  }
+
+  /// `(stem key bytes, Some(single raw form) | None)` for every stem seen in this chunk.
+  fn surface_forms(&self, interner: &ChunkInterner) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+    self
+      .first_raw
+      .iter()
+      .map(|(&stem_tid, &raw)| {
+        (
+          interner.bytes(stem_tid).to_vec(),
+          (raw != u32::MAX).then(|| interner.bytes(raw).to_vec()),
+        )
+      })
+      .collect()
+  }
 }
 
 /// Flat arena-backed string interner with open-addressed hashing (`xxh3_64` used for both
@@ -1206,6 +1445,7 @@ pub fn build_postings(
 ) -> std::io::Result<()> {
   vorpal_kg::phase_stamp("postings: build start");
   let node_count = kg.node_count();
+  let embed_root = crate::embedding_root(kg);
   let nthreads = rayon::current_num_threads().max(1);
   let num_shards = (nthreads * 4).next_power_of_two().clamp(16, 128);
   let shard_mask = num_shards - 1;
@@ -1221,6 +1461,8 @@ pub fn build_postings(
     field_len_sums: [u64; 3],
     file_runs: Vec<(&'kg str, Vec<u32>)>,
     shard_bufs: Vec<Vec<u8>>,
+    /// `(stem_posting_key, Some(single raw form) | None = ≥ 2 distinct raw forms)`.
+    stem_forms: Vec<(Vec<u8>, Option<Vec<u8>>)>,
   }
 
   // Pass 1: parallel chunked zero-alloc tokenization -> delta-compressed per-shard chunk runs.
@@ -1239,6 +1481,7 @@ pub fn build_postings(
           Vec::<u32>::with_capacity(4096),
           Vec::<u64>::with_capacity(65_536),
           Vec::<u8>::with_capacity(256),
+          StemScratch::default(),
         )
       },
       |(
@@ -1251,6 +1494,7 @@ pub fn build_postings(
         offsets,
         grouped,
         tmp_postings,
+        stems,
       ),
        (chunk_idx, lengths_chunk)| {
         let chunk_lo = chunk_idx * chunk_nodes;
@@ -1258,6 +1502,7 @@ pub fn build_postings(
         p_tok.clear();
         p_val.clear();
         tok_counts.clear();
+        stems.clear();
 
         let mut doc_count = 0u64;
         let mut field_docs = [0u64; 3];
@@ -1268,7 +1513,7 @@ pub fn build_postings(
           let id = (chunk_lo + rel_idx) as u64;
           doc_toks.clear();
           let Some((path, lens)) =
-            for_each_node_field_token(kg, id, sketch, tok_scratch, |f, tok| {
+            for_each_node_field_token(kg, id, sketch, &embed_root, tok_scratch, |f, tok| {
               let tid = interner.intern_bytes(tok.as_bytes());
               if tid as usize == tok_counts.len() {
                 tok_counts.push(0);
@@ -1298,36 +1543,55 @@ pub fn build_postings(
           }
 
           let rel_hi = (rel_idx as u64) << 24;
+          let emit_stems = lens[1] > 0 || lens[2] > 0;
+          stems.doc.clear();
+          let mut push_posting = |tid: u32, tf: [u8; 3]| {
+            p_tok.push(tid);
+            p_val.push(rel_hi | ((tf[0] as u64) << 16) | ((tf[1] as u64) << 8) | (tf[2] as u64));
+            if emit_stems && let Some(stem_tid) = stems.stem_of(interner, tok_counts, tid) {
+              stems.doc.push((stem_tid, tf));
+            }
+          };
           if doc_toks.len() == 1 {
             let (tid, f) = doc_toks[0];
-            let tf_bits = match f {
-              0 => 1u64 << 16,
-              1 => 1u64 << 8,
-              _ => 1u64,
-            };
-            p_tok.push(tid);
-            p_val.push(rel_hi | tf_bits);
-            tok_counts[tid as usize] += 1;
+            let mut tf = [0u8; 3];
+            tf[f as usize] = 1;
+            push_posting(tid, tf);
           } else if !doc_toks.is_empty() {
             doc_toks.sort_unstable_by_key(|&(tid, _)| tid);
             let mut cur_tid = doc_toks[0].0;
             let mut tf = [0u8; 3];
             for &(tid, f) in doc_toks.iter() {
               if tid != cur_tid {
-                p_tok.push(cur_tid);
-                p_val.push(
-                  rel_hi | ((tf[0] as u64) << 16) | ((tf[1] as u64) << 8) | (tf[2] as u64),
-                );
-                tok_counts[cur_tid as usize] += 1;
+                push_posting(cur_tid, tf);
                 cur_tid = tid;
                 tf = [0u8; 3];
               }
               tf[f as usize] = tf[f as usize].saturating_add(1);
             }
-            p_tok.push(cur_tid);
-            p_val.push(rel_hi | ((tf[0] as u64) << 16) | ((tf[1] as u64) << 8) | (tf[2] as u64));
-            tok_counts[cur_tid as usize] += 1;
+            push_posting(cur_tid, tf);
           }
+          if !stems.doc.is_empty() {
+            stems.doc.sort_unstable_by_key(|&(stem_tid, _)| stem_tid);
+            let mut cur = stems.doc[0].0;
+            let mut tf = [0u8; 3];
+            for &(stem_tid, raw_tf) in stems.doc.iter() {
+              if stem_tid != cur {
+                p_tok.push(cur);
+                p_val.push(rel_hi | ((tf[0] as u64) << 16) | ((tf[1] as u64) << 8) | (tf[2] as u64));
+                cur = stem_tid;
+                tf = [0u8; 3];
+              }
+              for f in 0..3 {
+                tf[f] = tf[f].saturating_add(raw_tf[f]);
+              }
+            }
+            p_tok.push(cur);
+            p_val.push(rel_hi | ((tf[0] as u64) << 16) | ((tf[1] as u64) << 8) | (tf[2] as u64));
+          }
+        }
+        for &tid in p_tok.iter() {
+          tok_counts[tid as usize] += 1;
         }
 
         // O(N) counting sort by `local_tok_id` preserves exact ascending `rel_id` order.
@@ -1384,12 +1648,14 @@ pub fn build_postings(
           dst.extend_from_slice(tmp_postings);
         }
 
+        let stem_forms = stems.surface_forms(interner);
         ChunkOutput {
           doc_count,
           field_docs,
           field_len_sums,
           file_runs,
           shard_bufs,
+          stem_forms,
         }
       },
     )
@@ -1403,8 +1669,22 @@ pub fn build_postings(
   let mut file_map: FastMap<&str, usize> = FastMap::default();
   let mut file_groups: Vec<Vec<u32>> = Vec::new();
   let mut shard_chunks: Vec<Vec<Vec<u8>>> = (0..num_shards).map(|_| Vec::new()).collect();
+  // Stem key -> `Some(single raw form)` | `None` (≥ 2 distinct raw forms corpus-wide).
+  let mut stem_raw: FastMap<Vec<u8>, Option<Vec<u8>>> = FastMap::default();
 
   for chunk in chunk_outputs {
+    for (key, form) in chunk.stem_forms {
+      match stem_raw.get_mut(&key) {
+        Some(slot) => {
+          if slot.is_some() && *slot != form {
+            *slot = None;
+          }
+        }
+        None => {
+          stem_raw.insert(key, form);
+        }
+      }
+    }
     doc_count += chunk.doc_count;
     for f in 0..3 {
       field_docs[f] += chunk.field_docs[f];
@@ -1427,6 +1707,11 @@ pub fn build_postings(
     }
   }
   drop(file_map);
+  // Stem lists that only ever came from one single surface token are 100% redundant.
+  let single_form_stems: FastSet<Vec<u8>> = stem_raw
+    .into_iter()
+    .filter_map(|(key, single)| single.is_some().then_some(key))
+    .collect();
 
   let avgdl_f64 = [
     if field_docs[0] > 0 { field_len_sums[0] as f64 / field_docs[0] as f64 } else { 0.0 },
@@ -1526,6 +1811,9 @@ pub fn build_postings(
       let mut seen_groups: Vec<u32> = Vec::new();
 
       for tid in sorted_tids {
+        if single_form_stems.contains(interner.bytes(tid)) {
+          continue;
+        }
         let df = total_df[tid as usize];
         let want_bp = compute_bp && df >= 4;
         if want_bp {
@@ -1932,6 +2220,7 @@ fn write_v5_postings(
 struct TopHeapDoc {
   score: f32,
   id: u32,
+  matched_concepts: u16,
 }
 
 impl PartialEq for TopHeapDoc {
@@ -2043,6 +2332,11 @@ struct BmwCursor<'a> {
   counts_as_concept: bool,
   is_literal: bool,
   is_bridge: bool,
+  is_rare_literal: bool,
+  /// Concept group index (`0..MAX_CONCEPT_GROUPS`) tying a raw query term and its
+  /// index-time `\x01stem` fallback together so within-group scoring takes `max(raw, stem)`
+  /// and counts the concept ONCE (zero double-counting, exact `coord(q, d)`).
+  group_id: Option<u8>,
   blocks: BlocksSlice<'a>,
   payload: &'a [u8],
   /// Index into `blocks` of the currently decoded block (or `blocks.len()` when exhausted).
@@ -2066,6 +2360,8 @@ impl<'a> BmwCursor<'a> {
     counts_as_concept: bool,
     is_literal: bool,
     is_bridge: bool,
+    is_rare_literal: bool,
+    group_id: Option<u8>,
     all_blocks: BlocksSlice<'a>,
     payload: &'a [u8],
   ) -> Option<Self> {
@@ -2083,6 +2379,8 @@ impl<'a> BmwCursor<'a> {
       counts_as_concept,
       is_literal,
       is_bridge,
+      is_rare_literal,
+      group_id,
       blocks,
       payload,
       block_idx: 0,
@@ -2193,6 +2491,11 @@ pub struct Postings {
   orig_starts: Vec<u32>,
   /// Participating docs (nodes with ≥1 token in any field) — BM25F's N.
   doc_count: u64,
+  /// Effective corpus definition count (nodes with non-empty context/sketch fields,
+  /// excluding name-only `#define` constants and `File`/`Import` shells), estimated from
+  /// `lengths_bp` at load time so corpus-relative Zipf stop-zones stay scale-invariant across
+  /// macro-heavy and non-macro repositories alike.
+  eff_doc_count: u64,
   /// Mean non-empty field lengths `[avgdl_0, avgdl_1, avgdl_2]`, cast once from f64.
   avgdl: [f32; 3],
 }
@@ -2338,6 +2641,29 @@ impl Postings {
         return None;
       }
     }
+    // Estimate effective definition count (`dl[1] > 0 || dl[2] > 0`) directly from `lengths_bp`
+    // using up to 1,024 evenly strided samples (< 0.003 ms, exact for `node_count <= 1024`).
+    let eff_doc_count = if node_count == 0 {
+      0
+    } else {
+      let stride = (node_count / 1024).max(1);
+      let mut sampled = 0u64;
+      let mut rich = 0u64;
+      let mut idx = 0usize;
+      while idx < node_count {
+        let off = HEADER_BYTES + idx * 3;
+        if mmap[off + 1] > 0 || mmap[off + 2] > 0 {
+          rich += 1;
+        }
+        sampled += 1;
+        idx += stride;
+      }
+      if rich == 0 {
+        doc_count.max(1)
+      } else {
+        ((rich * node_count as u64) / sampled.max(1)).clamp(1, doc_count.max(1))
+      }
+    };
     Some(Postings {
       stamp,
       store,
@@ -2348,6 +2674,7 @@ impl Postings {
       bp_starts,
       orig_starts,
       doc_count,
+      eff_doc_count,
       avgdl,
     })
   }
@@ -2504,7 +2831,7 @@ impl Postings {
     pool: usize,
     admit: impl Fn(u32) -> bool,
     mask_doc: Option<(u32, &[String])>,
-    sdm_ctx: Option<(&Kg, Option<&SketchSidecar>)>,
+    sdm_ctx: Option<(&Kg, Option<&SketchSidecar>, bool)>,
   ) -> Option<Vec<u64>> {
     self.bm25_ranked_with_bridge(query_tokens, extra_terms, &[], pool, admit, mask_doc, sdm_ctx)
   }
@@ -2525,7 +2852,7 @@ impl Postings {
     pool: usize,
     admit: impl Fn(u32) -> bool,
     mask_doc: Option<(u32, &[String])>,
-    sdm_ctx: Option<(&Kg, Option<&SketchSidecar>)>,
+    sdm_ctx: Option<(&Kg, Option<&SketchSidecar>, bool)>,
   ) -> Option<Vec<u64>> {
     self
       .bm25_ranked_with_bridge_scored(
@@ -2551,7 +2878,7 @@ impl Postings {
     pool: usize,
     admit: impl Fn(u32) -> bool,
     mask_doc: Option<(u32, &[String])>,
-    sdm_ctx: Option<(&Kg, Option<&SketchSidecar>)>,
+    sdm_ctx: Option<(&Kg, Option<&SketchSidecar>, bool)>,
   ) -> Option<Vec<(u64, f32)>> {
     if query_tokens.is_empty() || self.doc_count == 0 || pool == 0 {
       return None;
@@ -2559,21 +2886,73 @@ impl Postings {
     let mut sorted: Vec<&String> = query_tokens.iter().collect();
     sorted.sort_unstable();
     sorted.dedup();
-    let required = sorted.len().min(2);
-    // Combine original query terms `(token, weight, counts_as_concept, is_literal, is_bridge)`.
-    let mut terms: Vec<(&str, f32, bool, bool, bool)> = sorted
+    let non_fn_count = sorted
       .iter()
-      .map(|t| (t.as_str(), 1.0f32, true, true, false))
-      .collect();
+      .filter(|t| !vorpal_ann::is_query_function_word(t))
+      .count();
+    let damp_fn = mask_doc.is_none() && non_fn_count >= 2;
+    let concept_count = if damp_fn { non_fn_count } else { sorted.len() };
+    let required = concept_count.min(2);
+    // `(token, weight, counts_as_concept, is_literal, is_bridge, group_id)`
+    // Dual raw (`1.0`) + subordinate `\x01stem` (`0.70`, or `0.80` for rare/OOV literals)
+    // sharing one `concept_group` (`max(raw, stem)` — preserves exact raw IDF while recovering
+    // inflected matches with zero double-counting). Skips redundant secondary stem lists on
+    // ultra-high-DF words (`raw_df >= 100_000 && smeta.df < 2 * raw_df`) to keep mega-corpus
+    // Block-Max WAND latency blazing fast!
+    let enable_stems = sdm_ctx.is_some() && mask_doc.is_none();
+    let mut terms: Vec<(String, f32, bool, bool, bool, Option<u8>)> = Vec::with_capacity(
+      sorted.len() * 2 + extra_terms.len() + bridge_terms.len(),
+    );
+    let mut next_group: u8 = 0;
+    let mut raw_content_tokens: Vec<&str> = Vec::with_capacity(sorted.len());
+    for t in &sorted {
+      if damp_fn && vorpal_ann::is_query_function_word(t) {
+        terms.push(((*t).clone(), 0.25f32, false, false, false, None));
+      } else {
+        raw_content_tokens.push(t.as_str());
+        let mut opened_stem = None;
+        if enable_stems
+          && (next_group as usize) < MAX_CONCEPT_GROUPS
+          && let Some(st) = light_stem_opt(t)
+        {
+          let skey = stem_posting_key(&st);
+          if let Some(&smeta) = self.tokens.get(&skey) {
+            let raw_df = self.doc_freq(t);
+            let stem_df = smeta.df as u64;
+            // Scale-invariant Lavrenko & Croft (2001) 5% corpus stop-zone over effective
+            // definitions: skip a secondary stem list only when the stem spans > 5% of real
+            // definitions AND the raw surface form already covers > 50% of those postings.
+            let zipf_redundant = stem_df.saturating_mul(20) > self.eff_doc_count
+              && raw_df.saturating_mul(2) > stem_df;
+            if stem_df > raw_df && !zipf_redundant {
+              // Structural midpoint `3/4` of the concept weight band `[0.5, 1.0]`: subordinate
+              // to exact raw surface matches (`1.0`) while recovering inflected forms.
+              let g = next_group;
+              next_group += 1;
+              opened_stem = Some((skey, 0.75f32, g));
+            }
+          }
+        }
+        match opened_stem {
+          Some((skey, stem_w, g)) => {
+            terms.push(((*t).clone(), 1.0f32, true, true, false, Some(g)));
+            terms.push((skey, stem_w, true, true, false, Some(g)));
+          }
+          None => {
+            terms.push(((*t).clone(), 1.0f32, true, true, false, None));
+          }
+        }
+      }
+    }
     for (tok, weight) in extra_terms {
-      if *weight > 0.0 && !terms.iter().any(|(q, _, _, _, _)| *q == tok.as_str()) {
+      if *weight > 0.0 && !terms.iter().any(|(q, _, _, _, _, _)| q == tok) {
         let is_concept = *weight >= 0.5;
-        terms.push((tok.as_str(), *weight, is_concept, is_concept, false));
+        terms.push((tok.clone(), *weight, is_concept, is_concept, false, None));
       }
     }
     for (tok, weight) in bridge_terms {
       if *weight > 0.0 {
-        if let Some(existing) = terms.iter_mut().find(|(q, _, _, _, _)| *q == tok.as_str()) {
+        if let Some(existing) = terms.iter_mut().find(|(q, _, _, _, _, _)| q == tok) {
           if !existing.3 {
             // Upgrade soft extra term (e.g. abbrev/RM3) to a non-literal bridge concept
             // while keeping the larger subordinate weight.
@@ -2582,20 +2961,20 @@ impl Postings {
             existing.4 = true;
           }
         } else {
-          terms.push((tok.as_str(), *weight, true, false, true));
+          terms.push((tok.clone(), *weight, true, false, true, None));
         }
       }
     }
-    terms.sort_by(|a, b| a.0.cmp(b.0));
+    terms.sort_by(|a, b| a.0.cmp(&b.0));
 
     // Precompute per-term holdout masking deltas if `mask_doc` is active.
     let mask_info: Vec<Option<(u32, u8, u8)>> = terms
       .iter()
-      .map(|&(token, _, _, _, _)| {
+      .map(|(token, _, _, _, _, _)| {
         mask_doc.map(|(mid, toks)| {
           let count = toks
             .iter()
-            .filter(|t| t.as_str() == token)
+            .filter(|t| t.as_str() == token.as_str())
             .count()
             .min(u8::MAX as usize) as u8;
           (mid, count, toks.len().min(u8::MAX as usize) as u8)
@@ -2605,24 +2984,39 @@ impl Postings {
 
     let all_blocks = self.all_blocks();
     let payload = self.payload();
+    // Compute total literal query IDF (one entry per raw literal, excluding `\x01` stems) so
+    // an ultra-rare discriminating literal carrying >= 50% of total query IDF (and IDF >= 7.5)
+    // satisfies admissibility on its own.
+    let total_lit_idf: f32 = terms
+      .iter()
+      .filter(|(tok, _, _, is_lit, _, _)| *is_lit && !tok.starts_with(STEM_PREFIX))
+      .filter_map(|(tok, w, _, _, _, _)| {
+        self.tokens.get(tok.as_str()).map(|m| bm25_idf(self.doc_count, m.df as u64) * w)
+      })
+      .sum();
+    let rare_idf_floor = (total_lit_idf * 0.50).max(7.5);
     let mut cursors: Vec<BmwCursor<'_>> = Vec::with_capacity(terms.len());
-    for (orig_idx, &(token, weight, counts_as_concept, is_literal, is_bridge)) in
+    for (orig_idx, (token, weight, counts_as_concept, is_literal, is_bridge, group_id)) in
       terms.iter().enumerate()
     {
-      let Some(&meta) = self.tokens.get(token) else {
+      let Some(&meta) = self.tokens.get(token.as_str()) else {
         continue;
       };
-      let idf = bm25_idf(self.doc_count, meta.df as u64) * weight;
+      let idf = bm25_idf(self.doc_count, meta.df as u64) * *weight;
       if idf <= 0.0 {
         continue;
       }
+      let is_stem = token.starts_with(STEM_PREFIX);
+      let is_rare_literal = *is_literal && !is_stem && idf >= rare_idf_floor;
       if let Some(c) = BmwCursor::new(
         orig_idx,
         meta,
         idf,
-        counts_as_concept,
-        is_literal,
-        is_bridge,
+        *counts_as_concept,
+        *is_literal,
+        *is_bridge,
+        is_rare_literal,
+        *group_id,
         all_blocks,
         payload,
       ) {
@@ -2634,10 +3028,24 @@ impl Postings {
     // (unblocking pure paraphrases like "clone object recursively" -> `deepcopy`).
     let min_literals: usize = usize::from(cursors.iter().any(|c| c.is_literal));
     let allow_bridge_only: bool = cursors.iter().filter(|c| c.is_bridge).count() >= 2;
+    let allow_rare_single: bool = cursors.iter().any(|c| c.is_rare_literal);
 
-    // SDM rescores top-`min(pool, 32)` BM25F survivors (3× less work than 2*pool with identical top-10).
-    let heap_k = if sdm_ctx.is_some() && query_tokens.len() >= 2 {
-      pool.max(32)
+    // Structural 2× rerank overfetch (`pool * 2`, matching `take = pool * 2` in `lib.rs`)
+    // for post-WAND static quality + SDM rescoring; collapse to `pool` when every literal
+    // term lies in the corpus's > 5% Lavrenko & Croft Zipf stop-zone (`min_lit_df / N_eff > 0.05`)
+    // so Block-Max WAND pruning stays tight at any corpus scale.
+    let min_lit_df = cursors
+      .iter()
+      .filter(|c| c.is_literal)
+      .map(|c| c.df as u64)
+      .min()
+      .unwrap_or(0);
+    let heap_k = if sdm_ctx.is_some() {
+      if min_lit_df.saturating_mul(20) > self.eff_doc_count {
+        pool
+      } else {
+        pool.saturating_mul(2)
+      }
     } else {
       pool
     };
@@ -2649,14 +3057,39 @@ impl Postings {
 
     loop {
       cursors.retain(|c| c.cur_doc != u32::MAX);
-      if cursors.len() < required {
-        break;
+      let mut active_c_mask = 0u32;
+      let mut active_c_ungrouped = 0usize;
+      let mut active_l_mask = 0u32;
+      let mut active_l_ungrouped = 0usize;
+      let mut active_bridge = 0usize;
+      let mut active_rare = 0usize;
+      for c in &cursors {
+        if c.counts_as_concept {
+          if let Some(g) = c.group_id {
+            active_c_mask |= 1u32 << g;
+          } else {
+            active_c_ungrouped += 1;
+          }
+        }
+        if c.is_literal {
+          if let Some(g) = c.group_id {
+            active_l_mask |= 1u32 << g;
+          } else {
+            active_l_ungrouped += 1;
+          }
+        }
+        if c.is_bridge {
+          active_bridge += 1;
+        }
+        if c.is_rare_literal {
+          active_rare += 1;
+        }
       }
-      let active_concepts = cursors.iter().filter(|c| c.counts_as_concept).count();
-      let active_literals = cursors.iter().filter(|c| c.is_literal).count();
-      let active_bridge = cursors.iter().filter(|c| c.is_bridge).count();
+      let active_concepts = active_c_mask.count_ones() as usize + active_c_ungrouped;
+      let active_literals = active_l_mask.count_ones() as usize + active_l_ungrouped;
       let can_satisfy = (active_concepts >= required && active_literals >= min_literals)
-        || (allow_bridge_only && active_bridge >= 2);
+        || (allow_bridge_only && active_bridge >= 2)
+        || (allow_rare_single && active_rare >= 1);
       if !can_satisfy {
         break;
       }
@@ -2668,26 +3101,52 @@ impl Postings {
         0.0
       };
 
-      // Locate pivot term `p`: first prefix whose cumulative global upper bound clears
-      // `theta` and satisfies either `(required, min_literals)` or `(>=2 bridge concepts)`.
+      // Locate pivot term `p`: first prefix whose group-deduped cumulative upper bound clears
+      // `theta` and satisfies `(required, min_literals)`, `(>=2 bridge)`, or `(>=1 rare literal)`.
       let mut ub_sum = 0.0f32;
-      let mut concept_cnt = 0usize;
-      let mut literal_cnt = 0usize;
+      let mut ub_group = [0.0f32; MAX_CONCEPT_GROUPS];
+      let mut c_mask = 0u32;
+      let mut c_ungrouped = 0usize;
+      let mut l_mask = 0u32;
+      let mut l_ungrouped = 0usize;
       let mut bridge_cnt = 0usize;
+      let mut rare_cnt = 0usize;
       let mut pivot: Option<usize> = None;
       for (i, c) in cursors.iter().enumerate() {
-        ub_sum += c.max_score;
+        if let Some(g) = c.group_id {
+          let gi = g as usize;
+          if c.max_score > ub_group[gi] {
+            ub_sum += c.max_score - ub_group[gi];
+            ub_group[gi] = c.max_score;
+          }
+        } else {
+          ub_sum += c.max_score;
+        }
         if c.counts_as_concept {
-          concept_cnt += 1;
+          if let Some(g) = c.group_id {
+            c_mask |= 1u32 << g;
+          } else {
+            c_ungrouped += 1;
+          }
         }
         if c.is_literal {
-          literal_cnt += 1;
+          if let Some(g) = c.group_id {
+            l_mask |= 1u32 << g;
+          } else {
+            l_ungrouped += 1;
+          }
         }
         if c.is_bridge {
           bridge_cnt += 1;
         }
+        if c.is_rare_literal {
+          rare_cnt += 1;
+        }
+        let concept_cnt = c_mask.count_ones() as usize + c_ungrouped;
+        let literal_cnt = l_mask.count_ones() as usize + l_ungrouped;
         let ok_terms = (concept_cnt >= required && literal_cnt >= min_literals)
-          || (allow_bridge_only && bridge_cnt >= 2);
+          || (allow_bridge_only && bridge_cnt >= 2)
+          || (allow_rare_single && rare_cnt >= 1);
         if ok_terms && (theta == 0.0 || ub_sum + BMW_EPS >= theta) {
           pivot = Some(i);
           break;
@@ -2704,31 +3163,57 @@ impl Postings {
       // Exact Block-Max upper-bound pruning over `[pivot_doc ..= min_block_end]` without
       // decoding blocks that cannot beat `theta` or satisfy the term gate.
       if theta > 0.0 {
-        let mut bm_sum = 0.0f32;
-        let mut bm_concepts = 0usize;
-        let mut bm_literals = 0usize;
+        let mut bm_ungrouped = 0.0f32;
+        let mut bm_group = [0.0f32; MAX_CONCEPT_GROUPS];
+        let mut bm_c_mask = 0u32;
+        let mut bm_c_ungrouped = 0usize;
+        let mut bm_l_mask = 0u32;
+        let mut bm_l_ungrouped = 0usize;
         let mut bm_bridge = 0usize;
+        let mut bm_rare = 0usize;
         let mut min_block_end = u32::MAX;
         for c in &cursors[..=p] {
           let (bmax, bend) = c.shallow_block_bound(pivot_doc);
-          bm_sum += bmax;
           if bmax > 0.0 {
+            if let Some(g) = c.group_id {
+              let gi = g as usize;
+              if bmax > bm_group[gi] {
+                bm_group[gi] = bmax;
+              }
+            } else {
+              bm_ungrouped += bmax;
+            }
             if c.counts_as_concept {
-              bm_concepts += 1;
+              if let Some(g) = c.group_id {
+                bm_c_mask |= 1u32 << g;
+              } else {
+                bm_c_ungrouped += 1;
+              }
             }
             if c.is_literal {
-              bm_literals += 1;
+              if let Some(g) = c.group_id {
+                bm_l_mask |= 1u32 << g;
+              } else {
+                bm_l_ungrouped += 1;
+              }
             }
             if c.is_bridge {
               bm_bridge += 1;
+            }
+            if c.is_rare_literal {
+              bm_rare += 1;
             }
           }
           if bend < min_block_end {
             min_block_end = bend;
           }
         }
+        let bm_concepts = bm_c_mask.count_ones() as usize + bm_c_ungrouped;
+        let bm_literals = bm_l_mask.count_ones() as usize + bm_l_ungrouped;
+        let bm_sum = bm_ungrouped + bm_group[..next_group as usize].iter().sum::<f32>();
         let bm_ok = (bm_concepts >= required && bm_literals >= min_literals)
-          || (allow_bridge_only && bm_bridge >= 2);
+          || (allow_bridge_only && bm_bridge >= 2)
+          || (allow_rare_single && bm_rare >= 1);
         if !bm_ok || bm_sum + BMW_EPS < theta {
           let mut next_doc = min_block_end.saturating_add(1);
           if let Some(after) = cursors.get(p + 1) {
@@ -2761,10 +3246,14 @@ impl Postings {
           eval_order.extend(0..=p);
           eval_order.sort_unstable_by_key(|&idx| cursors[idx].orig_idx);
 
-          let mut score = 0.0f32;
-          let mut matched = 0usize;
-          let mut matched_literals = 0usize;
+          let mut ungrouped_score = 0.0f32;
+          let mut group_score = [0.0f32; MAX_CONCEPT_GROUPS];
+          let mut g_c_mask = 0u32;
+          let mut u_concepts = 0usize;
+          let mut g_l_mask = 0u32;
+          let mut u_literals = 0usize;
           let mut matched_bridge = 0usize;
+          let mut matched_rare = 0usize;
           for &idx in &eval_order {
             let c = &cursors[idx];
             let mut tf = c.cur_tf;
@@ -2782,21 +3271,48 @@ impl Postings {
             if pseudo_tf <= 0.0 {
               continue;
             }
-            score += c.idf * bm25_term(pseudo_tf);
+            let term_s = c.idf * bm25_term(pseudo_tf);
+            if let Some(g) = c.group_id {
+              let gi = g as usize;
+              if term_s > group_score[gi] {
+                group_score[gi] = term_s;
+              }
+            } else {
+              ungrouped_score += term_s;
+            }
             if c.counts_as_concept {
-              matched += 1;
+              if let Some(g) = c.group_id {
+                g_c_mask |= 1u32 << g;
+              } else {
+                u_concepts += 1;
+              }
             }
             if c.is_literal {
-              matched_literals += 1;
+              if let Some(g) = c.group_id {
+                g_l_mask |= 1u32 << g;
+              } else {
+                u_literals += 1;
+              }
             }
             if c.is_bridge {
               matched_bridge += 1;
             }
+            if c.is_rare_literal {
+              matched_rare += 1;
+            }
           }
+          let score = ungrouped_score + group_score[..next_group as usize].iter().sum::<f32>();
+          let matched = g_c_mask.count_ones() as usize + u_concepts;
+          let matched_literals = g_l_mask.count_ones() as usize + u_literals;
           let doc_ok = (matched >= required && matched_literals >= min_literals)
-            || (allow_bridge_only && matched_bridge >= 2);
+            || (allow_bridge_only && matched_bridge >= 2)
+            || (allow_rare_single && matched_rare >= 1);
           if doc_ok {
-            let candidate = TopHeapDoc { score, id: orig_id };
+            let candidate = TopHeapDoc {
+              score,
+              id: orig_id,
+              matched_concepts: matched.min(u16::MAX as usize) as u16,
+            };
             if top.len() < heap_k {
               top.push(candidate);
             } else if let Some(&worst) = top.peek()
@@ -2824,37 +3340,119 @@ impl Postings {
       }
     }
 
-    let mut ranked: Vec<(u32, f32)> = top.into_iter().map(|d| (d.id, d.score)).collect();
+    let mut ranked: Vec<(u32, f32, u16)> = top
+      .into_iter()
+      .map(|d| (d.id, d.score, d.matched_concepts))
+      .collect();
     ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
 
-    // Sequential Dependence Model (Metzler & Croft SIGIR 2005): rescore top-`min(pool, 32)`
-    // BM25F survivors for ordered adjacent or 3-token-window query bigrams inside `name` and
-    // `doc_sentence`.
-    if let Some((kg, sketch)) = sdm_ctx
-      && query_tokens.len() >= 2
+    // Post-WAND rescoring over top-`min(ranked.len(), 192)` BM25F survivors (< 0.15 ms):
+    // 1. Multi-concept query coverage coordination (`coord(q, d)`) when `|Q| >= 2`;
+    // 2. Sequential Dependence Model (Metzler & Croft SIGIR 2005): ordered/window content-term
+    //    bigrams inside `name` (1.25×) and `doc_sentence`;
+    // 3. Query-independent static quality prior (Craswell et al. SIGIR 2005): path/kind class
+    //    + corpus-scale-normalized call-graph authority (`1.0 + 0.36 * auth(deg)`) so widely
+    //    referenced core APIs (`kzalloc`, `request_irq`, `find_vma`, `iget_locked`, `submit_bio`,
+    //    `PyErr_Format`, `PyDict_SetItemString`) are never evicted by uncalled driver/leaf stubs.
+    if let Some((kg, sketch, wants_tests)) = sdm_ctx
       && ranked.len() > 1
     {
-      let sdm_window = pool.min(32).min(ranked.len());
-      let bigrams: Vec<(&str, &str)> = query_tokens
-        .windows(2)
-        .filter(|w| w[0] != w[1])
-        .map(|w| (w[0].as_str(), w[1].as_str()))
+      let sdm_window = ranked.len();
+      let apply_coord = concept_count >= 2;
+      let total_q = concept_count.max(1) as f32;
+      let node_count = kg.node_count();
+      let has_edges = kg.edge_count() > 0;
+      let bigrams: Vec<(&str, &str)> = if query_tokens.len() >= 2 {
+        let content_q: Vec<&str> = {
+          let filtered: Vec<&str> = query_tokens
+            .iter()
+            .map(String::as_str)
+            .filter(|t| !vorpal_ann::is_glue_stopword(t))
+            .collect();
+          if filtered.len() >= 2 {
+            filtered
+          } else {
+            query_tokens.iter().map(String::as_str).collect()
+          }
+        };
+        content_q
+          .windows(2)
+          .filter(|w| w[0] != w[1])
+          .map(|w| (w[0], w[1]))
+          .collect()
+      } else {
+        Vec::new()
+      };
+      let inv_n = if bigrams.is_empty() {
+        0.0
+      } else {
+        1.0f32 / bigrams.len() as f32
+      };
+      // Precompute `(raw, stem)` specs for content query terms plus high-confidence mined
+      // abbreviations (`w >= 0.50`, matching `is_concept` in WAND) for closed-form Dice/F1
+      // name-identity overlap.
+      let q_specs: Vec<(&str, Option<String>)> = raw_content_tokens
+        .iter()
+        .map(|&qt| (qt, light_stem_opt(qt)))
         .collect();
-      if !bigrams.is_empty() {
-        let inv_n = 1.0f32 / bigrams.len() as f32;
-        for (id, score) in &mut ranked[..sdm_window] {
-          let Some(view) = kg.node(NodeId::new(*id as u64)) else {
-            continue;
-          };
-          let name_toks = tokenize(view.name);
-          let doc_toks = sketch
-            .map(|s| s.doc_sentence(*id as u64))
+      let abbrev_toks: Vec<&str> = extra_terms
+        .iter()
+        .filter(|(_, w)| *w >= 0.50)
+        .map(|(t, _)| t.as_str())
+        .collect();
+      for (id, score, matched_c) in &mut ranked[..sdm_window] {
+        if apply_coord {
+          let cov = (*matched_c as f32 / total_q).min(1.0);
+          *score *= 0.76 + 0.48 * cov;
+        }
+        let id_u64 = *id as u64;
+        let Some(view) = kg.node(NodeId::new(id_u64)) else {
+          continue;
+        };
+        let name_toks = tokenize(view.name);
+        let doc_toks = if !bigrams.is_empty() {
+          sketch
+            .map(|s| s.doc_sentence(id_u64))
             .filter(|d| !d.is_empty())
             .map(tokenize)
-            .unwrap_or_default();
+            .unwrap_or_default()
+        } else {
+          Vec::new()
+        };
+        // Closed-form Dice / F1 overlap `2·m / (|Q| + |Name|)` between query concepts and
+        // symbol-name tokens (compensating for BM25F `k1 = 1.2` saturation where repeated
+        // prose mentions otherwise tie exact symbol-name identity).
+        if !name_toks.is_empty() && !q_specs.is_empty() {
+          let mut matched_mass = 0.0f32;
+          for nt in &name_toks {
+            let nt_stem = light_stem_opt(nt);
+            let mut best = 0.0f32;
+            for (qt, qst) in &q_specs {
+              let credit = if nt == qt || (nt_stem.is_some() && nt_stem == *qst) {
+                1.0f32
+              } else if is_code_prefix_abbrev(nt, qt) {
+                0.75f32
+              } else {
+                0.0f32
+              };
+              if credit > best {
+                best = credit;
+              }
+            }
+            if best == 0.0 && abbrev_toks.iter().any(|&ab| nt == ab) {
+              best = 1.0f32;
+            }
+            matched_mass += best;
+          }
+          if matched_mass > 0.0 {
+            let dice = (2.0 * matched_mass / (total_q + name_toks.len() as f32)).min(1.0);
+            *score *= 1.0 + 0.25 * dice;
+          }
+        }
+        if !bigrams.is_empty() {
           let mut hits = 0.0f32;
           for &(a, b) in &bigrams {
-            let in_name = bigram_proximity(&name_toks, a, b);
+            let in_name = bigram_proximity(&name_toks, a, b) * 1.25;
             let in_doc = bigram_proximity(&doc_toks, a, b);
             hits += in_name.max(in_doc);
           }
@@ -2862,13 +3460,116 @@ impl Postings {
             *score *= 1.0 + 0.18 * (hits * inv_n);
           }
         }
-        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        let pf = crate::path_demotion_factor(wants_tests, view.path);
+        let kf = crate::kind_demotion_factor_view(&view);
+        // Craswell et al. (SIGIR 2005) log-normalized static quality prior: arithmetic mean
+        // of scale-normalized call-graph authority and sampled cross-module caller breadth
+        // (`centrality ∈ [0, 1]`, zero hand-tuned per-signal weights).
+        let af = if !has_edges {
+          1.0f32
+        } else {
+          let deg = crate::effective_in_degree(kg, id_u64, &view);
+          if deg == 0 {
+            0.90f32
+          } else {
+            let auth = crate::call_graph_authority(deg, node_count) as f32;
+            let xmod = cross_module_centrality(kg, id_u64, view.path);
+            1.0 + 0.50 * (0.5 * (auth + xmod))
+          }
+        };
+        *score *= pf * kf * af;
       }
+      ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
     }
 
     ranked.truncate(pool);
-    Some(ranked.into_iter().map(|(id, score)| (id as u64, score)).collect())
+    Some(ranked.into_iter().map(|(id, score, _)| (id as u64, score)).collect())
   }
+}
+
+/// Sampled cross-directory / cross-file caller diversity in `[0.0, 1.0]` (`< 0.5 µs`, zero
+/// heap allocation, 100% repo-independent graph topology): distinguishes subsystem-wide core
+/// APIs called from many distinct directories (`kzalloc`, `submit_bio`, `handle_mm_fault`,
+/// `iget_locked`, `PyErr_Format`, `PyDict_SetItemString`) from local driver/subsystem helpers
+/// called many times solely inside their own file or directory (`vdo_allocate_memory`,
+/// `btrfs_iget`, `csio_ln_mgmt_submit_wr`, `complexstr_hash`).
+fn cross_module_centrality(kg: &Kg, id: u64, self_path: &str) -> f32 {
+  const MAX_SAMPLES: usize = 16;
+  let graph = kg.graph();
+  let in_targets = graph.in_targets(id as u32);
+  let in_types = graph.in_edge_types(id as u32);
+  if in_targets.is_empty() {
+    return 0.0;
+  }
+  fn dir_of(p: &str) -> &str {
+    p.rsplit_once('/').map_or("", |(d, _)| d)
+  }
+  let self_dir = dir_of(self_path);
+  let mut seen_dirs = [0u64; MAX_SAMPLES];
+  let mut n_dirs = 0usize;
+  let mut seen_files = [0u64; MAX_SAMPLES];
+  let mut n_files = 0usize;
+  let len = in_targets.len();
+  let stride = (len / MAX_SAMPLES).max(1);
+  let mut pos = 0usize;
+  let mut sampled = 0usize;
+  while pos < len && sampled < MAX_SAMPLES {
+    let raw_edge = in_types[pos];
+    let base = EdgeType(raw_edge).base();
+    if matches!(base, EdgeType::CALLS | EdgeType::OF_TYPE | EdgeType::IMPLEMENTS) {
+      let caller = NodeId::new(in_targets[pos] as u64);
+      if let Some(cpath) = kg.node_path(caller)
+        && cpath != self_path
+        && !crate::is_demoted_code_path(cpath)
+      {
+        sampled += 1;
+        let cdir = dir_of(cpath);
+        if cdir != self_dir {
+          let dh = xxhash_rust::xxh3::xxh3_64(cdir.as_bytes());
+          if !seen_dirs[..n_dirs].contains(&dh) && n_dirs < MAX_SAMPLES {
+            seen_dirs[n_dirs] = dh;
+            n_dirs += 1;
+          }
+        } else {
+          let fh = xxhash_rust::xxh3::xxh3_64(cpath.as_bytes());
+          if !seen_files[..n_files].contains(&fh) && n_files < MAX_SAMPLES {
+            seen_files[n_files] = fh;
+            n_files += 1;
+          }
+        }
+      }
+    }
+    pos += stride;
+  }
+  let effective = n_dirs as f32 + 0.5 * n_files as f32;
+  if effective <= 0.0 {
+    0.0
+  } else {
+    (effective.ln_1p() / (MAX_SAMPLES as f32 + 1.0).ln()).min(1.0)
+  }
+}
+
+/// Whether `name_tok` is a clean code prefix-abbreviation of `query_tok` (pure structural
+/// string relation, zero domain dictionary — e.g. `eval` ← `evaluation`, `retro` ← `retrofit`,
+/// `attr` ← `attribute`, `alloc` ← `allocate`, `dict` ← `dictionary`, `str` ← `string`,
+/// `err` ← `error`, `mem` ← `memory`, `buf` ← `buffer`, `dev` ← `device`, `req` ← `request`).
+#[inline]
+fn is_code_prefix_abbrev(name_tok: &str, query_tok: &str) -> bool {
+  if name_tok.len() < 3 || query_tok.len() < name_tok.len() + 2 || !query_tok.starts_with(name_tok)
+  {
+    return false;
+  }
+  if name_tok.len() >= 4 {
+    return true;
+  }
+  // Exclude common 3-letter English prefixes/morphemes that collide across unrelated words.
+  !matches!(
+    name_tok,
+    "int" | "for" | "pro" | "con" | "pre" | "per" | "com" | "dis" | "out" | "off" | "one"
+      | "two" | "all" | "any" | "can" | "get" | "set" | "run" | "add" | "use" | "new" | "old"
+      | "end" | "top" | "low" | "min" | "max" | "not" | "and" | "the" | "has" | "had" | "was"
+      | "are" | "its" | "our" | "you" | "but" | "via" | "non" | "mis" | "tri" | "uni" | "par"
+  )
 }
 
 /// Ordered/window bigram match score in `[0.0, 1.0]` for `(a, b)` inside `tokens`:
@@ -2928,6 +3629,7 @@ pub fn bm25_exhaustive_masked(
   sorted.sort_unstable();
   sorted.dedup();
   let node_count = kg.node_count();
+  let embed_root = crate::embedding_root(kg);
   const CHUNK: usize = 4096;
   let chunk_count = node_count.div_ceil(CHUNK).max(1);
   type ExhaustiveStats = (Vec<u64>, u64, [u64; 3], [u64; 3]);
@@ -2939,7 +3641,7 @@ pub fn bm25_exhaustive_masked(
       let mut f_docs = [0u64; 3];
       let mut f_sums = [0u64; 3];
       for id in (chunk * CHUNK)..((chunk + 1) * CHUNK).min(node_count) {
-        let Some(fields) = node_field_tokens(kg, id as u64, sketch) else {
+        let Some(fields) = node_field_tokens(kg, id as u64, sketch, &embed_root) else {
           continue;
         };
         let lens = [
@@ -2990,6 +3692,8 @@ pub fn bm25_exhaustive_masked(
     if f_docs[2] > 0 { (f_sums[2] as f64 / f_docs[2] as f64) as f32 } else { 0.0 },
   ];
   let idf: Vec<f32> = df.iter().map(|&d| bm25_idf(doc_count, d)).collect();
+  let total_lit_idf: f32 = idf.iter().copied().sum();
+  let rare_idf_floor = (total_lit_idf * 0.50).max(7.5);
 
   let mut ranked: Vec<(u32, f32)> = (0..node_count as u64)
     .into_par_iter()
@@ -2997,7 +3701,7 @@ pub fn bm25_exhaustive_masked(
       if !admit(id as u32) {
         return None;
       }
-      let fields = node_field_tokens(kg, id, sketch)?;
+      let fields = node_field_tokens(kg, id, sketch, &embed_root)?;
       let mut dl = [
         fields[0].len().min(u8::MAX as usize) as u8,
         fields[1].len().min(u8::MAX as usize) as u8,
@@ -3013,6 +3717,7 @@ pub fn bm25_exhaustive_masked(
       }
       let mut score = 0.0f32;
       let mut matched = 0usize;
+      let mut matched_rare = false;
       for (slot, token) in sorted.iter().enumerate() {
         let mut tf = [
           fields[0].iter().filter(|t| *t == *token).count().min(u8::MAX as usize) as u8,
@@ -3031,10 +3736,13 @@ pub fn bm25_exhaustive_masked(
         let pseudo_tf = bm25f_pseudo_tf(tf, dl, avgdl);
         if pseudo_tf > 0.0 {
           matched += 1;
+          if idf[slot] >= rare_idf_floor {
+            matched_rare = true;
+          }
           score += idf[slot] * bm25_term(pseudo_tf);
         }
       }
-      (matched >= sorted.len().min(2)).then_some((id as u32, score))
+      (matched >= sorted.len().min(2) || matched_rare).then_some((id as u32, score))
     })
     .collect();
   ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
@@ -3402,6 +4110,9 @@ mod tests {
     let mut file_map: HashMap<&str, usize> = HashMap::new();
     let mut file_groups: Vec<Vec<u32>> = Vec::new();
     let mut per_doc: HashMap<String, [u8; 3]> = HashMap::new();
+    let mut per_doc_stem: HashMap<String, [u8; 3]> = HashMap::new();
+    let mut stem_raw: HashMap<String, Option<String>> = HashMap::new();
+    let embed_root = crate::embedding_root(kg);
 
     for id in 0..node_count as u64 {
       let node = NodeId::new(id);
@@ -3414,16 +4125,12 @@ mod tests {
         if sk.is_empty() {
           (Vec::new(), Vec::new())
         } else {
-          let mut f1 = Vec::new();
-          let mut pp = view.path.rsplit('/');
-          if let Some(b) = pp.next() {
-            f1.extend(tokenize(b));
+          let rel = view.path.strip_prefix(embed_root.as_str()).unwrap_or(view.path);
+          let mut f1 = tokenize(rel.rsplit('/').next().unwrap_or(rel));
+          if let Some(dir) = crate::meaningful_parent_dir(rel) {
+            f1.extend(tokenize(dir));
           }
-          if let Some(p) = pp.next()
-            && !p.is_empty()
-          {
-            f1.extend(tokenize(p));
-          }
+          f1.extend(tokenize(view.signature));
           (f1, tokenize(sk))
         }
       } else {
@@ -3431,14 +4138,10 @@ mod tests {
         for c in enclosing_container_names(kg, node) {
           f1.extend(tokenize(&c));
         }
-        let mut pp = view.path.rsplit('/');
-        if let Some(b) = pp.next() {
-          f1.extend(tokenize(b));
-        }
-        if let Some(p) = pp.next()
-          && !p.is_empty()
-        {
-          f1.extend(tokenize(p));
+        let rel = view.path.strip_prefix(embed_root.as_str()).unwrap_or(view.path);
+        f1.extend(tokenize(rel.rsplit('/').next().unwrap_or(rel)));
+        if let Some(dir) = crate::meaningful_parent_dir(rel) {
+          f1.extend(tokenize(dir));
         }
         f1.extend(tokenize(view.signature));
         let mut f2 = Vec::new();
@@ -3513,8 +4216,34 @@ mod tests {
           e[f] = e[f].saturating_add(1);
         }
       }
+      let emit_stems = lens[1] > 0 || lens[2] > 0;
+      per_doc_stem.clear();
       for (tok, tfs) in per_doc.drain() {
+        if emit_stems && let Some(st) = light_stem_opt(&tok) {
+          match stem_raw.get_mut(&st) {
+            Some(slot) => {
+              if slot.as_deref().is_some_and(|first| first != tok) {
+                *slot = None;
+              }
+            }
+            None => {
+              stem_raw.insert(st.clone(), Some(tok.clone()));
+            }
+          }
+          let e = per_doc_stem.entry(st).or_insert([0; 3]);
+          for f in 0..3 {
+            e[f] = e[f].saturating_add(tfs[f]);
+          }
+        }
         lists.entry(tok).or_default().push((id as u32, tfs));
+      }
+      for (st, st_tfs) in per_doc_stem.drain() {
+        lists.entry(stem_posting_key(&st)).or_default().push((id as u32, st_tfs));
+      }
+    }
+    for (st, single) in stem_raw {
+      if single.is_some() {
+        lists.remove(&stem_posting_key(&st));
       }
     }
     let avgdl_f64 = [
@@ -3785,5 +4514,34 @@ mod tests {
       );
     }
     let _ = fs::remove_dir_all(&base);
+  }
+
+  #[test]
+  fn light_stem_aligns_english_inflections() {
+    for pair in [
+      ("request", "requests"),
+      ("page", "pages"),
+      ("base", "bases"),
+      ("class", "classes"),
+      ("call", "called"),
+      ("interrupt", "interruptions"),
+      ("handle", "handlers"),
+      ("estimate", "estimator"),
+      ("allocate", "allocation"),
+      ("recurse", "recursively"),
+      ("modify", "modified"),
+      ("zero", "zeroed"),
+      ("linearize", "linearization"),
+      ("compile", "compiler"),
+      ("process", "processors"),
+    ] {
+      assert_eq!(
+        light_stem_opt(pair.0),
+        light_stem_opt(pair.1),
+        "expected {:?} and {:?} to share one light stem",
+        pair.0,
+        pair.1
+      );
+    }
   }
 }

@@ -31,7 +31,10 @@ mod quant;
 mod scan;
 mod vamana;
 
-pub use embed::{Embedder, LEXICAL_EMBED_VERSION, LexicalEmbedder, ModelProvenance, tokenize};
+pub use embed::{
+  Embedder, LEXICAL_EMBED_VERSION, LexicalEmbedder, ModelProvenance, is_glue_stopword,
+  is_prose_stopword, is_query_function_word, tokenize,
+};
 pub use index::{AnnConfig, AnnIndex, beam_width};
 pub use muvera::MuveraFde;
 pub use overlay::AnnOverlay;

@@ -1430,6 +1430,14 @@ mod identity_tests {
         "pub fn broken( { let x = ; }\npub fn ok() -> i32 { 42 }\n",
       ),
       ("src/mod.py", "def add(a, b):\n    return a + b\n\ndef main():\n    return add(1, 2)\n"),
+      (
+        "fs/read_write.c",
+        "typedef struct { int counter; } atomic_t;\nstatic inline void add_rchar(struct task_struct *tsk, long amt) { tsk->rchar += amt; }\nstatic inline void inc_syscr(struct task_struct *tsk) { tsk->syscr++; }\nlong vfs_read(struct file *file, char *buf, long count) {\n  long ret = count;\n  if (ret > 0) { fsnotify_access(file); add_rchar(current, ret); }\n  inc_syscr(current);\n  return ret;\n}\n",
+      ),
+      (
+        "src/builder.rs",
+        "pub struct Config { pub depth: u32 }\npub struct Wrapper(pub Config);\npub fn make() -> Wrapper { let c = Config { depth: 1 }; Wrapper(c) }\n",
+      ),
       ("src/plain.txt", "unsupported extension returns None without touching buffer"),
     ];
     for &(path, text) in cases {

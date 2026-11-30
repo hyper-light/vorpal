@@ -536,12 +536,25 @@ impl<L: Language> ExtractorCommon<L> {
     node_match: &NodeMatch<'tree, D>,
     scratch: &mut RenderScratch<D>,
   ) -> Cow<'tree, str> {
+    const MAX_TEMPLATE_SIG_BYTES: usize = 240;
     match self.detail {
       OutlineEntryDetail::Name => Cow::Borrowed(""),
       OutlineEntryDetail::Signature => self
         .signature
         .as_ref()
-        .map(|template| Cow::Owned(render_template(template, node_match, scratch)))
+        .map(|template| {
+          let mut rendered = render_template(template, node_match, scratch);
+          if rendered.len() > MAX_TEMPLATE_SIG_BYTES {
+            let mut cut = MAX_TEMPLATE_SIG_BYTES;
+            while cut > 0 && !rendered.is_char_boundary(cut) {
+              cut -= 1;
+            }
+            rendered.truncate(cut);
+            let trimmed_len = rendered.trim_end().len();
+            rendered.truncate(trimmed_len);
+          }
+          Cow::Owned(rendered)
+        })
         .unwrap_or_else(|| default_signature(node_match.get_node())),
     }
   }
@@ -562,28 +575,157 @@ fn render_template<D: Doc>(
 /// template engine renders into for doc source `D`.
 pub type RenderScratch<D> = vorpal_core::meta_var::Underlying<D>;
 
-/// First non-empty trimmed line of the node's text — BORROWED when the source
-/// is (the overwhelming case; owned only for owned-cow docs), replacing a
-/// per-entry `String` build for every rule without a `signature:` template.
+/// Extract a clean single-line header signature from `node`'s text.
+///
+/// Fast path (the overwhelming majority of definitions): when the first non-empty trimmed line
+/// is already complete — starts with `#` (preprocessor), or has balanced parentheses and either
+/// already contains `(...)`, `{`, `;`, `=`, or `:` — returns `Cow::Borrowed` with zero heap
+/// allocation.
+///
+/// Multi-line path: for K&R / GNU C/C++ split-return-type definitions (`static int\nfoo(...)`)
+/// and multi-line parameter lists (`def foo(\n  a,\n  b,\n):`), joins up to 6 header lines up
+/// to the matching `)` / `{` / `;` (capped at 200 bytes) so parameter types and names are never
+/// truncated away.
 fn default_signature<'tree, D: Doc>(node: &Node<'tree, D>) -> Cow<'tree, str> {
   match node.text() {
-    Cow::Borrowed(text) => text
-      .lines()
-      .find_map(|line| {
-        let trimmed = line.trim();
-        (!trimmed.is_empty()).then_some(trimmed)
-      })
-      .map(Cow::Borrowed)
-      .unwrap_or(Cow::Borrowed("")),
-    Cow::Owned(text) => text
-      .lines()
-      .find_map(|line| {
-        let trimmed = line.trim();
-        (!trimmed.is_empty()).then(|| trimmed.to_string())
-      })
-      .map(Cow::Owned)
-      .unwrap_or(Cow::Borrowed("")),
+    Cow::Borrowed(text) => extract_signature_borrowed(text),
+    Cow::Owned(text) => Cow::Owned(extract_signature_borrowed(&text).into_owned()),
   }
+}
+
+fn paren_delta(s: &str) -> (bool, i32) {
+  let mut saw_open = false;
+  let mut depth = 0i32;
+  for b in s.bytes() {
+    if b == b'(' {
+      saw_open = true;
+      depth += 1;
+    } else if b == b')' {
+      depth -= 1;
+    }
+  }
+  (saw_open, depth)
+}
+
+fn extract_signature_borrowed(text: &str) -> Cow<'_, str> {
+  const MAX_SIG_LINES: usize = 6;
+  const MAX_SIG_BYTES: usize = 200;
+
+  let mut lines = text
+    .lines()
+    .map(str::trim)
+    .filter(|line| !line.is_empty());
+  let Some(first) = lines.next() else {
+    return Cow::Borrowed("");
+  };
+  let (saw_open, mut depth) = paren_delta(first);
+  // Single-line fast path (zero allocation): single-line preprocessor directives (not ending
+  // with `\`), lines with balanced parens that already contain `(` or a body/statement
+  // delimiter (`{`, `;`, `=`, `:`), or definitions with no following lines.
+  let is_continued_macro = first.starts_with('#') && first.ends_with('\\');
+  let first_complete = (first.starts_with('#') && !is_continued_macro)
+    || (!is_continued_macro
+      && depth <= 0
+      && (saw_open
+        || first.contains('{')
+        || first.contains(';')
+        || first.contains('=')
+        || first.contains(':')));
+  if first_complete {
+    return Cow::Borrowed(first);
+  }
+
+  let mut peeked: Vec<&str> = Vec::with_capacity(MAX_SIG_LINES);
+  peeked.push(first);
+  if is_continued_macro {
+    for line in lines.take(3) {
+      let clean = line.strip_suffix('\\').map(str::trim_end).unwrap_or(line);
+      if !clean.is_empty() {
+        peeked.push(clean);
+      }
+      if !line.ends_with('\\') {
+        break;
+      }
+    }
+  } else {
+    let mut has_paren = saw_open;
+    let mut want_return_line = false;
+    for line in lines.take(MAX_SIG_LINES - 1) {
+      if want_return_line {
+        if line.starts_with("->") {
+          let clean = line.strip_suffix('{').map(str::trim_end).unwrap_or(line);
+          if !clean.is_empty() {
+            peeked.push(clean);
+          }
+        }
+        break;
+      }
+      // Stop before a standalone opening brace or comment/statement block.
+      if line.starts_with('{') || line.starts_with("//") || line.starts_with("/*") {
+        break;
+      }
+      // Trim trailing `{` on the header's closing line (e.g. `int foo(int a) {`).
+      let clean = line
+        .strip_suffix('{')
+        .map(str::trim_end)
+        .unwrap_or(line)
+        .strip_suffix('\\')
+        .map(str::trim_end)
+        .unwrap_or_else(|| line.strip_suffix('{').map(str::trim_end).unwrap_or(line));
+      if !clean.is_empty() {
+        peeked.push(clean);
+      }
+      let (l_open, l_delta) = paren_delta(line);
+      if l_open {
+        has_paren = true;
+      }
+      depth += l_delta;
+      if line.contains('{') || line.contains(';') {
+        break;
+      }
+      if has_paren && depth <= 0 {
+        if line.contains("->") || line.contains(':') {
+          break;
+        }
+        want_return_line = true;
+      }
+    }
+  }
+  // If we only had the first line (e.g. `struct Foo\n{`), stay zero-alloc borrowed.
+  if peeked.len() == 1 {
+    return Cow::Borrowed(first);
+  }
+  let mut out = String::with_capacity(
+    peeked
+      .iter()
+      .map(|l| l.len() + 1)
+      .sum::<usize>()
+      .min(MAX_SIG_BYTES + 16),
+  );
+  for part in peeked {
+    let trimmed = part.strip_suffix('\\').map(str::trim_end).unwrap_or(part);
+    if trimmed.is_empty() {
+      continue;
+    }
+    if !out.is_empty() {
+      let no_space_before = trimmed.starts_with(')') || trimmed.starts_with(',');
+      let no_space_after = out.ends_with('(');
+      if !no_space_before && !no_space_after {
+        out.push(' ');
+      }
+    }
+    if out.len() + trimmed.len() > MAX_SIG_BYTES {
+      let avail = MAX_SIG_BYTES.saturating_sub(out.len());
+      let mut cut = avail.min(trimmed.len());
+      while cut > 0 && !trimmed.is_char_boundary(cut) {
+        cut -= 1;
+      }
+      out.push_str(&trimmed[..cut]);
+      break;
+    }
+    out.push_str(trimmed);
+  }
+  Cow::Owned(out)
 }
 
 fn source_range<D: Doc>(node: &Node<D>) -> SourceRange {

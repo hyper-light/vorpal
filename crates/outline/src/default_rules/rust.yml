@@ -38,8 +38,8 @@ transform:
   SIG:
     replace:
       source: $BODYLESS
-      replace: '\n[\s\S]*$'
-      by: ''
+      replace: '\s*\n\s*'
+      by: ' '
 name: '$NAME'
 signature: '$SIG'
 isExported:
@@ -67,8 +67,8 @@ transform:
   SIG:
     replace:
       source: $BODYLESS
-      replace: '\n[\s\S]*$'
-      by: ''
+      replace: '\s*\n\s*'
+      by: ' '
 name: '$NAME'
 signature: '$SIG'
 isExported:
@@ -96,8 +96,8 @@ transform:
   SIG:
     replace:
       source: $BODYLESS
-      replace: '\n[\s\S]*$'
-      by: ''
+      replace: '\s*\n\s*'
+      by: ' '
 name: '$NAME'
 signature: '$SIG'
 isExported:
@@ -125,8 +125,8 @@ transform:
   SIG:
     replace:
       source: $BODYLESS
-      replace: '\n[\s\S]*$'
-      by: ''
+      replace: '\s*\n\s*'
+      by: ' '
 name: '$NAME'
 signature: '$SIG'
 isExported:
@@ -154,8 +154,8 @@ transform:
   SIG:
     replace:
       source: $BODYLESS
-      replace: '\n[\s\S]*$'
-      by: ''
+      replace: '\s*\n\s*'
+      by: ' '
 name: '$NAME'
 signature: '$SIG'
 isExported:
@@ -183,8 +183,8 @@ transform:
   SIG:
     replace:
       source: $BODYLESS
-      replace: '\n[\s\S]*$'
-      by: ''
+      replace: '\s*\n\s*'
+      by: ' '
   # The impl's *name* is the plain type identifier — generic/lifetime arguments are stripped so
   # `impl<'a> Reader<'a>` names `Reader`, sharing identity with the type it implements (the full
   # form stays in the signature). Specialized impls (`impl Foo<String>`) merge under one name.
@@ -302,8 +302,8 @@ transform:
   SIG:
     replace:
       source: $BODYLESS
-      replace: '\n[\s\S]*$'
-      by: ''
+      replace: '\s*\n\s*'
+      by: ' '
 name: '$NAME'
 signature: '$SIG'
 isPublic:
@@ -336,8 +336,8 @@ transform:
   SIG:
     replace:
       source: $BODYLESS
-      replace: '\n[\s\S]*$'
-      by: ''
+      replace: '\s*\n\s*'
+      by: ' '
 name: '$NAME'
 signature: '$SIG'
 isPublic:
@@ -370,8 +370,8 @@ transform:
   SIG:
     replace:
       source: $BODYLESS
-      replace: '\n[\s\S]*$'
-      by: ''
+      replace: '\s*\n\s*'
+      by: ' '
 name: '$NAME'
 signature: '$SIG'
 isPublic:
@@ -404,8 +404,8 @@ transform:
   SIG:
     replace:
       source: $BODYLESS
-      replace: '\n[\s\S]*$'
-      by: ''
+      replace: '\s*\n\s*'
+      by: ' '
 name: '$NAME'
 signature: '$SIG'
 isPublic:
@@ -434,8 +434,8 @@ transform:
   SIG:
     replace:
       source: $BODYLESS
-      replace: '\n[\s\S]*$'
-      by: ''
+      replace: '\s*\n\s*'
+      by: ' '
 name: '$NAME'
 signature: '$SIG'
 isPublic: true
@@ -465,8 +465,8 @@ transform:
   SIG:
     replace:
       source: $BODYLESS
-      replace: '\n[\s\S]*$'
-      by: ''
+      replace: '\s*\n\s*'
+      by: ' '
 name: '$NAME'
 signature: '$SIG'
 isPublic: true

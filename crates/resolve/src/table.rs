@@ -150,6 +150,40 @@ impl<'i> SymbolTable<'i> {
     self.import_bindings.get(&(path, name)).copied()
   }
 
+  /// Whether `from_path` transitively `#include`s any indexed C/C++ header matching `stem`
+  /// (`<stem>.h` or `<stem>.hpp`), using the pre-built `file_suffixes` basename index in
+  /// O(1) with zero heap allocation (e.g. `kernel/locking/mutex.c` ↔ `include/linux/mutex.h`).
+  pub(crate) fn reaches_matching_header(
+    &self,
+    interner: &'i Interner,
+    reach: &crate::reach::IncludeReach<'i>,
+    from_path: NameId<'i>,
+    stem: &str,
+  ) -> bool {
+    if stem.is_empty() || stem.len() > 56 {
+      return false;
+    }
+    let mut buf = [0u8; 64];
+    let sb = stem.as_bytes();
+    buf[..sb.len()].copy_from_slice(sb);
+    for suffix in [b".h".as_slice(), b".hpp".as_slice()] {
+      let total = sb.len() + suffix.len();
+      buf[sb.len()..total].copy_from_slice(suffix);
+      if let Ok(hdr_name) = std::str::from_utf8(&buf[..total])
+        && let Some(bucket) = self.file_suffixes.get(hdr_name)
+      {
+        for &(hdr_path, _) in bucket {
+          if let Some(hdr_id) = interner.peek(hdr_path)
+            && reach.reaches(from_path, hdr_id)
+          {
+            return true;
+          }
+        }
+      }
+    }
+    false
+  }
+
   /// Learn include-root support from the corpus's own import stream: for every
   /// path-form import, each directory prefix `R` such that `R/name` is an indexed
   /// file earns one occurrence. The result is the `-I` set inferred from data —

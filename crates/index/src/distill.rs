@@ -84,7 +84,7 @@ type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 pub(crate) const DISTILL_FILE: &str = "ann.distill";
 pub(crate) const DISTILL_RECORD_FILE: &str = "ann.distill.json";
 const MAGIC: &[u8; 4] = b"VDSL";
-pub(crate) const VERSION: u32 = 5;
+pub(crate) const VERSION: u32 = 6;
 /// Fixed header: magic(4) + version(4) + stamp(8) + base_coverage(8) + n(8) + dim(4) + pad(4).
 const HEADER_BYTES: usize = 40;
 /// Neural vocabulary bridge sidecar (`ann.vocab.dense`, Wave C1): persists the quantized
@@ -377,21 +377,30 @@ fn for_each_token(text: &str, buf: &mut String, mut emit: impl FnMut(&str)) {
 
 /// Stream every `(field_idx, token)` of one eligible definition with zero per-token heap
 /// allocations across its four structural fields:
-/// `0 = name, 1 = container+signature+basename+abbrev, 2 = doc_sentence, 3 = behaviour`.
+/// `0 = name, 1 = container+parent_dir+signature+basename+abbrev, 2 = doc_sentence,
+/// 3 = behaviour`.
 fn for_each_definition_field_token(
   kg: &Kg,
   id: u64,
   sketch: Option<&SketchSidecar>,
   abbrev: Option<&crate::abbrev::AbbrevTable>,
+  embed_root: &str,
   tok_buf: &mut String,
   mut emit: impl FnMut(usize, &str),
 ) {
   let Some(view) = kg.node(NodeId::new(id)) else {
     return;
   };
+  if crate::is_non_code_doc_path(view.path) {
+    return;
+  }
   for_each_token(view.name, tok_buf, |tok| emit(0, tok));
   for_each_token(view.signature, tok_buf, |tok| emit(1, tok));
-  let basename = view.path.rsplit('/').next().unwrap_or(view.path);
+  let rel = view.path.strip_prefix(embed_root).unwrap_or(view.path);
+  let basename = rel.rsplit('/').next().unwrap_or(rel);
+  if let Some(dir) = crate::meaningful_parent_dir(rel) {
+    for_each_token(dir, tok_buf, |tok| emit(1, tok));
+  }
   for_each_token(basename, tok_buf, |tok| emit(1, tok));
   let containers = crate::postings::enclosing_container_names(kg, NodeId::new(id));
   if let Some(parent) = containers.first() {
@@ -464,6 +473,7 @@ struct FieldPoolCtx<'a> {
   kg: &'a Kg,
   sketch: Option<&'a SketchSidecar>,
   abbrev: Option<&'a crate::abbrev::AbbrevTable>,
+  embed_root: &'a str,
   vocab_map: &'a FxMap<&'a str, (usize, f64)>,
   token_vecs: &'a [f32],
   dim: usize,
@@ -481,16 +491,24 @@ fn pool_definition_fields(
     f.fill(0.0);
   }
   let mut used = [0usize; NUM_FIELDS];
-  for_each_definition_field_token(ctx.kg, id, ctx.sketch, ctx.abbrev, tok_buf, |f, tok| {
-    accum_field_token(
-      tok,
-      ctx.vocab_map,
-      ctx.token_vecs,
-      ctx.dim,
-      &mut fields[f],
-      &mut used[f],
-    );
-  });
+  for_each_definition_field_token(
+    ctx.kg,
+    id,
+    ctx.sketch,
+    ctx.abbrev,
+    ctx.embed_root,
+    tok_buf,
+    |f, tok| {
+      accum_field_token(
+        tok,
+        ctx.vocab_map,
+        ctx.token_vecs,
+        ctx.dim,
+        &mut fields[f],
+        &mut used[f],
+      );
+    },
+  );
   let mut any = false;
   for f in 0..NUM_FIELDS {
     if used[f] == 0 {
@@ -3165,6 +3183,7 @@ fn count_corpus_tokens(
   ids: &[u64],
   sketch: Option<&SketchSidecar>,
   abbrev: Option<&crate::abbrev::AbbrevTable>,
+  embed_root: &str,
 ) -> (FxMap<String, u64>, u64) {
   let chunk_counts: Vec<(FxMap<String, u64>, u64)> = ids
     .par_chunks(STREAM_CHUNK)
@@ -3174,7 +3193,7 @@ fn count_corpus_tokens(
         let mut local: FxMap<String, u64> = FxMap::default();
         let mut events = 0u64;
         for &id in chunk {
-          for_each_definition_field_token(kg, id, sketch, abbrev, tok_buf, |_, tok| {
+          for_each_definition_field_token(kg, id, sketch, abbrev, embed_root, tok_buf, |_, tok| {
             events += 1;
             if let Some(cnt) = local.get_mut(tok) {
               *cnt += 1;
@@ -3358,7 +3377,7 @@ pub(crate) fn build_for_partial_dense(
   }
   let dim = encoder.dim();
   let rule = active_coverage_rule();
-  let eligible = coverage_order(kg, rule);
+  let eligible = coverage_order(kg, rule, sketch);
   let total = eligible.order.len();
   let covered = dense_record.coverage.min(total);
   if covered == 0 || covered >= total {
@@ -3375,10 +3394,11 @@ pub(crate) fn build_for_partial_dense(
   }
 
   let abbrev = crate::abbrev::AbbrevTable::load(dir, stamp);
+  let embed_root = crate::embedding_root(kg);
 
   // Step 1: Zero-retention streaming token counts in 4,096-node chunks (O(vocab) RAM).
   let (token_counts, total_events) =
-    count_corpus_tokens(kg, &eligible.order, sketch, abbrev.as_ref());
+    count_corpus_tokens(kg, &eligible.order, sketch, abbrev.as_ref(), &embed_root);
   if total_events == 0 || token_counts.is_empty() {
     return Ok(None);
   }
@@ -3444,6 +3464,7 @@ pub(crate) fn build_for_partial_dense(
     kg,
     sketch,
     abbrev: abbrev.as_ref(),
+    embed_root: &embed_root,
     vocab_map: &vocab_map,
     token_vecs: &token_vecs,
     dim,
@@ -4019,12 +4040,14 @@ pub(crate) fn ensure_vocab_dense(
   let started = std::time::Instant::now();
   let dim = encoder.dim();
   let rule = active_coverage_rule();
-  let eligible = coverage_order(kg, rule);
+  let eligible = coverage_order(kg, rule, sketch);
   if eligible.order.is_empty() {
     return Ok(());
   }
   let abbrev = crate::abbrev::AbbrevTable::load(dir, stamp);
-  let (token_counts, _) = count_corpus_tokens(kg, &eligible.order, sketch, abbrev.as_ref());
+  let embed_root = crate::embedding_root(kg);
+  let (token_counts, _) =
+    count_corpus_tokens(kg, &eligible.order, sketch, abbrev.as_ref(), &embed_root);
   if token_counts.is_empty() {
     return Ok(());
   }
