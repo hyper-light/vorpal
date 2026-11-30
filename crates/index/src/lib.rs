@@ -11722,6 +11722,101 @@ pub fn report_disk_usage(bytes: u64) -> u64 { bytes / 1024 }
     let _ = fs::remove_dir_all(&base);
   }
 
+  /// Across many full-space row chunks, the candidate-compacted edge build must
+  /// reproduce the full build slot for slot — targets (mapped back), weights,
+  /// relations and directions bit-for-bit — and every non-candidate row must own an
+  /// empty slice. The f64 relation-weight sums only match when the compacted fold
+  /// follows the full space's chunk boundaries. The row universe leaves out file
+  /// nodes (whose containment edges make every definition a candidate), so uncalled
+  /// definitions fall outside the candidate set and open gaps in every chunk.
+  #[test]
+  fn compacted_edge_build_matches_full_build_across_row_chunks() {
+    use std::fmt::Write as _;
+    use std::fs;
+    use vorpal_kg::Kg;
+    let base = std::env::temp_dir().join(format!("vorpal-retro-chunks-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let src = base.join("src");
+    let idx = base.join("idx");
+    fs::create_dir_all(&src).unwrap();
+    let per_file = 300;
+    let files = (3 * super::RETRO_CHUNK_ROWS).div_ceil(per_file);
+    for file in 0..files {
+      let mut body = String::new();
+      for i in 0..per_file {
+        if i % 3 == 2 {
+          writeln!(body, "pub fn standalone_{file}_{i}() -> u32 {{ {i} }}").unwrap();
+        } else {
+          writeln!(body, "pub fn chain_{file}_{i}() -> u32 {{ chain_{file}_{}() + 1 }}", i + 1).unwrap();
+        }
+      }
+      writeln!(body, "pub fn chain_{file}_{per_file}() -> u32 {{ 0 }}").unwrap();
+      fs::write(src.join(format!("part{file}.rs")), body).unwrap();
+    }
+    unsafe { std::env::set_var("VORPAL_NO_AUTOWARM", "1") };
+    crate::build_index(&src, &idx).unwrap();
+    let kg = Kg::load(&vorpal_kg::resolve_index_dir(&idx)).unwrap();
+    let dim = 4;
+    let ids: Vec<u64> = super::semantic_row_ids(&kg)
+      .into_iter()
+      .filter(|&id| {
+        kg.node(vorpal_kg::NodeId::new(id))
+          .is_some_and(|view| view.kind != vorpal_kg::SymbolKind::File)
+      })
+      .collect();
+    let n = ids.len();
+    assert!(n > 2 * super::RETRO_CHUNK_ROWS, "{n} rows must span several chunks");
+    let mut anchors = vec![0.0f32; n * dim];
+    for (row, values) in anchors.chunks_mut(dim).enumerate() {
+      if ids[row] % 7 == 5 {
+        continue;
+      }
+      // Positive full-mantissa values across 2^-20..2^0: relation cosines stay
+      // positive (edges survive the clamp) and dot products round in f64, so the
+      // fold order shows in the weights.
+      for (component, value) in values.iter_mut().enumerate() {
+        let hash = xxhash_rust::xxh3::xxh3_64_with_seed(&(ids[row] * 13 + component as u64).to_le_bytes(), 3);
+        let mantissa = (hash & 0x7f_ffff) as u32;
+        let exponent = 107 + ((hash >> 23) % 20) as u32;
+        *value = f32::from_bits(exponent << 23 | mantissa);
+      }
+    }
+    let full = super::build_retro_edges(&kg, &ids, &anchors, dim).unwrap();
+    let origin = super::retro_candidate_rows(&kg, &ids);
+    let candidate_ids: Vec<u64> = origin.iter().map(|&row| ids[row as usize]).collect();
+    let candidate_anchors: Vec<f32> = origin
+      .iter()
+      .flat_map(|&row| anchors[row as usize * dim..(row as usize + 1) * dim].iter().copied())
+      .collect();
+    let groups = super::origin_row_groups(&origin);
+    assert!(groups.len() > 3, "candidates must span several full-space chunks");
+    let compact =
+      super::build_retro_edges_grouped(&kg, &candidate_ids, &candidate_anchors, dim, &groups).unwrap();
+    assert!(!full.targets.is_empty(), "the corpus must carry retrofit edges");
+    assert!(origin.len() < n, "some rows must sit outside the candidate set");
+    let mut candidate = vec![false; n];
+    for &row in &origin {
+      candidate[row as usize] = true;
+    }
+    for (row, slice) in full.offsets.windows(2).enumerate() {
+      if !candidate[row] {
+        assert_eq!(slice[0], slice[1], "non-candidate row {row} owns edges");
+      }
+    }
+    let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+    for (slot, &row) in origin.iter().enumerate() {
+      let row = row as usize;
+      let wide = full.offsets[row] as usize..full.offsets[row + 1] as usize;
+      let narrow = compact.offsets[slot] as usize..compact.offsets[slot + 1] as usize;
+      let mapped: Vec<u32> = compact.targets[narrow.clone()].iter().map(|&t| origin[t as usize]).collect();
+      assert_eq!(mapped, full.targets[wide.clone()], "targets of row {row}");
+      assert_eq!(bits(&compact.weights[narrow.clone()]), bits(&full.weights[wide.clone()]), "weights of row {row}");
+      assert_eq!(compact.relation[narrow.clone()], full.relation[wide.clone()], "relations of row {row}");
+      assert_eq!(compact.outgoing[narrow], full.outgoing[wide], "directions of row {row}");
+    }
+    let _ = fs::remove_dir_all(&base);
+  }
+
   /// The bounded parallel selection yields exactly the prefix of the full
   /// sort-then-filter walk it replaces, at any thread count.
   #[test]
