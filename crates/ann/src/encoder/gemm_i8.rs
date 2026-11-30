@@ -28,6 +28,7 @@ use std::fs;
 use std::io::Write as _;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rayon::prelude::*;
 use vorpal_mem::PodColumn;
@@ -88,16 +89,19 @@ impl QuantizedMatrix {
     cols: usize,
     compact: bool,
   ) -> Result<QuantizedMatrix, String> {
-    if rows == 0 || cols == 0 || w.len() != rows * cols {
-      return Err("encoder: int8 quantization shape disagrees with the matrix".to_string());
+    let shape_err = || "encoder: int8 quantization shape disagrees with the matrix".to_string();
+    if rows == 0 || cols == 0 || rows.checked_mul(cols) != Some(w.len()) {
+      return Err(shape_err());
     }
     let blocks_per_row = cols.div_ceil(Q8_BLOCK);
-    let stride = blocks_per_row * Q8_BLOCK;
-    let mut codes = vec![0i8; rows * stride];
-    let mut scales = vec![0.0f32; rows * blocks_per_row];
+    let stride = blocks_per_row.checked_mul(Q8_BLOCK).ok_or_else(shape_err)?;
+    let code_len = rows.checked_mul(stride).ok_or_else(shape_err)?;
+    let scale_len = rows.checked_mul(blocks_per_row).ok_or_else(shape_err)?;
+    let mut codes = vec![0i8; code_len];
+    let mut scales = vec![0.0f32; scale_len];
     let keep_sums = cfg!(target_arch = "x86_64") || !compact;
     let mut sums = if keep_sums {
-      vec![0i32; rows * blocks_per_row]
+      vec![0i32; scale_len]
     } else {
       Vec::new()
     };
@@ -312,7 +316,9 @@ pub(super) fn save_int8_cache(
   inner: usize,
   layers: &[Int8Layer],
 ) -> std::io::Result<()> {
-  let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+  static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+  let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+  let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
   let write_res: std::io::Result<()> = (|| {
     let file = fs::File::create(&tmp)?;
     let mut w = std::io::BufWriter::with_capacity(1 << 20, file);
@@ -497,10 +503,10 @@ pub(super) fn load_int8_cache(
   }
   let version = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
   let tag = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
-  let n_layers = u32::from_le_bytes(bytes[12..16].try_into().ok()?) as usize;
+  let n_layers = usize::try_from(u32::from_le_bytes(bytes[12..16].try_into().ok()?)).ok()?;
   let ident = u128::from_le_bytes(bytes[16..32].try_into().ok()?);
-  let file_dim = u64::from_le_bytes(bytes[32..40].try_into().ok()?) as usize;
-  let file_inner = u64::from_le_bytes(bytes[40..48].try_into().ok()?) as usize;
+  let file_dim = usize::try_from(u64::from_le_bytes(bytes[32..40].try_into().ok()?)).ok()?;
+  let file_inner = usize::try_from(u64::from_le_bytes(bytes[40..48].try_into().ok()?)).ok()?;
   if version != Q8_CACHE_VERSION
     || tag != isa_cache_tag(detect())
     || n_layers != expected_layers
@@ -531,7 +537,7 @@ pub(super) fn load_int8_cache(
         return None;
       }
       let take_u64 = |off: usize| -> Option<usize> {
-        Some(u64::from_le_bytes(bytes.get(off..off + 8)?.try_into().ok()?) as usize)
+        usize::try_from(u64::from_le_bytes(bytes.get(off..off + 8)?.try_into().ok()?)).ok()
       };
       let rows = take_u64(at)?;
       let cols = take_u64(at + 8)?;
@@ -1124,12 +1130,15 @@ fn gemm_i8_prequant_under(
       let g = rows_out.div_ceil(align);
       g >= eff_threads && (g.is_multiple_of(eff_threads) || g >= eff_threads.saturating_mul(4))
     };
-    let col_align = if balanced(tiles.nr.max(32)) {
-      tiles.nr.max(32)
-    } else if balanced(tiles.nr.max(16)) {
-      tiles.nr.max(16)
+    // `ArmSme2` shards must stay on 16-column SMOPA panel boundaries, or every shard pays
+    // the portable kernel for its unaligned head and tail.
+    let min_align = if isa == Int8Isa::ArmSme2 { 16 } else { tiles.nr };
+    let col_align = if balanced(min_align.max(32)) {
+      min_align.max(32)
+    } else if balanced(min_align.max(16)) {
+      min_align.max(16)
     } else {
-      tiles.nr
+      min_align
     };
     let n_groups = rows_out.div_ceil(col_align);
     let n_shards = eff_threads.min(n_groups).max(1);
@@ -1437,7 +1446,11 @@ unsafe fn shard_driver_cols(
                 for j in 0..tile_cols {
                   let wc_row = &w_c[j * stride..(j + 1) * stride];
                   let ws_row = &w_s[j * blocks..(j + 1) * blocks];
-                  let wm_row = &w_m[j * blocks..(j + 1) * blocks];
+                  let wm_row = if w_m.is_empty() {
+                    &[][..]
+                  } else {
+                    &w_m[j * blocks..(j + 1) * blocks]
+                  };
                   unsafe {
                     (tiles.corner)(
                       xc_row,
@@ -2208,6 +2221,7 @@ mod tests {
       (12, 768, 64),
       (12, 64, 1),
       (25, 64, 1),
+      (2, 30_000, 150),
     ] {
       let mut x = vec![0.0f32; rows * dim_in];
       let mut wf = vec![0.0f32; rows_out * dim_in];
@@ -2311,32 +2325,42 @@ mod tests {
   #[test]
   fn compact_matrix_runs_exactly_or_refuses_under_every_present_kernel() {
     let mut seed = 0x0C0A_11AC_7E57_0001u64;
-    let (rows, dim_in, rows_out) = (4usize, 64usize, 20usize);
-    let mut x = vec![0.0f32; rows * dim_in];
-    let mut wf = vec![0.0f32; rows_out * dim_in];
-    fill(&mut seed, &mut x);
-    fill(&mut seed, &mut wf);
-    let full = QuantizedMatrix::quantize(&wf, rows_out, dim_in).unwrap();
-    let compact = QuantizedMatrix::quantize_compact(&wf, rows_out, dim_in).unwrap();
-    let want = reference(&x, &full);
+    let dim_in = 64usize;
+    let ragged = [1usize, 2, 13]
+      .into_iter()
+      .flat_map(|rows| [1usize, 2, 3, 5, 15].map(|rows_out| (rows, rows_out)));
+    for (rows, rows_out) in std::iter::once((4usize, 20usize)).chain(ragged) {
+      let shape = format!("{rows}×{dim_in}×{rows_out}");
+      let mut x = vec![0.0f32; rows * dim_in];
+      let mut wf = vec![0.0f32; rows_out * dim_in];
+      fill(&mut seed, &mut x);
+      fill(&mut seed, &mut wf);
+      let full = QuantizedMatrix::quantize(&wf, rows_out, dim_in).unwrap();
+      let compact = QuantizedMatrix::quantize_compact(&wf, rows_out, dim_in).unwrap();
+      let want = reference(&x, &full);
 
-    let mut got = vec![f32::NAN; rows * rows_out];
-    gemm_i8(&x, &compact, &mut got).unwrap();
-    assert_eq!(bits(&got), bits(&want), "detected kernel on the compact matrix");
-
-    for isa in present_kernels() {
       let mut got = vec![f32::NAN; rows * rows_out];
-      match gemm_i8_under(isa, &x, &compact, &mut got) {
-        Ok(()) => assert_eq!(bits(&got), bits(&want), "{isa:?} on the compact matrix"),
-        Err(_) => assert_ne!(isa, detect(), "the detected kernel must run its compact matrix"),
+      gemm_i8(&x, &compact, &mut got).unwrap();
+      assert_eq!(bits(&got), bits(&want), "detected kernel on the compact {shape} matrix");
+
+      for isa in present_kernels() {
+        let mut got = vec![f32::NAN; rows * rows_out];
+        match gemm_i8_under(isa, &x, &compact, &mut got) {
+          Ok(()) => assert_eq!(bits(&got), bits(&want), "{isa:?} on the compact {shape} matrix"),
+          Err(_) => assert_ne!(isa, detect(), "the detected kernel must run its compact {shape} matrix"),
+        }
       }
-    }
-    if compact.bytes() < full.bytes() {
-      let mut got = vec![0.0f32; rows * rows_out];
-      assert!(
-        gemm_i8_under(Int8Isa::Portable, &x, &compact, &mut got).is_err(),
-        "the portable kernel reads only the unpacked codes this compact matrix dropped"
-      );
+      let mut got = vec![f32::NAN; rows * rows_out];
+      let portable = gemm_i8_under(Int8Isa::Portable, &x, &compact, &mut got);
+      if compact.codes.is_empty() {
+        assert!(
+          portable.is_err(),
+          "the portable kernel reads only the unpacked codes this compact {shape} matrix dropped"
+        );
+      } else {
+        portable.unwrap();
+        assert_eq!(bits(&got), bits(&want), "portable on the compact {shape} matrix that kept its codes");
+      }
     }
   }
 

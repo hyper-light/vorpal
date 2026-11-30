@@ -826,6 +826,7 @@ fn reclaim_orphaned_spill_dirs(temp: &Path) {
       .to_str()
       .and_then(|name| name.strip_prefix(SPILL_DIR_PREFIX))
       .and_then(|rest| rest.split_once('-'))
+      .filter(|(_, seq)| seq.parse::<u64>().is_ok())
       .and_then(|(pid, _)| pid.parse::<u32>().ok());
     if let Some(pid) = owner
       && pid != own
@@ -840,7 +841,7 @@ fn reclaim_orphaned_spill_dirs(temp: &Path) {
 /// `ESRCH` only when no such process exists (POSIX `kill(2)`); `EPERM` means it exists under
 /// another user. Unknown platforms report every pid alive, so nothing is reclaimed.
 #[cfg(unix)]
-fn process_alive(pid: u32) -> bool {
+pub(crate) fn process_alive(pid: u32) -> bool {
   /// `ESRCH` from `<sys/errno.h>` (macOS) and `<asm-generic/errno-base.h>` (Linux).
   const ESRCH: i32 = 3;
   unsafe extern "C" {
@@ -858,7 +859,7 @@ fn process_alive(pid: u32) -> bool {
 }
 
 #[cfg(not(unix))]
-fn process_alive(_pid: u32) -> bool {
+pub(crate) fn process_alive(_pid: u32) -> bool {
   true
 }
 
@@ -2090,7 +2091,8 @@ mod visit_set_tests {
     let dead_dir = temp.join(format!("{SPILL_DIR_PREFIX}{dead}-0"));
     let live_dir = temp.join(format!("{SPILL_DIR_PREFIX}{}-0", std::process::id()));
     let other = temp.join("vorpal-vamana-round-notapid-0");
-    for dir in [&dead_dir, &live_dir, &other] {
+    let unsequenced = temp.join(format!("{SPILL_DIR_PREFIX}{dead}-backup"));
+    for dir in [&dead_dir, &live_dir, &other, &unsequenced] {
       fs::create_dir(dir).unwrap();
     }
     fs::write(dead_dir.join("forward-0.bin"), [0u8; 64]).unwrap();
@@ -2100,6 +2102,7 @@ mod visit_set_tests {
     assert!(!dead_dir.exists(), "dead process's spill dir survived");
     assert!(live_dir.exists(), "live process's spill dir was removed");
     assert!(other.exists(), "unparseable name was removed");
+    assert!(unsequenced.exists(), "a dead pid's dir without a numeric seq was removed");
     fs::remove_dir_all(&temp).unwrap();
   }
 

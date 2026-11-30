@@ -30,7 +30,7 @@ use vorpal_mem::{AccessPattern, CorpusProbe, Hotness, MappedStore, PodColumn, Re
 use crate::Rng;
 use crate::index::{BUILD_SEED, CALIBRATION_K, CALIBRATION_PROBES, CALIBRATION_SEARCH_L};
 use crate::qmatrix::{
-  QuantQuery, dot_i8, dot_i8_x4, prefix_len_for, quantize_row, suffix_norm_of,
+  QuantQuery, dot_i8, dot_i8_x4, prefix_len_for, prefix_lower_bound, quantize_row, suffix_norm_of,
 };
 use crate::vamana::VisitSet;
 
@@ -43,12 +43,6 @@ pub(crate) const IVF_FLAG_SOAR: u32 = 1 << 0;
 
 /// Fixed 32-byte IVF sub-header immediately following the common 48-byte `ANN` header.
 pub(crate) const IVF_SUBHEADER_BYTES: usize = 32;
-
-/// Relative error bound of the f32 score `snorm + q.snorm - 2·scale·q.scale·dot`, plus the
-/// f64-to-f32 cast of a bound on it: at most five roundings of unit `u = 2⁻²⁴` against the sum
-/// of the term magnitudes (Higham, *Accuracy and Stability of Numerical Algorithms*, §3.1),
-/// so `8u` is a strict cover.
-const F32_SCORE_ROUNDING: f64 = 8.0 * (f32::EPSILON as f64 / 2.0);
 
 /// Target vectors per fine posting list (~96 KiB of 256 B i8 codes = L2-resident sequential
 /// stream and 96 4-wide SDOT batches per list).
@@ -705,6 +699,9 @@ impl IvfI8 {
     fill: F,
     soar: bool,
   ) -> io::Result<(Self, (u32, f32))> {
+    if dim == 0 {
+      return Err(io::Error::new(io::ErrorKind::InvalidData, "ann9: zero dimension"));
+    }
     let n = ids.len();
     let padded = dim.next_multiple_of(16);
     let prefix = prefix_len_for(padded);
@@ -1381,6 +1378,9 @@ impl IvfI8 {
     let default_nprobe = take32(56)? as usize;
     let default_probe_coarse = take32(60)? as usize;
     let padded = take32(64)? as usize;
+    if dim == 0 {
+      return Err(invalid("zero dimension"));
+    }
     if dim.checked_next_multiple_of(16) != Some(padded) {
       return Err(invalid("padded stride mismatch"));
     }
@@ -1391,6 +1391,9 @@ impl IvfI8 {
     }
     if n > 0 && (k_fine_total == 0 || total_postings < n) {
       return Err(invalid("rows without postings"));
+    }
+    if flags & IVF_FLAG_SOAR == 0 && total_postings != n {
+      return Err(invalid("replicated postings without the SOAR flag"));
     }
     if total_postings > u32::MAX as usize {
       return Err(invalid("posting count exceeds u32 ordinals"));
@@ -1473,6 +1476,13 @@ impl IvfI8 {
       .any(|&pos| pos as usize >= total_postings)
     {
       return Err(invalid("row posting out of range"));
+    }
+    if !orig_to_posting
+      .iter()
+      .enumerate()
+      .all(|(orig, &pos)| posting_rows[pos as usize] as usize == orig)
+    {
+      return Err(invalid("row posting points at another row"));
     }
 
     let ivf = Self {
@@ -1615,7 +1625,8 @@ impl IvfI8 {
     );
     let mut lbs = [0.0f32; 4];
     for k in 0..4 {
-      lbs[k] = self.prefix_lower_bound(rows[k] as usize, dots[k], query);
+      let i = rows[k] as usize;
+      lbs[k] = prefix_lower_bound(self.snorm[i], self.scales[i], self.suffix_norm[i], dots[k], query);
     }
     (dots, lbs)
   }
@@ -1624,25 +1635,9 @@ impl IvfI8 {
   pub(crate) fn dist_posting_prefix_lb(&self, pos: u32, query: &QuantQuery) -> (i32, f32) {
     let p = self.prefix;
     let dot_pre = dot_i8(&self.posting_codes(pos)[..p], &query.codes[..p]);
-    (
-      dot_pre,
-      self.prefix_lower_bound(pos as usize, dot_pre, query),
-    )
-  }
-
-  /// Lower bound on the f32 score `finish_posting_dist_from_prefix` returns for posting `i`,
-  /// from the prefix dot alone. Cauchy-Schwarz bounds the suffix cross term by
-  /// `suffix_norm[i] · query.suffix_norm` (`2.000_02` absorbs the stored norms' own rounding),
-  /// and [`F32_SCORE_ROUNDING`] keeps the bound at or below the f32 score, so pruning on
-  /// `lb > worst` skips only rows strictly worse than `worst`, never a tie or a closer row.
-  #[inline]
-  fn prefix_lower_bound(&self, i: usize, dot_pre: i32, query: &QuantQuery) -> f32 {
-    let snorm = self.snorm[i] as f64;
-    let q_snorm = query.snorm as f64;
-    let cross_pre = 2.0 * self.scales[i] as f64 * query.scale as f64 * dot_pre as f64;
-    let cross_suf = 2.000_02 * self.suffix_norm[i] as f64 * query.suffix_norm as f64;
-    let magnitude = snorm.abs() + q_snorm.abs() + cross_pre.abs() + cross_suf;
-    (snorm + q_snorm - cross_pre - cross_suf - F32_SCORE_ROUNDING * magnitude) as f32
+    let i = pos as usize;
+    let lb = prefix_lower_bound(self.snorm[i], self.scales[i], self.suffix_norm[i], dot_pre, query);
+    (dot_pre, lb)
   }
 
   #[inline]
@@ -1909,6 +1904,7 @@ impl IvfI8 {
     if self.n == 0 || take == 0 || self.k_fine_total == 0 {
       return Vec::new();
     }
+    let take = take.min(self.n);
     let lists = self.select_fine_lists(query, nprobe, probe_coarse);
     let use_prefix = self.prefix > 0 && query.prefix_energy_dominant;
     let has_dups = (self.flags & IVF_FLAG_SOAR) != 0;
@@ -1980,6 +1976,7 @@ impl IvfI8 {
   where
     F: Fn(u32) -> f32,
   {
+    let take = take.min(dead.len());
     if take == 0 {
       return Vec::new();
     }
@@ -2163,6 +2160,33 @@ mod tests {
     let mut v = vec![0.0f32; DIM];
     v[axis] = 1.0;
     v
+  }
+
+  #[test]
+  fn zero_dimension_build_is_invalid_data() {
+    for ids in [Vec::new(), vec![0u64, 1, 2, 3]] {
+      match IvfI8::build_streaming(0, &ids, |_, _| {}, false) {
+        Ok(_) => panic!("a zero-dimension tier built over {} rows", ids.len()),
+        Err(err) => assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}"),
+      }
+    }
+  }
+
+  #[test]
+  fn huge_take_returns_every_row_without_sizing_the_heap_by_take() {
+    let n = 10usize;
+    let index = AnnIndex::build_rows_ivf(DIM, (0..n as u64).collect(), false, |i, dst| {
+      dst.copy_from_slice(&unit(i % DIM))
+    });
+    let query = unit(0);
+    let hits = index.search(&query, usize::MAX / 2);
+    assert_eq!(hits.len(), n);
+    assert_eq!(hits.first().map(|hit| hit.0), Some(0));
+    let mut overlay = crate::AnnOverlay::adopt(index).expect("ivf tier adopts");
+    overlay.insert(99, &unit(1));
+    let pool = overlay.search_pool(&query, usize::MAX / 2);
+    assert_eq!(pool.len(), n + 1);
+    assert!(pool.iter().any(|hit| hit.0 == 99));
   }
 
   fn mix(parts: &[(usize, f32)]) -> Vec<f32> {

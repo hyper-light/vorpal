@@ -1822,13 +1822,13 @@ impl AnnIndex {
       bytes
         .get(at..at + 4)
         .map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")))
-        .ok_or_else(|| io::Error::other("truncated ann index"))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "truncated ann index"))
     };
     let take64 = |at: usize| -> io::Result<u64> {
       bytes
         .get(at..at + 8)
         .map(|b| u64::from_le_bytes(b.try_into().expect("8 bytes")))
-        .ok_or_else(|| io::Error::other("truncated ann index"))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "truncated ann index"))
     };
     let file_magic = take32(0)?;
     if file_magic != MAGIC
@@ -1836,7 +1836,7 @@ impl AnnIndex {
       && file_magic != MAGIC_V8
       && file_magic != MAGIC_V9
     {
-      return Err(io::Error::other("bad ann index magic"));
+      return Err(io::Error::new(io::ErrorKind::InvalidData, "bad ann index magic"));
     }
     let dim = take32(4)? as usize;
     let n = take64(8)? as usize;
@@ -1847,7 +1847,7 @@ impl AnnIndex {
       3 if file_magic == MAGIC_V7 => AnnConfig::VamanaQ4,
       4 if file_magic == MAGIC_V8 => AnnConfig::VamanaRBQ2,
       5 if file_magic == MAGIC_V9 => AnnConfig::IvfI8,
-      other => return Err(io::Error::other(format!("bad ann config tag {other}"))),
+      other => return Err(io::Error::new(io::ErrorKind::InvalidData, format!("bad ann config tag {other}"))),
     };
     let code_words = take32(20)? as usize;
     let medoid = take32(24)?;
@@ -1907,7 +1907,7 @@ impl AnnIndex {
       } else {
         let raw = bytes
           .get(blob_off..blob_off + edges * 4)
-          .ok_or_else(|| io::Error::other("truncated ann8 starling blob"))?;
+          .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "truncated ann8 starling blob"))?;
         let mut decoded = Vec::with_capacity(edges);
         for u in 0..n {
           let start = offsets[u] as usize;
@@ -2029,7 +2029,7 @@ impl AnnIndex {
     let section = |at: usize, len: usize| -> io::Result<&[u8]> {
       bytes
         .get(at..at + len)
-        .ok_or_else(|| io::Error::other("truncated ann index"))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "truncated ann index"))
     };
     let vectors: Vec<f32> =
       read_le_slice(section(take(n * dim * 4), n * dim * 4)?, f32::from_le_bytes);
@@ -2643,6 +2643,28 @@ mod range_scan_tests {
     trailing.extend_from_slice(&[0u8; 8]);
     cases.push(("trailing bytes", trailing));
     cases.push(("truncated last section", good[..good.len() - 8].to_vec()));
+    let k_coarse = u32::from_le_bytes(good[20..24].try_into().unwrap());
+    let code_rows = (k_coarse + k_fine) as usize + total_postings as usize;
+    let mut zero_dim = good[..good.len() - code_rows * dim.next_multiple_of(16)].to_vec();
+    put32(&mut zero_dim, 4, 0);
+    put32(&mut zero_dim, 64, 0);
+    cases.push(("zero dimension with zero-width code sections", zero_dim));
+    let mut swapped = good.clone();
+    let row0 = layout.orig_to_posting;
+    let row1 = layout.orig_to_posting + 4;
+    swapped[row0..row0 + 4].copy_from_slice(&good[row1..row1 + 4]);
+    swapped[row1..row1 + 4].copy_from_slice(&good[row0..row0 + 4]);
+    cases.push(("row posting that holds another row", swapped));
+    let soar = AnnIndex::build_rows_ivf(dim, (0..n as u64).collect(), true, |i, dst| {
+      dst.copy_from_slice(&vector_for(i as u64 + 1, dim))
+    });
+    soar.save(&path).unwrap();
+    let mut unflagged = fs::read(&path).unwrap();
+    let soar_postings = u64::from_le_bytes(unflagged[32..40].try_into().unwrap());
+    assert!(soar_postings > n as u64, "fixture needs replicated postings, got {soar_postings}");
+    put32(&mut unflagged, 28, 0);
+    put32(&mut unflagged, 68, 0);
+    cases.push(("replicated postings without the SOAR flag", unflagged));
 
     for (what, bytes) in cases {
       fs::write(&path, &bytes).unwrap();
