@@ -200,7 +200,7 @@ impl<L: LanguageExt> StrDoc<L> {
     lang: L,
     history: Option<(&str, &Tree)>,
   ) -> Result<Self, String> {
-    Ok(Self::incremental_inner(src, lang, history, false)?.0)
+    Ok(Self::incremental_inner(Cow::Borrowed(src), lang, history, false)?.0)
   }
 
   /// [`StrDoc::try_new_incremental`] that also reports the reparse's delta — the spanning
@@ -211,17 +211,35 @@ impl<L: LanguageExt> StrDoc<L> {
     lang: L,
     history: Option<(&str, &Tree)>,
   ) -> Result<(Self, Option<IncrementalDelta>), String> {
-    Self::incremental_inner(src, lang, history, true)
+    Self::incremental_inner(Cow::Borrowed(src), lang, history, true)
+  }
+
+  /// [`StrDoc::try_new_incremental`] taking an already-owned `String` without cloning it.
+  pub fn from_owned_incremental(
+    src: String,
+    lang: L,
+    history: Option<(&str, &Tree)>,
+  ) -> Result<Self, String> {
+    Ok(Self::incremental_inner(Cow::Owned(src), lang, history, false)?.0)
+  }
+
+  /// [`StrDoc::try_new_incremental_ranged`] taking an already-owned `String` without cloning it.
+  pub fn from_owned_incremental_ranged(
+    src: String,
+    lang: L,
+    history: Option<(&str, &Tree)>,
+  ) -> Result<(Self, Option<IncrementalDelta>), String> {
+    Self::incremental_inner(Cow::Owned(src), lang, history, true)
   }
 
   fn incremental_inner(
-    src: &str,
+    src: Cow<'_, str>,
     lang: L,
     history: Option<(&str, &Tree)>,
     want_delta: bool,
   ) -> Result<(Self, Option<IncrementalDelta>), String> {
     let Some((old_src, old_tree)) = history else {
-      return Ok((Self::try_new(src, lang)?, None));
+      return Ok((Self::from_owned(src.into_owned(), lang)?, None));
     };
     let ts_lang = lang.get_ts_language();
     let old = old_src.as_bytes();
@@ -242,17 +260,18 @@ impl<L: LanguageExt> StrDoc<L> {
       .take(max_suffix)
       .take_while(|(a, b)| a == b)
       .count();
+    let new_len = new.len();
     let edit = InputEdit {
       start_byte: prefix,
       old_end_byte: old.len() - suffix,
-      new_end_byte: new.len() - suffix,
+      new_end_byte: new_len - suffix,
       start_position: position_for_offset(old, prefix),
       old_end_position: position_for_offset(old, old.len() - suffix),
-      new_end_position: position_for_offset(new, new.len() - suffix),
+      new_end_position: position_for_offset(new, new_len - suffix),
     };
     let mut seed = old_tree.clone();
     seed.edit(&edit);
-    let src = src.to_string();
+    let src = src.into_owned();
     let force_fresh = src.len() > GIANT_PARSE_BYTES;
     let tree = parse_lang_with(
       |p| p.parse(src.as_bytes(), Some(&seed)),
@@ -264,7 +283,7 @@ impl<L: LanguageExt> StrDoc<L> {
       prefix,
       suffix,
       old_len: old.len(),
-      new_len: new.len(),
+      new_len,
       changed: seed
         .changed_ranges(&tree)
         .map(|r| r.start_byte..r.end_byte)
@@ -303,9 +322,12 @@ impl<L: LanguageExt> Doc for StrDoc<L> {
     self.tree.root_node()
   }
   fn get_node_text<'a>(&'a self, node: &Self::Node<'a>) -> Cow<'a, str> {
+    // `self.src` is already valid UTF-8 (`String`), so `.get(byte_range)` validates only the
+    // two char boundaries in O(1) instead of re-scanning every interior byte via `from_utf8`.
     Cow::Borrowed(
-      node
-        .utf8_text(self.src.as_bytes())
+      self
+        .src
+        .get(node.byte_range())
         .expect("invalid source text encoding"),
     )
   }
@@ -611,6 +633,27 @@ impl<L: LanguageExt> Root<StrDoc<L>> {
     Ok((Self { doc }, delta))
   }
 
+  /// [`StrDoc::from_owned_incremental`], wrapped as a root (avoids cloning an owned `String`).
+  pub fn from_owned_incremental(
+    src: String,
+    lang: L,
+    history: Option<(&str, &Tree)>,
+  ) -> Result<Self, String> {
+    Ok(Self {
+      doc: StrDoc::from_owned_incremental(src, lang, history)?,
+    })
+  }
+
+  /// [`StrDoc::from_owned_incremental_ranged`], wrapped as a root (avoids cloning an owned `String`).
+  pub fn from_owned_incremental_ranged(
+    src: String,
+    lang: L,
+    history: Option<(&str, &Tree)>,
+  ) -> Result<(Self, Option<IncrementalDelta>), String> {
+    let (doc, delta) = StrDoc::from_owned_incremental_ranged(src, lang, history)?;
+    Ok((Self { doc }, delta))
+  }
+
   /// The parse state a tree cache retains: this root's source and its tree (clone the
   /// tree to keep it — a refcount bump, not a copy).
   pub fn parse_state(&self) -> (&str, &Tree) {
@@ -820,5 +863,26 @@ mod test {
     reset_reused_parser();
     let c = StrDoc::from_owned("var x = 42".to_string(), Tsx).unwrap();
     assert_eq!(a.tree.root_node().to_sexp(), c.tree.root_node().to_sexp());
+  }
+
+  #[test]
+  fn test_get_node_text_multibyte_and_owned_incremental() {
+    let src = "const café = '😄'; const λ = 1;";
+    let doc = StrDoc::from_owned(src.to_string(), Tsx).unwrap();
+    assert_eq!(doc.get_node_text(&doc.root_node()), src);
+    let first_child = doc.root_node().child(0).unwrap();
+    assert_eq!(doc.get_node_text(&first_child), "const café = '😄';");
+
+    let edited = "const café = '🚀'; const λ = 2;";
+    let (inc, delta) = StrDoc::from_owned_incremental_ranged(
+      edited.to_string(),
+      Tsx,
+      Some((doc.src.as_str(), &doc.tree)),
+    )
+    .unwrap();
+    let fresh = StrDoc::try_new(edited, Tsx).unwrap();
+    assert!(delta.is_some());
+    assert_eq!(inc.tree.root_node().to_sexp(), fresh.tree.root_node().to_sexp());
+    assert_eq!(inc.get_node_text(&inc.root_node()), edited);
   }
 }

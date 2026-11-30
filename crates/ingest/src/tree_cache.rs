@@ -45,6 +45,7 @@ struct Policy {
   enabled: bool,
   min_bytes: usize,
   budget_bytes: usize,
+  trace: bool,
 }
 
 fn policy() -> &'static Policy {
@@ -61,6 +62,7 @@ fn policy() -> &'static Policy {
       enabled: std::env::var("VORPAL_TREE_CACHE").map_or(true, |v| v != "0"),
       min_bytes: env_usize("VORPAL_TREE_CACHE_MIN", DEFAULT_MIN_BYTES),
       budget_bytes: env_usize("VORPAL_TREE_CACHE_BUDGET", DEFAULT_BUDGET_BYTES),
+      trace: std::env::var_os("VORPAL_TREE_CACHE_TRACE").is_some(),
     }
   })
 }
@@ -158,7 +160,7 @@ pub(crate) fn grep_cached_unpoliced(lang: SgLang, path: &str, source: &str) -> R
     }
     Err(_) => (None, false),
   };
-  if std::env::var("VORPAL_TREE_CACHE_TRACE").is_ok() {
+  if policy().trace {
     eprintln!(
       "[tree-cache] {path}: history={} promote={promote}",
       history.is_some()
@@ -181,20 +183,22 @@ pub(crate) fn grep_cached_unpoliced(lang: SgLang, path: &str, source: &str) -> R
   // Walk-reuse handoff: an incremental parse over history that carried a snapshot of the
   // SAME old source arms the extraction (which runs next, on this thread) to splice
   // retained walk rows around the edit instead of re-walking the whole file.
+  let reuse_ctx = match (history, delta) {
+    (Some(entry), Some(delta)) => entry.snapshot.and_then(|snapshot| {
+      (snapshot.source_xxh3 == xxhash_rust::xxh3::xxh3_64(entry.source.as_bytes())).then(|| {
+        ReuseCtx {
+          path: path.to_string(),
+          snapshot,
+          delta,
+        }
+      })
+    }),
+    _ => None,
+  };
   REUSE.with(|slot| {
-    let ctx = match (history, delta) {
-      (Some(entry), Some(delta)) => entry.snapshot.and_then(|snapshot| {
-        (snapshot.source_xxh3 == xxhash_rust::xxh3::xxh3_64(entry.source.as_bytes())).then(
-          || ReuseCtx {
-            path: path.to_string(),
-            snapshot,
-            delta,
-          },
-        )
-      }),
-      _ => None,
-    };
-    *slot.borrow_mut() = ctx;
+    if reuse_ctx.is_some() || slot.borrow().is_some() {
+      *slot.borrow_mut() = reuse_ctx;
+    }
   });
   if !promote {
     return root;

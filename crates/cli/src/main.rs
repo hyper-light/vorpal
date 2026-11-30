@@ -57,7 +57,7 @@ mod jemalloc_conf {
   unsafe impl Sync for SyncPtr {}
   #[unsafe(export_name = "_rjem_malloc_conf")]
   pub static MALLOC_CONF: SyncPtr =
-    SyncPtr(c"narenas:8,dirty_decay_ms:0,muzzy_decay_ms:0".as_ptr().cast());
+    SyncPtr(c"narenas_ratio:1,dirty_decay_ms:0,muzzy_decay_ms:0".as_ptr().cast());
 }
 
 /// Route tree-sitter's C-side allocations (parse trees) through jemalloc too — one
