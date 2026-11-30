@@ -3240,24 +3240,29 @@ fn calibrate_rerank_pool_with(
     return;
   }
   let filter = SearchFilter::default();
-  let mut depths: Vec<usize> = Vec::with_capacity(probes.len());
-  for ((target_id, query), q_vec) in probes.iter().zip(&q_vecs) {
-    let Ok(channels) = searcher.channel_lists_with_bm25(
-      query,
-      pool_cap,
-      &filter,
-      searcher.bm25_enabled,
-      None,
-      Some(q_vec.as_slice()),
-    ) else {
-      continue;
-    };
-    let lists = searcher.fused_lists(channels, true, CALIB_K);
-    let fused = searcher.fuse(query, &lists, pool_cap);
-    if let Some(pos) = fused.iter().position(|hit| hit.0 == *target_id) {
-      depths.push(pos + 1);
-    }
-  }
+  // Probes are independent reads: evaluated in parallel, collected in probe order.
+  let mut depths: Vec<usize> = {
+    use rayon::prelude::*;
+    probes
+      .par_iter()
+      .zip(q_vecs.par_iter())
+      .filter_map(|((target_id, query), q_vec)| {
+        let channels = searcher
+          .channel_lists_with_bm25(
+            query,
+            pool_cap,
+            &filter,
+            searcher.bm25_enabled,
+            None,
+            Some(q_vec.as_slice()),
+          )
+          .ok()?;
+        let lists = searcher.fused_lists(channels, true, CALIB_K);
+        let fused = searcher.fuse(query, &lists, pool_cap);
+        fused.iter().position(|hit| hit.0 == *target_id).map(|pos| pos + 1)
+      })
+      .collect()
+  };
   if depths.is_empty() {
     return;
   }
@@ -3516,20 +3521,29 @@ fn calibrate_fusion_with(
   let mut bm25_lists: Vec<Vec<f32>> = Vec::with_capacity(fit_n);
   let mut dense_lists: Vec<Vec<f32>> = Vec::with_capacity(fit_n);
 
+  use rayon::prelude::*;
+  // Probes are independent reads: each phase evaluates them in parallel and folds the
+  // results in probe order, so every list and f64 sum matches the serial walk.
+  let channels_for = |idx: usize| {
+    searcher
+      .channel_lists_with_bm25(
+        &probes[idx].1,
+        pool,
+        &filter,
+        searcher.bm25_enabled,
+        None,
+        query_vecs[idx].as_deref(),
+      )
+      .ok()
+  };
+
   // Phase 1: fit empirical non-relevant null CDFs on the first half (`0..fit_n`).
-  for idx in 0..fit_n {
-    let (target_id, ref query) = probes[idx];
-    let qv = query_vecs[idx].as_deref();
-    let Ok(channels) = searcher.channel_lists_with_bm25(
-      query,
-      pool,
-      &filter,
-      searcher.bm25_enabled,
-      None,
-      qv,
-    ) else {
+  let fit_channels: Vec<Option<Channels>> = (0..fit_n).into_par_iter().map(channels_for).collect();
+  for (idx, channels) in fit_channels.into_iter().enumerate() {
+    let Some(channels) = channels else {
       continue;
     };
+    let target_id = probes[idx].0;
     let sem_cos: Vec<f32> = channels
       .semantic_dist2
       .iter()
@@ -3590,47 +3604,41 @@ fn calibrate_fusion_with(
   let mut wins = 0u32;
   let mut losses = 0u32;
   let (mut sum_fisher, mut sum_rrf) = (0.0f64, 0.0f64);
-  for idx in fit_n..probes.len() {
-    let (target_id, ref query) = probes[idx];
-    let qv = query_vecs[idx].as_deref();
-    let Ok(channels) = searcher.channel_lists_with_bm25(
-      query,
-      pool,
-      &filter,
-      searcher.bm25_enabled,
-      None,
-      qv,
-    ) else {
-      continue;
-    };
-    let sem_cos: Vec<f32> = channels
-      .semantic_dist2
-      .iter()
-      .map(|&d2| 1.0 - 0.5 * d2)
-      .collect();
-    let bm25_sc = channels.bm25_scores.clone();
-    let dense_sc = channels.dense_scores.clone();
-    let lists = searcher.fused_lists(channels, qv.is_some(), CUTOFF);
-    let rrf_hits = searcher.fuse(query, &lists, CUTOFF);
-    let fisher_hits = searcher.fuse_with_calib(
-      query,
-      &lists,
-      &ChannelScores {
-        semantic_cos: sem_cos,
-        bm25: bm25_sc,
-        dense: dense_sc,
-      },
-      &calib,
-      CUTOFF,
-    );
-    let rr_rrf = rrf_hits
-      .iter()
-      .position(|h| h.0 == target_id)
-      .map_or(0.0, |r| 1.0 / (r as f64 + 1.0));
-    let rr_fisher = fisher_hits
-      .iter()
-      .position(|h| h.0 == target_id)
-      .map_or(0.0, |r| 1.0 / (r as f64 + 1.0));
+  let held_out: Vec<Option<(f64, f64)>> = (fit_n..probes.len())
+    .into_par_iter()
+    .map(|idx| {
+      let (target_id, ref query) = probes[idx];
+      let channels = channels_for(idx)?;
+      let sem_cos: Vec<f32> = channels
+        .semantic_dist2
+        .iter()
+        .map(|&d2| 1.0 - 0.5 * d2)
+        .collect();
+      let bm25_sc = channels.bm25_scores.clone();
+      let dense_sc = channels.dense_scores.clone();
+      let lists = searcher.fused_lists(channels, query_vecs[idx].is_some(), CUTOFF);
+      let rrf_hits = searcher.fuse(query, &lists, CUTOFF);
+      let fisher_hits = searcher.fuse_with_calib(
+        query,
+        &lists,
+        &ChannelScores {
+          semantic_cos: sem_cos,
+          bm25: bm25_sc,
+          dense: dense_sc,
+        },
+        &calib,
+        CUTOFF,
+      );
+      let reciprocal_rank = |hits: &[FusedHit]| {
+        hits
+          .iter()
+          .position(|h| h.0 == target_id)
+          .map_or(0.0, |r| 1.0 / (r as f64 + 1.0))
+      };
+      Some((reciprocal_rank(&rrf_hits), reciprocal_rank(&fisher_hits)))
+    })
+    .collect();
+  for (rr_rrf, rr_fisher) in held_out.into_iter().flatten() {
     sum_rrf += rr_rrf;
     sum_fisher += rr_fisher;
     if rr_fisher > rr_rrf {
@@ -3948,22 +3956,38 @@ fn ensure_ann(
   // Build (or reuse fresh) per-definition behaviour sketches and mined corpus
   // abbreviations once for this generation — shared by learned training, learned node
   // embedding, BM25F postings, contracted-name lookup, distillation, and holdout probes.
-  let sketch = if sketch::is_fresh(index_dir, current) {
-    sketch::SketchSidecar::load(index_dir, current)
-  } else {
-    sketch::SketchSidecar::build(&kg, index_dir, current).ok()
-  };
-  let abbrev = if abbrev::is_fresh(index_dir, current) {
-    abbrev::AbbrevTable::load(index_dir, current)
-  } else {
-    abbrev::AbbrevTable::build(&kg, index_dir, current, sketch.as_ref()).ok()
-  };
+  // A learned selection's git-history pairs depend only on the repository, so they are
+  // mined on a scoped thread while both sidecars build.
+  let (sketch, abbrev, commit_pairs) = std::thread::scope(|scope| {
+    let commit_pairs =
+      (selection == SemanticTier::Learned).then(|| scope.spawn(|| learned_commit_pairs(&kg)));
+    let sketch = if sketch::is_fresh(index_dir, current) {
+      sketch::SketchSidecar::load(index_dir, current)
+    } else {
+      sketch::SketchSidecar::build(&kg, index_dir, current).ok()
+    };
+    let abbrev = if abbrev::is_fresh(index_dir, current) {
+      abbrev::AbbrevTable::load(index_dir, current)
+    } else {
+      abbrev::AbbrevTable::build(&kg, index_dir, current, sketch.as_ref()).ok()
+    };
+    let commit_pairs = commit_pairs
+      .map(|miner| miner.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+      .unwrap_or_default();
+    (sketch, abbrev, commit_pairs)
+  });
   // Build under the SELECTED tier. A learned selection whose corpus is below the
   // learned tier's floor falls back to lexical with the reason STATED in the persisted
   // record — never a silent zero.
   let (embedder, note) = match selection {
     SemanticTier::Lexical => (ActiveEmbedder::Lexical(LexicalEmbedder::default()), None),
-    SemanticTier::Learned => match train_learned_model(&kg, index_dir, sketch.as_ref(), abbrev.as_ref()) {
+    SemanticTier::Learned => match train_learned_model(
+      &kg,
+      index_dir,
+      sketch.as_ref(),
+      abbrev.as_ref(),
+      commit_pairs,
+    ) {
       Ok(learned) => (ActiveEmbedder::Learned(Box::new(learned)), None),
       Err(reason) => (
         ActiveEmbedder::Lexical(LexicalEmbedder::default()),
@@ -3971,6 +3995,7 @@ fn ensure_ann(
       ),
     },
   };
+  drop(abbrev);
   // Stage 2: relation-aware retrofit of the learned rows over the graph's typed,
   // grade-passed, hub-pruned edges — learned tier only. ANY problem states itself in
   // the provenance note and the build proceeds unrefined (the auto-disable law).
@@ -4004,6 +4029,7 @@ fn ensure_ann(
       .map_err(|e| format!("removing retrofit scratch: {e}"))?;
     let _ = fs::remove_dir_all(index_dir.join("retrofit.scratch"));
   }
+  vorpal_ingest::release_freed_pages();
   // Commit order: ann.bin → ann.files (both inside build_ann) → ann.model.bin →
   // ann.model.json → ann.stamp. The stamp is the commit point (a committed tier always
   // has a readable record); a crash anywhere earlier leaves a mismatch that routes
@@ -4053,9 +4079,15 @@ fn ensure_ann(
   }
   ensure_communities(&kg, index_dir, current)?;
   // Calibrate the semantic-engine crossover on the just-built tier — measured on this
-  // machine over this index's rows, through the tier's own embedder.
-  let ann = AnnIndex::load(&index_dir.join("ann.bin"))?;
-  let crossover = calibrate_semantic_cutover(&kg, &ann, &embedder, sketch.as_ref());
+  // machine over this index's rows, through the tier's own embedder. The probe tier,
+  // the embedder and the sketches die here: the gate and dense phases open their own.
+  let crossover = {
+    let ann = AnnIndex::load(&index_dir.join("ann.bin"))?;
+    calibrate_semantic_cutover(&kg, &ann, &embedder, sketch.as_ref())
+  };
+  drop(sketch);
+  drop(embedder);
+  vorpal_ingest::release_freed_pages();
   write_ann_calibration(index_dir, current, crossover)?;
   // Gate the per-corpus BM25 fourth list on the now-fully-servable generation and
   // rewrite the record with the verdict (deterministic — see `ensure_bm25_gate`).
@@ -4082,11 +4114,24 @@ const LEARNED_TRAIN_SEED: u64 = 1;
 /// set), with bounded-memory resources derived from the machine and corpus probes. The
 /// training scratch lives inside the generation dir, swept before and removed after —
 /// the scratch lifecycle law.
+/// Item 15: commit-subject ↔ symbol-name parallel pairs from git history (silently
+/// empty on non-git trees or shallow clones).
+fn learned_commit_pairs(kg: &Kg) -> Vec<(String, String)> {
+  let src_root = embedding_root(kg);
+  if src_root.is_empty() {
+    return Vec::new();
+  }
+  cochange::commit_symbol_pairs(Path::new(&src_root), kg)
+}
+
+/// `commit_pairs` are [`learned_commit_pairs`] for this generation, mined by the caller
+/// so the git walk overlaps other warm work.
 fn train_learned_model(
   kg: &Kg,
   index_dir: &Path,
   sketch: Option<&sketch::SketchSidecar>,
   abbrev: Option<&abbrev::AbbrevTable>,
+  commit_pairs: Vec<(String, String)>,
 ) -> Result<LearnedStaticEmbedder, String> {
   let scratch = index_dir.join("train.scratch");
   let _ = fs::remove_dir_all(&scratch);
@@ -4164,14 +4209,6 @@ fn train_learned_model(
       }
       callback(&doc);
     }
-  };
-  // Item 15: commit-subject ↔ symbol-name parallel pairs from git history (silently
-  // empty on non-git trees or shallow clones).
-  let src_root = embedding_root(kg);
-  let commit_pairs = if !src_root.is_empty() {
-    cochange::commit_symbol_pairs(Path::new(&src_root), kg)
-  } else {
-    Vec::new()
   };
   if !commit_pairs.is_empty() {
     vorpal_kg::phase_stamp(&format!(
@@ -5285,17 +5322,34 @@ fn calibrate_semantic_cutover(
     }
   }
   let scan_floor = median(&mut scan_samples);
-  let mut width = 1usize;
-  while width < node_count {
-    let mut beam_samples = Vec::new();
+  // A point's median (sorted sample `len / 2`) exceeds the floor iff at least
+  // `len - len / 2` samples do, and stays at or below it iff at least `len / 2 + 1`
+  // samples do — so a point is decided the moment either count is reached: the same
+  // verdict the full sample set gives for the same measurements, without the rest.
+  let point_samples = 3 * queries.len();
+  let above_decides = point_samples - point_samples / 2;
+  let below_decides = point_samples / 2 + 1;
+  let beam_exceeds_floor = |width: usize| -> bool {
+    let (mut above, mut at_or_below) = (0usize, 0usize);
     for _ in 0..3 {
       for query in &queries {
         let started = std::time::Instant::now();
         std::hint::black_box(ann.search(query, width));
-        beam_samples.push(started.elapsed().as_secs_f64());
+        if started.elapsed().as_secs_f64() > scan_floor {
+          above += 1;
+        } else {
+          at_or_below += 1;
+        }
+        if above == above_decides || at_or_below == below_decides {
+          return above == above_decides;
+        }
       }
     }
-    if median(&mut beam_samples) > scan_floor {
+    above >= above_decides
+  };
+  let mut width = 1usize;
+  while width < node_count {
+    if beam_exceeds_floor(width) {
       return width.clamp(1, node_count);
     }
     width = width.saturating_mul(2);
