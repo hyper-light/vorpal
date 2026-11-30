@@ -1442,12 +1442,20 @@ impl Kg {
         // names.idx under the bucketed format is a WARM DERIVED artifact: written
         // eagerly for query UX, excluded from the generation's identity (its ids move
         // with every id shift, and queries fall back to the scan when it is absent).
-        self.write_names_index(dir)?;
         // Derived CSR/CSC cache (`graph.bin` + `graph.stamp`): best-effort — never
         // load-bearing (the loader rebuilds from slabs on any mismatch), never identity.
-        if let Some(stamp) = crate::edgestore::expected_stamp(dir, node_fold) {
-          let _ = crate::edgestore::write_cache(dir, &self.graph, stamp);
-        }
+        // The two write different files from immutable state, and the cache streams
+        // through a fixed buffer, so they run side by side without stacking transients.
+        std::thread::scope(|scope| {
+          let cache = scope.spawn(|| {
+            if let Some(stamp) = crate::edgestore::expected_stamp(dir, node_fold) {
+              let _ = crate::edgestore::write_cache(dir, &self.graph, stamp);
+            }
+          });
+          let names = self.write_names_index(dir);
+          cache.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+          names
+        })?;
       }
     }
     crate::phase_stamp("kg save: done");
