@@ -264,6 +264,23 @@ already wired). Build-time levers for the vector tier are exhausted at this desi
 - Medoid micro-optimization: no literature support for build-cost sensitivity among
   near-central starts; our 8.1↔10.4s swing was machine noise (counters now decide).
 
+### Measured Linux-scale falsifications — 2026-11-30
+- **Streaming 2-level hierarchical IVF-i8 SOAR (`ANN9`) vs Vamana at Linux scale (`8.48M`
+  rows) — REJECTED as default, kept opt-in (`AnnConfig::IvfI8`, `AnnIndex::build_rows_ivf`):**
+  live A/B against Vamana measured regressions on every axis:
+  - `default` query latency: p50 `4.08 ms` / p95 `417 ms` vs Vamana `2.84 ms` / `9.74 ms`.
+  - `learned` build and query: `139.2 s` build vs Vamana `68.7 s`; query p50 `9.21 ms` vs
+    `2.67 ms`.
+  - Footprint: `+768 MB` RSS on `default` from `2.39×` SOAR posting expansion.
+  - Accuracy: failed strict zero-drop accuracy bars on all 4 evaluation suites.
+  `Vamana` remains the sole default in `AnnIndex::build_rows`.
+- **Gauss-Seidel capped Vamana rounds (`64 MiB` / `257,122` rows/round) — REJECTED:**
+  cut Linux peak footprint by `-2.2 GB` (`-29–38%`), proving `RoundBuffers`
+  (`crates/ann/src/vamana.rs`) is the dominant transient build peak, but broke frozen-round
+  symmetry: regressed Linux `learned` nDCG@10 by `-0.0062` / MRR by `-0.0090`, regressed 2
+  Linux `default` per-class MRR cells, and increased distance evaluations `+4–11%`. Rejected
+  in favor of bit-identical streaming Jacobi `RoundBuffers`.
+
 Full agent reports live in the session task outputs; citations inline there (ParlayANN
 PPoPP'24, DiskANN cpp+Rust sources, FastKCNA PVLDB'25, SymphonyQG SIGMOD'25, RaBitQ
 SIGMOD'24 + Extended SIGMOD'25, LVQ VLDB'23, ADSampling/DADE/DDC + ICDE'26 benchmark,

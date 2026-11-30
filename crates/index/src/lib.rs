@@ -4119,12 +4119,11 @@ fn ensure_ann(
     "none".to_string()
   };
   if cancelled() {
-    // Before the vector build: the retrofit scratch is swept at the next retrofit entry.
     return Ok(WarmOutcome::Cancelled);
   }
-  // `build_ann` consumes `retrofitted` (dropping/unmapping `refined.q8` immediately after
-  // `AnnIndex::build_rows` and before `ann.save`), calibrates the semantic cutover on the
-  // resident `AnnIndex`, and drops `ann` before returning so it never stacks onto later phases.
+  // `build_ann` moves `retrofitted` into `AnnIndex::build_rows`'s fill closure so
+  // `refined.q8` unmaps and unlinks before Vamana allocates, calibrates on the resident
+  // `AnnIndex`, and drops it before returning.
   let crossover = build_ann(&kg, index_dir, current, &embedder, retrofitted, sketch.as_ref())
     .map_err(|err| err as Box<dyn Error>)?;
   // Commit order: ann.bin → ann.files (both inside build_ann) → ann.model.bin →
@@ -4536,17 +4535,38 @@ fn ensure_communities(kg: &Kg, index_dir: &Path, current: u64) -> Result<(), Box
   Ok(())
 }
 
+/// Removes `self.0` on drop; declared after a mapping field so `munmap` always precedes unlink.
+struct UnlinkOnDrop(PathBuf);
+
+impl Drop for UnlinkOnDrop {
+  fn drop(&mut self) {
+    let _ = fs::remove_file(&self.0);
+  }
+}
+
+/// Removes `self.0` on drop so `retrofit.scratch` never lingers past handoff, cancel, or error.
+struct ScratchDirGuard(PathBuf);
+
+impl Drop for ScratchDirGuard {
+  fn drop(&mut self) {
+    let _ = fs::remove_dir_all(&self.0);
+  }
+}
+
 /// Storage backing for active refined rows handed from Stage-2 retrofit to `build_ann`.
 enum RefinedBacking {
   /// Full `f32` rows (`kept × dim × 4 B`): used when `build_ann` stores exact `f32`
   /// (`FlatExact`) or when the solver couples row components (`Functional` / nudge).
-  F32(vorpal_mem::ScratchMmap),
+  F32 {
+    region: vorpal_mem::ScratchMmap,
+    _unlink: UnlinkOnDrop,
+  },
   /// Compact quantized rows (`kept × (4 + dim) B`), packed sequentially as
   /// `[max_abs: f32 (LE), codes: [i8; dim]]` per active row. Reconstructed `f32` rows
   /// re-quantize bit-identically inside `QuantMatrix::from_rows`.
   Q8 {
     store: vorpal_mem::MappedStore,
-    path: PathBuf,
+    _unlink: UnlinkOnDrop,
   },
 }
 
@@ -4607,15 +4627,27 @@ fn dequantize_q8_row(max_abs: f32, codes: &[u8], out: &mut [f32]) {
 /// The Stage-2 retrofit result: the refined rows of the ACTIVE subgraph only (rows with
 /// at least one retrofit edge), compacted into scratch storage in `<gen>/retrofit.scratch/`.
 /// Every other semantic row has no retrofit edge, so the solver leaves it at its anchor
-/// bit-for-bit and `build_ann` embeds it directly. Held open until `build_ann` has consumed
-/// the refined rows; deleted on success (a crash leaves only dead scratch, swept at the next
-/// retrofit's entry).
+/// bit-for-bit and `build_ann` embeds it directly. Dropping unmaps and unlinks the backing
+/// file, removes `<gen>/retrofit.scratch/`, frees `active_of`, and purges freed pages.
 struct RetrofittedRows {
   /// `None` when no row has a retrofit edge.
   refined: Option<RefinedBacking>,
   /// Semantic row → its refined row, `u32::MAX` for rows left at their anchors.
   active_of: Vec<u32>,
   dim: usize,
+  /// Declared after `refined` so the backing mapping always unmaps and unlinks before
+  /// `<gen>/retrofit.scratch/` is removed.
+  _scratch_dir: ScratchDirGuard,
+}
+
+impl Drop for RetrofittedRows {
+  fn drop(&mut self) {
+    // Unmap/unlink backing file and free `active_of` before purging allocator pages;
+    // `_scratch_dir` then removes the now-empty `retrofit.scratch` directory.
+    self.refined = None;
+    self.active_of = Vec::new();
+    vorpal_ingest::release_freed_pages();
+  }
 }
 
 impl RetrofittedRows {
@@ -4635,7 +4667,7 @@ impl RetrofittedRows {
     }
     let active = active as usize;
     match &self.refined {
-      Some(RefinedBacking::F32(region)) => {
+      Some(RefinedBacking::F32 { region, .. }) => {
         if let Some(src) = bytemuck::try_cast_slice::<u8, f32>(region.as_bytes())
           .ok()
           .and_then(|rows| rows.get(active * self.dim..(active + 1) * self.dim))
@@ -4664,17 +4696,6 @@ impl RetrofittedRows {
 
   fn has_unrefined_rows(&self) -> bool {
     self.active_of.contains(&u32::MAX)
-  }
-
-  fn delete(self) -> std::io::Result<()> {
-    match self.refined {
-      Some(RefinedBacking::F32(region)) => region.delete(),
-      Some(RefinedBacking::Q8 { store, path }) => {
-        drop(store);
-        fs::remove_file(path)
-      }
-      None => Ok(()),
-    }
   }
 }
 
@@ -5460,7 +5481,7 @@ impl AnchorStripes<'_> {
     ));
     Ok(RefinedBacking::Q8 {
       store,
-      path: q8_path,
+      _unlink: UnlinkOnDrop(q8_path),
     })
   }
 
@@ -5514,6 +5535,7 @@ where
     .ok_or_else(|| "region size overflow".to_string())?;
   let _ = fs::remove_dir_all(scratch_dir);
   fs::create_dir_all(scratch_dir).map_err(|e| format!("creating {}: {e}", scratch_dir.display()))?;
+  let scratch_guard = ScratchDirGuard(scratch_dir.to_path_buf());
   let region = |name: &str, rows: usize, access: vorpal_mem::AccessPattern| {
     let bytes = rows
       .checked_mul(row_bytes)
@@ -5540,6 +5562,7 @@ where
       refined: None,
       active_of,
       dim,
+      _scratch_dir: scratch_guard,
     });
   }
   // The diagonal functional maps and the nudge's norm preservation couple a row's
@@ -5591,6 +5614,7 @@ where
       refined: None,
       active_of,
       dim,
+      _scratch_dir: scratch_guard,
     });
   }
   // The identity penalty ignores direction and relation ids: the plain weighted CSR.
@@ -5641,6 +5665,7 @@ where
       refined: Some(backing),
       active_of,
       dim,
+      _scratch_dir: scratch_guard,
     });
   }
   // The X iterates are read by NEIGHBOR index — random.
@@ -5730,11 +5755,36 @@ where
     release(anchors, "q.f32")?;
     release(spare, "b.f32")?;
   }
+  let refined_path = refined.path().to_path_buf();
   Ok(RetrofittedRows {
-    refined: Some(RefinedBacking::F32(refined)),
+    refined: Some(RefinedBacking::F32 {
+      region: refined,
+      _unlink: UnlinkOnDrop(refined_path),
+    }),
     active_of,
     dim,
+    _scratch_dir: scratch_guard,
   })
+}
+
+/// Owned row-fill inputs moved whole into `AnnIndex::build_rows`'s closure (via `Drop`)
+/// so `QuantMatrix::from_rows` drops, unmaps/unlinks `refined.q8` + `retrofit.scratch`,
+/// frees `active_of`/`bulk`/`row_ids`, and purges freed pages before `build_vamana` allocates.
+struct AnnFillInputs<'a> {
+  retrofitted: Option<RetrofittedRows>,
+  bulk: Option<BulkLearnedEmbedder<'a>>,
+  row_ids: Vec<u64>,
+  root: String,
+}
+
+impl Drop for AnnFillInputs<'_> {
+  fn drop(&mut self) {
+    self.retrofitted = None;
+    self.bulk = None;
+    self.row_ids = Vec::new();
+    self.root = String::new();
+    vorpal_ingest::release_freed_pages();
+  }
 }
 
 fn build_ann(
@@ -5761,36 +5811,35 @@ fn build_ann(
   } else {
     None
   };
+  let inputs = AnnFillInputs {
+    retrofitted,
+    bulk,
+    row_ids,
+    root,
+  };
   // Rows embed straight into the index's storage (i8 codes at scale, in parallel): the
   // full-precision matrix never materializes — 2.9 GB of pure transient at kernel scale.
   // Under Stage 2 the active rows come from the retrofit's refined scratch matrix (same
   // row universe by construction); every other row's refined value is its anchor, so
   // it embeds here exactly as the retrofit would have.
-  // Ownership of `bulk` (~140 MB on Linux) and `row_ids` moves into the `fill` closure so
-  // `QuantMatrix::from_rows` drops both by value before `build_vamana` allocates.
-  let rows_ref = retrofitted.as_ref();
   let index = AnnIndex::build_rows(dim, ids, move |i, row| {
-    if rows_ref.is_some_and(|rows| rows.fill_refined_row(i, row)) {
+    if inputs
+      .retrofitted
+      .as_ref()
+      .is_some_and(|rows| rows.fill_refined_row(i, row))
+    {
       return;
     }
     NodeEmbedContext {
       kg,
       embedder,
-      bulk: bulk.as_ref(),
-      root: &root,
+      bulk: inputs.bulk.as_ref(),
+      root: &inputs.root,
       sketch,
       max_sketch_bytes: usize::MAX,
     }
-    .embed(row_ids[i], row);
+    .embed(inputs.row_ids[i], row);
   });
-  // Unmap/unlink `refined.q8` immediately after `AnnIndex::build_rows` finishes (BEFORE
-  // `ann.save`, `postings`, `communities`, `trigrams`) and purge freed pages at the seam.
-  if let Some(rows) = retrofitted {
-    rows
-      .delete()
-      .map_err(|e| format!("removing retrofit scratch: {e}"))?;
-    let _ = fs::remove_dir_all(out.join("retrofit.scratch"));
-  }
   vorpal_ingest::release_freed_pages();
 
   let calibration = index.calibration();
@@ -12647,7 +12696,8 @@ pub fn report_disk_usage(bytes: u64) -> u64 { bytes / 1024 }
         .install(|| super::retrofit_active_rows(&kg, &base.join("scratch"), dim, embed))
         .unwrap();
       assert_rows_match(&rows, &expected, &anchors, dim, threads);
-      rows.delete().unwrap();
+      drop(rows);
+      assert!(!base.join("scratch").exists(), "retrofit scratch dir must be removed on drop");
     }
 
     // Wider than one stripe: streamed in three component stripes, the last narrower.
@@ -12702,9 +12752,14 @@ pub fn report_disk_usage(bytes: u64) -> u64 { bytes / 1024 }
         .install(|| super::retrofit_active_rows(&kg, &base.join("scratch"), dim, embed))
         .unwrap();
       assert_rows_match(&rows, &expected, &anchors, dim, threads);
-      rows.delete().unwrap();
-      let leftovers: Vec<_> = fs::read_dir(base.join("scratch")).unwrap().flatten().map(|e| e.file_name()).collect();
-      assert!(leftovers.is_empty(), "stripe files must be removed: {leftovers:?}");
+      let entries: Vec<_> = fs::read_dir(base.join("scratch"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+      assert_eq!(entries, vec!["a.f32".to_string()], "stripe files must be removed: {entries:?}");
+      drop(rows);
+      assert!(!base.join("scratch").exists(), "retrofit scratch dir must be removed on drop");
     }
     let _ = fs::remove_dir_all(&base);
   }
@@ -12959,7 +13014,8 @@ pub fn detached_b(x: u32) -> u32 { x * 2 }
         row.copy_from_slice(&anchors[i * dim..(i + 1) * dim]);
       }
     }
-    f32_rows.delete().unwrap();
+    drop(f32_rows);
+    assert!(!base.join("scratch-f32").exists(), "f32 scratch dir must be removed on drop");
     let oracle_ann = base.join("oracle.ann.bin");
     AnnIndex::build_flat(dim, ids.clone(), oracle_vecs, Some(AnnConfig::Vamana))
       .save(&oracle_ann)
@@ -13006,9 +13062,8 @@ pub fn detached_b(x: u32) -> u32 { x * 2 }
         "q8 handoff Vamana ann.bin must match f32 oracle byte-for-byte at {threads} threads"
       );
 
-      q8_rows.delete().unwrap();
-      let after_delete: Vec<_> = fs::read_dir(&scratch).unwrap().flatten().collect();
-      assert!(after_delete.is_empty(), "refined.q8 must be deleted cleanly");
+      drop(q8_rows);
+      assert!(!scratch.exists(), "refined.q8 and scratch dir must be deleted cleanly on drop");
     }
     let _ = fs::remove_dir_all(&base);
   }
@@ -13375,5 +13430,139 @@ pub fn detached_b(x: u32) -> u32 { x * 2 }
     assert_eq!(parse_fusion_mode_override(None), FusionModeOverride::Auto);
     assert_eq!(parse_fusion_mode_override(Some("auto")), FusionModeOverride::Auto);
     assert_eq!(parse_fusion_mode_override(Some("")), FusionModeOverride::Auto);
+  }
+
+  /// Dropping `RetrofittedRows` must unmap and unlink `refined.q8` / `a.f32` and remove
+  /// `scratch_dir` automatically across Q8, F32, edgeless (`refined: None`), and `build_ann`
+  /// move-closure handoff, and re-entering on a stale scratch dir must converge.
+  #[test]
+  fn retrofitted_rows_drop_unmaps_and_removes_scratch() {
+    use std::fs;
+    use vorpal_kg::Kg;
+
+    let base = std::env::temp_dir().join(format!("vorpal-retrofit-drop-raii-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let src = base.join("src");
+    let idx = base.join("idx");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(
+      src.join("graph.rs"),
+      r#"
+pub struct Engine { state: u32 }
+impl Engine {
+  pub fn boot() -> Engine { Engine { state: 0 } }
+  pub fn step(&mut self) { self.state += 1; self.flush(); }
+  fn flush(&mut self) { self.sync(); }
+  fn sync(&mut self) { if self.state > 5 { self.reset(); } }
+  fn reset(&mut self) { self.state = 0; }
+}
+pub fn run_engine() { let mut e = Engine::boot(); e.step(); }
+pub fn detached_a(x: u32) -> u32 { x + 1 }
+"#,
+    )
+    .unwrap();
+    unsafe { std::env::set_var("VORPAL_NO_AUTOWARM", "1") };
+    crate::build_index(&src, &idx).unwrap();
+    let kg = Kg::load(&vorpal_kg::resolve_index_dir(&idx)).unwrap();
+
+    let dim = super::RETROFIT_STRIPE_COMPONENTS + 8;
+    let embed = |id: u64, row: &mut [f32]| {
+      for (component, value) in row.iter_mut().enumerate() {
+        let hash = xxhash_rust::xxh3::xxh3_64_with_seed(&(id * 41 + component as u64).to_le_bytes(), 19);
+        *value = (hash >> 40) as f32 / (1u64 << 24) as f32 - 0.5;
+      }
+    };
+
+    // 1. Q8 backing: stale crash leftovers swept on entry; dropping unmaps & removes `refined.q8` and `scratch_dir`.
+    let scratch_q8 = base.join("retrofit.scratch.q8");
+    fs::create_dir_all(&scratch_q8).unwrap();
+    fs::write(scratch_q8.join("stale.tmp"), b"leftover").unwrap();
+    let q8_rows = super::retrofit_active_rows_with_handoff(
+      &kg,
+      &scratch_q8,
+      dim,
+      embed,
+      Some(super::RefinedHandoff::Q8),
+      Some(2),
+    )
+    .unwrap();
+    assert!(!scratch_q8.join("stale.tmp").exists(), "stale scratch files must be swept on entry");
+    assert!(scratch_q8.join("refined.q8").exists(), "refined.q8 must exist while held open");
+    let mut probe = vec![0.0f32; dim];
+    let active_count = (0..super::semantic_row_ids(&kg).len())
+      .filter(|&i| q8_rows.fill_refined_row(i, &mut probe))
+      .count();
+    assert!(active_count > 0, "fixture must have active retrofitted rows");
+    drop(q8_rows);
+    assert!(!scratch_q8.join("refined.q8").exists(), "dropping RetrofittedRows must unlink refined.q8");
+    assert!(!scratch_q8.exists(), "dropping RetrofittedRows must remove scratch_dir");
+
+    // 2. F32 backing: dropping unmaps & removes `a.f32` and `scratch_dir`.
+    let scratch_f32 = base.join("retrofit.scratch.f32");
+    let f32_rows = super::retrofit_active_rows_with_handoff(
+      &kg,
+      &scratch_f32,
+      dim,
+      embed,
+      Some(super::RefinedHandoff::F32),
+      None,
+    )
+    .unwrap();
+    assert!(scratch_f32.join("a.f32").exists(), "a.f32 must exist while held open");
+    drop(f32_rows);
+    assert!(!scratch_f32.join("a.f32").exists(), "dropping F32 RetrofittedRows must unlink a.f32");
+    assert!(!scratch_f32.exists(), "dropping F32 RetrofittedRows must remove scratch_dir");
+
+    // 3. Edgeless (`refined: None`) retrofit: dropping still removes the created `scratch_dir`.
+    let scratch_empty = base.join("retrofit.scratch.empty");
+    let empty_rows = super::retrofit_active_rows_with_handoff(
+      &kg,
+      &scratch_empty,
+      dim,
+      |_, row| row.fill(0.0),
+      Some(super::RefinedHandoff::Q8),
+      None,
+    )
+    .unwrap();
+    drop(empty_rows);
+    assert!(!scratch_empty.exists(), "dropping empty RetrofittedRows must remove scratch_dir");
+
+    // 4. End-to-end `build_ann` move-closure handoff: `refined.q8` and `retrofit.scratch`
+    //    vanish when `AnnIndex::build_rows` consumes `AnnFillInputs`, leaving `ann.bin` intact.
+    let ann_out = base.join("ann-out");
+    fs::create_dir_all(&ann_out).unwrap();
+    let active_embedder = super::ActiveEmbedder::Lexical(vorpal_ann::LexicalEmbedder::default());
+    let ann_dim = active_embedder.dim();
+    let scratch_build = ann_out.join("retrofit.scratch");
+    let moved_rows = super::retrofit_active_rows_with_handoff(
+      &kg,
+      &scratch_build,
+      ann_dim,
+      embed,
+      Some(super::RefinedHandoff::Q8),
+      Some(2),
+    )
+    .unwrap();
+    assert!(scratch_build.join("refined.q8").exists());
+    super::build_ann(
+      &kg,
+      &ann_out,
+      super::stamp_of(&kg),
+      &active_embedder,
+      Some(moved_rows),
+      None,
+    )
+    .unwrap();
+    assert!(
+      !scratch_build.join("refined.q8").exists(),
+      "build_ann must drop moved RetrofittedRows and unlink refined.q8"
+    );
+    assert!(
+      !scratch_build.exists(),
+      "build_ann must drop moved RetrofittedRows and remove retrofit.scratch"
+    );
+    assert!(ann_out.join("ann.bin").exists(), "build_ann must persist ann.bin");
+
+    let _ = fs::remove_dir_all(&base);
   }
 }
