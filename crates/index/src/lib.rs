@@ -4077,7 +4077,7 @@ fn ensure_ann(
       sketch::SketchSidecar::build(&kg, index_dir, current).ok()
     };
     if !abbrev::is_fresh(index_dir, current) {
-      let _ = abbrev::AbbrevTable::build(&kg, index_dir, current, sketch.as_ref());
+      let _ = abbrev::AbbrevTable::build(&kg, index_dir, current, sketch.as_ref(), &repo_commit_pairs(&kg));
     }
     // The vector tier is current, but the lexical tier heals independently (it can be
     // missing on indexes warmed by older builds, or after a partial cleanup).
@@ -4118,24 +4118,30 @@ fn ensure_ann(
   // Build (or reuse fresh) per-definition behaviour sketches and mined corpus
   // abbreviations once for this generation — shared by learned training, learned node
   // embedding, BM25F postings, contracted-name lookup, distillation, and holdout probes.
-  // A learned selection's git-history pairs depend only on the repository, so they are
-  // mined on a scoped thread while both sidecars build.
+  // Git-history pairs depend only on the repository: one walk on a scoped thread, overlapping
+  // the sketch build, feeds both the abbreviation miner's PMI bridges and learned training.
+  let abbrev_fresh = abbrev::is_fresh(index_dir, current);
   let (sketch, abbrev, commit_pairs) = std::thread::scope(|scope| {
-    let commit_pairs =
-      (selection == SemanticTier::Learned).then(|| scope.spawn(|| learned_commit_pairs(&kg)));
+    let miner = (selection == SemanticTier::Learned || !abbrev_fresh)
+      .then(|| scope.spawn(|| repo_commit_pairs(&kg)));
     let sketch = if sketch::is_fresh(index_dir, current) {
       sketch::SketchSidecar::load(index_dir, current)
     } else {
       sketch::SketchSidecar::build(&kg, index_dir, current).ok()
     };
-    let abbrev = if abbrev::is_fresh(index_dir, current) {
-      abbrev::AbbrevTable::load(index_dir, current)
-    } else {
-      abbrev::AbbrevTable::build(&kg, index_dir, current, sketch.as_ref()).ok()
-    };
-    let commit_pairs = commit_pairs
+    let commit_pairs = miner
       .map(|miner| miner.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
       .unwrap_or_default();
+    let abbrev = if abbrev_fresh {
+      abbrev::AbbrevTable::load(index_dir, current)
+    } else {
+      abbrev::AbbrevTable::build(&kg, index_dir, current, sketch.as_ref(), &commit_pairs).ok()
+    };
+    let commit_pairs = if selection == SemanticTier::Learned {
+      commit_pairs
+    } else {
+      Vec::new()
+    };
     (sketch, abbrev, commit_pairs)
   });
   // Build under the SELECTED tier. A learned selection whose corpus is below the
@@ -4251,14 +4257,10 @@ fn ensure_ann(
 /// deterministic pipeline.
 const LEARNED_TRAIN_SEED: u64 = 1;
 
-/// Train the Tier-1 model over this generation's node surfaces (the same
-/// name/signature/basename recipe the embedder hashes; Imports excluded like the row
-/// set), with bounded-memory resources derived from the machine and corpus probes. The
-/// training scratch lives inside the generation dir, swept before and removed after —
-/// the scratch lifecycle law.
 /// Item 15: commit-subject ↔ symbol-name parallel pairs from git history (silently
-/// empty on non-git trees or shallow clones).
-fn learned_commit_pairs(kg: &Kg) -> Vec<(String, String)> {
+/// empty on non-git trees or shallow clones) — the input of both the abbreviation miner's
+/// PMI bridges and learned training.
+fn repo_commit_pairs(kg: &Kg) -> Vec<(String, String)> {
   let src_root = embedding_root(kg);
   if src_root.is_empty() {
     return Vec::new();
@@ -4266,7 +4268,13 @@ fn learned_commit_pairs(kg: &Kg) -> Vec<(String, String)> {
   cochange::commit_symbol_pairs(Path::new(&src_root), kg)
 }
 
-/// `commit_pairs` are [`learned_commit_pairs`] for this generation, mined by the caller
+/// Train the Tier-1 model over this generation's node surfaces (the same
+/// name/signature/basename recipe the embedder hashes; Imports excluded like the row
+/// set), with bounded-memory resources derived from the machine and corpus probes. The
+/// training scratch lives inside the generation dir, swept before and removed after —
+/// the scratch lifecycle law.
+///
+/// `commit_pairs` are [`repo_commit_pairs`] for this generation, mined by the caller
 /// so the git walk overlaps other warm work.
 fn train_learned_model(
   kg: &Kg,
