@@ -428,6 +428,8 @@ fn open_names_index(
 }
 
 /// Write `name` under `dir` through a unique sibling temp file, then atomically swap it in.
+/// Temps a crashed writer left behind (`.{name}.{pid}.{seq}.tmp` whose pid no longer runs)
+/// are reclaimed first; a live writer's temp is never touched.
 fn write_via_tmp(
   dir: &Path,
   name: &str,
@@ -450,6 +452,7 @@ fn write_via_tmp(
 
   static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(0);
   let pid = std::process::id();
+  reclaim_dead_writer_temps(dir, name, pid);
   let (tmp, file) = loop {
     let seq = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
     let candidate = dir.join(format!(".{name}.{pid}.{seq}.tmp"));
@@ -474,6 +477,56 @@ fn write_via_tmp(
   replace_file(&guard.path, &dir.join(name))?;
   guard.armed = false;
   Ok(())
+}
+
+/// Remove `write_via_tmp` temps for `name` in `dir` whose writer process has exited.
+fn reclaim_dead_writer_temps(dir: &Path, name: &str, own_pid: u32) {
+  let Ok(entries) = fs::read_dir(dir) else {
+    return;
+  };
+  let prefix = format!(".{name}.");
+  for entry in entries.flatten() {
+    let file_name = entry.file_name();
+    let owner = file_name
+      .to_str()
+      .and_then(|n| n.strip_prefix(prefix.as_str()))
+      .and_then(|rest| rest.strip_suffix(".tmp"))
+      .and_then(|rest| rest.split_once('.'))
+      .filter(|(_, seq)| seq.parse::<u64>().is_ok())
+      .and_then(|(pid, _)| pid.parse::<u32>().ok());
+    if let Some(pid) = owner
+      && pid != own_pid
+      && !process_alive(pid)
+    {
+      let _ = fs::remove_file(entry.path());
+    }
+  }
+}
+
+/// Whether `pid` names a running process. `kill(pid, 0)` delivers no signal and fails with
+/// `ESRCH` only when no such process exists (POSIX `kill(2)`); `EPERM` means it exists under
+/// another user. Unknown platforms report every pid alive, so nothing is reclaimed.
+#[cfg(unix)]
+fn process_alive(pid: u32) -> bool {
+  /// `ESRCH` from `<sys/errno.h>` (macOS) and `<asm-generic/errno-base.h>` (Linux).
+  const ESRCH: i32 = 3;
+  unsafe extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+  }
+  let Ok(pid) = i32::try_from(pid) else {
+    return true;
+  };
+  if pid <= 0 {
+    return true;
+  }
+  // SAFETY: signal 0 performs only the existence and permission check.
+  let rc = unsafe { kill(pid, 0) };
+  rc == 0 || io::Error::last_os_error().raw_os_error() != Some(ESRCH)
+}
+
+#[cfg(not(unix))]
+fn process_alive(_pid: u32) -> bool {
+  true
 }
 
 /// Atomic-replace rename (POSIX semantics; Windows needs the destination cleared first).
@@ -661,8 +714,13 @@ impl FileIdentity {
     file.metadata().ok().map(|m| Self::from_metadata(&m))
   }
 
+  /// Identity of the regular file at `path`. A symlink leaf has none, so a save never adopts
+  /// or renames a link into another directory's file; parent-directory aliases still resolve.
   fn of_path(path: &Path) -> Option<Self> {
-    fs::metadata(path).ok().map(|m| Self::from_metadata(&m))
+    fs::symlink_metadata(path)
+      .ok()
+      .filter(|m| m.file_type().is_file())
+      .map(|m| Self::from_metadata(&m))
   }
 }
 
@@ -1679,6 +1737,9 @@ impl Kg {
         let can_rename = {
           let _ = file;
           !published.load(Ordering::Acquire)
+            && fs::symlink_metadata(&heap_tmp)
+              .ok()
+              .is_some_and(|m| m.file_type().is_file())
             && fs::canonicalize(staged_path)
               .ok()
               .is_some_and(|s| fs::canonicalize(&heap_tmp).ok().is_some_and(|t| s == t))
@@ -1687,7 +1748,10 @@ impl Kg {
           match replace_file(&heap_tmp, &heap_final) {
             Ok(()) => Ok(()),
             Err(err) if err.kind() == io::ErrorKind::NotFound => copy_heap(),
-            Err(err) => Err(err),
+            Err(err) => {
+              published.store(false, Ordering::Release);
+              Err(err)
+            }
           }
         } else {
           copy_heap()
@@ -2903,5 +2967,136 @@ mod flat_save_tests {
       leftover_tmps.is_empty(),
       "concurrent save left temp files behind: {leftover_tmps:?}"
     );
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn loaded_flat_save_replaces_leaf_symlinked_heap_with_independent_file() {
+    let root = TestDir::new("loaded-leaf-symlink");
+    let dir_a = root.path().join("a");
+    let dir_b = root.path().join("b");
+    fs::create_dir_all(&dir_a).expect("create a");
+    fs::create_dir_all(&dir_b).expect("create b");
+    let mut wa = KgWriter::new();
+    populate_alpha(&mut wa);
+    wa.seal().save(&dir_a).expect("save alpha into a");
+    let loaded_a = Kg::load(&dir_a).expect("load a");
+    std::os::unix::fs::symlink(dir_a.join("strings.heap"), dir_b.join("strings.heap"))
+      .expect("leaf symlink b/strings.heap -> a/strings.heap");
+
+    loaded_a.save(&dir_b).expect("save a's graph into b");
+
+    let heap_b = fs::symlink_metadata(dir_b.join("strings.heap")).expect("b heap");
+    assert!(heap_b.file_type().is_file(), "b/strings.heap must be a regular file");
+    let mut wb = KgWriter::new();
+    populate_beta(&mut wb);
+    wb.seal().save(&dir_a).expect("overwrite a with beta");
+    fs::remove_dir_all(&dir_a).expect("remove a");
+    let reloaded_b = Kg::load(&dir_b).expect("b loads without a");
+    assert_eq!(reloaded_b.node_name(NodeId::new(1)), Some("alpha"));
+    assert_eq!(reloaded_b.node_path(NodeId::new(1)), Some("/repo/a.c"));
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn streamed_flat_save_copies_instead_of_renaming_leaf_symlinked_tmp() {
+    let root = TestDir::new("streamed-leaf-symlink");
+    let dir_a = root.path().join("a");
+    let dir_b = root.path().join("b");
+    fs::create_dir_all(&dir_a).expect("create a");
+    fs::create_dir_all(&dir_b).expect("create b");
+    let tmp_a = dir_a.join("strings.heap.tmp");
+    let kg = build_streamed(&tmp_a, populate_alpha);
+    std::os::unix::fs::symlink(&tmp_a, dir_b.join("strings.heap.tmp"))
+      .expect("leaf symlink b/strings.heap.tmp -> a/strings.heap.tmp");
+
+    kg.save(&dir_b).expect("save into b");
+
+    let heap_b = fs::symlink_metadata(dir_b.join("strings.heap")).expect("b heap");
+    assert!(heap_b.file_type().is_file(), "b/strings.heap must be a regular file");
+    let mut reuse = KgWriter::new();
+    reuse.stream_heap_to(&tmp_a).expect("restage a's tmp");
+    populate_beta(&mut reuse);
+    reuse.finalize_streamed_heap().expect("finalize restage");
+    let reloaded_b = Kg::load(&dir_b).expect("reload b");
+    assert_eq!(reloaded_b.node_name(NodeId::new(1)), Some("alpha"));
+    assert_eq!(reloaded_b.node_path(NodeId::new(1)), Some("/repo/a.c"));
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn streamed_flat_save_renames_through_parent_dir_alias() {
+    let root = TestDir::new("parent-alias-rename");
+    let real = root.path().join("real");
+    let alias = root.path().join("alias");
+    fs::create_dir_all(&real).expect("create real");
+    std::os::unix::fs::symlink(&real, &alias).expect("alias -> real");
+    let staged = alias.join("strings.heap.tmp");
+    let kg = build_streamed(&staged, populate_alpha);
+    let staged_id = super::FileIdentity::of_path(&staged).expect("staged identity");
+
+    kg.save(&real).expect("save via the real dir");
+
+    assert_eq!(
+      super::FileIdentity::of_path(&real.join("strings.heap")),
+      Some(staged_id),
+      "the staged heap must be renamed into place, not copied"
+    );
+    assert!(!staged.exists(), "the staged tmp must be consumed by the rename");
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn flat_save_reclaims_dead_writer_temps_and_keeps_live_ones() {
+    let root = TestDir::new("dead-writer-temps");
+    let dir = root.path();
+    let mut exited = std::process::Command::new("true").spawn().expect("spawn true");
+    let dead_pid = exited.id();
+    exited.wait().expect("reap true");
+    let live_pid = std::os::unix::process::parent_id();
+    let own_pid = std::process::id();
+    let dead = dir.join(format!(".strings.heap.{dead_pid}.0.tmp"));
+    let live = dir.join(format!(".strings.heap.{live_pid}.0.tmp"));
+    let own = dir.join(format!(".strings.heap.{own_pid}.18446744073709551615.tmp"));
+    let unrelated = dir.join(format!(".strings.heap.{dead_pid}.notaseq.tmp"));
+    for planted in [&dead, &live, &own, &unrelated] {
+      fs::write(planted, b"PARTIAL").expect("plant temp");
+    }
+    let mut w = KgWriter::new();
+    populate_alpha(&mut w);
+
+    w.seal().save(dir).expect("save");
+
+    assert!(!dead.exists(), "an exited writer's temp must be reclaimed");
+    assert!(live.exists(), "a running writer's temp must survive");
+    assert!(own.exists(), "this process's in-flight temps must survive");
+    assert!(unrelated.exists(), "names outside the temp grammar must survive");
+    let loaded = Kg::load(dir).expect("reload");
+    assert_eq!(loaded.node_name(NodeId::new(1)), Some("alpha"));
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn streamed_flat_save_retries_rename_after_destination_obstacle_clears() {
+    let root = TestDir::new("rename-obstacle");
+    let dir = root.path();
+    let staged = dir.join("strings.heap.tmp");
+    let kg = build_streamed(&staged, populate_alpha);
+    let staged_id = super::FileIdentity::of_path(&staged).expect("staged identity");
+    let obstacle = dir.join("strings.heap");
+    fs::create_dir_all(obstacle.join("occupied")).expect("plant directory obstacle");
+
+    assert!(kg.save(dir).is_err(), "renaming onto a directory must fail");
+    fs::remove_dir_all(&obstacle).expect("clear obstacle");
+    kg.save(dir).expect("retry after the obstacle clears");
+
+    assert_eq!(
+      super::FileIdentity::of_path(&obstacle),
+      Some(staged_id),
+      "the retry must still rename the staged heap into place"
+    );
+    assert!(!staged.exists(), "the staged tmp must not be orphaned");
+    let loaded = Kg::load(dir).expect("reload");
+    assert_eq!(loaded.node_name(NodeId::new(1)), Some("alpha"));
   }
 }

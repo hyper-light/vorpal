@@ -4084,14 +4084,18 @@ fn ensure_ann(
     } else {
       sketch::SketchSidecar::build(&kg, index_dir, current).ok()
     };
-    if !abbrev::is_fresh(index_dir, current) {
-      abbrev::AbbrevTable::build(&kg, index_dir, current, sketch.as_ref())?;
-    }
+    let abbrev_heal = if abbrev::is_fresh(index_dir, current) {
+      Ok(())
+    } else {
+      abbrev::AbbrevTable::build(&kg, index_dir, current, sketch.as_ref()).map(drop)
+    };
     // The vector tier is current, but the lexical tier heals independently (it can be
-    // missing on indexes warmed by older builds, or after a partial cleanup).
+    // missing on indexes warmed by older builds, or after a partial cleanup) — including
+    // when the abbreviation heal failed, whose error is reported once postings are current.
     if !postings::postings_are_fresh(index_dir, current) {
       postings::build_postings(&kg, index_dir, current, sketch.as_ref())?;
     }
+    abbrev_heal?;
     if cancelled() {
       return Ok(WarmOutcome::Cancelled);
     }
@@ -15374,5 +15378,44 @@ pub fn detached_a(x: u32) -> u32 { x + 1 }
     assert_eq!(meaningful_parent_dir("include/linux/slab.h"), Some("linux"));
     assert_eq!(meaningful_parent_dir("src/main.rs"), None);
     assert_eq!(meaningful_parent_dir("main.rs"), None);
+  }
+
+  #[test]
+  fn fresh_ann_heals_postings_even_when_the_abbreviation_heal_fails() {
+    use std::fs;
+    unsafe { std::env::set_var("VORPAL_NO_AUTOWARM", "1") };
+    let base = std::env::temp_dir().join(format!("vorpal-fresh-ann-heal-{}", std::process::id()));
+    let src = base.join("src");
+    let out = base.join("index");
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&src).unwrap();
+    for i in 0..12 {
+      fs::write(
+        src.join(format!("m{i}.rs")),
+        format!("pub fn alpha_{i}() -> u32 {{ {i} }}\npub fn beta_{i}() -> u32 {{ {i} }}\n"),
+      )
+      .unwrap();
+    }
+    crate::build_index(&src, &out).unwrap();
+    crate::warm_ann(&out).unwrap();
+    let gen_dir = crate::resolve_index_dir(&out);
+    let stamp = crate::stamp_of(&vorpal_kg::Kg::load(&gen_dir).unwrap());
+    fs::remove_file(gen_dir.join("postings.bin")).unwrap();
+    fs::remove_file(gen_dir.join("abbrev.bin")).unwrap();
+    fs::create_dir_all(gen_dir.join("abbrev.bin").join("obstacle")).unwrap();
+
+    assert!(
+      crate::warm_ann(&out).is_err(),
+      "the abbreviation heal cannot persist over a directory"
+    );
+    assert!(
+      crate::postings::postings_are_fresh(&gen_dir, stamp),
+      "postings must heal although the abbreviation heal failed"
+    );
+
+    fs::remove_dir_all(gen_dir.join("abbrev.bin")).unwrap();
+    crate::warm_ann(&out).unwrap();
+    assert!(crate::abbrev::is_fresh(&gen_dir, stamp));
+    let _ = fs::remove_dir_all(&base);
   }
 }
