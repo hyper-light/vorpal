@@ -271,15 +271,35 @@ impl NodeIdMap {
 
   /// The dense table for bulk conversion (write paths): one O(nodes) fill, then O(1) per
   /// endpoint.
+  ///
+  /// The table fills in one contiguous id range per pool thread; each range applies every
+  /// file row in `by_start` order, so a later row wins on any overlap exactly as a serial
+  /// fill would. Panics when a file row runs past the last base, as indexing always did.
   fn dense_table(&self) -> &[(u64, u32)] {
     self.dense.get_or_init(|| {
+      use rayon::prelude::*;
       let total = self.bases.last().copied().unwrap_or(0) as usize;
+      assert!(
+        self
+          .by_start
+          .iter()
+          .all(|&(_, start, rows)| start + u64::from(rows) <= total as u64),
+        "file row past the last dense base"
+      );
       let mut table = vec![(u64::MAX, u32::MAX); total];
-      for &(key, start, rows) in &self.by_start {
-        for ordinal in 0..rows {
-          table[(start + u64::from(ordinal)) as usize] = (key, ordinal);
-        }
-      }
+      let ids_per_part = total.div_ceil(rayon::current_num_threads().max(1)).max(1);
+      table
+        .par_chunks_mut(ids_per_part)
+        .enumerate()
+        .for_each(|(part, out)| {
+          let lo = (part * ids_per_part) as u64;
+          let hi = lo + out.len() as u64;
+          for &(key, start, rows) in &self.by_start {
+            for id in start.max(lo)..(start + u64::from(rows)).min(hi) {
+              out[(id - lo) as usize] = (key, (id - start) as u32);
+            }
+          }
+        });
       table
     })
   }
@@ -1891,8 +1911,10 @@ pub(crate) fn write_names_index_pairs(dir: &Path, pairs: &[(u64, u64)]) -> io::R
       // write each as one bulk slice on LE hosts (byte-identical to the per-element
       // `to_le_bytes` loop it replaces — that loop did 2×n eight-byte `write_all`s); the
       // per-element form remains the portable path for big-endian targets.
-      let hashes: Vec<u64> = pairs.iter().map(|&(h, _)| h).collect();
-      let ids: Vec<u64> = pairs.iter().map(|&(_, i)| i).collect();
+      let (hashes, ids): (Vec<u64>, Vec<u64>) = {
+        use rayon::prelude::*;
+        pairs.par_iter().copied().unzip()
+      };
       if cfg!(target_endian = "little") {
         out.write_all(bytemuck::cast_slice(&hashes))?;
         out.write_all(bytemuck::cast_slice(&ids))?;
@@ -2168,4 +2190,34 @@ fn is_containment(e: EdgeType) -> bool {
     e.base(),
     EdgeType::DEFINES | EdgeType::HAS_METHOD | EdgeType::HAS_FIELD
   )
+}
+
+#[cfg(test)]
+mod node_id_map_tests {
+  use super::NodeIdMap;
+
+  /// Every dense id maps to its file row's `(key, ordinal)`; ids no row covers map to
+  /// nothing, and ids past the last base are out of range.
+  #[test]
+  fn locate_bulk_matches_file_rows_with_gaps() {
+    let map = NodeIdMap::from_parts(vec![0, 6, 13], vec![(70, 0, 3), (90, 5, 4), (40, 10, 3)]);
+    let expected: Vec<Option<(u64, u32)>> = vec![
+      Some((70, 0)),
+      Some((70, 1)),
+      Some((70, 2)),
+      None,
+      None,
+      Some((90, 0)),
+      Some((90, 1)),
+      Some((90, 2)),
+      Some((90, 3)),
+      None,
+      Some((40, 0)),
+      Some((40, 1)),
+      Some((40, 2)),
+      None,
+    ];
+    let got: Vec<Option<(u64, u32)>> = (0..14).map(|id| map.locate_bulk(id)).collect();
+    assert_eq!(got, expected);
+  }
 }
