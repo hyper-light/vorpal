@@ -50,11 +50,11 @@ unsafe extern "C" {
   );
   fn vorpal_pack_f32_to_f16_strip32(src: *const f32, m_rem: usize, k: usize, dst: *mut u16);
   fn vorpal_pack_f16_panel32(src: *const u16, n_rem: usize, k: usize, dst: *mut u16);
-  fn vorpal_sme2_f16f32_mstrip(
-    a_strip: *const u16,
+  fn vorpal_sme2_f16f32_shard(
+    a_strips: *const u16,
     b_panels: *const u16,
     k2_steps: usize,
-    m_rem: usize,
+    rows: usize,
     n_cols: usize,
     out: *mut f32,
     ldc: usize,
@@ -76,32 +76,7 @@ pub fn is_f16f32_available() -> bool {
 
 #[cfg(all(vorpal_has_sme2, target_os = "macos", target_arch = "aarch64"))]
 fn detect_f16f32_runtime() -> bool {
-  if !is_available() {
-    return false;
-  }
-  unsafe extern "C" {
-    fn sysctlbyname(
-      name: *const std::ffi::c_char,
-      oldp: *mut std::ffi::c_void,
-      oldlenp: *mut usize,
-      newp: *mut std::ffi::c_void,
-      newlen: usize,
-    ) -> std::ffi::c_int;
-  }
-  let name = c"hw.optional.arm.SME_F16F32";
-  let mut val: u32 = 0;
-  let mut len = std::mem::size_of::<u32>();
-  // SAFETY: `name` is NUL-terminated; `val` and `len` are valid locals for read-only sysctl.
-  let rc = unsafe {
-    sysctlbyname(
-      name.as_ptr(),
-      (&mut val as *mut u32).cast(),
-      &mut len,
-      std::ptr::null_mut(),
-      0,
-    )
-  };
-  rc == 0 && val != 0
+  is_available() && sysctl_u32("hw.optional.arm.SME_F16F32").is_some_and(|v| v != 0)
 }
 
 #[cfg(not(all(vorpal_has_sme2, target_os = "macos", target_arch = "aarch64")))]
@@ -111,29 +86,7 @@ fn detect_f16f32_runtime() -> bool {
 
 #[cfg(all(vorpal_has_sme2, target_os = "macos", target_arch = "aarch64"))]
 fn detect_runtime() -> bool {
-  unsafe extern "C" {
-    fn sysctlbyname(
-      name: *const std::ffi::c_char,
-      oldp: *mut std::ffi::c_void,
-      oldlenp: *mut usize,
-      newp: *mut std::ffi::c_void,
-      newlen: usize,
-    ) -> std::ffi::c_int;
-  }
-  let name = c"hw.optional.arm.FEAT_SME2";
-  let mut val: u32 = 0;
-  let mut len = std::mem::size_of::<u32>();
-  // SAFETY: `name` is NUL-terminated; `val` and `len` are valid locals for read-only sysctl.
-  let rc = unsafe {
-    sysctlbyname(
-      name.as_ptr(),
-      (&mut val as *mut u32).cast(),
-      &mut len,
-      std::ptr::null_mut(),
-      0,
-    )
-  };
-  if rc != 0 || val == 0 {
+  if !sysctl_u32("hw.optional.arm.FEAT_SME2").is_some_and(|v| v != 0) {
     return false;
   }
   // SAFETY: `FEAT_SME2` was verified non-zero by the kernel above.
@@ -417,11 +370,65 @@ pub(super) fn pack_f16_panels_32(
   }
 }
 
+/// Concurrent SME2 matrix units on this host. Apple silicon shares one SME unit among
+/// the cores of a cluster (cores sharing an L2), so this is the L2 cluster count summed
+/// over performance levels: `Σ hw.perflevel{i}.physicalcpu / hw.perflevel{i}.cpusperl2`.
+#[cfg(all(vorpal_has_sme2, target_os = "macos", target_arch = "aarch64"))]
+fn sme2_units() -> usize {
+  static UNITS: OnceLock<usize> = OnceLock::new();
+  *UNITS.get_or_init(|| {
+    let levels = sysctl_u32("hw.nperflevels").unwrap_or(1);
+    let clusters: u32 = (0..levels)
+      .filter_map(|lvl| {
+        let cores = sysctl_u32(&format!("hw.perflevel{lvl}.physicalcpu"))?;
+        let per_l2 = sysctl_u32(&format!("hw.perflevel{lvl}.cpusperl2"))?;
+        (per_l2 > 0).then(|| cores.div_ceil(per_l2))
+      })
+      .sum();
+    (clusters as usize).max(1)
+  })
+}
+
+#[cfg(all(vorpal_has_sme2, not(all(target_os = "macos", target_arch = "aarch64"))))]
+fn sme2_units() -> usize {
+  1
+}
+
+#[cfg(all(vorpal_has_sme2, target_os = "macos", target_arch = "aarch64"))]
+fn sysctl_u32(name: &str) -> Option<u32> {
+  unsafe extern "C" {
+    fn sysctlbyname(
+      name: *const std::ffi::c_char,
+      oldp: *mut std::ffi::c_void,
+      oldlenp: *mut usize,
+      newp: *mut std::ffi::c_void,
+      newlen: usize,
+    ) -> std::ffi::c_int;
+  }
+  let name = std::ffi::CString::new(name).ok()?;
+  let mut val: u32 = 0;
+  let mut len = std::mem::size_of::<u32>();
+  // SAFETY: `name` is NUL-terminated; `val` and `len` are valid locals for read-only sysctl.
+  let rc = unsafe {
+    sysctlbyname(
+      name.as_ptr(),
+      (&mut val as *mut u32).cast(),
+      &mut len,
+      std::ptr::null_mut(),
+      0,
+    )
+  };
+  (rc == 0 && len == std::mem::size_of::<u32>()).then_some(val)
+}
+
 /// Execute 4-ZA-tile (`32×32`) SME2 `FMOPA` FP16×FP16 → FP32 (`out[rows × rows_out] = X · Wᵀ`)
 /// against pre-packed 32-col F16 weight panels (`pack_f16_panels_32`).
 ///
+/// Rows split into one contiguous shard of 32-row strips per SME2 unit ([`sme2_units`]);
+/// each shard packs its strips and runs them inside a single streaming-mode entry.
 /// Every output element accumulates in strictly ascending `k` order (step 2) inside one
-/// `za32` tile, making the output 100% bitwise deterministic across any Rayon thread count.
+/// `za32` tile, making the output 100% bitwise deterministic across any shard or Rayon
+/// thread count.
 #[cfg(vorpal_has_sme2)]
 pub(super) fn gemm_f16f32_sme2_packed(
   x: &[f32],
@@ -436,53 +443,121 @@ pub(super) fn gemm_f16f32_sme2_packed(
   debug_assert_eq!(dim_in % 2, 0);
   let k2_steps = dim_in / 2;
   let strip_elems = k2_steps * 64;
-  let run_strip = |strip_idx: usize, out_strip: &mut [f32]| {
-    let r0 = strip_idx * 32;
-    let m_rem = out_strip.len() / rows_out;
+  let m_strips = rows.div_ceil(32);
+  let shards = sme2_units().min(m_strips).max(1);
+  let shard_rows = m_strips.div_ceil(shards) * 32;
+  let run_shard = |shard_idx: usize, out_shard: &mut [f32]| {
+    let r0 = shard_idx * shard_rows;
+    let shard_len = out_shard.len() / rows_out;
+    let strips = shard_len.div_ceil(32);
     thread_local! {
       static A_PACK: std::cell::RefCell<Vec<u16>> = const { std::cell::RefCell::new(Vec::new()) };
     }
     A_PACK.with(|cell| {
       let mut a_buf = cell.borrow_mut();
-      if a_buf.len() < strip_elems {
-        a_buf.resize(strip_elems, 0);
+      if a_buf.len() < strips * strip_elems {
+        a_buf.resize(strips * strip_elems, 0);
       }
-      // SAFETY: `x[r0*dim_in .. (r0+m_rem)*dim_in]` has `m_rem * dim_in` f32s; `a_buf` has
-      // `k2_steps * 64` u16s; `b_panels` covers `ceil(rows_out/32)` panels; `out_strip` has
-      // `m_rem * rows_out` f32s exclusively borrowed by this strip.
+      for s in 0..strips {
+        let m_rem = (shard_len - s * 32).min(32);
+        // SAFETY: rows `r0 + s*32 .. + m_rem` lie inside `x` (`rows * dim_in` f32s) and strip
+        // `s` of `a_buf` holds `k2_steps * 64` u16s.
+        unsafe {
+          vorpal_pack_f32_to_f16_strip32(
+            x.as_ptr().add((r0 + s * 32) * dim_in),
+            m_rem,
+            dim_in,
+            a_buf.as_mut_ptr().add(s * strip_elems),
+          );
+        }
+      }
+      // SAFETY: `a_buf` holds `strips` packed strips; `b_panels` covers `ceil(rows_out/32)`
+      // panels; `out_shard` has `shard_len * rows_out` f32s exclusively borrowed by this shard.
       unsafe {
-        vorpal_pack_f32_to_f16_strip32(
-          x.as_ptr().add(r0 * dim_in),
-          m_rem,
-          dim_in,
-          a_buf.as_mut_ptr(),
-        );
-        vorpal_sme2_f16f32_mstrip(
+        vorpal_sme2_f16f32_shard(
           a_buf.as_ptr(),
           b_panels.as_ptr(),
           k2_steps,
-          m_rem,
+          shard_len,
           rows_out,
-          out_strip.as_mut_ptr(),
+          out_shard.as_mut_ptr(),
           rows_out,
         );
       }
     });
   };
-  let m_strips = rows.div_ceil(32);
-  if m_strips <= 1 {
-    run_strip(0, out);
+  if shards == 1 {
+    run_shard(0, out);
   } else {
     out
-      .par_chunks_mut(32 * rows_out)
+      .par_chunks_mut(shard_rows * rows_out)
       .enumerate()
-      .for_each(|(strip_idx, out_strip)| run_strip(strip_idx, out_strip));
+      .for_each(|(shard_idx, out_shard)| run_shard(shard_idx, out_shard));
   }
 }
 
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  /// Exact IEEE binary16 bits for a nonzero normal `f32` that binary16 represents exactly.
+  #[cfg(vorpal_has_sme2)]
+  fn exact_f16_bits(v: f32) -> u16 {
+    if v == 0.0 {
+      return 0;
+    }
+    let b = v.to_bits();
+    let exp = ((b >> 23) & 0xff) as i32 - 127 + 15;
+    assert!((1..31).contains(&exp) && b & 0x1fff == 0, "{v} is not exact in binary16");
+    (((b >> 16) & 0x8000) as u16) | ((exp as u16) << 10) | (((b >> 13) & 0x3ff) as u16)
+  }
+
+  #[test]
+  fn sme2_f16_sharded_gemm_is_exact_and_thread_count_invariant_when_present() {
+    if !is_f16f32_available() {
+      return;
+    }
+    #[cfg(vorpal_has_sme2)]
+    {
+      // 209 rows = 6 full strips + a 17-row tail across several shards; 72 output columns
+      // end in a ragged 8-column tile. Operands are n/64 (exact in binary16) and every
+      // partial sum is a multiple of 2^-12 below 2^6, so f32 accumulation is exact in any
+      // order and an i64 dot product is an independent oracle.
+      let (rows, rows_out, dim_in) = (209usize, 72usize, 64usize);
+      let mut seed = 0x0F16_5A4D_2026_1130u64;
+      let mut next = || -> i64 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((seed >> 33) % 129) as i64 - 64
+      };
+      let xn: Vec<i64> = (0..rows * dim_in).map(|_| next()).collect();
+      let wn: Vec<i64> = (0..rows_out * dim_in).map(|_| next()).collect();
+      let x: Vec<f32> = xn.iter().map(|&n| n as f32 / 64.0).collect();
+      let raw: Vec<u8> = wn
+        .iter()
+        .flat_map(|&n| exact_f16_bits(n as f32 / 64.0).to_le_bytes())
+        .collect();
+      let mut panels = Vec::new();
+      pack_f16_panels_32(&raw, rows_out, dim_in, &mut panels);
+
+      let run = |threads: usize| -> Vec<f32> {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+        let mut out = vec![f32::NAN; rows * rows_out];
+        pool.install(|| gemm_f16f32_sme2_packed(&x, dim_in, &panels, rows_out, rows, &mut out));
+        out
+      };
+      let single = run(1);
+      let wide = run(rayon::current_num_threads().max(4));
+      for r in 0..rows {
+        for c in 0..rows_out {
+          let dot: i64 = (0..dim_in).map(|t| xn[r * dim_in + t] * wn[c * dim_in + t]).sum();
+          let want = dot as f32 / 4096.0;
+          let at = r * rows_out + c;
+          assert_eq!(single[at].to_bits(), want.to_bits(), "1-thread ({r}, {c})");
+          assert_eq!(wide[at].to_bits(), want.to_bits(), "N-thread ({r}, {c})");
+        }
+      }
+    }
+  }
 
   #[test]
   fn sme2_w8a8_matches_exact_scalar_i64_reference_when_present() {

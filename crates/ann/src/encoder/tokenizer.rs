@@ -116,7 +116,7 @@ impl WordPiece {
     let mut pieces = Vec::with_capacity(8);
     let mut probe = String::with_capacity(self.continuing_prefix.len() + 32);
     for_each_pre_token(&normalized, |word| {
-      self.word_pieces_with_scratch(word, &mut ids, &mut char_bounds, &mut pieces, &mut probe);
+      self.word_pieces(word, &mut ids, &mut char_bounds, &mut pieces, &mut probe);
     });
     ids.push(self.sep);
     ids
@@ -189,7 +189,7 @@ impl WordPiece {
 
   /// Greedy longest-match WordPiece: first piece bare, continuations prefixed;
   /// an unmatchable word (or one over the char cap) is one `[UNK]`.
-  fn word_pieces_with_scratch(
+  fn word_pieces(
     &self,
     word: &str,
     ids: &mut Vec<u32>,

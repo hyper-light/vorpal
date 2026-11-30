@@ -34,7 +34,9 @@
 //! on the same stamp / model / recipe pair continues at the recorded coverage. A new
 //! generation rebuilds (cross-generation carry is a recorded lead). An explicit
 //! cap (`--dense-budget-timeout`, `<root>/dense.budget`; human durations) ends a
-//! round early; `<root>/dense.channel = off` turns the channel off.
+//! round early: each window is trimmed to the rows the round's measured wall-clock
+//! rate finishes in the time left, so no embedded row is discarded;
+//! `<root>/dense.channel = off` turns the channel off.
 //!
 //! Batches are [`BATCH_SEQUENCES`] surfaces: the recorded sweep
 //! (examples/sweep_encoder.rs) saturates from 256 sequences on (1369 vs 1444
@@ -1470,6 +1472,7 @@ pub(crate) fn fill(
   let mut round_batches = 0usize;
   let mut round_tokens = 0u64;
   let mut round_embed_secs = 0.0f64;
+  let mut round_wall_secs = 0.0f64;
   let mut fastest_per_token = f64::INFINITY;
   let mut cursor = rows.len();
   let batch_token_budget = target_batch_tokens(dim);
@@ -1482,22 +1485,21 @@ pub(crate) fn fill(
   // token-budgeted micro-batches (<= `batch_token_budget` tokens, <= `BATCH_SEQUENCES` seqs),
   // and scatters back into exact `coverage_order`.
   let reads_source = builder.recipe().reads_source();
+  let out_of_time =
+    |started: &std::time::Instant| cap_secs.is_some_and(|cap| started.elapsed().as_secs_f64() >= cap);
   while cursor < referenced {
+    let win_started = std::time::Instant::now();
     let win_limit = if committed == 0 && round_batches < 2 {
       BATCH_SEQUENCES
     } else {
       BUCKET_WINDOW
     };
-    let win_end = (cursor + win_limit).min(referenced);
-    let win_ids = &order[cursor..win_end];
-    let win_len = win_ids.len();
-
-    let raw_pairs: Vec<(String, String)> = win_ids
+    let raw_pairs: Vec<(String, String)> = order[cursor..(cursor + win_limit).min(referenced)]
       .iter()
       .map(|&id| builder.prepare_raw_surface(kg, id))
       .collect();
 
-    let prepared: Vec<(u64, Option<Vec<u32>>, bool, bool)> = {
+    let mut prepared: Vec<(u64, Option<Vec<u32>>, bool, bool)> = {
       use rayon::prelude::*;
       let donor_ref = donor.as_ref();
       raw_pairs
@@ -1522,42 +1524,35 @@ pub(crate) fn fill(
         .collect()
     };
 
-    let mut win_hashes: Vec<u64> = Vec::with_capacity(win_len);
-    let mut win_tokens_vec: Vec<Vec<u32>> = Vec::with_capacity(win_len);
+    // Fit the window to the time left at this round's measured wall-clock rate (prepare +
+    // embed + scatter) so a capped fill never starts rows it cannot finish before the cap.
+    let fitted = match cap_secs {
+      Some(cap) if round_tokens > 0 => {
+        let tokens_left = (cap - round_started.elapsed().as_secs_f64()) * round_tokens as f64
+          / round_wall_secs.max(1e-9);
+        let keep = prefix_within_tokens(&prepared, tokens_left);
+        let fitted = keep < prepared.len();
+        prepared.truncate(keep);
+        fitted
+      }
+      _ => false,
+    };
+    let win_len = prepared.len();
     let mut win_scales = vec![0.0f32; win_len];
     let mut win_codes = vec![0i8; win_len * dim];
     let mut win_halves = vec![0u16; win_len * dim];
     // Miss entries: `(token_len, window_slot)` sorted for length-bucketed batching.
     let mut misses: Vec<(usize, usize)> = Vec::new();
-    let mut win_carried = 0u64;
-    let mut win_tokens = 0u64;
-    let mut fallbacks = 0usize;
-    let mut truncations = 0usize;
-
-    for (slot, (h, ids_opt, fb, tr)) in prepared.into_iter().enumerate() {
-      win_hashes.push(h);
-      if fb {
-        fallbacks += 1;
-      }
-      if tr {
-        truncations += 1;
-      }
+    for (slot, (h, ids_opt, _, _)) in prepared.iter().enumerate() {
       match ids_opt {
         None => {
-          if let Some((scale, codes, halves)) = donor.as_ref().and_then(|d| d.copy_by_hash(h)) {
+          if let Some((scale, codes, halves)) = donor.as_ref().and_then(|d| d.copy_by_hash(*h)) {
             win_scales[slot] = scale;
             win_codes[slot * dim..(slot + 1) * dim].copy_from_slice(codes);
             win_halves[slot * dim..(slot + 1) * dim].copy_from_slice(halves);
-            win_carried += 1;
           }
-          win_tokens_vec.push(Vec::new());
         }
-        Some(ids) => {
-          let tok_len = ids.len();
-          win_tokens += tok_len as u64;
-          misses.push((tok_len, slot));
-          win_tokens_vec.push(ids);
-        }
+        Some(ids) => misses.push((ids.len(), slot)),
       }
     }
 
@@ -1566,11 +1561,12 @@ pub(crate) fn fill(
     misses.sort_unstable();
     let batch_ranges = slice_token_batches(&misses, batch_token_budget, BATCH_SEQUENCES);
     let mut win_embed_secs = 0.0f64;
+    let mut win_embedded_tokens = 0u64;
     for range in batch_ranges {
       let chunk = &misses[range];
       let seq_slices: Vec<&[u32]> = chunk
         .iter()
-        .map(|&(_, slot)| win_tokens_vec[slot].as_slice())
+        .map(|&(_, slot)| prepared[slot].1.as_deref().unwrap_or(&[]))
         .collect();
       let chunk_tokens: u64 = chunk.iter().map(|&(t, _)| t as u64).sum();
       let batch_started = std::time::Instant::now();
@@ -1606,28 +1602,32 @@ pub(crate) fn fill(
       }
       round_batches += 1;
       win_embed_secs += elapsed;
+      win_embedded_tokens += chunk_tokens;
       if round_batches >= 2 && chunk_tokens > 0 {
         fastest_per_token = fastest_per_token.min(elapsed / chunk_tokens as f64);
         record.measured_s_per_token = fastest_per_token;
       }
     }
+    let win_end = cursor + win_len;
 
-    rows.ids.extend_from_slice(win_ids);
-    rows.hashes.extend_from_slice(&win_hashes);
+    rows.ids.extend_from_slice(&order[cursor..win_end]);
+    rows.hashes.extend(prepared.iter().map(|(h, ..)| *h));
     rows.scales.extend_from_slice(&win_scales);
     rows.codes.extend_from_slice(&win_codes);
     rows.halves.extend_from_slice(&win_halves);
-    record.surface_fallbacks += fallbacks as u64;
-    record.surface_truncations += truncations as u64;
-    record.carried_rows += win_carried;
-    record.covered_tokens += win_tokens;
+    record.surface_fallbacks += prepared.iter().filter(|(_, _, fb, _)| *fb).count() as u64;
+    record.surface_truncations += prepared.iter().filter(|(_, _, _, tr)| *tr).count() as u64;
+    record.carried_rows += prepared.iter().filter(|(_, ids, ..)| ids.is_none()).count() as u64;
+    record.covered_tokens +=
+      prepared.iter().filter_map(|(_, ids, ..)| ids.as_ref()).map(|ids| ids.len() as u64).sum::<u64>();
     record.fill_secs += win_embed_secs;
-    round_tokens += win_tokens;
+    round_tokens += win_embedded_tokens;
     round_embed_secs += win_embed_secs;
+    round_wall_secs += win_started.elapsed().as_secs_f64();
     cursor = win_end;
 
     let exhausted = cursor >= referenced;
-    let capped = cap_secs.is_some_and(|cap| round_started.elapsed().as_secs_f64() >= cap);
+    let capped = fitted || out_of_time(&round_started);
     let due = rows.len() - committed >= committed.max(2 * BATCH_SEQUENCES);
     if exhausted || capped || due {
       record.complete = exhausted;
@@ -1650,6 +1650,19 @@ pub(crate) fn fill(
     }
   }
   Ok(record)
+}
+
+/// Longest prefix of prepared window rows whose embedded tokens fit `token_budget`
+/// (carried rows embed nothing).
+fn prefix_within_tokens(prepared: &[(u64, Option<Vec<u32>>, bool, bool)], token_budget: f64) -> usize {
+  let mut used = 0.0f64;
+  prepared
+    .iter()
+    .position(|(_, ids, _, _)| {
+      used += ids.as_ref().map_or(0, Vec::len) as f64;
+      used > token_budget
+    })
+    .unwrap_or(prepared.len())
 }
 
 /// Header check without mapping: `(n, dim)` when the file carries this format
@@ -2268,5 +2281,22 @@ mod surface_tests {
     // A single oversized item (> budget) still makes progress as a 1-item batch.
     let huge = vec![(budget + 500, 0), (100, 1)];
     assert_eq!(slice_token_batches(&huge, budget, BATCH_SEQUENCES), vec![0..1, 1..2]);
+  }
+
+  #[test]
+  fn capped_window_keeps_the_longest_prefix_whose_tokens_fit() {
+    use super::prefix_within_tokens;
+    let row = |tokens: Option<usize>| (0u64, tokens.map(|n| vec![0u32; n]), false, false);
+    // Rows embed 10, 0 (carried), 5 and 20 tokens: cumulative 10, 10, 15, 35.
+    let window = vec![row(Some(10)), row(None), row(Some(5)), row(Some(20))];
+    assert_eq!(prefix_within_tokens(&window, 15.0), 3);
+    assert_eq!(prefix_within_tokens(&window, 14.9), 2);
+    assert_eq!(prefix_within_tokens(&window, 9.0), 0);
+    assert_eq!(prefix_within_tokens(&window, -1.0), 0);
+    assert_eq!(prefix_within_tokens(&window, 35.0), 4);
+    assert_eq!(prefix_within_tokens(&window, f64::INFINITY), 4);
+    // Carried rows cost nothing, so a carried-only window always fits.
+    let carried = vec![row(None), row(None)];
+    assert_eq!(prefix_within_tokens(&carried, 0.0), 2);
   }
 }
