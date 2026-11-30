@@ -4466,12 +4466,20 @@ pub(crate) fn build_retro_edges(
   anchors: &[f32],
   dim: usize,
 ) -> Result<vorpal_ann::retrofit::FunctionalEdges, String> {
+  use rayon::prelude::*;
   let n = ids.len();
   let chunk_count = n.div_ceil(RETRO_CHUNK_ROWS).max(1);
   let groups: Vec<usize> = (0..=chunk_count)
     .map(|chunk| (chunk * RETRO_CHUNK_ROWS).min(n))
     .collect();
-  build_retro_edges_grouped(kg, ids, anchors, dim, &groups)
+  let live: Vec<bool> = anchors
+    .par_chunks(dim)
+    .map(|row| row.iter().any(|v| *v != 0.0))
+    .collect();
+  let topology = RetroTopology::new(kg, ids, live, &groups);
+  let mut type_dot = [0.0f64; 256];
+  topology.add_type_dots(anchors, dim, &mut type_dot);
+  topology.into_edges(&type_dot)
 }
 
 /// Fixed row-chunk size of the edge builder's deterministic pass-1 fold (the
@@ -4490,184 +4498,238 @@ fn retro_edge_grade(raw: u16) -> Option<f32> {
   (grade >= vorpal_ingest::ResolutionGrade::Constrained).then_some(confidence as f32 / 100.0)
 }
 
-/// [`build_retro_edges`] with the pass-1 fold grouped by `groups` (row boundaries,
-/// `groups[0] = 0`, last = `ids.len()`): each group's per-type cosine sums accumulate
-/// in row order and fold in group order. A compacted row subset passes the boundaries
-/// of the FULL row space's fixed chunks, so its f64 sums repeat the full build's
-/// additions exactly (rows outside the subset carry no edges and add nothing).
-fn build_retro_edges_grouped(
-  kg: &Kg,
-  ids: &[u64],
-  anchors: &[f32],
-  dim: usize,
-  groups: &[usize],
-) -> Result<vorpal_ann::retrofit::FunctionalEdges, String> {
-  use rayon::prelude::*;
-  let n = ids.len();
-  let graph = kg.graph();
-  let mut row_of = vec![u32::MAX; kg.node_count()];
-  for (row, &id) in ids.iter().enumerate() {
-    row_of[id as usize] = row as u32;
+/// The retrofit's edge topology over a row space (positions into `ids`), with the
+/// pass-1 folds grouped by `groups` (row boundaries, `groups[0] = 0`, last =
+/// `ids.len()`): each group's per-type sums accumulate in row order and fold in group
+/// order. A compacted row subset passes the boundaries of the FULL row space's fixed
+/// chunks, so its f64 sums repeat the full build's additions exactly (rows outside
+/// the subset carry no edges and add nothing). Anchors enter only through `live` and
+/// the per-type dot sums, which [`RetroTopology::add_type_dots`] accumulates one
+/// component stripe at a time.
+struct RetroTopology<'a> {
+  kg: &'a Kg,
+  ids: &'a [u64],
+  row_of: Vec<u32>,
+  /// Rows whose anchor carries signal (any nonzero component).
+  live: Vec<bool>,
+  groups: &'a [usize],
+}
+
+impl<'a> RetroTopology<'a> {
+  fn new(kg: &'a Kg, ids: &'a [u64], live: Vec<bool>, groups: &'a [usize]) -> RetroTopology<'a> {
+    let mut row_of = vec![u32::MAX; kg.node_count()];
+    for (row, &id) in ids.iter().enumerate() {
+      row_of[id as usize] = row as u32;
+    }
+    RetroTopology {
+      kg,
+      ids,
+      row_of,
+      live,
+      groups,
+    }
   }
-  let graded = retro_edge_grade;
-  let live: Vec<bool> = anchors
-    .par_chunks(dim)
-    .map(|row| row.iter().any(|v| *v != 0.0))
-    .collect();
-  // Enumerate row `i`'s included edges: both directions of every directed edge, each
-  // undirected edge seen exactly once per endpoint (out view + in view), so degrees
-  // and CSR slices are entirely ROW-LOCAL — no cross-row writes, determinism by
-  // construction. `out_view` marks the out direction so per-type stats count each
-  // DIRECTED edge exactly once.
-  let each_included = |row: usize, f: &mut dyn FnMut(u32, u8, f32, bool)| {
-    if !live[row] {
+
+  fn chunk_rows(&self, chunk: usize) -> std::ops::Range<usize> {
+    self.groups[chunk]..self.groups[chunk + 1].min(self.ids.len())
+  }
+
+  /// Enumerate row `i`'s included edges: both directions of every directed edge, each
+  /// undirected edge seen exactly once per endpoint (out view + in view), so degrees
+  /// and CSR slices are entirely ROW-LOCAL — no cross-row writes, determinism by
+  /// construction. `out_view` marks the out direction so per-type stats count each
+  /// DIRECTED edge exactly once.
+  fn each_included(&self, row: usize, f: &mut dyn FnMut(u32, u8, f32, bool)) {
+    if !self.live[row] {
       return;
     }
-    let node = ids[row] as u32;
+    let graph = self.kg.graph();
+    let node = self.ids[row] as u32;
     for (slot, &target) in graph.out_targets(node).iter().enumerate() {
-      let neighbor = row_of[target as usize];
-      if neighbor == u32::MAX || !live[neighbor as usize] {
+      let neighbor = self.row_of[target as usize];
+      if neighbor == u32::MAX || !self.live[neighbor as usize] {
         continue;
       }
       let raw = graph.out_edge_types(node)[slot];
-      if let Some(grade) = graded(raw) {
+      if let Some(grade) = retro_edge_grade(raw) {
         f(neighbor, vorpal_kg::EdgeType(raw).base().0 as u8, grade, true);
       }
     }
     for (slot, &source) in graph.in_targets(node).iter().enumerate() {
-      let neighbor = row_of[source as usize];
-      if neighbor == u32::MAX || !live[neighbor as usize] {
+      let neighbor = self.row_of[source as usize];
+      if neighbor == u32::MAX || !self.live[neighbor as usize] {
         continue;
       }
       let raw = graph.in_edge_types(node)[slot];
-      if let Some(grade) = graded(raw) {
+      if let Some(grade) = retro_edge_grade(raw) {
         f(neighbor, vorpal_kg::EdgeType(raw).base().0 as u8, grade, false);
       }
     }
-  };
+  }
 
-  // Pass 1 — preliminary degrees + per-base-type anchor-cosine sums, per row group
-  // folded in group order (the crate-standard deterministic shape).
-  let chunk_count = groups.len().saturating_sub(1);
-  let partials: Vec<(Vec<u32>, [f64; 256], [u64; 256])> = (0..chunk_count)
-    .into_par_iter()
-    .map(|chunk| {
-      let start = groups[chunk];
-      let end = groups[chunk + 1].min(n);
-      let mut degrees = vec![0u32; end.saturating_sub(start)];
-      let mut dots = [0.0f64; 256];
-      let mut counts = [0u64; 256];
-      for row in start..end {
-        let own = &anchors[row * dim..(row + 1) * dim];
-        each_included(row, &mut |neighbor, base, _grade, out_view| {
-          degrees[row - start] += 1;
-          if out_view {
-            let other = &anchors[neighbor as usize * dim..(neighbor as usize + 1) * dim];
-            let mut dot = 0.0f64;
-            for (a, b) in own.iter().zip(other) {
-              dot += *a as f64 * *b as f64;
+  /// Add one component stripe's anchor dot products (`stripe` is `rows × width`,
+  /// row-major) to the per-base-type sums over included directed edges. With a single
+  /// full-width stripe the additions are exactly the whole-row cosine sums.
+  fn add_type_dots(&self, stripe: &[f32], width: usize, type_dot: &mut [f64; 256]) {
+    use rayon::prelude::*;
+    let chunk_count = self.groups.len().saturating_sub(1);
+    let partials: Vec<[f64; 256]> = (0..chunk_count)
+      .into_par_iter()
+      .map(|chunk| {
+        let mut dots = [0.0f64; 256];
+        for row in self.chunk_rows(chunk) {
+          let own = &stripe[row * width..(row + 1) * width];
+          self.each_included(row, &mut |neighbor, base, _grade, out_view| {
+            if out_view {
+              let other = &stripe[neighbor as usize * width..(neighbor as usize + 1) * width];
+              let mut dot = 0.0f64;
+              for (a, b) in own.iter().zip(other) {
+                dot += *a as f64 * *b as f64;
+              }
+              dots[base as usize] += dot;
             }
-            dots[base as usize] += dot;
-            counts[base as usize] += 1;
-          }
-        });
-      }
-      (degrees, dots, counts)
-    })
-    .collect();
-  let mut degree = Vec::with_capacity(n);
-  let mut type_dot = [0.0f64; 256];
-  let mut type_count = [0u64; 256];
-  for (chunk_degrees, dots, counts) in &partials {
-    degree.extend_from_slice(chunk_degrees);
-    for slot in 0..256 {
-      type_dot[slot] += dots[slot];
-      type_count[slot] += counts[slot];
-    }
-  }
-  // √(2m): each undirected edge contributed one degree per endpoint above.
-  let two_m: u64 = degree.iter().map(|&d| d as u64).sum();
-  if two_m == 0 {
-    return Ok(vorpal_ann::retrofit::FunctionalEdges {
-      offsets: vec![0; n + 1],
-      targets: Vec::new(),
-      weights: Vec::new(),
-      relation: Vec::new(),
-      outgoing: Vec::new(),
-    });
-  }
-  let hub_threshold = two_m.isqrt();
-  let hub: Vec<bool> = degree.iter().map(|&d| d as u64 > hub_threshold).collect();
-  let mut type_weight = [0.0f32; 256];
-  for slot in 0..256 {
-    if type_count[slot] > 0 {
-      type_weight[slot] = (type_dot[slot] / type_count[slot] as f64).max(0.0) as f32;
-    }
-  }
-
-  // Pass 2 — final degrees under the full rule set (hub endpoints and zero-weight
-  // relations drop), same deterministic chunk shape.
-  let final_partials: Vec<Vec<u32>> = (0..chunk_count)
-    .into_par_iter()
-    .map(|chunk| {
-      let start = groups[chunk];
-      let end = groups[chunk + 1].min(n);
-      let mut degrees = vec![0u32; end.saturating_sub(start)];
-      for row in start..end {
-        if hub[row] {
-          continue;
+          });
         }
-        each_included(row, &mut |neighbor, base, _grade, _| {
-          if !hub[neighbor as usize] && type_weight[base as usize] > 0.0 {
-            degrees[row - start] += 1;
-          }
-        });
+        dots
+      })
+      .collect();
+    for dots in &partials {
+      for slot in 0..256 {
+        type_dot[slot] += dots[slot];
       }
-      degrees
-    })
-    .collect();
-  let mut final_degree = Vec::with_capacity(n);
-  for chunk_degrees in &final_partials {
-    final_degree.extend_from_slice(chunk_degrees);
+    }
   }
 
-  let mut offsets = Vec::with_capacity(n + 1);
-  let mut total = 0u64;
-  offsets.push(0);
-  for &d in &final_degree {
-    total += d as u64;
-    offsets.push(total);
-  }
-  let mut targets = Vec::with_capacity(total as usize);
-  let mut weights = Vec::with_capacity(total as usize);
-  let mut relation_column = Vec::with_capacity(total as usize);
-  let mut outgoing = Vec::with_capacity(total as usize);
-  // Fill — serial (row-local slices are irregular; one linear pass over the edges is
-  // a small fraction of the sweeps that follow).
-  for row in 0..n {
-    if hub[row] {
-      continue;
-    }
-    let own_degree = final_degree[row] as f64;
-    each_included(row, &mut |neighbor, base, grade, out_view| {
-      let relation = type_weight[base as usize];
-      if hub[neighbor as usize] || relation <= 0.0 {
-        return;
+  /// The weighted CSR, given the per-base-type anchor dot sums over every stripe.
+  fn into_edges(self, type_dot: &[f64; 256]) -> Result<vorpal_ann::retrofit::FunctionalEdges, String> {
+    use rayon::prelude::*;
+    let n = self.ids.len();
+    let chunk_count = self.groups.len().saturating_sub(1);
+    let partials: Vec<(Vec<u32>, [u64; 256])> = (0..chunk_count)
+      .into_par_iter()
+      .map(|chunk| {
+        let rows = self.chunk_rows(chunk);
+        let start = rows.start;
+        let mut degrees = vec![0u32; rows.len()];
+        let mut counts = [0u64; 256];
+        for row in rows {
+          self.each_included(row, &mut |_neighbor, base, _grade, out_view| {
+            degrees[row - start] += 1;
+            if out_view {
+              counts[base as usize] += 1;
+            }
+          });
+        }
+        (degrees, counts)
+      })
+      .collect();
+    let mut degree = Vec::with_capacity(n);
+    let mut type_count = [0u64; 256];
+    for (chunk_degrees, counts) in &partials {
+      degree.extend_from_slice(chunk_degrees);
+      for slot in 0..256 {
+        type_count[slot] += counts[slot];
       }
-      let neighbor_degree = final_degree[neighbor as usize] as f64;
-      targets.push(neighbor);
-      weights.push(relation * grade / ((own_degree * neighbor_degree).sqrt() as f32));
-      relation_column.push(base);
-      outgoing.push(out_view);
-    });
+    }
+    drop(partials);
+    self.weighted_csr(&degree, type_dot, &type_count)
   }
-  Ok(vorpal_ann::retrofit::FunctionalEdges {
-    offsets,
-    targets,
-    weights,
-    relation: relation_column,
-    outgoing,
-  })
+
+  fn weighted_csr(
+    &self,
+    degree: &[u32],
+    type_dot: &[f64; 256],
+    type_count: &[u64; 256],
+  ) -> Result<vorpal_ann::retrofit::FunctionalEdges, String> {
+    use rayon::prelude::*;
+    let n = self.ids.len();
+    let groups = self.groups;
+    let chunk_count = groups.len().saturating_sub(1);
+    let each_included = |row: usize, f: &mut dyn FnMut(u32, u8, f32, bool)| self.each_included(row, f);
+    // √(2m): each undirected edge contributed one degree per endpoint above.
+    let two_m: u64 = degree.iter().map(|&d| d as u64).sum();
+    if two_m == 0 {
+      return Ok(vorpal_ann::retrofit::FunctionalEdges {
+        offsets: vec![0; n + 1],
+        targets: Vec::new(),
+        weights: Vec::new(),
+        relation: Vec::new(),
+        outgoing: Vec::new(),
+      });
+    }
+    let hub_threshold = two_m.isqrt();
+    let hub: Vec<bool> = degree.iter().map(|&d| d as u64 > hub_threshold).collect();
+    let mut type_weight = [0.0f32; 256];
+    for slot in 0..256 {
+      if type_count[slot] > 0 {
+        type_weight[slot] = (type_dot[slot] / type_count[slot] as f64).max(0.0) as f32;
+      }
+    }
+
+    // Pass 2 — final degrees under the full rule set (hub endpoints and zero-weight
+    // relations drop), same deterministic chunk shape.
+    let final_partials: Vec<Vec<u32>> = (0..chunk_count)
+      .into_par_iter()
+      .map(|chunk| {
+        let start = groups[chunk];
+        let end = groups[chunk + 1].min(n);
+        let mut degrees = vec![0u32; end.saturating_sub(start)];
+        for row in start..end {
+          if hub[row] {
+            continue;
+          }
+          each_included(row, &mut |neighbor, base, _grade, _| {
+            if !hub[neighbor as usize] && type_weight[base as usize] > 0.0 {
+              degrees[row - start] += 1;
+            }
+          });
+        }
+        degrees
+      })
+      .collect();
+    let mut final_degree = Vec::with_capacity(n);
+    for chunk_degrees in &final_partials {
+      final_degree.extend_from_slice(chunk_degrees);
+    }
+
+    let mut offsets = Vec::with_capacity(n + 1);
+    let mut total = 0u64;
+    offsets.push(0);
+    for &d in &final_degree {
+      total += d as u64;
+      offsets.push(total);
+    }
+    let mut targets = Vec::with_capacity(total as usize);
+    let mut weights = Vec::with_capacity(total as usize);
+    let mut relation_column = Vec::with_capacity(total as usize);
+    let mut outgoing = Vec::with_capacity(total as usize);
+    // Fill — serial (row-local slices are irregular; one linear pass over the edges is
+    // a small fraction of the sweeps that follow).
+    for row in 0..n {
+      if hub[row] {
+        continue;
+      }
+      let own_degree = final_degree[row] as f64;
+      each_included(row, &mut |neighbor, base, grade, out_view| {
+        let relation = type_weight[base as usize];
+        if hub[neighbor as usize] || relation <= 0.0 {
+          return;
+        }
+        let neighbor_degree = final_degree[neighbor as usize] as f64;
+        targets.push(neighbor);
+        weights.push(relation * grade / ((own_degree * neighbor_degree).sqrt() as f32));
+        relation_column.push(base);
+        outgoing.push(out_view);
+      });
+    }
+    Ok(vorpal_ann::retrofit::FunctionalEdges {
+      offsets,
+      targets,
+      weights,
+      relation: relation_column,
+      outgoing,
+    })
+  }
 }
 
 /// Which pairwise penalty the retrofit uses — BOTH forms ship (the plan's A/B
@@ -4754,6 +4816,142 @@ fn retrofit_learned_rows(
   })
 }
 
+/// The scratch law: a retrofit scratch file is checked against free space before it
+/// exists.
+fn check_scratch_space(scratch_dir: &Path, name: &str, bytes: usize) -> Result<(), String> {
+  #[cfg(unix)]
+  {
+    let available =
+      vorpal_mem::available_disk_bytes(scratch_dir).map_err(|e| format!("scratch space probe: {e}"))?;
+    if available < bytes as u64 {
+      return Err(format!(
+        "insufficient scratch space: retrofit region {name} needs {bytes} bytes, {available} available"
+      ));
+    }
+  }
+  #[cfg(not(unix))]
+  let _ = (scratch_dir, name, bytes);
+  Ok(())
+}
+
+/// Components per retrofit stripe: one 128 B cache line of f32 — the largest line among
+/// supported targets (Apple Silicon 128 B, x86-64 64 B), so every random neighbor read
+/// fetches only components the sweep uses, and the same on every host. The width must
+/// not depend on the machine: each stripe converges to its own floor, so a host-derived
+/// width would make the refined rows (and the tier) differ across machines.
+const RETROFIT_STRIPE_COMPONENTS: usize = 128 / std::mem::size_of::<f32>();
+
+/// A `rows × dim` f32 matrix held on disk as component stripes: stripe `s` is the file
+/// `anchors.<s>.f32` holding components `s·width .. min((s+1)·width, dim)` of every row,
+/// row-major. Written front to back once, then read one stripe at a time, so no pass
+/// holds more than one stripe of the matrix.
+struct AnchorStripes<'a> {
+  dir: &'a Path,
+  rows: usize,
+  dim: usize,
+  width: usize,
+}
+
+impl AnchorStripes<'_> {
+  fn count(&self) -> usize {
+    self.dim.div_ceil(self.width)
+  }
+
+  fn range(&self, stripe: usize) -> std::ops::Range<usize> {
+    let start = stripe * self.width;
+    start..(start + self.width).min(self.dim)
+  }
+
+  fn path(&self, stripe: usize) -> PathBuf {
+    self.dir.join(format!("anchors.{stripe}.f32"))
+  }
+
+  /// Embed `ids` (one row each, in order) in fixed blocks and append every block's
+  /// components to their stripe files. Returns which rows carry signal.
+  fn write(&self, ids: &[u64], embed: &(dyn Fn(u64, &mut [f32]) + Sync)) -> Result<Vec<bool>, String> {
+    use rayon::prelude::*;
+    use std::io::Write;
+    let mut files = (0..self.count())
+      .map(|stripe| {
+        let path = self.path(stripe);
+        fs::File::create(&path)
+          .map(io::BufWriter::new)
+          .map_err(|e| format!("creating {}: {e}", path.display()))
+      })
+      .collect::<Result<Vec<_>, String>>()?;
+    let mut live = Vec::with_capacity(ids.len());
+    let mut block = vec![0.0f32; RETRO_CHUNK_ROWS.min(ids.len()) * self.dim];
+    for chunk in ids.chunks(RETRO_CHUNK_ROWS) {
+      let rows = &mut block[..chunk.len() * self.dim];
+      rows
+        .par_chunks_mut(self.dim)
+        .zip(chunk.par_iter())
+        .for_each(|(values, &id)| embed(id, values));
+      for values in rows.chunks_exact(self.dim) {
+        live.push(values.iter().any(|v| *v != 0.0));
+        for (stripe, file) in files.iter_mut().enumerate() {
+          file
+            .write_all(bytemuck::cast_slice(&values[self.range(stripe)]))
+            .map_err(|e| format!("writing {}: {e}", self.path(stripe).display()))?;
+        }
+      }
+    }
+    for (stripe, file) in files.into_iter().enumerate() {
+      file
+        .into_inner()
+        .map_err(|e| format!("flushing {}: {}", self.path(stripe).display(), e.error()))?;
+    }
+    Ok(live)
+  }
+
+  /// One whole stripe, `rows × range(stripe).len()`.
+  fn read(&self, stripe: usize) -> Result<Vec<f32>, String> {
+    use std::io::Read;
+    let path = self.path(stripe);
+    let mut values = vec![0.0f32; self.rows * self.range(stripe).len()];
+    fs::File::open(&path)
+      .and_then(|mut file| file.read_exact(bytemuck::cast_slice_mut(&mut values)))
+      .map_err(|e| format!("reading {}: {e}", path.display()))?;
+    Ok(values)
+  }
+
+  /// The rows `keep` (ascending) of one stripe, packed into `out`
+  /// (`keep.len() × range(stripe).len()`), streaming the file in fixed row blocks.
+  fn gather(&self, stripe: usize, keep: &[usize], out: &mut [f32]) -> Result<(), String> {
+    use std::io::Read;
+    let width = self.range(stripe).len();
+    let path = self.path(stripe);
+    let mut file = fs::File::open(&path).map_err(|e| format!("opening {}: {e}", path.display()))?;
+    let mut block = vec![0.0f32; RETRO_CHUNK_ROWS.min(self.rows) * width];
+    let (mut first, mut next) = (0usize, 0usize);
+    while next < keep.len() && first < self.rows {
+      let rows = RETRO_CHUNK_ROWS.min(self.rows - first);
+      let block = &mut block[..rows * width];
+      file
+        .read_exact(bytemuck::cast_slice_mut(block))
+        .map_err(|e| format!("reading {}: {e}", path.display()))?;
+      while next < keep.len() && keep[next] < first + rows {
+        let local = keep[next] - first;
+        out[next * width..(next + 1) * width].copy_from_slice(&block[local * width..(local + 1) * width]);
+        next += 1;
+      }
+      first += rows;
+    }
+    if next != keep.len() {
+      return Err(format!("{}: kept row beyond the stripe's {} rows", path.display(), self.rows));
+    }
+    Ok(())
+  }
+
+  fn remove(&self) -> Result<(), String> {
+    for stripe in 0..self.count() {
+      let path = self.path(stripe);
+      fs::remove_file(&path).map_err(|e| format!("removing {}: {e}", path.display()))?;
+    }
+    Ok(())
+  }
+}
+
 /// The Stage-2 solve over the ACTIVE subgraph. Topology first: only rows touching a
 /// grade-passing edge are embedded (a compacted candidate matrix), the edges build over
 /// them with the full row space's fold grouping, and the solver runs on the rows that
@@ -4767,7 +4965,6 @@ fn retrofit_active_rows(
   dim: usize,
   embed: &(dyn Fn(u64, &mut [f32]) + Sync),
 ) -> Result<RetrofittedRows, String> {
-  use rayon::prelude::*;
   let ids = semantic_row_ids(kg);
   let n = ids.len();
   if n == 0 || dim == 0 {
@@ -4782,16 +4979,7 @@ fn retrofit_active_rows(
     let bytes = rows
       .checked_mul(row_bytes)
       .ok_or_else(|| "region size overflow".to_string())?;
-    #[cfg(unix)]
-    {
-      let available = vorpal_mem::available_disk_bytes(scratch_dir)
-        .map_err(|e| format!("scratch space probe: {e}"))?;
-      if available < bytes as u64 {
-        return Err(format!(
-          "insufficient scratch space: retrofit region {name} needs {bytes} bytes, {available} available"
-        ));
-      }
-    }
+    check_scratch_space(scratch_dir, name, bytes)?;
     vorpal_mem::ScratchMmap::create(&scratch_dir.join(name), bytes, access)
       .map_err(|e| format!("scratch region {name}: {e}"))
   };
@@ -4815,19 +5003,34 @@ fn retrofit_active_rows(
       dim,
     });
   }
-  let mut candidates = region("candidates.f32", origin.len(), vorpal_mem::AccessPattern::Random)?;
-  scratch_rows_mut(&mut candidates)?
-    .par_chunks_mut(dim)
-    .enumerate()
-    .for_each(|(row, values)| embed(candidate_ids[row], values));
-  vorpal_kg::phase_stamp("retrofit: anchors embedded");
-  let candidate_edges = build_retro_edges_grouped(
-    kg,
-    &candidate_ids,
-    scratch_rows(&candidates)?,
+  // The diagonal functional maps and the nudge's norm preservation couple a row's
+  // components, so those forms solve whole rows (one stripe).
+  let whole_rows = RETROFIT_FORM != RetrofitForm::Identity || active_nudge_scale().is_some();
+  let stripes = AnchorStripes {
+    dir: scratch_dir,
+    rows: origin.len(),
     dim,
-    &origin_row_groups(&origin),
-  )?;
+    width: if whole_rows {
+      dim
+    } else {
+      RETROFIT_STRIPE_COMPONENTS.min(dim)
+    },
+  };
+  check_scratch_space(scratch_dir, "anchor stripes", origin.len().saturating_mul(row_bytes))?;
+  let live = stripes.write(&candidate_ids, embed)?;
+  vorpal_kg::phase_stamp(&format!(
+    "retrofit: anchors embedded into {} stripe(s) of {} components",
+    stripes.count(),
+    stripes.width
+  ));
+  let groups = origin_row_groups(&origin);
+  let topology = RetroTopology::new(kg, &candidate_ids, live, &groups);
+  let mut type_dot = [0.0f64; 256];
+  for stripe in 0..stripes.count() {
+    topology.add_type_dots(&stripes.read(stripe)?, stripes.range(stripe).len(), &mut type_dot);
+  }
+  let candidate_edges = topology.into_edges(&type_dot)?;
+  drop(groups);
   drop(candidate_ids);
   let kept: Vec<usize> = (0..origin.len())
     .filter(|&row| candidate_edges.offsets[row + 1] > candidate_edges.offsets[row])
@@ -4842,53 +5045,66 @@ fn retrofit_active_rows(
   drop(kept_of);
   vorpal_kg::phase_stamp(&format!("retrofit: edges assembled, {} active rows", kept.len()));
   if kept.is_empty() {
-    release(candidates, "candidates.f32")?;
+    stripes.remove()?;
     return Ok(RetrofittedRows {
       refined: None,
       active_of,
       dim,
     });
   }
-  // Q is swept sequentially every sweep; the X double-buffer is read by NEIGHBOR
-  // index — random — in alternating roles.
-  let mut anchors = region("q.f32", kept.len(), vorpal_mem::AccessPattern::Sequential)?;
-  {
-    let source = scratch_rows(&candidates)?;
-    scratch_rows_mut(&mut anchors)?
-      .par_chunks_mut(dim)
-      .zip(kept.par_iter())
-      .for_each(|(values, &row)| values.copy_from_slice(&source[row * dim..(row + 1) * dim]));
-  }
-  release(candidates, "candidates.f32")?;
-  drop(kept);
-  let mut refined = region("a.f32", edges.offsets.len() - 1, vorpal_mem::AccessPattern::Random)?;
-  let mut spare = region("b.f32", edges.offsets.len() - 1, vorpal_mem::AccessPattern::Random)?;
-  refined.as_mut_bytes().copy_from_slice(anchors.as_bytes());
-  let report = {
-    let anchor_rows = scratch_rows(&anchors)?;
-    let x = scratch_rows_mut(&mut refined)?;
-    let next = scratch_rows_mut(&mut spare)?;
-    match RETROFIT_FORM {
-      RetrofitForm::Identity => {
-        // The identity penalty ignores direction and relation ids: fold to the
-        // plain weighted CSR (a column move, not a copy).
-        let identity_edges = vorpal_ann::retrofit::RetroEdges {
-          offsets: edges.offsets.clone(),
-          targets: edges.targets.clone(),
-          weights: edges.weights.clone(),
-        };
-        vorpal_ann::retrofit::retrofit_into(anchor_rows, x, next, dim, &identity_edges)?
-      }
-      RetrofitForm::Functional => {
-        let maps = vorpal_ann::retrofit::fit_diagonal_maps(anchor_rows, dim, &edges)?;
-        vorpal_kg::phase_stamp(&format!(
-          "retrofit: {} relations fitted diagonal maps",
-          maps.iter().flatten().count()
-        ));
-        vorpal_ann::retrofit::retrofit_functional_into(anchor_rows, x, next, dim, &edges, &maps)?
-      }
-    }
+  // The identity penalty ignores direction and relation ids: the plain weighted CSR.
+  let identity_edges = || vorpal_ann::retrofit::RetroEdges {
+    offsets: edges.offsets.clone(),
+    targets: edges.targets.clone(),
+    weights: edges.weights.clone(),
   };
+  // The X iterates are read by NEIGHBOR index — random.
+  let mut refined = region("a.f32", kept.len(), vorpal_mem::AccessPattern::Random)?;
+  let mut whole = None;
+  use rayon::prelude::*;
+  let report = if whole_rows {
+    let mut anchors = region("q.f32", kept.len(), vorpal_mem::AccessPattern::Sequential)?;
+    stripes.gather(0, &kept, scratch_rows_mut(&mut anchors)?)?;
+    stripes.remove()?;
+    let mut spare = region("b.f32", kept.len(), vorpal_mem::AccessPattern::Random)?;
+    refined.as_mut_bytes().copy_from_slice(anchors.as_bytes());
+    let report = {
+      let anchor_rows = scratch_rows(&anchors)?;
+      let x = scratch_rows_mut(&mut refined)?;
+      let next = scratch_rows_mut(&mut spare)?;
+      match RETROFIT_FORM {
+        RetrofitForm::Identity => vorpal_ann::retrofit::retrofit_into(anchor_rows, x, next, dim, &identity_edges())?,
+        RetrofitForm::Functional => {
+          let maps = vorpal_ann::retrofit::fit_diagonal_maps(anchor_rows, dim, &edges)?;
+          vorpal_kg::phase_stamp(&format!(
+            "retrofit: {} relations fitted diagonal maps",
+            maps.iter().flatten().count()
+          ));
+          vorpal_ann::retrofit::retrofit_functional_into(anchor_rows, x, next, dim, &edges, &maps)?
+        }
+      }
+    };
+    whole = Some((anchors, spare));
+    report
+  } else {
+    let out = scratch_rows_mut(&mut refined)?;
+    let report = vorpal_ann::retrofit::retrofit_striped(
+      dim,
+      stripes.width,
+      &identity_edges(),
+      |range, anchors| stripes.gather(range.start / stripes.width, &kept, anchors),
+      |range, solved| {
+        out
+          .par_chunks_mut(dim)
+          .zip(solved.par_chunks(range.len()))
+          .for_each(|(row, values)| row[range.start..range.end].copy_from_slice(values));
+        Ok(())
+      },
+    )?;
+    stripes.remove()?;
+    report
+  };
+  drop(kept);
   vorpal_kg::phase_stamp(&format!(
     "retrofit({}): {} sweeps, Ψ {:.6e} → {:.6e}, {} edges",
     RETROFIT_FORM.label(),
@@ -4901,20 +5117,17 @@ fn retrofit_active_rows(
   // retrofit's own median displacement, refined → spare, then adopted back. A zero
   // median (retrofit moved nothing) skips the stage and says so. Edgeless rows never
   // move, so the moved-row median over the active rows is the full-space median.
-  if let Some(scale) = active_nudge_scale() {
+  if let Some(scale) = active_nudge_scale()
+    && let Some((anchors, spare)) = whole.as_mut()
+  {
     let (median, gamma, moved) = {
-      let anchor_rows = scratch_rows(&anchors)?;
+      let anchor_rows = scratch_rows(anchors)?;
       let x2 = scratch_rows(&refined)?;
       let median = vorpal_ann::retrofit::median_displacement(anchor_rows, x2, dim)?;
       if median > 0.0 {
         let gamma = scale * median;
-        let out = scratch_rows_mut(&mut spare)?;
-        let nudge_edges = vorpal_ann::retrofit::RetroEdges {
-          offsets: edges.offsets.clone(),
-          targets: edges.targets.clone(),
-          weights: edges.weights.clone(),
-        };
-        let nudge = vorpal_ann::retrofit::nudge_into(x2, out, dim, &nudge_edges, gamma)?;
+        let out = scratch_rows_mut(spare)?;
+        let nudge = vorpal_ann::retrofit::nudge_into(x2, out, dim, &identity_edges(), gamma)?;
         (median, gamma, nudge.moved)
       } else {
         (0.0, 0.0, 0)
@@ -4929,8 +5142,10 @@ fn retrofit_active_rows(
       vorpal_kg::phase_stamp("retrofit: nudge skipped (zero median displacement)");
     }
   }
-  release(anchors, "q.f32")?;
-  release(spare, "b.f32")?;
+  if let Some((anchors, spare)) = whole {
+    release(anchors, "q.f32")?;
+    release(spare, "b.f32")?;
+  }
   Ok(RetrofittedRows {
     refined: Some(refined),
     active_of,
@@ -11701,25 +11916,87 @@ pub fn report_disk_usage(bytes: u64) -> u64 { bytes / 1024 }
       let rows = pool
         .install(|| super::retrofit_active_rows(&kg, &base.join("scratch"), dim, &embed))
         .unwrap();
-      let (mut active, mut anchored) = (0, 0);
-      for row in 0..n {
-        let want: Vec<u32> = expected[row * dim..(row + 1) * dim].iter().map(|v| v.to_bits()).collect();
-        let got: Vec<u32> = match rows.refined_row(row) {
-          Some(values) => {
-            active += 1;
-            values.iter().map(|v| v.to_bits()).collect()
-          }
-          None => {
-            anchored += 1;
-            anchors[row * dim..(row + 1) * dim].iter().map(|v| v.to_bits()).collect()
-          }
-        };
-        assert_eq!(got, want, "row {row} at {threads} threads");
-      }
-      assert!(active > 0 && anchored > 0, "need both active ({active}) and anchored ({anchored}) rows");
+      assert_rows_match(&rows, &expected, &anchors, dim, threads);
       rows.delete().unwrap();
     }
+
+    // Wider than one stripe: streamed in three component stripes, the last narrower.
+    // Oracle: the same striped solve over the FULL row space, its edge weights summed
+    // stripe by stripe in memory.
+    let width = super::RETROFIT_STRIPE_COMPONENTS;
+    let dim = 2 * width + width / 2;
+    let mut anchors = vec![0.0f32; n * dim];
+    for (row, values) in anchors.chunks_mut(dim).enumerate() {
+      embed(ids[row], values);
+    }
+    let stripe_of = |range: std::ops::Range<usize>| -> Vec<f32> {
+      anchors.chunks(dim).flat_map(|row| row[range.clone()].iter().copied()).collect()
+    };
+    let groups: Vec<usize> = (0..=n.div_ceil(super::RETRO_CHUNK_ROWS))
+      .map(|chunk| (chunk * super::RETRO_CHUNK_ROWS).min(n))
+      .collect();
+    let live = anchors.chunks(dim).map(|row| row.iter().any(|v| *v != 0.0)).collect();
+    let topology = super::RetroTopology::new(&kg, &ids, live, &groups);
+    let mut type_dot = [0.0f64; 256];
+    for start in (0..dim).step_by(width) {
+      let range = start..(start + width).min(dim);
+      topology.add_type_dots(&stripe_of(range.clone()), range.len(), &mut type_dot);
+    }
+    let full_edges = topology.into_edges(&type_dot).unwrap();
+    let identity = vorpal_ann::retrofit::RetroEdges {
+      offsets: full_edges.offsets.clone(),
+      targets: full_edges.targets.clone(),
+      weights: full_edges.weights.clone(),
+    };
+    let mut expected = vec![f32::NAN; n * dim];
+    vorpal_ann::retrofit::retrofit_striped(
+      dim,
+      width,
+      &identity,
+      |range, out| {
+        out.copy_from_slice(&stripe_of(range));
+        Ok(())
+      },
+      |range, solved| {
+        for (row, values) in expected.chunks_mut(dim).zip(solved.chunks(range.len())) {
+          row[range.clone()].copy_from_slice(values);
+        }
+        Ok(())
+      },
+    )
+    .unwrap();
+    assert_ne!(expected, anchors, "the striped solve must move rows for the comparison to bite");
+    for threads in [1, 4] {
+      let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+      let rows = pool
+        .install(|| super::retrofit_active_rows(&kg, &base.join("scratch"), dim, &embed))
+        .unwrap();
+      assert_rows_match(&rows, &expected, &anchors, dim, threads);
+      rows.delete().unwrap();
+      let leftovers: Vec<_> = fs::read_dir(base.join("scratch")).unwrap().flatten().map(|e| e.file_name()).collect();
+      assert!(leftovers.is_empty(), "stripe files must be removed: {leftovers:?}");
+    }
     let _ = fs::remove_dir_all(&base);
+  }
+
+  fn assert_rows_match(rows: &super::RetrofittedRows, expected: &[f32], anchors: &[f32], dim: usize, threads: usize) {
+    let n = anchors.len() / dim;
+    let (mut active, mut anchored) = (0, 0);
+    for row in 0..n {
+      let want: Vec<u32> = expected[row * dim..(row + 1) * dim].iter().map(|v| v.to_bits()).collect();
+      let got: Vec<u32> = match rows.refined_row(row) {
+        Some(values) => {
+          active += 1;
+          values.iter().map(|v| v.to_bits()).collect()
+        }
+        None => {
+          anchored += 1;
+          anchors[row * dim..(row + 1) * dim].iter().map(|v| v.to_bits()).collect()
+        }
+      };
+      assert_eq!(got, want, "row {row} at {threads} threads, dim {dim}");
+    }
+    assert!(active > 0 && anchored > 0, "need both active ({active}) and anchored ({anchored}) rows");
   }
 
   /// Across many full-space row chunks, the candidate-compacted edge build must
@@ -11790,8 +12067,11 @@ pub fn report_disk_usage(bytes: u64) -> u64 { bytes / 1024 }
       .collect();
     let groups = super::origin_row_groups(&origin);
     assert!(groups.len() > 3, "candidates must span several full-space chunks");
-    let compact =
-      super::build_retro_edges_grouped(&kg, &candidate_ids, &candidate_anchors, dim, &groups).unwrap();
+    let live = candidate_anchors.chunks(dim).map(|row| row.iter().any(|v| *v != 0.0)).collect();
+    let topology = super::RetroTopology::new(&kg, &candidate_ids, live, &groups);
+    let mut type_dot = [0.0f64; 256];
+    topology.add_type_dots(&candidate_anchors, dim, &mut type_dot);
+    let compact = topology.into_edges(&type_dot).unwrap();
     assert!(!full.targets.is_empty(), "the corpus must carry retrofit edges");
     assert!(origin.len() < n, "some rows must sit outside the candidate set");
     let mut candidate = vec![false; n];

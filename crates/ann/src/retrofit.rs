@@ -220,24 +220,30 @@ fn prefetch_row(m: &[f32], i: usize, dim: usize) {
   }
 }
 
+/// The fixed inputs of one solve — everything but the iterate. `anchors` is `n × dim`
+/// row-major over the edges' row space; rows with `clamped[i]` stay at their anchors.
+struct Problem<'a> {
+  anchors: &'a [f32],
+  dim: usize,
+  edges: &'a RetroEdges,
+  clamped: Option<&'a [bool]>,
+  alpha: f64,
+}
+
 /// One Chebyshev-extrapolated Jacobi sweep (Golub & Varga 1961): computes
 /// `X_{k+1}[i] = ω · (J_i(X_k) − X_{k-1}[i]) + X_{k-1}[i]` directly in-place over
 /// `prev_and_next` (which enters holding `X_{k-1}` and exits holding `X_{k+1}`), using
 /// ZERO extra working buffer. Rows are independent and write-disjoint → bit-identical
 /// at any thread count. With `settled`, `prev_and_next` already holds the anchor on every
 /// clamped or edgeless row (an earlier sweep wrote it there), so those rows are skipped.
-#[allow(clippy::too_many_arguments)]
-fn sweep_chebyshev(
-  x: &[f32],
-  anchors: &[f32],
-  dim: usize,
-  edges: &RetroEdges,
-  clamped: Option<&[bool]>,
-  alpha: f64,
-  omega: f64,
-  settled: bool,
-  prev_and_next: &mut [f32],
-) {
+fn sweep_chebyshev(problem: &Problem, x: &[f32], omega: f64, settled: bool, prev_and_next: &mut [f32]) {
+  let Problem {
+    anchors,
+    dim,
+    edges,
+    clamped,
+    alpha,
+  } = *problem;
   prev_and_next
     .par_chunks_mut(dim)
     .enumerate()
@@ -280,17 +286,14 @@ fn sweep_chebyshev(
 
 /// Plain Jacobi sweep parameterized by optional `clamped` mask and `alpha` weight. With
 /// `settled`, `next` already holds the anchor on every clamped or edgeless row.
-#[allow(clippy::too_many_arguments)]
-fn sweep_masked(
-  x: &[f32],
-  anchors: &[f32],
-  dim: usize,
-  edges: &RetroEdges,
-  clamped: Option<&[bool]>,
-  alpha: f64,
-  settled: bool,
-  next: &mut [f32],
-) {
+fn sweep_masked(problem: &Problem, x: &[f32], settled: bool, next: &mut [f32]) {
+  let Problem {
+    anchors,
+    dim,
+    edges,
+    clamped,
+    alpha,
+  } = *problem;
   next
     .par_chunks_mut(dim)
     .enumerate()
@@ -333,15 +336,14 @@ fn sweep_masked(
 /// `Σ_{i free} α·‖xᵢ − qᵢ‖² + Σ_{(i,j)} ½ wᵢⱼ·‖xᵢ − xⱼ‖²`. With `edgeless_at_anchor`
 /// (true of any matrix a sweep wrote), every edgeless row equals its anchor bit-for-bit,
 /// so its term is exactly `+0.0` and the row is skipped without changing the sum.
-fn psi_masked(
-  x: &[f32],
-  anchors: &[f32],
-  dim: usize,
-  edges: &RetroEdges,
-  clamped: Option<&[bool]>,
-  alpha: f64,
-  edgeless_at_anchor: bool,
-) -> f64 {
+fn psi_masked(problem: &Problem, x: &[f32], edgeless_at_anchor: bool) -> f64 {
+  let Problem {
+    anchors,
+    dim,
+    edges,
+    clamped,
+    alpha,
+  } = *problem;
   const CHUNK_ROWS: usize = 4096;
   let partials: Vec<f64> = x
     .par_chunks(CHUNK_ROWS * dim)
@@ -420,10 +422,21 @@ fn retrofit_core(
     return Err(format!("retrofit: clamped mask len {} ≠ {n} rows", mask.len()));
   }
   edges.validate(n)?;
+  let problem = Problem {
+    anchors,
+    dim,
+    edges,
+    clamped,
+    alpha,
+  };
+  solve(&problem, gershgorin_rho(edges, clamped, alpha), x, next)
+}
 
-  let initial_psi = psi_masked(x, anchors, dim, edges, clamped, alpha, false);
+/// The solver loop over a validated [`Problem`], with `rho` its Gershgorin bound.
+/// `x` enters holding X₀ and always ends holding the refined matrix.
+fn solve(problem: &Problem, rho: f64, x: &mut [f32], next: &mut [f32]) -> Result<RetrofitReport, String> {
+  let initial_psi = psi_masked(problem, x, false);
   let floor = initial_psi * f32::EPSILON as f64;
-  let rho = gershgorin_rho(edges, clamped, alpha);
   let rho_sq = rho * rho;
   let mut use_cheb = rho > 1e-6;
   let mut omega = 1.0f64;
@@ -437,11 +450,11 @@ fn retrofit_core(
   let (mut current, mut scratch) = (x, next);
   loop {
     let current_psi = if sweeps == 0 || !use_cheb {
-      sweep_masked(current, anchors, dim, edges, clamped, alpha, settled(sweeps), scratch);
+      sweep_masked(problem, current, settled(sweeps), scratch);
       std::mem::swap(&mut current, &mut scratch);
       in_next = !in_next;
       sweeps += 1;
-      let p = psi_masked(current, anchors, dim, edges, clamped, alpha, true);
+      let p = psi_masked(problem, current, true);
       if p > previous_psi {
         return Err(format!(
           "retrofit: Ψ increased at sweep {sweeps} ({previous_psi} → {p})"
@@ -455,18 +468,8 @@ fn retrofit_core(
       } else {
         1.0 / (1.0 - 0.25 * rho_sq * omega)
       };
-      sweep_chebyshev(
-        current,
-        anchors,
-        dim,
-        edges,
-        clamped,
-        alpha,
-        omega,
-        settled(sweeps),
-        scratch,
-      );
-      let cand_psi = psi_masked(scratch, anchors, dim, edges, clamped, alpha, true);
+      sweep_chebyshev(problem, current, omega, settled(sweeps), scratch);
+      let cand_psi = psi_masked(problem, scratch, true);
       if cand_psi <= previous_psi {
         std::mem::swap(&mut current, &mut scratch);
         in_next = !in_next;
@@ -476,11 +479,11 @@ fn retrofit_core(
         // Extrapolated step overshot near machine floor; `current` STILL holds X_k.
         // Fall back to a proven-descent plain Jacobi step and finish with Jacobi.
         use_cheb = false;
-        sweep_masked(current, anchors, dim, edges, clamped, alpha, true, scratch);
+        sweep_masked(problem, current, true, scratch);
         std::mem::swap(&mut current, &mut scratch);
         in_next = !in_next;
         sweeps += 1;
-        let p = psi_masked(current, anchors, dim, edges, clamped, alpha, true);
+        let p = psi_masked(problem, current, true);
         if p > previous_psi {
           return Err(format!(
             "retrofit: Ψ increased at sweep {sweeps} ({previous_psi} → {p})"
@@ -563,6 +566,68 @@ pub fn retrofit_in_ram(
   let mut next = vec![0.0f32; anchors.len()];
   let report = retrofit_into(anchors, &mut x, &mut next, dim, edges)?;
   Ok((x, report))
+}
+
+/// [`retrofit_into`] solved one component stripe at a time, so the three working
+/// matrices are `n × width` instead of `n × dim`. The identity penalty couples rows,
+/// never components: a sweep updates component `d` of a row from component `d` of its
+/// anchor and neighbors alone, and Ψ is a sum over components. Each stripe is therefore
+/// a complete instance of the same objective, solved by the same sweeps to its own
+/// `ε₃₂·Ψ_s,0` floor — so the stripe floors sum to at most `ε₃₂·Ψ₀`, the full solve's.
+/// With `width ≥ dim` the single stripe is exactly [`retrofit_into`].
+///
+/// Stripes run over ascending component ranges `[start, start + width)` (the last may
+/// be narrower). `load(range, out)` fills `out` (`n × range.len()`, row-major) with the
+/// anchor components in `range`; `store(range, refined)` receives that stripe's refined
+/// components in the same layout. The report sums Ψ over stripes and carries the
+/// largest stripe sweep count.
+pub fn retrofit_striped(
+  dim: usize,
+  width: usize,
+  edges: &RetroEdges,
+  mut load: impl FnMut(std::ops::Range<usize>, &mut [f32]) -> Result<(), String>,
+  mut store: impl FnMut(std::ops::Range<usize>, &[f32]) -> Result<(), String>,
+) -> Result<RetrofitReport, String> {
+  if dim == 0 || width == 0 {
+    return Err(format!("retrofit: zero dimension or stripe width ({dim}, {width})"));
+  }
+  let n = edges.offsets.len().saturating_sub(1);
+  edges.validate(n)?;
+  let width = width.min(dim);
+  let cells = n
+    .checked_mul(width)
+    .ok_or_else(|| "retrofit: stripe size overflow".to_string())?;
+  let (mut anchors, mut x, mut next) = (vec![0.0f32; cells], vec![0.0f32; cells], vec![0.0f32; cells]);
+  let rho = gershgorin_rho(edges, None, 1.0);
+  let mut total = RetrofitReport {
+    sweeps: 0,
+    initial_psi: 0.0,
+    final_psi: 0.0,
+  };
+  for start in (0..dim).step_by(width) {
+    let range = start..(start + width).min(dim);
+    let used = n * range.len();
+    let stripe = &mut anchors[..used];
+    load(range.clone(), stripe)?;
+    if stripe.iter().any(|v| !v.is_finite()) {
+      return Err("retrofit: non-finite anchor".to_string());
+    }
+    let refined = &mut x[..used];
+    refined.copy_from_slice(stripe);
+    let problem = Problem {
+      anchors: stripe,
+      dim: range.len(),
+      edges,
+      clamped: None,
+      alpha: 1.0,
+    };
+    let report = solve(&problem, rho, refined, &mut next[..used])?;
+    store(range, refined)?;
+    total.sweeps = total.sweeps.max(report.sweeps);
+    total.initial_psi += report.initial_psi;
+    total.final_psi += report.final_psi;
+  }
+  Ok(total)
 }
 
 // ---------------------------------------------------------------------------------
@@ -1736,4 +1801,139 @@ mod sweep_parity_tests {
   /// Fingerprints of this exact input under the solver as of 42587b0 (before the
   /// edgeless-row skips and neighbor prefetch) — the independent oracle for bit-identity.
   const PRE_REWRITE_GOLDEN: (u64, u64) = (0xe4f5_fc9f_7773_0452, 0x66cb_3540_ade9_2456);
+
+  fn seeded_anchors(n: usize, dim: usize, mut s: u64) -> Vec<f32> {
+    (0..n * dim)
+      .map(|_| {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        ((s >> 40) as f32 / (1u64 << 24) as f32) - 0.5
+      })
+      .collect()
+  }
+
+  /// Runs [`retrofit_striped`] over an in-memory row-major matrix and reassembles the
+  /// refined stripes into one.
+  fn striped(anchors: &[f32], dim: usize, width: usize, edges: &RetroEdges) -> Result<(Vec<f32>, RetrofitReport), String> {
+    let mut out = vec![f32::NAN; anchors.len()];
+    let report = retrofit_striped(
+      dim,
+      width,
+      edges,
+      |range, stripe| {
+        for (i, row) in stripe.chunks_exact_mut(range.len()).enumerate() {
+          row.copy_from_slice(&anchors[i * dim + range.start..i * dim + range.end]);
+        }
+        Ok(())
+      },
+      |range, refined| {
+        for (i, row) in refined.chunks_exact(range.len()).enumerate() {
+          out[i * dim + range.start..i * dim + range.end].copy_from_slice(row);
+        }
+        Ok(())
+      },
+    )?;
+    Ok((out, report))
+  }
+
+  fn bits(x: &[f32]) -> Vec<u32> {
+    x.iter().map(|v| v.to_bits()).collect()
+  }
+
+  #[test]
+  fn one_full_width_stripe_is_the_full_solve_bitwise() {
+    let (n, dim) = (600usize, 24usize);
+    let anchors = seeded_anchors(n, dim, 0x9E37_79B9_7F4A_7C15);
+    let edges = sparse_edges(n);
+    let (full, full_report) = retrofit_in_ram(&anchors, dim, &edges).unwrap();
+    for width in [dim, dim + 5] {
+      let (x, report) = striped(&anchors, dim, width, &edges).unwrap();
+      assert_eq!(bits(&x), bits(&full), "width {width}");
+      assert_eq!(report.sweeps, full_report.sweeps);
+      assert_eq!(report.final_psi.to_bits(), full_report.final_psi.to_bits());
+    }
+  }
+
+  /// The objective's exact minimizer, independent of the solver under test: f64 Jacobi
+  /// on `(1 + deg_i)·x_i − Σ_j w_ij·x_j = q_i` per component, iterated until no
+  /// component moves by more than 1e-15 (the system is strictly diagonally dominant).
+  fn exact_minimizer(anchors: &[f32], dim: usize, edges: &RetroEdges) -> Vec<f64> {
+    let mut x: Vec<f64> = anchors.iter().map(|&v| v as f64).collect();
+    let mut next = x.clone();
+    let n = anchors.len() / dim;
+    loop {
+      let mut moved = 0.0f64;
+      for i in 0..n {
+        let (start, end) = (edges.offsets[i] as usize, edges.offsets[i + 1] as usize);
+        let degree: f64 = (start..end).map(|slot| edges.weights[slot] as f64).sum();
+        for d in 0..dim {
+          let pull: f64 = (start..end)
+            .map(|slot| edges.weights[slot] as f64 * x[edges.targets[slot] as usize * dim + d])
+            .sum();
+          let value = (anchors[i * dim + d] as f64 + pull) / (1.0 + degree);
+          moved = moved.max((value - x[i * dim + d]).abs());
+          next[i * dim + d] = value;
+        }
+      }
+      std::mem::swap(&mut x, &mut next);
+      if moved <= 1e-15 {
+        return x;
+      }
+    }
+  }
+
+  fn max_error(x: &[f32], exact: &[f64]) -> f64 {
+    x.iter().zip(exact).map(|(&a, &b)| (a as f64 - b).abs()).fold(0.0, f64::max)
+  }
+
+  #[test]
+  fn narrow_stripes_reach_the_optimum_as_closely_as_the_full_solve() {
+    let (n, dim) = (600usize, 24usize);
+    let anchors = seeded_anchors(n, dim, 0xD1B5_4A32_D192_ED03);
+    let edges = sparse_edges(n);
+    let exact = exact_minimizer(&anchors, dim, &edges);
+    let (full, full_report) = retrofit_in_ram(&anchors, dim, &edges).unwrap();
+    let full_error = max_error(&full, &exact);
+    for width in [8usize, 10] {
+      let (x, report) = striped(&anchors, dim, width, &edges).unwrap();
+      let striped_error = max_error(&x, &exact);
+      let shift = max_error(&x, &full.iter().map(|&v| v as f64).collect::<Vec<_>>());
+      assert!(
+        shift < full_error,
+        "width {width}: striping moved the result {shift:e}, more than the full solve's own \
+         distance {full_error:e} from the exact optimum (striped: {striped_error:e})"
+      );
+      let initial_gap = (report.initial_psi - full_report.initial_psi).abs();
+      assert!(initial_gap <= full_report.initial_psi * 1e-12, "width {width}: stripe Ψ₀ must sum to Ψ₀");
+      assert!(report.final_psi < report.initial_psi);
+    }
+  }
+
+  #[test]
+  fn striped_output_is_thread_invariant() {
+    let (n, dim) = (600usize, 24usize);
+    let anchors = seeded_anchors(n, dim, 0x2545_F491_4F6C_DD1D);
+    let edges = sparse_edges(n);
+    let many = striped(&anchors, dim, 8, &edges).unwrap();
+    let one = rayon::ThreadPoolBuilder::new()
+      .num_threads(1)
+      .build()
+      .unwrap()
+      .install(|| striped(&anchors, dim, 8, &edges).unwrap());
+    assert_eq!(bits(&one.0), bits(&many.0));
+    assert_eq!(one.1.sweeps, many.1.sweeps);
+    assert_eq!(one.1.final_psi.to_bits(), many.1.final_psi.to_bits());
+  }
+
+  #[test]
+  fn striped_rejects_degenerate_shapes_and_bad_anchors() {
+    let edges = sparse_edges(10);
+    let anchors = seeded_anchors(10, 4, 7);
+    assert!(striped(&anchors, 4, 0, &edges).is_err());
+    assert!(striped(&anchors, 0, 4, &edges).is_err());
+    let mut poisoned = anchors.clone();
+    poisoned[13] = f32::INFINITY;
+    assert!(striped(&poisoned, 4, 2, &edges).is_err());
+  }
 }

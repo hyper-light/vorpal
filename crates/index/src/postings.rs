@@ -1813,19 +1813,32 @@ fn write_postings_from_shards(
   Ok(())
 }
 
+/// The corpus-level statistics a hand-built v5 postings fixture carries beside its lists.
 #[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-fn write_v5_postings(
-  dir: &Path,
-  base_stamp: u64,
+struct V5Corpus<'a> {
   node_count: usize,
   doc_count: u64,
   avgdl_f64: [f64; 3],
   avgdl_f32: [f32; 3],
-  lengths: &[[u8; 3]],
-  groups: &[Vec<u32>],
+  lengths: &'a [[u8; 3]],
+  groups: &'a [Vec<u32>],
+}
+
+#[cfg(test)]
+fn write_v5_postings(
+  dir: &Path,
+  base_stamp: u64,
+  corpus: &V5Corpus,
   lists: HashMap<String, Vec<(u32, [u8; 3])>>,
 ) -> std::io::Result<()> {
+  let V5Corpus {
+    node_count,
+    doc_count,
+    avgdl_f64,
+    avgdl_f32,
+    lengths,
+    groups,
+  } = *corpus;
   type TokenPostings = (String, Vec<(u32, [u8; 3])>);
   let mut sorted: Vec<TokenPostings> =
     lists.into_iter().filter(|(_, p)| !p.is_empty()).collect();
@@ -3058,18 +3071,15 @@ mod tests {
     lists.insert("docword".into(), vec![(1, [0, 0, 1])]);
     lists.insert("kg".into(), vec![(3, [1, 0, 0])]);
     lists.insert("load".into(), vec![(1, [1, 0, 0]), (3, [1, 0, 0])]);
-    write_v5_postings(
-      dir,
-      stamp,
-      4,
-      2,
-      [2.0, 0.0, 1.0],
-      [2.0, 0.0, 1.0],
-      &lengths,
-      &[vec![1], vec![3]],
-      lists,
-    )
-    .unwrap();
+    let corpus = V5Corpus {
+      node_count: 4,
+      doc_count: 2,
+      avgdl_f64: [2.0, 0.0, 1.0],
+      avgdl_f32: [2.0, 0.0, 1.0],
+      lengths: &lengths,
+      groups: &[vec![1], vec![3]],
+    };
+    write_v5_postings(dir, stamp, &corpus, lists).unwrap();
   }
 
   #[test]
@@ -3195,18 +3205,15 @@ mod tests {
     // Exercise non-trivial BP reordering (1 group per doc so BP actively permutes ids!) +
     // VBMW + SIMD-BP128 end-to-end against brute-force exhaustive reference!
     let groups: Vec<Vec<u32>> = (0..n as u32).map(|id| vec![id]).collect();
-    write_v5_postings(
-      &dir,
-      42,
-      n,
-      n as u64,
+    let corpus = V5Corpus {
+      node_count: n,
+      doc_count: n as u64,
       avgdl_f64,
       avgdl_f32,
-      &lengths,
-      &groups,
-      lists.clone(),
-    )
-    .unwrap();
+      lengths: &lengths,
+      groups: &groups,
+    };
+    write_v5_postings(&dir, 42, &corpus, lists.clone()).unwrap();
     let postings = Postings::load(&dir).expect("v5 BP+SIMD-BP128+VBMW loads");
 
     // Exhaustive brute-force reference scorer in exact canonical sorted-token order.
