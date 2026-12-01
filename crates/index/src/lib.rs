@@ -2273,6 +2273,9 @@ struct NodeEmbedContext<'a> {
   root: &'a str,
   sketch: Option<&'a sketch::SketchSidecar>,
   max_sketch_bytes: usize,
+  /// When true (zero-leakage doc-holdout calibration probes), strips ONLY `doc_sentence`
+  /// while retaining non-doc behavioral `tail_part`, matching BM25F's `mask_doc` 1-for-1.
+  mask_doc_only: bool,
 }
 
 impl NodeEmbedContext<'_> {
@@ -2321,7 +2324,7 @@ impl NodeEmbedContext<'_> {
         let doc = sk.doc_sentence(id).trim();
         let full = sk.sketch(id).trim();
         let tail = full.strip_prefix(doc).unwrap_or(full).trim();
-        (doc, tail)
+        (if self.mask_doc_only { "" } else { doc }, tail)
       }
       None => ("", ""),
     };
@@ -2339,7 +2342,8 @@ impl NodeEmbedContext<'_> {
 
     // Brin & Page (1998) / Craswell et al. (SIGIR 2001) consensus incoming-caller anchor text
     // (100% deterministic from `kg.graph()`, shared identically with `postings.bin` Field 3).
-    let anchor_toks: Vec<String> = if self.kg.edge_count() > 0 {
+    // Omitted under `mask_doc_only` so zero-leakage doc-holdout probes stay symmetric with BM25F.
+    let anchor_toks: Vec<String> = if self.kg.edge_count() > 0 && !self.mask_doc_only {
       let name_toks = vorpal_ann::tokenize(name);
       let hub_cutoff = sketch::callee_hub_cutoff(self.kg.node_count());
       postings::consensus_caller_tokens(self.kg, id, &view, &name_toks, hub_cutoff)
@@ -2425,10 +2429,12 @@ pub(crate) fn embed_node_with_sketch(
     root,
     sketch,
     max_sketch_bytes: usize::MAX,
+    mask_doc_only: false,
   }
   .embed(id, row);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn embed_node_with_sketch_cap(
   kg: &Kg,
   embedder: &ActiveEmbedder,
@@ -2437,6 +2443,7 @@ fn embed_node_with_sketch_cap(
   root: &str,
   sketch: Option<&sketch::SketchSidecar>,
   max_sketch_bytes: usize,
+  mask_doc_only: bool,
 ) {
   NodeEmbedContext {
     kg,
@@ -2445,6 +2452,7 @@ fn embed_node_with_sketch_cap(
     root,
     sketch,
     max_sketch_bytes,
+    mask_doc_only,
   }
   .embed(id, row);
 }
@@ -4002,439 +4010,713 @@ fn gcd_usize(mut a: usize, mut b: usize) -> usize {
 }
 
 /// Warm-time per-corpus BM25F self-calibration (`ann.bm25.calib`, Wave 12):
-/// learns Field-3 incoming-caller anchor weight `w_anchor ∈ [0.0, 1.5]` and proportional
-/// Craswell-SIGIR-2005 centrality strength `centrality_lambda ∈ [0.0, 1.25]` strictly from
-/// corpus-intrinsic zero-leakage probes (50% masked doc-holdout + 50% name-subset, sampled
-/// 75% via non-hub 1-step `CALLS` endpoints + 25% uniform primary definitions). Runs an exact
-/// 6×6 2D grid search on the `fit` half (6 parallel WAND passes; all 6 `centrality_lambda`
-/// values swept in memory) and accepts iff paired MRR@10 strictly improves
-/// (`val_mrr > neutral_mrr && wins > losses`) on the strictly disjoint `val` half.
-/// Deterministic & thread-count invariant.
-fn ensure_bm25_calib(
-  index_dir: &Path,
-  kg: &Kg,
-  current_stamp: u64,
-  sketch: Option<&sketch::SketchSidecar>,
-) -> Result<(), Box<dyn Error>> {
-  use rayon::prelude::*;
-  if postings::Bm25Calib::load(index_dir, current_stamp).is_some() {
-    return Ok(());
+/// Tier-aware stamp for `ann.bm25.calib`: combines the KG node-segment stamp with the active
+/// semantic tier identity (`"lexical"` vs `"learned"` + learned `weights_hash`) so switching
+/// tiers on the same generation automatically recalibrates `semantic_weight` and
+/// `fusion_centrality`, while repeated warms of the same tier are instantaneous and identical.
+fn bm25_calib_stamp_parts(node_stamp: u64, tier_label: &str, weights_hash: Option<u128>) -> u64 {
+  let mut buf = Vec::with_capacity(32 + tier_label.len());
+  buf.extend_from_slice(&node_stamp.to_le_bytes());
+  buf.extend_from_slice(tier_label.as_bytes());
+  if tier_label != "lexical"
+    && let Some(wh) = weights_hash
+  {
+    buf.extend_from_slice(&wh.to_le_bytes());
   }
-  let n = kg.node_count();
-  if n < 64 {
-    return Ok(());
-  }
-  let Some(postings) = postings::Postings::load(index_dir).filter(|p| p.stamp() == current_stamp)
-  else {
-    return Ok(());
-  };
-  let started = std::time::Instant::now();
-  let primary_bits = load_primary_bits(index_dir, current_stamp, n);
-  let prefer_primary = primary_bits
-    .as_ref()
-    .is_some_and(|(cnt, _)| *cnt >= 64 && (*cnt as f32 / n as f32) < 0.75);
-  let embed_root = embedding_root(kg);
-  let is_primary = |raw: u64| -> bool {
-    if let Some((_, ref bits)) = primary_bits {
-      let i = raw as usize;
-      return bits
-        .get(i >> 6)
-        .is_some_and(|&w| (w & (1u64 << (i & 63))) != 0);
-    }
-    kg.node(NodeId::new(raw)).is_some_and(|v| {
-      if kind_demotion_factor_view(&v) < 0.85 {
-        return false;
-      }
-      let rel = v.path.strip_prefix(embed_root.as_str()).unwrap_or(v.path);
-      !is_demoted_code_path(rel)
-    })
-  };
-  let admit = |id: u32| -> bool { !prefer_primary || is_primary(id as u64) };
-
-  struct CalibProbe {
-    target_id: u32,
-    query_tokens: Vec<String>,
-    mask_tokens: Option<Vec<String>>,
-  }
-
-  const TARGET_PER_BUCKET: usize = 128;
-  let hub_cutoff = sketch::callee_hub_cutoff(n);
-  let mut doc_probes: Vec<CalibProbe> = Vec::with_capacity(TARGET_PER_BUCKET);
-  let mut name_probes: Vec<CalibProbe> = Vec::with_capacity(TARGET_PER_BUCKET);
-  let mut seen_targets: HashSet<u32> = HashSet::with_capacity(TARGET_PER_BUCKET * 4);
-
-  let try_add_target = |tid: u32,
-                            doc_probes: &mut Vec<CalibProbe>,
-                            name_probes: &mut Vec<CalibProbe>| {
-    let Some(view) = kg.node(NodeId::new(tid as u64)) else {
-      return;
-    };
-    if matches!(view.kind, vorpal_kg::SymbolKind::File | vorpal_kg::SymbolKind::Import)
-      || is_non_code_doc_path(view.path)
-      || !is_primary(tid as u64)
-    {
-      return;
-    }
-    // Prefer balanced filling across Type A (masked doc-holdout) and Type B (name-subset).
-    let try_doc_first = doc_probes.len() <= name_probes.len();
-    let make_doc = |doc_probes_len: usize| -> Option<CalibProbe> {
-      if doc_probes_len >= TARGET_PER_BUCKET {
-        return None;
-      }
-      let doc = sketch?.doc_sentence(tid as u64);
-      if doc.is_empty() {
-        return None;
-      }
-      let all_doc = tokenize(doc);
-      let mut q_toks: Vec<String> = Vec::with_capacity(6);
-      for t in &all_doc {
-        if t.len() >= 3
-          && !vorpal_ann::is_prose_stopword(t)
-          && !vorpal_ann::is_query_function_word(t)
-          && !q_toks.contains(t)
-        {
-          q_toks.push(t.clone());
-          if q_toks.len() >= 6 {
-            break;
-          }
-        }
-      }
-      if q_toks.len() < 4 {
-        return None;
-      }
-      let in_vocab = q_toks.iter().filter(|t| postings.doc_freq(t) > 0).count();
-      if in_vocab < 2 {
-        return None;
-      }
-      Some(CalibProbe {
-        target_id: tid,
-        query_tokens: q_toks,
-        mask_tokens: Some(all_doc),
-      })
-    };
-    let make_name = |name_probes_len: usize| -> Option<CalibProbe> {
-      if name_probes_len >= TARGET_PER_BUCKET {
-        return None;
-      }
-      let toks = tokenize(view.name);
-      let mut content: Vec<String> = Vec::new();
-      for t in toks {
-        if !vorpal_ann::is_query_function_word(&t) && !content.contains(&t) {
-          content.push(t);
-        }
-      }
-      if content.len() < 3 {
-        return None;
-      }
-      let q_toks: Vec<String> = content.into_iter().take(2).collect();
-      if q_toks.iter().filter(|t| postings.doc_freq(t) > 0).count() < 2 {
-        return None;
-      }
-      Some(CalibProbe {
-        target_id: tid,
-        query_tokens: q_toks,
-        mask_tokens: None,
-      })
-    };
-    if try_doc_first {
-      if let Some(p) = make_doc(doc_probes.len()) {
-        doc_probes.push(p);
-        return;
-      }
-      if let Some(p) = make_name(name_probes.len()) {
-        name_probes.push(p);
-      }
-    } else {
-      if let Some(p) = make_name(name_probes.len()) {
-        name_probes.push(p);
-        return;
-      }
-      if let Some(p) = make_doc(doc_probes.len()) {
-        doc_probes.push(p);
-      }
-    }
-  };
-
-  // Balanced target sampling: 75% 1-step non-hub `CALLS` endpoint targets (natural empirical
-  // API usage / PageRank distribution) + 25% uniform primary definitions (entry points and
-  // orchestrators), zero external labels, O(1) memory, 100% deterministic.
-  let mut step = (n / 1024).max(1) | 1;
-  while gcd_usize(step, n) != 1 {
-    step += 2;
-  }
-  let start = (xxhash_rust::xxh3::xxh3_64_with_seed(&(n as u64).to_le_bytes(), current_stamp ^ 0xB25F_CA1B)
-    as usize)
-    % n;
-
-  let max_scan = n.min(65_536);
-  let called_quota = (TARGET_PER_BUCKET * 3) / 4;
-  if kg.edge_count() > 0 {
-    let graph = kg.graph();
-    for i in 0..max_scan {
-      if doc_probes.len() >= called_quota && name_probes.len() >= called_quota {
-        break;
-      }
-      let caller_u32 = ((start.wrapping_add(i.wrapping_mul(step))) % n) as u32;
-      if !is_primary(caller_u32 as u64) {
-        continue;
-      }
-      let out_targets = graph.out_targets(caller_u32);
-      if out_targets.is_empty() || out_targets.len() > 32 {
-        continue;
-      }
-      let out_edges = graph.out_edge_types(caller_u32);
-      let mut best_tid: Option<(u64, u32)> = None;
-      for (&tid, &raw_edge) in out_targets.iter().zip(out_edges) {
-        if vorpal_kg::EdgeType(raw_edge).base() != vorpal_kg::EdgeType::CALLS
-          || tid == caller_u32
-          || seen_targets.contains(&tid)
-          || !is_primary(tid as u64)
-        {
-          continue;
-        }
-        let in_deg = kg.in_degree_referential(NodeId::new(tid as u64));
-        if in_deg == 0 || in_deg > hub_cutoff {
-          continue;
-        }
-        let h = xxhash_rust::xxh3::xxh3_64_with_seed(
-          &(((caller_u32 as u64) << 32) | tid as u64).to_le_bytes(),
-          current_stamp ^ 0xC411_5EED,
-        );
-        if best_tid.is_none_or(|(bh, _)| h < bh) {
-          best_tid = Some((h, tid));
-        }
-      }
-      if let Some((_, tid)) = best_tid
-        && seen_targets.insert(tid)
-      {
-        try_add_target(tid, &mut doc_probes, &mut name_probes);
-      }
-    }
-  }
-  for i in 0..max_scan {
-    if doc_probes.len() >= TARGET_PER_BUCKET && name_probes.len() >= TARGET_PER_BUCKET {
-      break;
-    }
-    let tid = ((start.wrapping_add(i.wrapping_mul(step))) % n) as u32;
-    if !is_primary(tid as u64) || !seen_targets.insert(tid) {
-      continue;
-    }
-    try_add_target(tid, &mut doc_probes, &mut name_probes);
-  }
-
-  let mut fit: Vec<CalibProbe> = Vec::with_capacity(TARGET_PER_BUCKET);
-  let mut val: Vec<CalibProbe> = Vec::with_capacity(TARGET_PER_BUCKET);
-  for bucket in [doc_probes, name_probes] {
-    for (idx, p) in bucket.into_iter().enumerate() {
-      if idx & 1 == 0 {
-        fit.push(p);
-      } else {
-        val.push(p);
-      }
-    }
-  }
-  if fit.len() < 8 || val.len() < 8 {
-    let neutral = postings::Bm25Calib {
-      stamp: current_stamp,
-      w_anchor: postings::DEFAULT_W_ANCHOR,
-      centrality_lambda: postings::DEFAULT_CENTRALITY_LAMBDA,
-      fit_probes: fit.len() as u32,
-      val_probes: val.len() as u32,
-      val_mrr: 0.0,
-      neutral_mrr: 0.0,
-      accepted: false,
-    };
-    let _ = neutral.save(index_dir);
-    return Ok(());
-  }
-
-  const W_ANCHOR_GRID: [f32; 6] = [0.0, 0.25, 0.50, 0.75, 1.0, 1.5];
-  const LAMBDA_GRID: [f32; 4] = [0.50, 0.75, 1.00, 1.25];
-  const CALIB_POOL: usize = 32;
-  const CUTOFF: usize = 10;
-  let has_edges = kg.edge_count() > 0;
-  let neutral_params = postings::Bm25Params::default();
-
-  let eval_pre_centrality = |probes: &[CalibProbe], w_anchor: f32| -> Vec<Option<Vec<postings::PreCentralityRow>>> {
-    probes
-      .par_iter()
-      .map(|p| {
-        let mask = p.mask_tokens.as_deref().map(|toks| (p.target_id, toks));
-        postings.bm25_scored_pre_centrality(
-          &p.query_tokens,
-          &[],
-          &[],
-          CALIB_POOL,
-          admit,
-          mask,
-          Some((kg, sketch, false)),
-          w_anchor,
-        )
-      })
-      .collect()
-  };
-  let mrr_vec = |probes: &[CalibProbe],
-                 base_lists: &[Option<Vec<postings::PreCentralityRow>>],
-                 lam: f32|
-   -> Vec<f64> {
-    probes
-      .iter()
-      .zip(base_lists)
-      .map(|(p, base_opt)| {
-        let Some(base) = base_opt else {
-          return 0.0;
-        };
-        let mut rows = base.clone();
-        if has_edges && rows.len() > 1 {
-          postings::apply_bm25_dispersion_centrality(&mut rows, CALIB_POOL, lam);
-        }
-        rows
-          .iter()
-          .take(CUTOFF)
-          .position(|&(id, _, _, _, _)| id == p.target_id)
-          .map_or(0.0, |rank| 1.0 / (rank as f64 + 1.0))
-      })
-      .collect()
-  };
-  let paired_improves = |cand: &[f64], base: &[f64]| -> (f64, f64, usize, usize, bool) {
-    let mut cs = 0.0f64;
-    let mut bs = 0.0f64;
-    let mut wins = 0usize;
-    let mut losses = 0usize;
-    for (&c, &b) in cand.iter().zip(base) {
-      cs += c;
-      bs += b;
-      if c > b + 1e-9 {
-        wins += 1;
-      } else if b > c + 1e-9 {
-        losses += 1;
-      }
-    }
-    let n = cand.len().max(1) as f64;
-    let cm = cs / n;
-    let bm = bs / n;
-    (cm, bm, wins, losses, cm > bm + 1e-4 && wins > losses)
-  };
-
-  // Pass A (1D): select optimal `w_anchor` on `fit` at neutral `lam`, then strictly validate
-  // on `val` (6× lower variance than a 36-cell 2D grid).
-  let mut best_w = neutral_params.w_anchor;
-  let mut best_w_fit_mrr = -1.0f64;
-  let mut fit_base_for_best_w: Option<Vec<Option<Vec<postings::PreCentralityRow>>>> = None;
-  for &w_anchor in &W_ANCHOR_GRID {
-    let base_lists = eval_pre_centrality(&fit, w_anchor);
-    let rrs = mrr_vec(&fit, &base_lists, neutral_params.centrality_lambda);
-    let fit_mrr = rrs.iter().sum::<f64>() / fit.len() as f64;
-    let better = if (fit_mrr - best_w_fit_mrr).abs() > 1e-6 {
-      fit_mrr > best_w_fit_mrr
-    } else {
-      (w_anchor - neutral_params.w_anchor).abs() < (best_w - neutral_params.w_anchor).abs()
-    };
-    if better {
-      best_w_fit_mrr = fit_mrr;
-      best_w = w_anchor;
-      fit_base_for_best_w = Some(base_lists);
-    }
-  }
-  let val_base_neutral = eval_pre_centrality(&val, neutral_params.w_anchor);
-  let val_rr_neutral = mrr_vec(&val, &val_base_neutral, neutral_params.centrality_lambda);
-  let (chosen_w, val_base_w, mut cur_val_rr) = if best_w != neutral_params.w_anchor {
-    let vb = eval_pre_centrality(&val, best_w);
-    let rr = mrr_vec(&val, &vb, neutral_params.centrality_lambda);
-    let (_, _, _, _, ok) = paired_improves(&rr, &val_rr_neutral);
-    if ok {
-      (best_w, vb, rr)
-    } else {
-      (neutral_params.w_anchor, val_base_neutral, val_rr_neutral.clone())
-    }
-  } else {
-    (neutral_params.w_anchor, val_base_neutral, val_rr_neutral.clone())
-  };
-
-  // Pass B (1D): select optimal proportional `centrality_lambda` at `chosen_w` in memory
-  // (zero extra WAND passes!), then strictly validate on `val`.
-  let mut chosen_lam = neutral_params.centrality_lambda;
-  if has_edges {
-    let fit_base = if chosen_w == best_w
-      && let Some(cached) = fit_base_for_best_w
-    {
-      cached
-    } else {
-      eval_pre_centrality(&fit, chosen_w)
-    };
-    let mut best_lam = neutral_params.centrality_lambda;
-    let mut best_lam_fit_mrr = -1.0f64;
-    for &lam in &LAMBDA_GRID {
-      let rrs = mrr_vec(&fit, &fit_base, lam);
-      let fit_mrr = rrs.iter().sum::<f64>() / fit.len() as f64;
-      let better = if (fit_mrr - best_lam_fit_mrr).abs() > 1e-6 {
-        fit_mrr > best_lam_fit_mrr
-      } else {
-        (lam - neutral_params.centrality_lambda).abs()
-          < (best_lam - neutral_params.centrality_lambda).abs()
-      };
-      if better {
-        best_lam_fit_mrr = fit_mrr;
-        best_lam = lam;
-      }
-    }
-    if best_lam != neutral_params.centrality_lambda {
-      let rr = mrr_vec(&val, &val_base_w, best_lam);
-      let (_, _, _, _, ok) = paired_improves(&rr, &cur_val_rr);
-      if ok {
-        chosen_lam = best_lam;
-        cur_val_rr = rr;
-      }
-    }
-  }
-
-  let (val_mrr_f64, neutral_mrr_f64, wins, losses, accepted_vs_neutral) =
-    paired_improves(&cur_val_rr, &val_rr_neutral);
-  let val_mrr = val_mrr_f64 as f32;
-  let neutral_mrr = neutral_mrr_f64 as f32;
-  let chosen_params = postings::Bm25Params {
-    w_anchor: chosen_w,
-    centrality_lambda: chosen_lam,
-  };
-  let accepted = chosen_params != neutral_params && accepted_vs_neutral;
-  let calib = postings::Bm25Calib {
-    stamp: current_stamp,
-    w_anchor: chosen_w,
-    centrality_lambda: chosen_lam,
-    fit_probes: fit.len() as u32,
-    val_probes: val.len() as u32,
-    val_mrr,
-    neutral_mrr,
-    accepted,
-  };
-  calib.save(index_dir)?;
-  // Invalidate any prior `ann.fusion.calib` so Fisher null-CDF statistics recalibrate
-  // against the freshly written BM25F parameters.
-  let _ = fs::remove_file(index_dir.join(fusion_calib::FUSION_CALIB_FILE));
-  vorpal_kg::phase_stamp(&format!(
-    "bm25_calib: w_anchor={chosen_w:.2} lambda={chosen_lam:.2} accepted={accepted} val={val_mrr:.4} neutral={neutral_mrr:.4} wins={wins} losses={losses} fit={} val={} ({:.0}ms)",
-    fit.len(),
-    val.len(),
-    started.elapsed().as_secs_f64() * 1000.0
-  ));
-  Ok(())
+  xxhash_rust::xxh3::xxh3_64_with_seed(&buf, 0xB25F_F051_0002)
 }
 
-/// Run the warm-time per-corpus BM25 gate iff the committed record carries no
-/// verdict, and rewrite the record with one (atomic tmp+rename, same canonical
-/// writer). Deterministic: probes derive from the node-segment stamp, so every
-/// re-warm of the same content reaches the same verdict — healing converges and
-/// double-warm byte-identity extends over the gated record.
-fn ensure_bm25_gate(index_dir: &Path, current_stamp: u64) -> Result<(), Box<dyn Error>> {
-  let Some(record) = persisted_tier_record(index_dir) else {
-    return Ok(()); // no committed tier — nothing to gate
+fn bm25_calib_stamp(
+  node_stamp: u64,
+  embedder: &ActiveEmbedder,
+  record: Option<&PersistedTierRecord>,
+) -> u64 {
+  let tier_label = embedder.tier_label();
+  let wh = if matches!(embedder, ActiveEmbedder::Learned(_)) {
+    record.and_then(|r| r.weights_hash)
+  } else {
+    None
   };
-  if record.bm25.is_some() {
-    return Ok(());
+  bm25_calib_stamp_parts(node_stamp, tier_label, wh)
+}
+
+/// Warm-time per-corpus BM25F + multi-channel fusion self-calibration (`ann.bm25.calib`, v2):
+///
+/// - Pass A: Field-3 incoming-caller anchor weight `w_anchor ∈ [0.0, 1.5]` (null `0.00`),
+/// - Pass B: Craswell-SIGIR-2005 BM25F centrality `centrality_lambda ∈ [0.50, 1.25]` (null `1.00`),
+/// - Pass C: post-fusion `fusion_centrality ∈ [0.0, 0.50]` (bounded by the RRF top-10 non-hijack
+///   ceiling `CUTOFF / SHARP_RRF_K = 10 / 20 = 0.50`, prior `0.50`),
+/// - Pass D: active-tier RRF `semantic_weight` (unified prior `0.50 = BM25F / 3`; Lexical
+///   `[0.25, 0.375, 0.50]`, Learned `[0.25, 0.375, 0.50, 0.625, 0.75]`).
+///
+/// Calibrated strictly from corpus-intrinsic zero-leakage probes (50% symmetrically masked
+/// doc-holdout + 50% strict name-subset, sampled 75% via non-hub 1-step `CALLS` endpoints + 25%
+/// uniform primary definitions, finite-population-safe budget `(primary/64).clamp(128, 512)` per
+/// bucket) with independent held-out validation gates on strictly disjoint `val` splits.
+/// Deterministic & thread-count invariant.
+impl Searcher {
+  fn calibrate_bm25_and_fusion(
+    &mut self,
+    index_dir: &Path,
+    node_stamp: u64,
+    calib_stamp: u64,
+  ) -> Result<(), Box<dyn Error>> {
+    use rayon::prelude::*;
+    if postings::Bm25Calib::load(index_dir, calib_stamp).is_some() {
+      return Ok(());
+    }
+    let kg = &self.kg;
+    let n = kg.node_count();
+    if n < 64 {
+      return Ok(());
+    }
+    let Some(postings) = self.postings.get() else {
+      return Ok(());
+    };
+    let started = std::time::Instant::now();
+    let is_lexical = matches!(self.embedder, ActiveEmbedder::Lexical(_));
+    let neutral_params = postings::Bm25Params::default_for_tier(is_lexical);
+    let primary_bits = load_primary_bits(index_dir, node_stamp, n);
+    let prefer_primary = primary_bits
+      .as_ref()
+      .is_some_and(|(cnt, _)| *cnt >= 64 && (*cnt as f32 / n as f32) < 0.75);
+    let embed_root = self.embed_root.get_or_init(|| embedding_root(kg)).as_str();
+    let is_primary = |raw: u64| -> bool {
+      if let Some((_, ref bits)) = primary_bits {
+        let i = raw as usize;
+        return bits
+          .get(i >> 6)
+          .is_some_and(|&w| (w & (1u64 << (i & 63))) != 0);
+      }
+      kg.node(NodeId::new(raw)).is_some_and(|v| {
+        if kind_demotion_factor_view(&v) < 0.85 {
+          return false;
+        }
+        let rel = v.path.strip_prefix(embed_root).unwrap_or(v.path);
+        !is_demoted_code_path(rel)
+      })
+    };
+    let admit = |id: u32| -> bool { !prefer_primary || is_primary(id as u64) };
+
+    struct CalibProbe {
+      target_id: u32,
+      query_tokens: Vec<String>,
+      mask_tokens: Option<Vec<String>>,
+    }
+
+    // Finite-population-safe probe budget (`~1.5%` of primary definitions, clamped to
+    // `[128, 512]` per bucket): large corpora (CPython, Linux) get 512 fit + 512 val probes
+    // (4× lower MRR variance, stamp-invariant), while smaller repos never exhaust their
+    // multi-caller API population into `deg == 0/1` private leaves.
+    let primary_count = primary_bits.as_ref().map_or(n, |(cnt, _)| *cnt);
+    let target_per_bucket: usize = (primary_count / 64).clamp(128, 512);
+    let hub_cutoff = sketch::callee_hub_cutoff(n);
+    let sketch = self.sketch.as_ref();
+    let mut doc_probes: Vec<CalibProbe> = Vec::with_capacity(target_per_bucket);
+    let mut name_probes: Vec<CalibProbe> = Vec::with_capacity(target_per_bucket);
+    let mut seen_targets: HashSet<u32> = HashSet::with_capacity(target_per_bucket * 4);
+
+    let try_add_target = |tid: u32,
+                          doc_probes: &mut Vec<CalibProbe>,
+                          name_probes: &mut Vec<CalibProbe>| {
+      let Some(view) = kg.node(NodeId::new(tid as u64)) else {
+        return;
+      };
+      if matches!(view.kind, vorpal_kg::SymbolKind::File | vorpal_kg::SymbolKind::Import)
+        || is_non_code_doc_path(view.path)
+        || !is_primary(tid as u64)
+      {
+        return;
+      }
+      // Prefer balanced filling across Type A (masked doc-holdout) and Type B (name-subset).
+      let try_doc_first = doc_probes.len() <= name_probes.len();
+      let make_doc = |doc_probes_len: usize| -> Option<CalibProbe> {
+        if doc_probes_len >= target_per_bucket {
+          return None;
+        }
+        let doc = sketch?.doc_sentence(tid as u64);
+        if doc.is_empty() {
+          return None;
+        }
+        let all_doc = tokenize(doc);
+        let mut q_toks: Vec<String> = Vec::with_capacity(6);
+        for t in &all_doc {
+          if t.len() >= 3
+            && !vorpal_ann::is_prose_stopword(t)
+            && !vorpal_ann::is_query_function_word(t)
+            && !q_toks.contains(t)
+          {
+            q_toks.push(t.clone());
+            if q_toks.len() >= 6 {
+              break;
+            }
+          }
+        }
+        if q_toks.len() < 4 {
+          return None;
+        }
+        let in_vocab = q_toks.iter().filter(|t| postings.doc_freq(t) > 0).count();
+        if in_vocab < 2 {
+          return None;
+        }
+        Some(CalibProbe {
+          target_id: tid,
+          query_tokens: q_toks,
+          mask_tokens: Some(all_doc),
+        })
+      };
+      let make_name = |name_probes_len: usize| -> Option<CalibProbe> {
+        if name_probes_len >= target_per_bucket {
+          return None;
+        }
+        let toks = tokenize(view.name);
+        let mut content: Vec<String> = Vec::new();
+        for t in toks {
+          if !vorpal_ann::is_query_function_word(&t) && !content.contains(&t) {
+            content.push(t);
+          }
+        }
+        if content.len() < 3 {
+          return None;
+        }
+        let q_toks: Vec<String> = content.into_iter().take(2).collect();
+        if q_toks.iter().filter(|t| postings.doc_freq(t) > 0).count() < 2 {
+          return None;
+        }
+        Some(CalibProbe {
+          target_id: tid,
+          query_tokens: q_toks,
+          mask_tokens: None,
+        })
+      };
+      if try_doc_first {
+        if let Some(p) = make_doc(doc_probes.len()) {
+          doc_probes.push(p);
+          return;
+        }
+        if let Some(p) = make_name(name_probes.len()) {
+          name_probes.push(p);
+        }
+      } else {
+        if let Some(p) = make_name(name_probes.len()) {
+          name_probes.push(p);
+          return;
+        }
+        if let Some(p) = make_doc(doc_probes.len()) {
+          doc_probes.push(p);
+        }
+      }
+    };
+
+    // Balanced target sampling: 75% 1-step non-hub `CALLS` endpoint targets (natural empirical
+    // API usage / PageRank distribution) + 25% uniform primary definitions (entry points and
+    // orchestrators), zero external labels, O(1) memory, 100% deterministic from `node_stamp`.
+    let mut step = (n / 1024).max(1) | 1;
+    while gcd_usize(step, n) != 1 {
+      step += 2;
+    }
+    let start =
+      (xxhash_rust::xxh3::xxh3_64_with_seed(&(n as u64).to_le_bytes(), node_stamp ^ 0xB25F_CA1B)
+        as usize)
+        % n;
+
+    let max_scan = n.min(262_144);
+    let called_quota = (target_per_bucket * 3) / 4;
+    if kg.edge_count() > 0 {
+      let graph = kg.graph();
+      for i in 0..max_scan {
+        if doc_probes.len() >= called_quota && name_probes.len() >= called_quota {
+          break;
+        }
+        let caller_u32 = ((start.wrapping_add(i.wrapping_mul(step))) % n) as u32;
+        if !is_primary(caller_u32 as u64) {
+          continue;
+        }
+        let out_targets = graph.out_targets(caller_u32);
+        if out_targets.is_empty() || out_targets.len() > 32 {
+          continue;
+        }
+        let out_edges = graph.out_edge_types(caller_u32);
+        let mut best_tid: Option<(u64, u32)> = None;
+        for (&tid, &raw_edge) in out_targets.iter().zip(out_edges) {
+          if vorpal_kg::EdgeType(raw_edge).base() != vorpal_kg::EdgeType::CALLS
+            || tid == caller_u32
+            || seen_targets.contains(&tid)
+            || !is_primary(tid as u64)
+          {
+            continue;
+          }
+          let in_deg = kg.in_degree_referential(NodeId::new(tid as u64));
+          if in_deg == 0 || in_deg > hub_cutoff {
+            continue;
+          }
+          let h = xxhash_rust::xxh3::xxh3_64_with_seed(
+            &(((caller_u32 as u64) << 32) | tid as u64).to_le_bytes(),
+            node_stamp ^ 0xC411_5EED,
+          );
+          if best_tid.is_none_or(|(bh, _)| h < bh) {
+            best_tid = Some((h, tid));
+          }
+        }
+        if let Some((_, tid)) = best_tid
+          && seen_targets.insert(tid)
+        {
+          try_add_target(tid, &mut doc_probes, &mut name_probes);
+        }
+      }
+    }
+    // Preserve the 75% called / 25% uniform target ratio at every corpus scale.
+    let doc_cap = if kg.edge_count() > 0 && !doc_probes.is_empty() {
+      ((doc_probes.len() * 4) / 3).clamp(32, target_per_bucket)
+    } else {
+      target_per_bucket
+    };
+    let name_cap = if kg.edge_count() > 0 && !name_probes.is_empty() {
+      ((name_probes.len() * 4) / 3).clamp(32, target_per_bucket)
+    } else {
+      target_per_bucket
+    };
+    for i in 0..max_scan {
+      if doc_probes.len() >= doc_cap && name_probes.len() >= name_cap {
+        break;
+      }
+      let tid = ((start.wrapping_add(i.wrapping_mul(step))) % n) as u32;
+      if !is_primary(tid as u64) || !seen_targets.insert(tid) {
+        continue;
+      }
+      let before_doc = doc_probes.len();
+      let before_name = name_probes.len();
+      try_add_target(tid, &mut doc_probes, &mut name_probes);
+      if doc_probes.len() > doc_cap && doc_probes.len() > before_doc {
+        doc_probes.truncate(doc_cap);
+      }
+      if name_probes.len() > name_cap && name_probes.len() > before_name {
+        name_probes.truncate(name_cap);
+      }
+    }
+
+    let mut fit_doc: Vec<CalibProbe> = Vec::with_capacity(doc_probes.len().div_ceil(2));
+    let mut val_doc: Vec<CalibProbe> = Vec::with_capacity(doc_probes.len() / 2);
+    for (idx, p) in doc_probes.into_iter().enumerate() {
+      if idx & 1 == 0 {
+        fit_doc.push(p);
+      } else {
+        val_doc.push(p);
+      }
+    }
+    let mut fit_name: Vec<CalibProbe> = Vec::with_capacity(name_probes.len().div_ceil(2));
+    let mut val_name: Vec<CalibProbe> = Vec::with_capacity(name_probes.len() / 2);
+    for (idx, p) in name_probes.into_iter().enumerate() {
+      if idx & 1 == 0 {
+        fit_name.push(p);
+      } else {
+        val_name.push(p);
+      }
+    }
+    let fit_doc_n = fit_doc.len();
+    let val_doc_n = val_doc.len();
+    let mut fit: Vec<CalibProbe> = Vec::with_capacity(fit_doc.len() + fit_name.len());
+    fit.extend(fit_doc);
+    fit.extend(fit_name);
+    let mut val: Vec<CalibProbe> = Vec::with_capacity(val_doc.len() + val_name.len());
+    val.extend(val_doc);
+    val.extend(val_name);
+
+    if fit.len() < 8 || val.len() < 8 {
+      let neutral = postings::Bm25Calib {
+        stamp: calib_stamp,
+        w_anchor: neutral_params.w_anchor,
+        centrality_lambda: neutral_params.centrality_lambda,
+        semantic_weight: neutral_params.semantic_weight,
+        fusion_centrality: neutral_params.fusion_centrality,
+        fit_probes: fit.len() as u32,
+        val_probes: val.len() as u32,
+        val_mrr: 0.0,
+        neutral_mrr: 0.0,
+        accepted: false,
+        fusion_accepted: false,
+      };
+      let _ = neutral.save(index_dir);
+      self.bm25_calib = Some(neutral);
+      return Ok(());
+    }
+
+    const W_ANCHOR_GRID: [f32; 6] = [0.0, 0.25, 0.50, 0.75, 1.0, 1.5];
+    const LAMBDA_GRID: [f32; 4] = [0.50, 0.75, 1.00, 1.25];
+    // Dyadic grids centered on the unified neutral prior `DEFAULT_SEMANTIC_WEIGHT = 0.50`
+    // (`BM25F / 3`) and bounded above by each tier's structural channel-dominance ceiling
+    // relative to exact `BM25F = 1.50`:
+    // - `Lexical` (lossy hash projection of lexical tokens): `[0.25, 0.375, 0.50]` (`<= BM25F / 3`)
+    // - `Learned` (256-dim corpus-trained SVD): `[0.25, 0.375, 0.50, 0.625, 0.75]` (`<= BM25F / 2`)
+    // Learned starts from the exact same unbiased `0.50` prior as Lexical and promotes up to
+    // `0.625 / 0.75` (or demotes down to `0.375 / 0.25`) strictly when held-out `val` proves a gain.
+    const SEM_WEIGHT_GRID_LEXICAL: [f32; 3] = [0.25, 0.375, 0.50];
+    const SEM_WEIGHT_GRID_LEARNED: [f32; 5] = [0.25, 0.375, 0.50, 0.625, 0.75];
+    let sem_weight_grid: &[f32] = if is_lexical {
+      &SEM_WEIGHT_GRID_LEXICAL
+    } else {
+      &SEM_WEIGHT_GRID_LEARNED
+    };
+    // Top-k non-hijack bound: in RRF with `K = RRF_K / 3 = 20` and cutoff `CUTOFF = 10`,
+    // `(1 + alpha) / (K + r) < 1 / K` for every rank `r > CUTOFF` iff `alpha <= CUTOFF / K = 0.50`,
+    // preventing an outside-top-10 hub from leapfrogging a rank-0 exact/lexical winner purely on
+    // call-graph degree.
+    const FUSION_CENT_GRID: [f32; 5] = [0.0, 0.125, 0.25, 0.375, 0.50];
+    const CALIB_POOL: usize = 32;
+    const CUTOFF: usize = 10;
+    let has_edges = kg.edge_count() > 0;
+
+    let eval_pre_centrality =
+      |probes: &[CalibProbe], w_anchor: f32| -> Vec<Option<Vec<postings::PreCentralityRow>>> {
+        probes
+          .par_iter()
+          .map(|p| {
+            let mask = p.mask_tokens.as_deref().map(|toks| (p.target_id, toks));
+            postings.bm25_scored_pre_centrality(
+              &p.query_tokens,
+              &[],
+              &[],
+              CALIB_POOL,
+              admit,
+              mask,
+              Some((kg, sketch, false)),
+              w_anchor,
+            )
+          })
+          .collect()
+      };
+    let mrr_vec = |probes: &[CalibProbe],
+                   base_lists: &[Option<Vec<postings::PreCentralityRow>>],
+                   lam: f32|
+     -> Vec<f64> {
+      probes
+        .iter()
+        .zip(base_lists)
+        .map(|(p, base_opt)| {
+          let Some(base) = base_opt else {
+            return 0.0;
+          };
+          let mut rows = base.clone();
+          if has_edges && rows.len() > 1 {
+            postings::apply_bm25_dispersion_centrality(&mut rows, CALIB_POOL, lam);
+          }
+          rows
+            .iter()
+            .take(CUTOFF)
+            .position(|&(id, _, _, _, _)| id == p.target_id)
+            .map_or(0.0, |rank| 1.0 / (rank as f64 + 1.0))
+        })
+        .collect()
+    };
+    let paired_improves = |cand: &[f64], base: &[f64]| -> (f64, f64, usize, usize, bool) {
+      let mut cs = 0.0f64;
+      let mut bs = 0.0f64;
+      let mut wins = 0usize;
+      let mut losses = 0usize;
+      for (&c, &b) in cand.iter().zip(base) {
+        cs += c;
+        bs += b;
+        if c > b + 1e-9 {
+          wins += 1;
+        } else if b > c + 1e-9 {
+          losses += 1;
+        }
+      }
+      let n = cand.len().max(1) as f64;
+      let cm = cs / n;
+      let bm = bs / n;
+      (cm, bm, wins, losses, cm > bm + 1e-4 && wins > losses)
+    };
+
+    // Pass A (1D): select optimal `w_anchor` on `fit` against null `0.00`, validate on `val`.
+    let mut best_w = neutral_params.w_anchor;
+    let mut best_w_fit_mrr = -1.0f64;
+    let mut fit_base_for_best_w: Option<Vec<Option<Vec<postings::PreCentralityRow>>>> = None;
+    for &w_anchor in &W_ANCHOR_GRID {
+      let base_lists = eval_pre_centrality(&fit, w_anchor);
+      let rrs = mrr_vec(&fit, &base_lists, neutral_params.centrality_lambda);
+      let fit_mrr = rrs.iter().sum::<f64>() / fit.len() as f64;
+      let better = if (fit_mrr - best_w_fit_mrr).abs() > 1e-6 {
+        fit_mrr > best_w_fit_mrr
+      } else {
+        (w_anchor - neutral_params.w_anchor).abs() < (best_w - neutral_params.w_anchor).abs()
+      };
+      if better {
+        best_w_fit_mrr = fit_mrr;
+        best_w = w_anchor;
+        fit_base_for_best_w = Some(base_lists);
+      }
+    }
+    let val_base_neutral = eval_pre_centrality(&val, neutral_params.w_anchor);
+    let val_rr_neutral = mrr_vec(&val, &val_base_neutral, neutral_params.centrality_lambda);
+    let (chosen_w, val_base_w, mut cur_val_rr) = if best_w != neutral_params.w_anchor {
+      let vb = eval_pre_centrality(&val, best_w);
+      let rr = mrr_vec(&val, &vb, neutral_params.centrality_lambda);
+      let (_, _, _, _, ok) = paired_improves(&rr, &val_rr_neutral);
+      if ok {
+        (best_w, vb, rr)
+      } else {
+        (neutral_params.w_anchor, val_base_neutral, val_rr_neutral.clone())
+      }
+    } else {
+      (neutral_params.w_anchor, val_base_neutral, val_rr_neutral.clone())
+    };
+
+    // Pass B (1D): select optimal proportional `centrality_lambda` at `chosen_w` in memory
+    // (zero extra WAND passes!), then strictly validate on `val`.
+    let mut chosen_lam = neutral_params.centrality_lambda;
+    if has_edges {
+      let fit_base = if chosen_w == best_w
+        && let Some(cached) = fit_base_for_best_w
+      {
+        cached
+      } else {
+        eval_pre_centrality(&fit, chosen_w)
+      };
+      let mut best_lam = neutral_params.centrality_lambda;
+      let mut best_lam_fit_mrr = -1.0f64;
+      for &lam in &LAMBDA_GRID {
+        let rrs = mrr_vec(&fit, &fit_base, lam);
+        let fit_mrr = rrs.iter().sum::<f64>() / fit.len() as f64;
+        let better = if (fit_mrr - best_lam_fit_mrr).abs() > 1e-6 {
+          fit_mrr > best_lam_fit_mrr
+        } else {
+          (lam - neutral_params.centrality_lambda).abs()
+            < (best_lam - neutral_params.centrality_lambda).abs()
+        };
+        if better {
+          best_lam_fit_mrr = fit_mrr;
+          best_lam = lam;
+        }
+      }
+      if best_lam != neutral_params.centrality_lambda {
+        let rr = mrr_vec(&val, &val_base_w, best_lam);
+        let (_, _, _, _, ok) = paired_improves(&rr, &cur_val_rr);
+        if ok {
+          chosen_lam = best_lam;
+          cur_val_rr = rr;
+        }
+      }
+    }
+
+    let (val_mrr_f64, neutral_mrr_f64, wins, losses, accepted_vs_neutral) =
+      paired_improves(&cur_val_rr, &val_rr_neutral);
+    let val_mrr = val_mrr_f64 as f32;
+    let neutral_mrr = neutral_mrr_f64 as f32;
+    let accepted = (chosen_w != neutral_params.w_anchor
+      || chosen_lam != neutral_params.centrality_lambda)
+      && accepted_vs_neutral;
+
+    // Install Pass A/B BM25 params on `self` before extracting full-fusion probe channels so
+    // Pass C (`semantic_weight`) and Pass D (`fusion_centrality`) calibrate on the exact BM25F
+    // lists this corpus will serve.
+    self.bm25_calib = Some(postings::Bm25Calib {
+      stamp: calib_stamp,
+      w_anchor: chosen_w,
+      centrality_lambda: chosen_lam,
+      semantic_weight: neutral_params.semantic_weight,
+      fusion_centrality: neutral_params.fusion_centrality,
+      fit_probes: fit.len() as u32,
+      val_probes: val.len() as u32,
+      val_mrr,
+      neutral_mrr,
+      accepted,
+      fusion_accepted: false,
+    });
+
+    // Pass C (`semantic_weight`) & Pass D (`fusion_centrality`): extract full multi-channel
+    // lists (`named`, `semantic`, `by_degree`, `bm25`) ONCE across all balanced `fit` and `val`
+    // probes (50% symmetrically masked doc-holdout + 50% strict name-subset) and run 1D
+    // coordinate search entirely in memory with strictly disjoint held-out validation.
+    let _ = (fit_doc_n, val_doc_n);
+    struct CachedFusionProbe {
+      target_id: u64,
+      query: String,
+      lists: Vec<Vec<u64>>,
+      bm25_scores: Vec<f32>,
+    }
+    let filter = SearchFilter::default();
+    let extract_fusion = |probes: &[CalibProbe]| -> Vec<Option<CachedFusionProbe>> {
+      probes
+        .par_iter()
+        .map(|p| {
+          let query = p.query_tokens.join(" ");
+          let mask = p.mask_tokens.as_deref().map(|toks| (p.target_id, toks));
+          let (channels, _) = self
+            .channel_lists_inner(
+              &query,
+              CALIB_POOL,
+              &filter,
+              true,
+              None,
+              DenseQueryInput::Supplied(None),
+              mask,
+            )
+            .ok()?;
+          let lists = vec![channels.named, channels.semantic, channels.by_degree, channels.bm25];
+          Some(CachedFusionProbe {
+            target_id: p.target_id as u64,
+            query,
+            lists,
+            bm25_scores: channels.bm25_scores,
+          })
+        })
+        .collect()
+    };
+    let fusion_fit = extract_fusion(&fit);
+    let fusion_val = extract_fusion(&val);
+
+    let eval_fusion_rr = |cached: &[Option<CachedFusionProbe>],
+                          sem_w: f32,
+                          fusion_cent: f32|
+     -> Vec<f64> {
+      cached
+        .par_iter()
+        .map(|opt| {
+          let Some(c) = opt else {
+            return 0.0;
+          };
+          self
+            .fuse_inner_with_params(
+              &c.query,
+              &c.lists,
+              Some(&c.bm25_scores),
+              CUTOFF,
+              sem_w,
+              fusion_cent,
+            )
+            .iter()
+            .position(|hit| hit.0 == c.target_id)
+            .map_or(0.0, |rank| 1.0 / (rank as f64 + 1.0))
+        })
+        .collect()
+    };
+
+    let val_rr_fusion_neutral = eval_fusion_rr(
+      &fusion_val,
+      neutral_params.semantic_weight,
+      neutral_params.fusion_centrality,
+    );
+
+    // Pass C (`fusion_centrality`): learn post-fusion centrality over the exact RRF top-10
+    // non-hijack ceiling `[0.0 ..= CUTOFF / SHARP_RRF_K = 0.50]` on all balanced probes
+    // (100% zero-leakage — call graph only), validated on strictly disjoint `val`.
+    let mut chosen_fc = neutral_params.fusion_centrality;
+    let mut fc_accepted = false;
+    let mut cur_fusion_val_rr = val_rr_fusion_neutral.clone();
+    if has_edges {
+      let mut best_fc = neutral_params.fusion_centrality;
+      let mut best_fc_fit_mrr = -1.0f64;
+      for &fc in &FUSION_CENT_GRID {
+        let rrs = eval_fusion_rr(&fusion_fit, neutral_params.semantic_weight, fc);
+        let fit_mrr = rrs.iter().sum::<f64>() / fusion_fit.len().max(1) as f64;
+        let better = if (fit_mrr - best_fc_fit_mrr).abs() > 1e-6 {
+          fit_mrr > best_fc_fit_mrr
+        } else {
+          (fc - neutral_params.fusion_centrality).abs()
+            < (best_fc - neutral_params.fusion_centrality).abs()
+        };
+        if better {
+          best_fc_fit_mrr = fit_mrr;
+          best_fc = fc;
+        }
+      }
+      if best_fc != neutral_params.fusion_centrality {
+        let rr = eval_fusion_rr(&fusion_val, neutral_params.semantic_weight, best_fc);
+        let (_, _, _, _, ok) = paired_improves(&rr, &val_rr_fusion_neutral);
+        if ok {
+          chosen_fc = best_fc;
+          cur_fusion_val_rr = rr;
+          fc_accepted = true;
+        }
+      }
+    }
+
+    // Pass D (`semantic_weight`): uniform 1D coordinate search over `sem_weight_grid` on all
+    // balanced zero-leakage probes (`50%` symmetrically masked doc-holdout + `50%` strict
+    // name-subset, identical to Passes A, B, and C), validated on strictly disjoint `val`.
+    let mut chosen_sem_w = neutral_params.semantic_weight;
+    let mut sem_accepted = false;
+    let mut best_sem_w = neutral_params.semantic_weight;
+    let mut best_sem_fit_mrr = -1.0f64;
+    let mut sem_trace = String::new();
+    for &sw in sem_weight_grid {
+      let rrs = eval_fusion_rr(&fusion_fit, sw, chosen_fc);
+      let fit_mrr = rrs.iter().sum::<f64>() / fusion_fit.len().max(1) as f64;
+      if vorpal_kg::phase_trace_enabled() {
+        use std::fmt::Write;
+        let _ = write!(&mut sem_trace, " {sw:.3}={fit_mrr:.4}");
+      }
+      let better = if (fit_mrr - best_sem_fit_mrr).abs() > 1e-6 {
+        fit_mrr > best_sem_fit_mrr
+      } else {
+        (sw - neutral_params.semantic_weight).abs()
+          < (best_sem_w - neutral_params.semantic_weight).abs()
+      };
+      if better {
+        best_sem_fit_mrr = fit_mrr;
+        best_sem_w = sw;
+      }
+    }
+    if (best_sem_w - neutral_params.semantic_weight).abs() > 1e-6 {
+      let rr = eval_fusion_rr(&fusion_val, best_sem_w, chosen_fc);
+      let (cm, bm, sw_w, sw_l, ok) = paired_improves(&rr, &cur_fusion_val_rr);
+      vorpal_kg::phase_stamp(&format!(
+        "bm25_calib sem_w: fit=[{}] best={best_sem_w:.3} val=({cm:.4}/{bm:.4} w={sw_w} l={sw_l}) accept={ok}",
+        sem_trace.trim()
+      ));
+      if ok {
+        chosen_sem_w = best_sem_w;
+        cur_fusion_val_rr = rr;
+        sem_accepted = true;
+      }
+    } else {
+      vorpal_kg::phase_stamp(&format!(
+        "bm25_calib sem_w: fit=[{}] best={best_sem_w:.3} (matches prior)",
+        sem_trace.trim()
+      ));
+    }
+    let (fval_mrr, fneu_mrr, fwins, flosses, _) =
+      paired_improves(&cur_fusion_val_rr, &val_rr_fusion_neutral);
+    let fusion_accepted = sem_accepted || fc_accepted;
+
+    let calib = postings::Bm25Calib {
+      stamp: calib_stamp,
+      w_anchor: chosen_w,
+      centrality_lambda: chosen_lam,
+      semantic_weight: chosen_sem_w,
+      fusion_centrality: chosen_fc,
+      fit_probes: fit.len() as u32,
+      val_probes: val.len() as u32,
+      val_mrr,
+      neutral_mrr,
+      accepted,
+      fusion_accepted,
+    };
+    calib.save(index_dir)?;
+    self.bm25_calib = Some(calib);
+    // Invalidate any prior `ann.fusion.calib` so Fisher null-CDF statistics recalibrate
+    // against the freshly written BM25F + fusion parameters.
+    let _ = fs::remove_file(index_dir.join(fusion_calib::FUSION_CALIB_FILE));
+    vorpal_kg::phase_stamp(&format!(
+      "bm25_calib: w_anchor={chosen_w:.2} lambda={chosen_lam:.2} acc={accepted} (val={val_mrr:.4} neu={neutral_mrr:.4} w={wins} l={losses}) | sem_w={chosen_sem_w:.3} fusion_cent={chosen_fc:.3} facc={fusion_accepted} (val={fval_mrr:.4} neu={fneu_mrr:.4} w={fwins} l={flosses}) fit={} val={} ({:.0}ms)",
+      fit.len(),
+      val.len(),
+      started.elapsed().as_secs_f64() * 1000.0
+    ));
+    Ok(())
   }
-  // The stamp must match: gating a half-replaced generation would persist a verdict
-  // for bytes the record does not describe. A mismatch just leaves the record
-  // ungated; the next fresh warm heals it.
+}
+
+/// Run warm-time BM25F + fusion self-calibration (`ann.bm25.calib`) and the per-corpus BM25
+/// verdict gate sharing ONE `Searcher::open` handle (zero duplicate mmap RSS; instantaneous no-op
+/// when both are already fresh for this generation & tier).
+fn ensure_bm25_calib_and_gate(index_dir: &Path, current_stamp: u64) -> Result<(), Box<dyn Error>> {
+  let Some(record) = persisted_tier_record(index_dir) else {
+    return Ok(()); // no committed tier — nothing to calibrate or gate
+  };
+  // The stamp must match: calibrating or gating a half-replaced generation would persist a
+  // verdict for bytes the record does not describe.
   let stamp_ok = fs::read(index_dir.join("ann.stamp"))
     .ok()
     .and_then(|bytes| bytes.try_into().ok().map(u64::from_le_bytes))
@@ -4442,18 +4724,31 @@ fn ensure_bm25_gate(index_dir: &Path, current_stamp: u64) -> Result<(), Box<dyn 
   if !stamp_ok {
     return Ok(());
   }
-  let searcher = Searcher::open(index_dir)?;
-  let (enabled, evidence) = searcher.bm25_self_probe_verdict(current_stamp)?;
-  write_model_provenance(
-    index_dir,
-    &record.provenance,
-    &record.tier,
-    record.weights_hash,
-    &record.retrofit,
-    &record.train_kinds,
-    Some((enabled, &evidence)),
-    record.note.as_deref(),
-  )?;
+  let expected_calib_stamp =
+    bm25_calib_stamp_parts(current_stamp, &record.tier, record.weights_hash);
+  let need_calib = postings::Bm25Calib::load(index_dir, expected_calib_stamp).is_none();
+  let need_gate = record.bm25.is_none();
+  if !need_calib && !need_gate {
+    return Ok(());
+  }
+  let mut searcher = Searcher::open(index_dir)?;
+  let actual_calib_stamp = bm25_calib_stamp(current_stamp, &searcher.embedder, Some(&record));
+  if postings::Bm25Calib::load(index_dir, actual_calib_stamp).is_none() {
+    searcher.calibrate_bm25_and_fusion(index_dir, current_stamp, actual_calib_stamp)?;
+  }
+  if need_gate {
+    let (enabled, evidence) = searcher.bm25_self_probe_verdict(current_stamp)?;
+    write_model_provenance(
+      index_dir,
+      &record.provenance,
+      &record.tier,
+      record.weights_hash,
+      &record.retrofit,
+      &record.train_kinds,
+      Some((enabled, &evidence)),
+      record.note.as_deref(),
+    )?;
+  }
   Ok(())
 }
 
@@ -4498,17 +4793,17 @@ fn finish_warm_tail(
     None => {
       // On macOS XNU only munmap (dropping `MappedStore`) reduces file-backed RSS.
       // Without a dense encoder, `kg` is unused after `communities` and can be unmapped
-      // before `ensure_bm25_gate` opens its own `Searcher`.
+      // before `ensure_bm25_calib_and_gate` opens its own `Searcher`.
       drop(kg);
       vorpal_ingest::release_freed_pages();
-      ensure_bm25_gate(index_dir, stamp)?;
+      ensure_bm25_calib_and_gate(index_dir, stamp)?;
       vorpal_ingest::release_freed_pages();
       if fusion_mode_override() == FusionModeOverride::Fisher {
         ensure_fusion_calib(index_dir, stamp, None);
       }
     }
     Some(encoder) => {
-      ensure_bm25_gate(index_dir, stamp)?;
+      ensure_bm25_calib_and_gate(index_dir, stamp)?;
       vorpal_ingest::release_freed_pages();
       if cancelled() {
         return Ok(WarmOutcome::Cancelled);
@@ -4575,7 +4870,6 @@ fn ensure_ann(
     if cancelled() {
       return Ok(WarmOutcome::Cancelled);
     }
-    ensure_bm25_calib(index_dir, &kg, current, sketch.as_ref())?;
     abbrev_heal?;
     if cancelled() {
       return Ok(WarmOutcome::Cancelled);
@@ -4741,10 +5035,6 @@ fn ensure_ann(
     postings::build_postings(&kg, index_dir, current, sketch.as_ref())?;
   }
   ensure_primary_bits(&kg, index_dir, current)?;
-  if cancelled() {
-    return Ok(WarmOutcome::Cancelled);
-  }
-  ensure_bm25_calib(index_dir, &kg, current, sketch.as_ref())?;
   if cancelled() {
     return Ok(WarmOutcome::Cancelled);
   }
@@ -5941,6 +6231,7 @@ fn retrofit_learned_rows(
         root: &embed_root,
         sketch,
         max_sketch_bytes: usize::MAX,
+        mask_doc_only: false,
       }
       .embed(id, row);
     },
@@ -6621,6 +6912,7 @@ fn build_ann(
       root: &inputs.root,
       sketch,
       max_sketch_bytes: usize::MAX,
+      mask_doc_only: false,
     }
     .embed(inputs.row_ids[i], row);
   });
@@ -9186,10 +9478,13 @@ impl Searcher {
     vorpal_kg::phase_stamp("searcher open: sketch+abbrev");
     let semantic_cutover =
       load_ann_calibration(&generation_dir, stamp, kg.node_count()).unwrap_or(kg.node_count());
-    let bm25_enabled = persisted_tier_record(&generation_dir)
+    let tier_record = persisted_tier_record(&generation_dir);
+    let bm25_enabled = tier_record
+      .as_ref()
       .and_then(|record| record.bm25)
       .unwrap_or(false);
-    let bm25_calib = postings::Bm25Calib::load(&generation_dir, stamp);
+    let calib_stamp = bm25_calib_stamp(stamp, &embedder, tier_record.as_ref());
+    let bm25_calib = postings::Bm25Calib::load(&generation_dir, calib_stamp);
     let (dense, dense_enabled, dense_eligible, dense_rerank_p95) =
       load_dense_sidecar(index_dir, &generation_dir, stamp, encoder.as_deref());
     let fusion_model_id = encoder.as_deref().map_or(0u128, |e| e.model_identity());
@@ -9265,10 +9560,13 @@ impl Searcher {
     let semantic_cutover = kg.node_count();
     // The exact path honors the same per-corpus verdict, so reference answers stay
     // comparable to tier answers under whatever fusion this index actually serves.
-    let bm25_enabled = persisted_tier_record(&generation_dir)
+    let tier_record = persisted_tier_record(&generation_dir);
+    let bm25_enabled = tier_record
+      .as_ref()
       .and_then(|record| record.bm25)
       .unwrap_or(false);
-    let bm25_calib = postings::Bm25Calib::load(&generation_dir, stamp);
+    let calib_stamp = bm25_calib_stamp(stamp, &embedder, tier_record.as_ref());
+    let bm25_calib = postings::Bm25Calib::load(&generation_dir, calib_stamp);
     // Same reranker semantics as serving: exact-vs-tier comparisons measure the
     // pipeline the index actually answers with — the dense channel included,
     // under the same per-corpus verdict.
@@ -9393,12 +9691,41 @@ impl Searcher {
     self.fuse_inner(query, lists, None, k)
   }
 
+  #[inline]
+  fn active_bm25_params(&self) -> postings::Bm25Params {
+    let is_lexical = matches!(self.embedder, ActiveEmbedder::Lexical(_));
+    self.bm25_calib.map_or_else(
+      || postings::Bm25Params::default_for_tier(is_lexical),
+      |c| c.effective_params_for_tier(is_lexical),
+    )
+  }
+
   fn fuse_inner(
     &self,
     query: &str,
     lists: &[Vec<u64>],
     bm25_scores: Option<&[f32]>,
     k: usize,
+  ) -> Vec<FusedHit> {
+    let params = self.active_bm25_params();
+    self.fuse_inner_with_params(
+      query,
+      lists,
+      bm25_scores,
+      k,
+      params.semantic_weight,
+      params.fusion_centrality,
+    )
+  }
+
+  fn fuse_inner_with_params(
+    &self,
+    query: &str,
+    lists: &[Vec<u64>],
+    bm25_scores: Option<&[f32]>,
+    k: usize,
+    sem_w: f32,
+    centrality_alpha: f32,
   ) -> Vec<FusedHit> {
     let covered = self.dense.as_ref().map_or(0, dense::DenseSidecar::len);
     let has_dense_pop = lists.len() > DENSE_LIST && covered > 0 && self.dense_eligible > 0;
@@ -9417,19 +9744,15 @@ impl Searcher {
         .is_some_and(|v| v.name.eq_ignore_ascii_case(query))
     });
     let no_named = lists.first().is_none_or(Vec::is_empty);
-    let is_lexical = matches!(self.embedder, ActiveEmbedder::Lexical(_));
     let has_bm25 = lists.get(3).is_some_and(|l| !l.is_empty());
     // Whenever BM25F + SDM + RM3 PRF is active (all tiers: `default`, `learned`,
     // `learned + encoder` pre-fill AND dense-filled), fuse at top-k-focused RRF
     // `k = RRF_K / 3` (20.0) with exact 3-way channel symmetry across the primary engines:
     // - `bm25` (`3`) = `1.5`
-    // - `dense` (`DENSE_LIST`) = `1.5` (exact parity with BM25F when filled)
-    // - `named` (`0`) + `by_degree` (`2`) = `0.75 + 0.75 = 1.5` when names matched (else `0.5`)
-    // - `body` (`BODY_LIST`) = `1.0` (independent source-text channel)
-    // - `vector` (`1`) = `0.5` for lossy lexical feature hashing (`3/4 + 1/4` non-double-count
-    //   split with BM25F) vs `0.75` for corpus-trained PPMI-SVD `Learned` embeddings
-    //   (midpoint of `[0.5, 1.0]`: lifts uncertain conceptual queries without overriding
-    //   high-confidence exact/BM25F hits).
+    // - `dense` (`DENSE_LIST`) = `0.75 * (1 + fraction)` (exact parity with BM25F when filled)
+    // - `named` (`0`) + `by_degree` (`2`) = `0.75 + 0.75 = 1.5` when names matched (else `0.5` + `1.0`)
+    // - `body` (`BODY_LIST`) = `1.0` (independent strict word-anchored source-text channel)
+    // - `vector` (`1`) = corpus- and tier-calibrated `sem_w ∈ [0.25, 1.00]` (`ann.bm25.calib`).
     const SHARP_RRF_K: f32 = RRF_K / 3.0;
     let mut ranked = rrf_fuse_with(lists, usize::MAX, |channel, rank| {
       if channel == DENSE_LIST && has_dense_pop {
@@ -9440,11 +9763,6 @@ impl Searcher {
         }
       }
       if has_bm25 {
-        // Continuous coverage-interpolated `dense` weight (`0.75 * (1 + fraction)`):
-        // smoothly connects 0%-exact distilled ridge (`0.75`, exact parity with `Learned`)
-        // to 100%-exact `CodeRankEmbed` (`1.50`, exact parity with full-corpus `BM25F`),
-        // preventing small time-capped teacher fills from evicting uncovered BM25 winners
-        // before Stage-6 exact neural reranking.
         let dense_w = 0.75f32 * (1.0f32 + fraction.clamp(0.0, 1.0));
         let weight = match channel {
           3 => 1.5f32,
@@ -9452,8 +9770,7 @@ impl Searcher {
           0 if no_named => 0.5f32,
           2 if no_named => 1.0f32,
           0 | 2 => 0.75f32,
-          1 if is_lexical => 0.5f32,
-          1 => 0.75f32,
+          1 => sem_w,
           _ => 1.0f32,
         };
         return weight / (SHARP_RRF_K + rank as f32);
@@ -9494,9 +9811,9 @@ impl Searcher {
       }
     }
     // Gently demote non-code docs/data, test/tools/vendor paths, non-primary kinds, and
-    // private/`_`-internal helpers on non-exact conceptual queries, AND apply bounded
-    // corpus-scale-normalized call-graph authority (`1.0 + 0.45 * auth(deg)`) so referenced
-    // core APIs win relevance ties over 0/1-caller leaf helpers across all tiers.
+    // private/`_`-internal helpers on non-exact conceptual queries, AND apply corpus-learned
+    // call-graph authority (`1.0 + fusion_centrality * centrality`) so referenced core APIs win
+    // relevance ties over 0/1-caller leaf helpers across all tiers.
     {
       let has_edges = self.kg.edge_count() > 0;
       let query_tokens = vorpal_ann::tokenize(query);
@@ -9523,7 +9840,7 @@ impl Searcher {
             if deg == 0 {
               0.94f32
             } else {
-              1.0 + 0.25 * centrality
+              1.0 + centrality_alpha * centrality
             }
           };
           let exact_tok_boost = if !is_exact
@@ -9657,6 +9974,7 @@ impl Searcher {
     {
       let has_edges = self.kg.edge_count() > 0;
       let query_tokens = vorpal_ann::tokenize(query);
+      let centrality_alpha = self.active_bm25_params().fusion_centrality;
       let mut any_adjusted = false;
       for hit in &mut ranked {
         if let Some(view) = self.kg.node(NodeId::new(hit.0)) {
@@ -9680,7 +9998,7 @@ impl Searcher {
             if deg == 0 {
               0.94f32
             } else {
-              1.0 + 0.25 * centrality
+              1.0 + centrality_alpha * centrality
             }
           };
           let exact_tok_boost = if !is_exact
@@ -12075,7 +12393,9 @@ impl Searcher {
     // 3. Corpus-verified English morphological inflections (`symlinks`→`symlink`,
     //    `zeroed`→`zero`, `handlers`→`handler`, `modified`→`modify`, `rotating`→`rotate`),
     //    every candidate strictly gated on `postings.doc_freq > 0`.
-    let (bm25_base_extra, lexical_extra, initialism_variants) = if mask_bm25_doc.is_none() {
+    // Zero target-doc leakage: depends strictly on the query string and global corpus vocabulary,
+    // so doc-holdout calibration probes exercise the exact same query-expansion pipeline.
+    let (bm25_base_extra, lexical_extra, initialism_variants) = {
         let mut base: Vec<(String, f32)> = self
           .abbrev
           .as_ref()
@@ -12240,8 +12560,6 @@ impl Searcher {
           push_into(&mut lex, part, w);
         }
         (base, lex, init_variants)
-      } else {
-        (Vec::new(), Vec::new(), Vec::new())
       };
     // The handle's embedder — the persisted tier's own model (see `Searcher::open`),
     // so query vectors, overlay embeds, and the rerank always match the stored rows.
@@ -12250,7 +12568,7 @@ impl Searcher {
       .iter()
       .filter(|t| !vorpal_ann::is_query_function_word(t))
       .count();
-    let damp_fn_q = mask_bm25_doc.is_none() && non_fn_q >= 2;
+    let damp_fn_q = non_fn_q >= 2;
     let query_vec = match embedder {
       ActiveEmbedder::Lexical(lexical) if !content_tokens.is_empty() => {
         // Sublinear compressed IDF weighting (< 0.002 ms via `postings.token_idf`) + closed-class
@@ -12260,8 +12578,7 @@ impl Searcher {
         let idf_of = |tok: &str| -> f32 {
           // Only consult `postings.token_idf` once `self.ann` is open (warmed generation)
           // so `heal_postings` remains a pure acceleration and cold-scan == healed parity holds.
-          if mask_bm25_doc.is_none()
-            && self.ann.is_some()
+          if self.ann.is_some()
             && let Some(postings) = self.postings.get()
           {
             let idf = postings.token_idf(tok);
@@ -12521,12 +12838,16 @@ impl Searcher {
           embedder.dim(),
           &ids,
           |i, row| {
-            let row_sketch = if masked_id == Some(ids[i]) {
-              None
-            } else {
-              self.sketch.as_ref()
-            };
-            embed_node_with_sketch(kg, embedder, ids[i], row, embed_root, row_sketch);
+            embed_node_with_sketch_cap(
+              kg,
+              embedder,
+              ids[i],
+              row,
+              embed_root,
+              self.sketch.as_ref(),
+              usize::MAX,
+              masked_id == Some(ids[i]),
+            );
           },
           &query_vec,
           take,
@@ -12568,7 +12889,16 @@ impl Searcher {
           && let Some(entry) = out.iter_mut().find(|(_, _, id)| *id == mid)
         {
           let mut row = vec![0.0f32; embedder.dim()];
-          embed_node_with_sketch(kg, embedder, mid, &mut row, embed_root, None);
+          embed_node_with_sketch_cap(
+            kg,
+            embedder,
+            mid,
+            &mut row,
+            embed_root,
+            self.sketch.as_ref(),
+            usize::MAX,
+            true,
+          );
           let d2 = vorpal_ann::l2_sq(&row, &query_vec);
           let key = if apply_csls {
             d2 + ann_ref.map_or(0.0, |a| a.hubness_for_id(mid))
@@ -12590,19 +12920,15 @@ impl Searcher {
           .filter(|&id| filter.is_empty() || compiled_filter.admits(kg, id))
           .collect();
         let score_one = |id: u64, row: &mut [f32]| -> (f32, f32, u64) {
-          let row_sketch = if masked_id == Some(id) {
-            None
-          } else {
-            self.sketch.as_ref()
-          };
           embed_node_with_sketch_cap(
             kg,
             embedder,
             id,
             row,
             embed_root,
-            row_sketch,
+            self.sketch.as_ref(),
             QUERY_SKETCH_CAP_BYTES,
+            masked_id == Some(id),
           );
           let d2 = vorpal_ann::l2_sq(row, &query_vec);
           let key = if apply_csls {
@@ -12634,7 +12960,7 @@ impl Searcher {
     // `key - σ_pool * centrality`, zero arbitrary constants): algebraically identical to
     // `dense`'s `z_cos + centrality` and `rerank_with_encoder`'s `z_rrf + z_cos + centrality`.
     // Keeps raw `semantic_dist2` untouched for downstream calibration.
-    if kg.edge_count() > 0 && mask_bm25_doc.is_none() && scored.len() > 1 {
+    if kg.edge_count() > 0 && scored.len() > 1 {
       let win = scored.len().min(pool);
       let mean = scored[..win].iter().map(|&(k, _, _)| k as f64).sum::<f64>() / win as f64;
       let var = scored[..win]
@@ -13005,45 +13331,10 @@ impl Searcher {
       }
     };
     let bm25_admit_all = |id: u32| filter.is_empty() || compiled_filter.admits(kg, id as u64);
-    let bm25_tokens: &[String] = if mask_bm25_doc.is_none() {
-      &content_tokens
-    } else {
-      &query_tokens
-    };
+    let bm25_tokens: &[String] = &content_tokens;
     let abbrev_extra = bm25_base_extra.as_slice();
-    // Wave C1 — Dense-to-Sparse Neural Vocabulary Bridging (`ann.vocab.dense`):
-    // Fires on BOTH dense-filled AND pre-fill (`VORPAL_DENSE_CHANNEL=off`) whenever
-    // `ann.vocab.dense` is open and `named.is_empty()`, using the cached query vector
-    // (< 0.3 ms SIMD scan, zero extra encoder pass).
-    let vocab_sidecar = if mask_bm25_doc.is_none()
-      && named.is_empty()
-      && !Self::vocab_bridge_disabled()
-    {
-      self.vocab_dense()
-    } else {
-      None
-    };
-    let bridge_qv_owned: Option<Vec<f32>> = if dense_query.is_none() && vocab_sidecar.is_some() {
-      self.query_embedding(query)
-    } else {
-      None
-    };
-    let bridge_qv = dense_query.or(bridge_qv_owned.as_deref());
-    let bridge_extra: Vec<(String, f32)> =
-      if let (Some(qv), Some(vocab), Some(postings)) = (bridge_qv, vocab_sidecar, self.postings.get())
-      {
-        vocab.expand_query(qv, bm25_tokens, postings)
-      } else {
-        Vec::new()
-      };
-    let sdm_ctx = if mask_bm25_doc.is_none() {
-      Some((kg, self.sketch.as_ref(), wants_non_code))
-    } else {
-      None
-    };
-    let bm25_params = self
-      .bm25_calib
-      .map_or_else(postings::Bm25Params::default, |c| c.effective_params());
+    let sdm_ctx = Some((kg, self.sketch.as_ref(), wants_non_code));
+    let bm25_params = self.active_bm25_params();
     let run_bm25 = |extra: &[(String, f32)],
                     bridge: &[(String, f32)],
                     mask: Option<(u32, &[String])>,
@@ -13101,8 +13392,7 @@ impl Searcher {
         ),
       }
     };
-    let will_prf = mask_bm25_doc.is_none()
-      && named.is_empty()
+    let will_prf = named.is_empty()
       && bm25_tokens.len() >= 2
       && !Self::prf_disabled()
       && self.postings.get().is_some();
@@ -13111,14 +13401,46 @@ impl Searcher {
     // ~3× earlier instead of building a full top-100 heap only to discard it.
     let pass1_pool = if will_prf { 24.min(pool) } else { pool };
     let (mut initial, mut initial_scores) =
-      run_bm25(abbrev_extra, &bridge_extra, mask_bm25_doc, pass1_pool);
+      run_bm25(abbrev_extra, &[], mask_bm25_doc, pass1_pool);
+    // Wave C1 — Vocabulary-Gap Fallback Dense-to-Sparse Neural Bridging (`ann.vocab.dense`):
+    // fires ONLY when BM25F Pass 1 actually hits a vocabulary gap (`initial.len() < pass1_pool / 4`)
+    // on conceptual queries (`named.is_empty()`), guarded by the exact Fisher–Tippett–Gnedenko
+    // extreme-value tail bound `√(2 ln N)` in `VocabDenseSidecar::expand_query` — rescuing OOV
+    // paraphrases without polluting well-covered lexical queries or forcing extra pre-fill
+    // encoder forward passes.
+    let mut bridge_extra: Vec<(String, f32)> = Vec::new();
+    if initial.len() < pass1_pool / 4
+      && mask_bm25_doc.is_none()
+      && named.is_empty()
+      && !Self::vocab_bridge_disabled()
+      && let Some(vocab) = self.vocab_dense()
+      && let Some(postings) = self.postings.get()
+    {
+      let bridge_qv_owned: Option<Vec<f32>> = if dense_query.is_none() {
+        self.query_embedding(query)
+      } else {
+        None
+      };
+      if let Some(qv) = dense_query.or(bridge_qv_owned.as_deref()) {
+        bridge_extra = vocab.expand_query(qv, bm25_tokens, postings);
+        if !bridge_extra.is_empty() {
+          let (ids, scores) = run_bm25(abbrev_extra, &bridge_extra, None, pass1_pool);
+          if ids.len() > initial.len() {
+            initial = ids;
+            initial_scores = scores;
+          }
+        }
+      }
+    }
     // Confidence-gated RM3 + 1-hop call-graph Pseudo-Relevance Feedback (Wave B1):
     // fires ONLY on low-lexical-confidence multi-token queries (`named.is_empty()`),
     // harvesting top-4 highest-IDF discriminating terms from the top-8 BM25/dense/semantic
     // hits + their specific non-hub 1-hop callees/callers (λ = 0.36, never overrides
     // literal query terms; `VORPAL_NO_PRF=1` disables for A/B sweeps).
     if will_prf && let Some(postings) = self.postings.get() {
-      let prf_terms = self.rm3_graph_prf(postings, bm25_tokens, semantic, &initial, dense);
+      let masked_id = mask_bm25_doc.map(|(mid, _)| mid as u64);
+      let prf_terms =
+        self.rm3_graph_prf(postings, bm25_tokens, semantic, &initial, dense, masked_id);
       if !prf_terms.is_empty() {
         let mut combined_extra = abbrev_extra.to_vec();
         for (tok, w) in prf_terms {
@@ -13128,13 +13450,13 @@ impl Searcher {
             combined_extra.push((tok, w));
           }
         }
-        let (ids, scores) = run_bm25(&combined_extra, &bridge_extra, None, pool);
+        let (ids, scores) = run_bm25(&combined_extra, &bridge_extra, mask_bm25_doc, pool);
         if !ids.is_empty() {
           initial = ids;
           initial_scores = scores;
         }
       } else if pass1_pool < pool {
-        let (ids, scores) = run_bm25(abbrev_extra, &bridge_extra, None, pool);
+        let (ids, scores) = run_bm25(abbrev_extra, &bridge_extra, mask_bm25_doc, pool);
         initial = ids;
         initial_scores = scores;
       }
@@ -13147,9 +13469,11 @@ impl Searcher {
   // - `named` already ran above (~0.1 ms), telling us `named.is_empty()`.
   // - When `need_body` is true, `body` runs concurrently with `(dense_query -> dense) || semantic -> bm25`.
   // - When `!need_body` and `bm25` does not depend on `semantic`/`dense`/`vocab_dense`
-  //   (`!named.is_empty() || mask_bm25_doc.is_some()`), `bm25` runs concurrently with
-  //   `(dense_query -> dense) || semantic`.
-  let need_body = named.is_empty() && !query_tokens.is_empty() && !Self::body_channel_disabled();
+  //   (`!named.is_empty()`), `bm25` runs concurrently with `(dense_query -> dense) || semantic`.
+  let need_body = named.is_empty()
+    && !query_tokens.is_empty()
+    && mask_bm25_doc.is_none()
+    && !Self::body_channel_disabled();
   let need_dense_compute =
     matches!(dense_in, DenseQueryInput::Compute) && self.dense_enabled && self.dense.is_some();
   let run_dense_and_semantic = || -> Result<DenseAndSemantic, String> {
@@ -13208,7 +13532,7 @@ impl Searcher {
         bm25_scores,
         body,
       )
-    } else if want_bm25 && (!named.is_empty() || mask_bm25_doc.is_some()) {
+    } else if want_bm25 && !named.is_empty() {
       let dq_supplied = match dense_in {
         DenseQueryInput::Compute => None,
         DenseQueryInput::Supplied(v) => v,
@@ -13268,32 +13592,108 @@ impl Searcher {
       .map(|t| (t, postings::light_stem_opt(t)))
       .collect();
     if !content_q.is_empty() {
-      let mut seeds: Vec<u64> = Vec::with_capacity(16);
-      for &id in bm25.iter().take(10) {
-        if !seeds.contains(&id) {
-          seeds.push(id);
+      // Continuous score- and RRF-rank-weighted 1-hop co-citation:
+      // replaces the discontinuous binary `bm25.take(10)` step cutoff with each channel's
+      // own continuous confidence kernel (BM25F quadratic margin `(s / top_s)^2` above half-max
+      // `s >= 0.5 * top_s`; semantic/dense cosine half-excess above the pool floor) times the
+      // normalized RRF kernel `K / (K + rank)` (`K = RRF_K / 3`), taking each distinct calling
+      // file's strongest seed weight (`max_seed_w`) and requiring `>= 2` distinct files with
+      // at least `1.0` rank-0-equivalent unit of weighted support. Zero cliff at any rank.
+      const SHARP_K: f32 = RRF_K / 3.0;
+      let rank_disc = |rank: usize| -> f32 { SHARP_K / (SHARP_K + rank as f32) };
+      let mut seed_weights: std::collections::HashMap<u64, f32> = std::collections::HashMap::new();
+      if let Some(&top_s) = bm25_scores.first()
+        && top_s > 0.0
+      {
+        let inv_top = 1.0f32 / top_s;
+        for (rank, (&id, &s)) in bm25.iter().zip(bm25_scores.iter()).enumerate() {
+          let ratio = (s * inv_top).clamp(0.0, 1.0);
+          if ratio < 0.5 {
+            break;
+          }
+          let w = ratio * ratio * rank_disc(rank);
+          *seed_weights.entry(id).or_insert(0.0) += w;
+        }
+      } else {
+        for (rank, &id) in bm25.iter().take(16).enumerate() {
+          *seed_weights.entry(id).or_insert(0.0) += rank_disc(rank);
         }
       }
-      for &id in semantic.iter().take(6) {
-        if seeds.len() >= 16 {
-          break;
-        }
-        if !seeds.contains(&id) {
-          seeds.push(id);
+      // Semantic seeds: cosine half-excess above the pool floor (anisotropy-invariant),
+      // scaled by each tier's structural semantic/BM25 ceiling (`1/3` Lexical, `1/2` Learned)
+      // so co-citation preserves semantic neighborhood voting independently of RRF
+      // `semantic_weight` calibration.
+      let sem_ratio = if matches!(self.embedder, ActiveEmbedder::Lexical(_)) {
+        1.0f32 / 3.0f32
+      } else {
+        0.5f32
+      };
+      let cos_win = rerank_pool(10);
+      if semantic.len() >= 2 && semantic_dist2.len() == semantic.len() {
+        let floor_idx = semantic_dist2.len().min(cos_win) - 1;
+        let cos_max = (1.0 - 0.5 * semantic_dist2[0]).clamp(0.0, 1.0);
+        let cos_min = (1.0 - 0.5 * semantic_dist2[floor_idx]).clamp(0.0, 1.0);
+        let span = cos_max - cos_min;
+        if span > 1e-4 {
+          let inv_span = 1.0f32 / span;
+          for (rank, (&id, &d2)) in semantic.iter().zip(semantic_dist2.iter()).take(cos_win).enumerate() {
+            let cos = (1.0 - 0.5 * d2).clamp(0.0, 1.0);
+            let excess = ((cos - cos_min) * inv_span).clamp(0.0, 1.0);
+            if excess < 0.5 {
+              break;
+            }
+            let w = sem_ratio * excess * excess * rank_disc(rank);
+            *seed_weights.entry(id).or_insert(0.0) += w;
+          }
         }
       }
-      for &id in dense.iter().take(4) {
-        if seeds.len() >= 16 {
-          break;
-        }
-        if !seeds.contains(&id) {
-          seeds.push(id);
+      // Dense seeds: cosine half-excess above pool floor, scaled by dense/BM25 weight ratio.
+      if dense.len() >= 2 && dense_scores.len() == dense.len() {
+        let covered = self.dense.as_ref().map_or(0, dense::DenseSidecar::len);
+        let frac = if covered > 0 && self.dense_eligible > 0 {
+          (covered as f32 / self.dense_eligible as f32).clamp(0.0, 1.0)
+        } else {
+          1.0
+        };
+        let dense_ratio = 0.5f32 * (1.0 + frac);
+        let floor_idx = dense_scores.len().min(cos_win) - 1;
+        let d_max = dense_scores[0];
+        let d_min = dense_scores[floor_idx];
+        let span = d_max - d_min;
+        if span > 1e-4 {
+          let inv_span = 1.0f32 / span;
+          for (rank, (&id, &ds)) in dense.iter().zip(dense_scores.iter()).take(cos_win).enumerate() {
+            let excess = ((ds - d_min) * inv_span).clamp(0.0, 1.0);
+            if excess < 0.5 {
+              break;
+            }
+            let w = dense_ratio * excess * excess * rank_disc(rank);
+            *seed_weights.entry(id).or_insert(0.0) += w;
+          }
         }
       }
+      // Deterministic walk order (descending seed weight, tie-break node id) so f32 sums
+      // cannot drift across hash seeds.
+      let mut weighted_seeds: Vec<(u64, f32)> = seed_weights.into_iter().collect();
+      weighted_seeds.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
       let graph = kg.graph();
-      let mut callee_files: std::collections::HashMap<u64, Vec<u64>> =
+      let mut callee_files: std::collections::HashMap<u64, Vec<(u64, f32)>> =
         std::collections::HashMap::new();
-      for &sid in &seeds {
+      let record_file_weight =
+        |callee_files: &mut std::collections::HashMap<u64, Vec<(u64, f32)>>,
+         nb_id: u64,
+         fhash: u64,
+         sw: f32| {
+          let entry = callee_files.entry(nb_id).or_default();
+          if let Some(slot) = entry.iter_mut().find(|(fh, _)| *fh == fhash) {
+            if sw > slot.1 {
+              slot.1 = sw;
+            }
+          } else {
+            entry.push((fhash, sw));
+          }
+        };
+      for &(sid, sw) in &weighted_seeds {
         let Some(spath) = kg.node_path(NodeId::new(sid)) else {
           continue;
         };
@@ -13306,11 +13706,7 @@ impl Searcher {
         let out_lim = out_t.len().min(48);
         for idx in 0..out_lim {
           if EdgeType(out_ty[idx]).base() == EdgeType::CALLS {
-            let nb_id = out_t[idx] as u64;
-            let entry = callee_files.entry(nb_id).or_default();
-            if !entry.contains(&fhash) {
-              entry.push(fhash);
-            }
+            record_file_weight(&mut callee_files, out_t[idx] as u64, fhash, sw);
           }
         }
         // Symmetric incoming `CALLS` (shared orchestrators calling >= 2 top seed helpers).
@@ -13319,19 +13715,18 @@ impl Searcher {
         let in_lim = in_t.len().min(48);
         for idx in 0..in_lim {
           if EdgeType(in_ty[idx]).base() == EdgeType::CALLS {
-            let nb_id = in_t[idx] as u64;
-            let entry = callee_files.entry(nb_id).or_default();
-            if !entry.contains(&fhash) {
-              entry.push(fhash);
-            }
+            record_file_weight(&mut callee_files, in_t[idx] as u64, fhash, sw);
           }
         }
       }
       let hub_cutoff = sketch::callee_hub_cutoff(kg.node_count());
       let mut cocited: Vec<(f32, u64)> = Vec::new();
       for (nb_id, files) in callee_files {
-        let file_support = files.len();
-        if file_support < 2 {
+        if files.len() < 2 {
+          continue;
+        }
+        let weighted_support: f32 = files.iter().map(|&(_, w)| w).sum();
+        if weighted_support < 1.0 {
           continue;
         }
         if !filter.is_empty() && !compiled_filter.admits(kg, nb_id) {
@@ -13350,7 +13745,9 @@ impl Searcher {
           continue;
         }
         let mut cand_toks = vorpal_ann::tokenize(nv.name);
-        if let Some(sk) = self.sketch.as_ref() {
+        if mask_bm25_doc.is_none_or(|(mid, _)| nb_id != mid as u64)
+          && let Some(sk) = self.sketch.as_ref()
+        {
           let doc = sk.doc_sentence(nb_id);
           if !doc.is_empty() {
             cand_toks.extend(vorpal_ann::tokenize(doc));
@@ -13379,8 +13776,7 @@ impl Searcher {
         if topic_hits < min_topic {
           continue;
         }
-        let score =
-          (file_support as f32).ln_1p() * (topic_hits as f32) * (1.0 + centrality);
+        let score = weighted_support.ln_1p() * (topic_hits as f32) * (1.0 + centrality);
         cocited.push((score, nb_id));
       }
       if !cocited.is_empty() {
@@ -13456,6 +13852,7 @@ impl Searcher {
     semantic: &[u64],
     bm25: &[u64],
     dense: &[u64],
+    masked_id: Option<u64>,
   ) -> Vec<(String, f32)> {
     const FEEDBACK_DOCS: usize = 8;
     const TOP_TERMS: usize = 4;
@@ -13555,7 +13952,13 @@ impl Searcher {
         }
       }
       if let Some(sk) = &self.sketch {
-        let text = sk.sketch(id);
+        let full = sk.sketch(id);
+        let text = if masked_id == Some(id) {
+          let doc = sk.doc_sentence(id).trim();
+          full.strip_prefix(doc).unwrap_or(full).trim()
+        } else {
+          full
+        };
         if !text.is_empty() {
           for tok in tokenize(text).into_iter().take(40) {
             add_tok(tok, 1.0);
@@ -13874,8 +14277,8 @@ fn is_body_stopword(tok: &str) -> bool {
 
 impl Searcher {
   /// Definitions whose source holds every non-stopword query token of three bytes or more,
-  /// bounded to at most 16 files read per query (keeping kernel p95 latency < 5 ms instead
-  /// of 37 ms!) and using binary-searched spans for $O(\log S)$ match attribution.
+  /// bounded to at most 32 files read per query and using binary-searched spans for
+  /// $O(\log S)$ match attribution.
   fn body_channel(
     &self,
     query_tokens: &[String],
@@ -13915,63 +14318,26 @@ impl Searcher {
           .unwrap_or_else(|| lit.to_string())
       })
       .collect();
-    // Relaxed rarest-pair fallback (`< 1.5 ms`, ONLY when strict all-literals returns empty
-    // on ≥ 3-token descriptive/paraphrase queries): tests up to the top-3 highest-IDF pairs
-    // `[(0, 1), (0, 2), (1, 2)]` (raw then stemmed) so ONE paraphrase word (`userland`,
-    // `subfolder`, `exhausted`, `volume`) never kills `body_channel`! Scans at most 16
-    // top-degree source files when selective (`<= 256` files), ranking definitions by how
-    // many distinct query literals appear in their span.
-    let (set, required_pair, relaxed): (_, Vec<String>, bool) = match strict_set {
+    // Strict word-start-anchored conjunction: raw literals first, then light-stemmed all-literals
+    // when any literal inflects (e.g. `symlinks -> symlink`, `pages -> pag`). Never drops terms
+    // into a noisy 2-word subset fallback, keeping body_channel high-precision and fast.
+    let (set, scan_needles): (_, Vec<String>) = match strict_set {
       Some(s) if s.is_complete() && !s.admitted().is_empty() => {
-        (s, literals.iter().map(|s| (*s).to_string()).collect(), false)
+        (s, literals.iter().map(|s| (*s).to_string()).collect())
       }
-      _ if literals.len() >= 3 => {
-        let mut by_idf: Vec<(f32, usize)> = literals
-          .iter()
-          .enumerate()
-          .map(|(idx, &lit)| {
-            let idf = self
-              .postings
-              .get()
-              .map_or(lit.len() as f32, |p| p.token_idf(lit));
-            (idf, idx)
-          })
-          .collect();
-        by_idf.sort_by(|a, b| b.0.total_cmp(&a.0).then(literals[a.1].cmp(literals[b.1])));
-        let candidate_pairs: [(usize, usize); 3] = [
-          (by_idf[0].1, by_idf[1].1),
-          (by_idf[0].1, by_idf[2].1),
-          (by_idf[1].1, by_idf[2].1),
-        ];
-        let mut picked = None;
-        for (i, j) in candidate_pairs {
-          let raw_pair = [literals[i], literals[j]];
-          if let Some(s) = tier.candidates_for_literals(&raw_pair)
-            && s.is_complete()
-            && !s.admitted().is_empty()
-            && s.admitted().len() <= 256
-          {
-            picked = Some((s, vec![raw_pair[0].to_string(), raw_pair[1].to_string()], true));
-            break;
-          }
-          let st_a = stemmed_literals[i].as_str();
-          let st_b = stemmed_literals[j].as_str();
-          if (st_a != raw_pair[0] || st_b != raw_pair[1])
-            && let Some(s) = tier.candidates_for_literals(&[st_a, st_b])
-            && s.is_complete()
-            && !s.admitted().is_empty()
-            && s.admitted().len() <= 256
-          {
-            picked = Some((s, vec![st_a.to_string(), st_b.to_string()], true));
-            break;
-          }
-        }
-        match picked {
-          Some(p) => p,
-          None => return Vec::new(),
+      _ => {
+        let stem_refs: Vec<&str> = stemmed_literals.iter().map(String::as_str).collect();
+        let any_changed = stem_refs.iter().zip(&literals).any(|(s, l)| s != l);
+        if any_changed
+          && let Some(s) = tier.candidates_for_literals(&stem_refs)
+          && s.is_complete()
+          && !s.admitted().is_empty()
+        {
+          (s, stemmed_literals)
+        } else {
+          return Vec::new();
         }
       }
-      _ => return Vec::new(),
     };
     vorpal_kg::phase_stamp("body: candidates ready");
     // Fast O(log F) path on bucketed generations: resolve each admitted FileKey directly via
@@ -13993,20 +14359,7 @@ impl Searcher {
       fallback_runs_pack = Some((runs, index, pack));
     }
     vorpal_kg::phase_stamp("body: runs ready");
-    // Build finders: `required_pair` occupies bits `0..req_len` (MUST match inside the span),
-    // and any extra stemmed query literals occupy bits `req_len..` to reward higher coverage!
-    let mut scan_needles: Vec<String> = required_pair;
     let req_len = scan_needles.len();
-    if relaxed {
-      for st in &stemmed_literals {
-        if scan_needles.len() >= 12 {
-          break;
-        }
-        if !scan_needles.iter().any(|existing| existing == st) {
-          scan_needles.push(st.clone());
-        }
-      }
-    }
     let finders: Vec<memchr::memmem::Finder<'_>> = scan_needles
       .iter()
       .map(|l| memchr::memmem::Finder::new(l.as_bytes()))
@@ -14017,8 +14370,7 @@ impl Searcher {
     let mut per_def: std::collections::HashMap<u64, (u64, usize)> = std::collections::HashMap::new(); // id → (token mask, occurrences)
     // Order admitted files deterministically: skip non-code doc/data files (`.json`, `.md`,
     // etc.), prioritize non-demoted source files by sampled call-graph in-degree (bounded
-    // to 256 files × 24 symbols = < 0.15 ms even at Linux-kernel scale), capped at 32 reads
-    // (16 reads for relaxed pair fallback).
+    // to 256 files × 24 symbols = < 0.15 ms even at Linux-kernel scale), capped at 32 reads.
     const DEGREE_SAMPLE_RUNS: usize = 256;
     const DEGREE_SAMPLE_SYMS: u64 = 24;
     let mut ordered_runs: Vec<(u8, std::cmp::Reverse<usize>, u64, u64, u32)> =
@@ -14072,8 +14424,8 @@ impl Searcher {
       },
     };
     ordered_runs.sort_unstable();
-    let file_cap = if relaxed { pool.min(16) } else { pool.min(32) };
-    let req_mask = (1u64 << req_len) - 1;
+    let file_cap = pool.min(32);
+    let req_mask = if req_len >= 64 { u64::MAX } else { (1u64 << req_len) - 1 };
     for (considered, &(_, _, _, run_start, run_len)) in ordered_runs.iter().enumerate() {
       if considered >= file_cap || hits.len() >= pool {
         break;
@@ -14111,6 +14463,12 @@ impl Searcher {
       per_def.clear();
       for (t, finder) in finders.iter().enumerate() {
         for at in finder.find_iter(&buf) {
+          // Enforce left word-start boundary so short stems/literals (`pag`, `run`, `lock`)
+          // match `page`/`pages`/`runnable`/`locking` without matching inside `propagate`,
+          // `truncate`, or `clock`/`block`.
+          if at > 0 && buf[at - 1].is_ascii_alphanumeric() {
+            continue;
+          }
           let at32 = at as u32;
           let upper = spans.partition_point(|&(s, _, _)| s <= at32);
           let mut owner: Option<(u32, u64)> = None;
@@ -17413,6 +17771,82 @@ pub fn detached_a(x: u32) -> u32 { x + 1 }
       let hits_seq = s.fuse_and_rerank_scored(q, &lists_seq, Some(&scores_seq), 5, None, &filter);
       assert_eq!(hits_run, hits_seq, "parallel run must match supplied-dense run for {q:?}");
     }
+
+    let _ = fs::remove_dir_all(&base);
+  }
+
+  #[test]
+  fn bm25_calib_stamp_isolation_and_strict_word_start_body_channel() {
+    use super::{Searcher, bm25_calib_stamp_parts, fs, trigrams};
+    use vorpal_kg::NodeId;
+    // 1. Tier & weights-hash isolation for `ann.bm25.calib` stamps.
+    let s_lex = bm25_calib_stamp_parts(777, "lexical", None);
+    let s_lrn_a = bm25_calib_stamp_parts(777, "learned", Some(0xAA));
+    let s_lrn_b = bm25_calib_stamp_parts(777, "learned", Some(0xBB));
+    let s_lex_gen2 = bm25_calib_stamp_parts(778, "lexical", None);
+    assert_eq!(s_lex, bm25_calib_stamp_parts(777, "lexical", None));
+    assert_ne!(s_lex, s_lrn_a, "lexical and learned tiers must not share calibration stamps");
+    assert_ne!(s_lrn_a, s_lrn_b, "distinct learned weights hashes must not share stamps");
+    assert_ne!(s_lex, s_lex_gen2, "distinct generation stamps must not share stamps");
+
+    // 2. Strict word-start-anchored `body_channel` rejects mid-word stem matches (`propagate`
+    //    must not match stem `pag` from `pages`) and refuses noisy 2-word subset fallbacks.
+    let base = std::env::temp_dir().join(format!("vorpal-body-strict-{}", std::process::id()));
+    let src = base.join("src");
+    let out = base.join("index");
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&src).unwrap();
+    fs::write(
+      src.join("mem.rs"),
+      "/// Reclaims dirty memory entries on writeback.\n\
+       pub fn reclaim_dirty_entries() -> usize { let page_count = 4; page_count }\n\
+       /// Propagates transport errors without reclaiming buffers.\n\
+       pub fn relay_status() -> usize { let propagate_dirty = 1; propagate_dirty }\n",
+    )
+    .unwrap();
+
+    unsafe { std::env::set_var("VORPAL_NO_AUTOWARM", "1") };
+    crate::build_index(&src, &out).unwrap();
+    let gen_dir = vorpal_kg::resolve_index_dir(&out);
+    trigrams::heal(&gen_dir).unwrap();
+    let searcher = Searcher::open(&out).expect("open searcher");
+
+    // Stemmed query `["dirty", "pages"]` → stem `pag` matches `page_count` (word-start) and
+    // must NOT match `propagate_dirty` (mid-word `pag` inside `propagate`).
+    let hits = searcher.body_channel(
+      &["dirty".to_string(), "pages".to_string()],
+      10,
+      |_| true,
+      None,
+    );
+    let names: Vec<String> = hits
+      .iter()
+      .filter_map(|&id| searcher.kg.node(NodeId::new(id)).map(|v| v.name.to_string()))
+      .collect();
+    assert!(
+      names.iter().any(|n| n == "reclaim_dirty_entries"),
+      "word-start stem match must hit reclaim_dirty_entries, got {names:?}"
+    );
+    assert!(
+      !names.iter().any(|n| n == "relay_status"),
+      "mid-word `propagate` must NOT match word-start stem `pag`, got {names:?}"
+    );
+
+    // 3-literal query where the 3rd literal is absent must return empty (no noisy 2-word fallback).
+    let partial = searcher.body_channel(
+      &[
+        "dirty".to_string(),
+        "pages".to_string(),
+        "absentneedle".to_string(),
+      ],
+      10,
+      |_| true,
+      None,
+    );
+    assert!(
+      partial.is_empty(),
+      "missing required literal must not fall back to 2-word subset, got {partial:?}"
+    );
 
     let _ = fs::remove_dir_all(&base);
   }

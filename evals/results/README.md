@@ -14,8 +14,9 @@ Rankings are deterministic, so a file changes only when the code, the labels, or
 does.
 
 - `readme/<corpus>-<tier>.json`: the README's "Is search any good?" table, refreshed on
-  2026-11-30 on `main` (post-`perf/index-10x` Wave-3/4 merge + `postings.bin` v10
-  first-search latency pass): four files per corpus (`default`, `learned`, `learned-f16`
+  2026-12-01 on `main` (`ann.bm25.calib` v2 BM25F + fusion self-calibration, continuous RRF
+  unit-support co-citation, word-start-anchored `body_channel`, and exact `√(2 ln N)`
+  vocabulary-gap bridging): four files per corpus (`default`, `learned`, `learned-f16`
   scored with `VORPAL_DENSE_CHANNEL=off`, and `learned-f16-dense` with the warm-filled dense
   channel enabled). `semantic-f16` and `semantic-f32` pack into the same zero-copy mmap Int8
   weight cache (`model.vorpal.q8.<isa>.bin`) and rank identically, so separate

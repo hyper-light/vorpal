@@ -4370,11 +4370,10 @@ impl VocabDenseSidecar {
     if std <= 1e-6 || !std.is_finite() {
       return Vec::new();
     }
-    // Extreme-value tail bound capped at `3.25σ` on large vocabularies so genuine
-    // paraphrase concepts (`deepcopy`, `gil`, `mro`, `kswapd`, `hrtimer`) clear the gate
-    // when lexical matching returned nothing (`named.is_empty()`), while keeping high-sigma
-    // precision on small vocabularies.
-    let z_ev = (2.0 * (self.n as f64).ln()).sqrt().min(3.25);
+    // Exact Fisher–Tippett–Gnedenko Gaussian extreme-value tail bound `√(2 ln N)`:
+    // bounds expected false-positive vocabulary bridge terms under the null at ~1 per query
+    // across all vocabulary sizes with zero arbitrary threshold clamp.
+    let z_ev = (2.0 * (self.n as f64).ln()).sqrt();
     let max_df = postings.doc_count() / 2;
 
     // Mean IDF of literal query tokens present in `postings` (0.0 if pure OOV query).

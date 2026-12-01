@@ -6766,3 +6766,66 @@ in `gemm_i8`, and inverse-hubness GAR seed guard + bounded un-distilled verifica
 - **Determinism & MCP gates:** `scratch_a == scratch_b` (124/124 files SHA-256 identical) and
   `incremental == scratch` (124/124 files SHA-256 identical); MCP `tools/list` = `11,966 B`
   (`< 12,000 B`).
+
+## 2026-12-01 — Principled BM25F + Fusion Self-Calibration (`ann.bm25.calib` v2) & Linux > 0.700 Push
+
+Measured 2026-12-01 on `main` (post-`02bd75b`) with separate full-LTO release builds
+(`cargo build --release -p vorpal` then `cargo build --release -p xtask`). Key principled
+changes (zero arbitrary constants):
+- `ann.bm25.calib` v2 (60 B, `VBM2`, tier- and weights-hash-stamped) sharing ONE `Searcher::open`
+  handle with `ensure_bm25_gate` (zero extra mmap RSS): 4-pass sequential 1D coordinate search on
+  finite-population-safe `(primary / 64).clamp(128, 512)` zero-leakage balanced probes (50%
+  symmetrically masked doc-holdout stripping `doc_part` + `anchor_str` + `rm3_graph_prf` doc +
+  `cocitation` doc, 50% strict name-subset) validated on strictly disjoint `val` splits:
+  - Pass A (`w_anchor`): null hypothesis `0.00` over `[0.0..=1.5]`;
+  - Pass B (`centrality_lambda`): Craswell-SIGIR-2005 prior `1.00` over `[0.50..=1.25]`;
+  - Pass C (`fusion_centrality`): exact RRF top-10 non-hijack bound `CUTOFF / SHARP_RRF_K = 10 / 20 = 0.50`
+    prior over `[0.0..=0.50]`;
+  - Pass D (`semantic_weight`): unified tier-neutral prior `0.50 = BM25F / 3` over `[0.25, 0.375, 0.50]`
+    (Lexical) and `[0.25, 0.375, 0.50, 0.625, 0.75]` (Learned, capped at `BM25F / 2`).
+- Continuous RRF unit-support co-citation (BM25F quadratic margin above half-max + semantic/dense
+  cosine half-excess over `rerank_pool(10)` window, `>= 2` distinct files, `>= 1.0` rank-0 unit).
+- Strict word-start-anchored `body_channel` (raw → light-stemmed conjunction, removing the noisy
+  2-word subset fallback).
+- Vocabulary-gap fallback `ann.vocab.dense` (`initial.len() < pass1_pool / 4`) with exact
+  Fisher–Tippett–Gnedenko Gaussian extreme-value tail bound `√(2 ln N)` (removing the `.min(3.25)`
+  clamp in `distill.rs`).
+
+### Retrieval quality (`NDCG@10 / MRR / Recall@5`, `cargo xtask searcheval`)
+
+| Corpus (queries) | Default | + learned tier | + encoder (pre-fill) | + encoder (dense filled) |
+|---|---:|---:|---:|---:|
+| Linux kernel (57) | **0.709 / 0.737 / 0.705** | **0.703 / 0.731 / 0.696** | **0.727 / 0.757 / 0.702** | **0.730 / 0.756 / 0.722** |
+| CPython (56) | **0.660 / 0.648 / 0.679** | **0.691 / 0.686 / 0.723** | **0.749 / 0.755 / 0.768** | **0.755 / 0.767 / 0.830** |
+| This repo (55) | **0.783 / 0.768 / 0.855** | **0.794 / 0.785 / 0.845** | **0.826 / 0.820 / 0.882** | **0.809 / 0.801 / 0.882** |
+
+- Shallow-clone CI gate (`evals/searcheval_ci.sh`, CPython default): **`0.664 / 0.648 / 0.661`**
+  (up from `0.649 / 0.631 / 0.652`; mean query latency **`2.75 ms`**, down from `3.39 ms`).
+- Learned `ann.bm25.calib` v2 parameters `(w_anchor, lambda, sem_w, fusion_cent)`:
+  - Linux: default `(0.00, 1.25, 0.250, 0.500)`, learned `(0.00, 1.25, 0.500, 0.500)`.
+  - CPython: default `(0.00, 1.00, 0.500, 0.375)`, learned `(0.00, 1.00, 0.625, 0.500)`.
+  - This repo: default `(0.00, 1.00, 0.500, 0.500)`, learned `(0.00, 1.00, 0.750, 0.250)`.
+
+### Indexing, warm, first-search & steady-state daemon latency, Peak RSS, and disk footprint
+
+| Corpus · tier | Cold index | Index RSS | Warm | Disk | Search med / p95 / first | Graph med | Daemon RSS |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Linux · default | 13.85 s | 3.01 GB | 100.4 s | 8.82 GB | 5.1 / 33.1 / **21.3 ms** | 0.21 ms | **0.93 GB** |
+| Linux · learned | 13.55 s | 2.94 GB | 120.0 s | 9.39 GB | 8.1 / 36.2 / **21.9 ms** | 0.29 ms | **0.58 GB** |
+| Linux · learned + encoder | 13.37 s | 2.92 GB | 520.6 s | 10.22 GB | 10.5 / 293.6 (40.4 warm) / **373.6 ms** cold (**35.5 ms** warm) | 0.24 ms | **1.00 GB** (0.93 warm) |
+| CPython · default | 1.06 s | 0.83 GB | 4.3 s | 266 MB | 1.4 / 3.5 / **8.2 ms** | 0.20 ms | **126 MB** |
+| CPython · learned | 4.37 s | 0.84 GB | 8.7 s | 383 MB | 1.4 / 3.5 / **7.1 ms** | 0.22 ms | **97 MB** |
+| CPython · learned + encoder | 1.00 s | 0.85 GB | 279.3 s | 453 MB | 3.0 / 57.6 (12.8 warm) / **144.6 ms** cold (**23.6 ms** warm) | 0.25 ms | **332 MB** (261 warm) |
+| This repo · default | 11.42 s | 4.97 GB | 1.3 s | 923 MB | 1.3 / 1.8 / **4.4 ms** | 0.17 ms | **78 MB** |
+| This repo · learned | 10.32 s | 4.98 GB | 3.2 s | 974 MB | 1.3 / 1.9 / **4.5 ms** | 0.20 ms | **77 MB** |
+| This repo · learned + encoder | 10.34 s | 5.01 GB | 89.1 s | 995 MB | 2.0 / 68.7 (10.9 warm) / **108.8 ms** cold (**20.4 ms** warm) | 0.18 ms | **259 MB** (219 warm) |
+
+- **One-shot CLI (`vorpal search`, warm page cache):** Linux **`28.8 ms`** (down from `33.6 ms`),
+  CPython **`14.0 ms`**, this repo **`10.2 ms`**.
+- **Graph completeness checks:** Linux `graph callees vfs_read` returns all 7 callees
+  (`unlikely`, `rw_verify_area`, `new_sync_read`, `access_ok`, `add_rchar`, `inc_syscr`,
+  `fsnotify_access`); this repo `graph reachable run_install --direction out` reaches
+  `claude_desktop_config` at depth 2 via `targets`.
+- **Determinism & MCP gates:** `scratch_a == scratch_b` (124/124 files SHA-256 identical) and
+  `incremental == scratch` (124/124 files SHA-256 identical); MCP `tools/list` = `11,965 B`
+  (`< 12,000 B`).

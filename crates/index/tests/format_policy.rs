@@ -122,11 +122,11 @@ fn generated_table() -> String {
       "scan fallback → the daemon heals it when it pins the generation; a warm rebuilds it",
     ),
     (
-      "BM25F self-calibration (`ann.bm25.calib`), a warm sidecar outside generation identity",
+      "BM25F + fusion self-calibration (`ann.bm25.calib`), a warm sidecar outside generation identity",
       "BM25_CALIB_VERSION",
       "crates/index/src/postings.rs",
       version_of("crates/index/src/postings.rs", "BM25_CALIB_VERSION"),
-      "sidecar treated as absent → BM25F serves neutral defaults (`w_anchor = 1.00, lambda = 1.00`) → warm recalibrates",
+      "sidecar treated as absent → serves neutral defaults (`w_anchor = 0.00, lambda = 1.00, semantic_weight = 0.50, fusion_centrality = 0.50`) → warm recalibrates",
     ),
     (
       "embedding semantics (`ann.model.json`)",

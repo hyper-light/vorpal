@@ -12,28 +12,28 @@
     "retrofit": "identity",
     "train_kinds": "balance",
     "bm25": true,
-    "bm25_gate": "probes=512 wins=74 losses=57 mean_on=0.5379 mean_off=0.5141"
+    "bm25_gate": "probes=512 wins=76 losses=66 mean_on=0.5334 mean_off=0.5094"
   },
   "dense_channel": "off",
   "known_index_misses": [],
   "overall": {
     "queries": 56,
-    "ndcg10": 0.746365,
-    "mrr": 0.742411,
-    "recall5": 0.803571
+    "ndcg10": 0.749372,
+    "mrr": 0.755407,
+    "recall5": 0.767857
   },
   "per_class": {
     "conjunctive": {
       "queries": 5,
-      "ndcg10": 0.815419,
-      "mrr": 0.766667,
-      "recall5": 1.0
+      "ndcg10": 0.828571,
+      "mrr": 0.8,
+      "recall5": 0.9
     },
     "descriptive": {
       "queries": 14,
-      "ndcg10": 0.736393,
-      "mrr": 0.716071,
-      "recall5": 0.75
+      "ndcg10": 0.671629,
+      "mrr": 0.654167,
+      "recall5": 0.642857
     },
     "exact": {
       "queries": 8,
@@ -43,19 +43,19 @@
     },
     "paraphrase": {
       "queries": 10,
-      "ndcg10": 0.298179,
-      "mrr": 0.255,
-      "recall5": 0.4
+      "ndcg10": 0.342351,
+      "mrr": 0.331111,
+      "recall5": 0.35
     },
     "short-keyword": {
       "queries": 13,
-      "ndcg10": 0.87594,
-      "mrr": 0.910256,
-      "recall5": 0.884615
+      "ndcg10": 0.922002,
+      "mrr": 0.961538,
+      "recall5": 0.923077
     },
     "subset": {
       "queries": 6,
-      "ndcg10": 0.84014,
+      "ndcg10": 0.834943,
       "mrr": 0.888889,
       "recall5": 1.0
     }
@@ -99,13 +99,13 @@
     {
       "class": "descriptive",
       "query": "parse function arguments tuple",
-      "best_top_grade_rank": 1,
-      "ndcg10": 0.496639,
-      "mrr": 0.5,
+      "best_top_grade_rank": 0,
+      "ndcg10": 0.787155,
+      "mrr": 1.0,
       "recall5": 0.5,
       "matched": [
         {
-          "rank": 1,
+          "rank": 0,
           "grade": 3,
           "name": "PyArg_ParseTuple"
         }
@@ -304,13 +304,13 @@
     {
       "class": "short-keyword",
       "query": "integer from string",
-      "best_top_grade_rank": 1,
-      "ndcg10": 0.63093,
-      "mrr": 0.5,
+      "best_top_grade_rank": 0,
+      "ndcg10": 1.0,
+      "mrr": 1.0,
       "recall5": 1.0,
       "matched": [
         {
-          "rank": 1,
+          "rank": 0,
           "grade": 3,
           "name": "PyLong_FromString"
         }
@@ -339,18 +339,18 @@
     {
       "class": "short-keyword",
       "query": "error set string",
-      "best_top_grade_rank": 2,
-      "ndcg10": 0.393577,
-      "mrr": 0.333333,
+      "best_top_grade_rank": 1,
+      "ndcg10": 0.598192,
+      "mrr": 0.5,
       "recall5": 0.5,
       "matched": [
         {
-          "rank": 2,
+          "rank": 1,
           "grade": 3,
           "name": "PyErr_SetString"
         },
         {
-          "rank": 13,
+          "rank": 8,
           "grade": 2,
           "name": "PyErr_Format"
         }
@@ -360,9 +360,9 @@
       "class": "short-keyword",
       "query": "merge mapping into dict",
       "best_top_grade_rank": 0,
-      "ndcg10": 0.907322,
+      "ndcg10": 0.932444,
       "mrr": 1.0,
-      "recall5": 0.5,
+      "recall5": 1.0,
       "matched": [
         {
           "rank": 0,
@@ -370,7 +370,7 @@
           "name": "PyDict_Merge"
         },
         {
-          "rank": 5,
+          "rank": 3,
           "grade": 2,
           "name": "PyDict_Update"
         }
@@ -504,20 +504,20 @@
     {
       "class": "subset",
       "query": "intern",
-      "best_top_grade_rank": 2,
-      "ndcg10": 0.538867,
+      "best_top_grade_rank": 3,
+      "ndcg10": 0.507685,
       "mrr": 0.333333,
       "recall5": 1.0,
       "matched": [
         {
           "rank": 2,
-          "grade": 3,
-          "name": "PyUnicode_InternInPlace"
+          "grade": 2,
+          "name": "PyUnicode_InternFromString"
         },
         {
           "rank": 3,
-          "grade": 2,
-          "name": "PyUnicode_InternFromString"
+          "grade": 3,
+          "name": "PyUnicode_InternInPlace"
         }
       ]
     },
@@ -594,13 +594,13 @@
     {
       "class": "descriptive",
       "query": "call str on a value",
-      "best_top_grade_rank": 0,
-      "ndcg10": 1.0,
-      "mrr": 1.0,
+      "best_top_grade_rank": 4,
+      "ndcg10": 0.386853,
+      "mrr": 0.2,
       "recall5": 1.0,
       "matched": [
         {
-          "rank": 0,
+          "rank": 4,
           "grade": 3,
           "name": "PyObject_Str"
         }
@@ -609,13 +609,13 @@
     {
       "class": "descriptive",
       "query": "resize list storage capacity",
-      "best_top_grade_rank": 0,
-      "ndcg10": 1.0,
-      "mrr": 1.0,
+      "best_top_grade_rank": 1,
+      "ndcg10": 0.63093,
+      "mrr": 0.5,
       "recall5": 1.0,
       "matched": [
         {
-          "rank": 0,
+          "rank": 1,
           "grade": 3,
           "name": "list_resize"
         }
@@ -644,7 +644,7 @@
           "name": "PyErr_Format"
         },
         {
-          "rank": 16,
+          "rank": 15,
           "grade": 1,
           "name": "PyErr_SetString"
         }
@@ -668,18 +668,13 @@
     {
       "class": "descriptive",
       "query": "store value under string key",
-      "best_top_grade_rank": 4,
-      "ndcg10": 0.304513,
-      "mrr": 0.2,
-      "recall5": 0.5,
+      "best_top_grade_rank": null,
+      "ndcg10": 0.120167,
+      "mrr": 0.166667,
+      "recall5": 0.0,
       "matched": [
         {
-          "rank": 4,
-          "grade": 3,
-          "name": "PyDict_SetItemString"
-        },
-        {
-          "rank": 12,
+          "rank": 5,
           "grade": 2,
           "name": "PyDict_SetItem"
         }
@@ -688,13 +683,13 @@
     {
       "class": "descriptive",
       "query": "schedule callback soon on event loop",
-      "best_top_grade_rank": 4,
-      "ndcg10": 0.386853,
-      "mrr": 0.2,
-      "recall5": 1.0,
+      "best_top_grade_rank": 5,
+      "ndcg10": 0.356207,
+      "mrr": 0.166667,
+      "recall5": 0.0,
       "matched": [
         {
-          "rank": 4,
+          "rank": 5,
           "grade": 3,
           "name": "call_soon"
         }
@@ -733,13 +728,13 @@
     {
       "class": "paraphrase",
       "query": "release the interpreter lock",
-      "best_top_grade_rank": 9,
-      "ndcg10": 0.227539,
-      "mrr": 0.1,
+      "best_top_grade_rank": 8,
+      "ndcg10": 0.236957,
+      "mrr": 0.111111,
       "recall5": 0.0,
       "matched": [
         {
-          "rank": 9,
+          "rank": 8,
           "grade": 3,
           "name": "drop_gil"
         }
@@ -778,18 +773,18 @@
     {
       "class": "paraphrase",
       "query": "binary search for where a key belongs in a sorted run",
-      "best_top_grade_rank": 5,
-      "ndcg10": 0.28039,
-      "mrr": 0.166667,
-      "recall5": 0.0,
+      "best_top_grade_rank": 0,
+      "ndcg10": 0.787155,
+      "mrr": 1.0,
+      "recall5": 0.5,
       "matched": [
         {
-          "rank": 5,
+          "rank": 0,
           "grade": 3,
           "name": "gallop_left"
         },
         {
-          "rank": 20,
+          "rank": 23,
           "grade": 2,
           "name": "gallop_right"
         }
@@ -816,13 +811,13 @@
     {
       "class": "paraphrase",
       "query": "ignore given errors inside with statement",
-      "best_top_grade_rank": 4,
-      "ndcg10": 0.386853,
-      "mrr": 0.2,
-      "recall5": 1.0,
+      "best_top_grade_rank": 5,
+      "ndcg10": 0.356207,
+      "mrr": 0.166667,
+      "recall5": 0.0,
       "matched": [
         {
-          "rank": 4,
+          "rank": 5,
           "grade": 3,
           "name": "suppress"
         }
@@ -840,6 +835,11 @@
           "rank": 1,
           "grade": 3,
           "name": "format_exception"
+        },
+        {
+          "rank": 23,
+          "grade": 2,
+          "name": "format_exc"
         }
       ]
     },
@@ -855,18 +855,18 @@
     {
       "class": "conjunctive",
       "query": "list slice assignment",
-      "best_top_grade_rank": 2,
-      "ndcg10": 0.496185,
-      "mrr": 0.333333,
-      "recall5": 1.0,
+      "best_top_grade_rank": 1,
+      "ndcg10": 0.583972,
+      "mrr": 0.5,
+      "recall5": 0.5,
       "matched": [
         {
-          "rank": 2,
+          "rank": 1,
           "grade": 3,
           "name": "list_ass_slice"
         },
         {
-          "rank": 4,
+          "rank": 5,
           "grade": 2,
           "name": "list_ass_slice_lock_held"
         }
@@ -876,7 +876,7 @@
       "class": "conjunctive",
       "query": "utf-8 decode incremental consumed",
       "best_top_grade_rank": 0,
-      "ndcg10": 1.0,
+      "ndcg10": 0.955831,
       "mrr": 1.0,
       "recall5": 1.0,
       "matched": [
@@ -886,7 +886,7 @@
           "name": "PyUnicode_DecodeUTF8Stateful"
         },
         {
-          "rank": 1,
+          "rank": 2,
           "grade": 2,
           "name": "PyUnicode_DecodeUTF8"
         }
@@ -896,7 +896,7 @@
       "class": "conjunctive",
       "query": "rotating log file by size",
       "best_top_grade_rank": 0,
-      "ndcg10": 0.94998,
+      "ndcg10": 0.972121,
       "mrr": 1.0,
       "recall5": 1.0,
       "matched": [
@@ -911,7 +911,7 @@
           "name": "TimedRotatingFileHandler"
         },
         {
-          "rank": 3,
+          "rank": 2,
           "grade": 2,
           "name": "BaseRotatingHandler"
         }
@@ -950,13 +950,13 @@
     {
       "class": "paraphrase",
       "query": "default attribute lookup through descriptors and the instance dict",
-      "best_top_grade_rank": 3,
-      "ndcg10": 0.430677,
-      "mrr": 0.25,
+      "best_top_grade_rank": 4,
+      "ndcg10": 0.386853,
+      "mrr": 0.2,
       "recall5": 1.0,
       "matched": [
         {
-          "rank": 3,
+          "rank": 4,
           "grade": 3,
           "name": "PyObject_GenericGetAttr"
         }

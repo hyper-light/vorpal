@@ -89,11 +89,21 @@ const BMW_EPS: f32 = 1e-4;
 const BM25_K1: f32 = 1.2;
 const FIELD_B: [f32; 4] = [0.75, 0.35, 0.35, 0.25];
 const FIELD_WEIGHTS_MAX: [f32; 4] = [2.0, 1.0, 1.5, 1.5];
-/// Neutral uncalibrated BM25F parameters: unit incoming-caller anchor weight (`1.00`,
-/// subordinate to `name = 2.0` and `sketch = 1.5`) and unit Craswell-SIGIR-2005 proportional
-/// centrality prior (`1.00`).
-pub const DEFAULT_W_ANCHOR: f32 = 1.00;
+/// Neutral uncalibrated BM25F + fusion parameters (tier-independent, zero arbitrary tier splits):
+/// - `w_anchor = 0.00`: statistical null hypothesis (optional Field-3 incoming-caller anchor
+///   text turns on only when held-out validation proves it improves over `0.00`);
+/// - `centrality_lambda = 1.00`: unit Craswell-SIGIR-2005 proportional centrality prior;
+/// - `semantic_weight = 0.50`: exact `BM25F / 3` (`1.50 / 3`) auxiliary semantic share across all
+///   tiers until Pass D calibrates it up (Learned, up to `BM25F / 2 = 0.75`) or down (`>= 0.25`)
+///   on held-out `val`;
+/// - `fusion_centrality = 0.50`: exact RRF top-10 non-hijack bound (`CUTOFF / SHARP_RRF_K = 10 / 20`)
+///   until Pass C calibrates it downward on held-out `val` if lower centrality wins.
+pub const DEFAULT_W_ANCHOR: f32 = 0.00;
 pub const DEFAULT_CENTRALITY_LAMBDA: f32 = 1.00;
+pub const DEFAULT_SEMANTIC_WEIGHT: f32 = 0.50;
+pub const DEFAULT_SEMANTIC_WEIGHT_LEXICAL: f32 = DEFAULT_SEMANTIC_WEIGHT;
+pub const DEFAULT_SEMANTIC_WEIGHT_LEARNED: f32 = DEFAULT_SEMANTIC_WEIGHT;
+pub const DEFAULT_FUSION_CENTRALITY: f32 = 0.50;
 /// Maximum specific test callers included per definition in Field 2.
 const MAX_TEST_CALLERS: usize = 4;
 /// Maximum out-degree for a test caller to be considered specific (not a mega-runner).
@@ -103,63 +113,105 @@ const MAX_CALLER_ANCHOR_TOKENS: usize = 6;
 /// Maximum incoming non-test callers inspected when computing consensus caller anchor text.
 const MAX_CALLER_ANCHOR_SCAN: usize = 64;
 
-/// Warm-time per-corpus BM25F self-calibration sidecar (`ann.bm25.calib`, Wave 12):
-/// learns `(w_anchor, centrality_lambda)` strictly from corpus-intrinsic zero-leakage probes
-/// (masked doc-holdout + name-subset) with a held-out validation gate.
-pub(crate) const BM25_CALIB_VERSION: u32 = 1;
+/// Warm-time per-corpus BM25F + fusion self-calibration sidecar (`ann.bm25.calib`, v2):
+/// learns `(w_anchor, centrality_lambda)` for BM25F and `(semantic_weight, fusion_centrality)`
+/// for multi-channel RRF fusion strictly from corpus-intrinsic zero-leakage probes (masked
+/// doc-holdout + name-subset) with independent held-out validation gates.
+pub(crate) const BM25_CALIB_VERSION: u32 = 2;
 const BM25_CALIB_MAGIC: &[u8; 4] = b"VBM2";
 pub(crate) const BM25_CALIB_FILE: &str = "ann.bm25.calib";
-const BM25_CALIB_BYTES: usize = 52;
+const BM25_CALIB_BYTES: usize = 60;
 
 /// Pre-centrality post-SDM BM25F row `(orig_id, base_score, deg, centrality, pfkf)`.
 pub(crate) type PreCentralityRow = (u32, f32, usize, f32, f32);
 
-/// Query-time BM25F field-3 anchor weight and query-local dispersion centrality weight.
+/// Query-time BM25F + fusion parameters learned per corpus & active semantic tier.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Bm25Params {
   pub w_anchor: f32,
   pub centrality_lambda: f32,
+  pub semantic_weight: f32,
+  pub fusion_centrality: f32,
 }
 
-impl Default for Bm25Params {
-  fn default() -> Self {
+impl Bm25Params {
+  /// Neutral tier-appropriate defaults when calibration is absent or unaccepted.
+  #[inline]
+  pub fn default_for_tier(is_lexical: bool) -> Self {
     Self {
       w_anchor: DEFAULT_W_ANCHOR,
       centrality_lambda: DEFAULT_CENTRALITY_LAMBDA,
+      semantic_weight: if is_lexical {
+        DEFAULT_SEMANTIC_WEIGHT_LEXICAL
+      } else {
+        DEFAULT_SEMANTIC_WEIGHT_LEARNED
+      },
+      fusion_centrality: DEFAULT_FUSION_CENTRALITY,
     }
   }
 }
 
-/// Persisted warm-time BM25F calibration record (`ann.bm25.calib`, 52 bytes checksummed).
+impl Default for Bm25Params {
+  fn default() -> Self {
+    Self::default_for_tier(true)
+  }
+}
+
+/// Persisted warm-time BM25F + fusion calibration record (`ann.bm25.calib`, 60 bytes checksummed).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Bm25Calib {
   pub stamp: u64,
   pub w_anchor: f32,
   pub centrality_lambda: f32,
+  pub semantic_weight: f32,
+  pub fusion_centrality: f32,
   pub fit_probes: u32,
   pub val_probes: u32,
   pub val_mrr: f32,
   pub neutral_mrr: f32,
   pub accepted: bool,
+  pub fusion_accepted: bool,
 }
 
 impl Bm25Calib {
-  /// Effective query-time parameters: returns the learned parameters iff the held-out
-  /// validation gate accepted them, else the neutral [`Bm25Params::default`].
+  /// Effective query-time parameters for the active tier: each pair (`(w_anchor, lambda)` and
+  /// `(semantic_weight, fusion_centrality)`) serves its learned values iff its own held-out
+  /// validation gate accepted them, else the neutral defaults for `is_lexical`.
   #[inline]
-  pub fn effective_params(&self) -> Bm25Params {
-    if self.accepted {
-      Bm25Params {
-        w_anchor: self.w_anchor.clamp(0.0, FIELD_WEIGHTS_MAX[3]),
-        centrality_lambda: self.centrality_lambda.clamp(0.0, 1.25),
-      }
-    } else {
-      Bm25Params::default()
+  pub fn effective_params_for_tier(&self, is_lexical: bool) -> Bm25Params {
+    let base = Bm25Params::default_for_tier(is_lexical);
+    Bm25Params {
+      w_anchor: if self.accepted {
+        self.w_anchor.clamp(0.0, FIELD_WEIGHTS_MAX[3])
+      } else {
+        base.w_anchor
+      },
+      centrality_lambda: if self.accepted {
+        self.centrality_lambda.clamp(0.0, 1.25)
+      } else {
+        base.centrality_lambda
+      },
+      semantic_weight: if self.fusion_accepted {
+        self.semantic_weight.clamp(0.25, 1.00)
+      } else {
+        base.semantic_weight
+      },
+      fusion_centrality: if self.fusion_accepted {
+        self.fusion_centrality.clamp(0.0, 0.50)
+      } else {
+        base.fusion_centrality
+      },
     }
   }
 
+  /// Backward-compatible lexical-default accessor for callers that only need BM25 params.
+  #[inline]
+  pub fn effective_params(&self) -> Bm25Params {
+    self.effective_params_for_tier(true)
+  }
+
   /// Load and checksum-verify `ann.bm25.calib` for `stamp`. Absent, torn, stale, or
-  /// version-mismatched files return `None` (serving [`Bm25Params::default`]).
+  /// version-mismatched files return `None` (serving neutral defaults).
   pub fn load(dir: &Path, stamp: u64) -> Option<Self> {
     let bytes = fs::read(dir.join(BM25_CALIB_FILE)).ok()?;
     if bytes.len() != BM25_CALIB_BYTES || bytes.get(0..4)? != BM25_CALIB_MAGIC {
@@ -167,22 +219,26 @@ impl Bm25Calib {
     }
     let version = u32::from_le_bytes(bytes.get(4..8)?.try_into().ok()?);
     let stored_stamp = u64::from_le_bytes(bytes.get(8..16)?.try_into().ok()?);
-    let stored_cksum = u64::from_le_bytes(bytes.get(44..52)?.try_into().ok()?);
+    let stored_cksum = u64::from_le_bytes(bytes.get(52..60)?.try_into().ok()?);
     if version != BM25_CALIB_VERSION
       || stored_stamp != stamp
-      || stored_cksum != xxhash_rust::xxh3::xxh3_64(bytes.get(0..44)?)
+      || stored_cksum != xxhash_rust::xxh3::xxh3_64(bytes.get(0..52)?)
     {
       return None;
     }
     let w_anchor = f32::from_le_bytes(bytes.get(16..20)?.try_into().ok()?);
     let centrality_lambda = f32::from_le_bytes(bytes.get(20..24)?.try_into().ok()?);
-    let fit_probes = u32::from_le_bytes(bytes.get(24..28)?.try_into().ok()?);
-    let val_probes = u32::from_le_bytes(bytes.get(28..32)?.try_into().ok()?);
-    let val_mrr = f32::from_le_bytes(bytes.get(32..36)?.try_into().ok()?);
-    let neutral_mrr = f32::from_le_bytes(bytes.get(36..40)?.try_into().ok()?);
-    let flags = u32::from_le_bytes(bytes.get(40..44)?.try_into().ok()?);
+    let semantic_weight = f32::from_le_bytes(bytes.get(24..28)?.try_into().ok()?);
+    let fusion_centrality = f32::from_le_bytes(bytes.get(28..32)?.try_into().ok()?);
+    let fit_probes = u32::from_le_bytes(bytes.get(32..36)?.try_into().ok()?);
+    let val_probes = u32::from_le_bytes(bytes.get(36..40)?.try_into().ok()?);
+    let val_mrr = f32::from_le_bytes(bytes.get(40..44)?.try_into().ok()?);
+    let neutral_mrr = f32::from_le_bytes(bytes.get(44..48)?.try_into().ok()?);
+    let flags = u32::from_le_bytes(bytes.get(48..52)?.try_into().ok()?);
     if !w_anchor.is_finite()
       || !centrality_lambda.is_finite()
+      || !semantic_weight.is_finite()
+      || !fusion_centrality.is_finite()
       || !val_mrr.is_finite()
       || !neutral_mrr.is_finite()
     {
@@ -192,11 +248,14 @@ impl Bm25Calib {
       stamp: stored_stamp,
       w_anchor: w_anchor.clamp(0.0, FIELD_WEIGHTS_MAX[3]),
       centrality_lambda: centrality_lambda.clamp(0.0, 1.25),
+      semantic_weight: semantic_weight.clamp(0.25, 1.00),
+      fusion_centrality: fusion_centrality.clamp(0.0, 0.50),
       fit_probes,
       val_probes,
       val_mrr,
       neutral_mrr,
       accepted: (flags & 1) != 0,
+      fusion_accepted: (flags & 2) != 0,
     })
   }
 
@@ -208,11 +267,13 @@ impl Bm25Calib {
     bytes.extend_from_slice(&self.stamp.to_le_bytes());
     bytes.extend_from_slice(&self.w_anchor.clamp(0.0, FIELD_WEIGHTS_MAX[3]).to_le_bytes());
     bytes.extend_from_slice(&self.centrality_lambda.clamp(0.0, 1.25).to_le_bytes());
+    bytes.extend_from_slice(&self.semantic_weight.clamp(0.25, 1.00).to_le_bytes());
+    bytes.extend_from_slice(&self.fusion_centrality.clamp(0.0, 0.50).to_le_bytes());
     bytes.extend_from_slice(&self.fit_probes.to_le_bytes());
     bytes.extend_from_slice(&self.val_probes.to_le_bytes());
     bytes.extend_from_slice(&self.val_mrr.to_le_bytes());
     bytes.extend_from_slice(&self.neutral_mrr.to_le_bytes());
-    let flags: u32 = u32::from(self.accepted);
+    let flags: u32 = u32::from(self.accepted) | (u32::from(self.fusion_accepted) << 1);
     bytes.extend_from_slice(&flags.to_le_bytes());
     let checksum = xxhash_rust::xxh3::xxh3_64(&bytes);
     bytes.extend_from_slice(&checksum.to_le_bytes());
@@ -5378,35 +5439,86 @@ mod tests {
       stamp: 4242,
       w_anchor: 0.25,
       centrality_lambda: 0.75,
+      semantic_weight: 0.375,
+      fusion_centrality: 0.50,
       fit_probes: 128,
       val_probes: 128,
       val_mrr: 0.231,
       neutral_mrr: 0.219,
       accepted: true,
+      fusion_accepted: true,
     };
     accepted.save(&dir).unwrap();
     let loaded = Bm25Calib::load(&dir, 4242).expect("valid calib loads");
     assert_eq!(loaded, accepted);
     assert_eq!(
-      loaded.effective_params(),
+      loaded.effective_params_for_tier(true),
       Bm25Params {
         w_anchor: 0.25,
-        centrality_lambda: 0.75
+        centrality_lambda: 0.75,
+        semantic_weight: 0.375,
+        fusion_centrality: 0.50,
       }
     );
     // Stamp mismatch rejects cleanly.
     assert!(Bm25Calib::load(&dir, 4243).is_none());
 
-    // Unaccepted record falls back to neutral defaults.
-    let rejected = Bm25Calib {
+    // Independent acceptance gates: BM25 rejected still serves accepted fusion params, and
+    // both rejected falls back to tier-appropriate neutral defaults.
+    let bm25_rej = Bm25Calib {
       accepted: false,
-      w_anchor: 0.0,
+      fusion_accepted: true,
+      w_anchor: 1.0,
       centrality_lambda: 0.5,
       ..accepted
     };
-    rejected.save(&dir).unwrap();
+    bm25_rej.save(&dir).unwrap();
+    let loaded_bm25_rej = Bm25Calib::load(&dir, 4242).expect("partial calib loads");
+    assert_eq!(
+      loaded_bm25_rej.effective_params_for_tier(false),
+      Bm25Params {
+        w_anchor: DEFAULT_W_ANCHOR,
+        centrality_lambda: DEFAULT_CENTRALITY_LAMBDA,
+        semantic_weight: 0.375,
+        fusion_centrality: 0.50,
+      }
+    );
+
+    let both_rej = Bm25Calib {
+      accepted: false,
+      fusion_accepted: false,
+      w_anchor: 0.5,
+      centrality_lambda: 0.5,
+      semantic_weight: 0.25,
+      fusion_centrality: 0.50,
+      ..accepted
+    };
+    both_rej.save(&dir).unwrap();
     let loaded_rej = Bm25Calib::load(&dir, 4242).expect("rejected calib still loads");
-    assert_eq!(loaded_rej.effective_params(), Bm25Params::default());
+    assert_eq!(loaded_rej.effective_params_for_tier(true), Bm25Params::default_for_tier(true));
+    assert_eq!(loaded_rej.effective_params_for_tier(false), Bm25Params::default_for_tier(false));
+    assert_eq!(Bm25Params::default().w_anchor, 0.0);
+    assert_eq!(Bm25Params::default().centrality_lambda, 1.0);
+    assert_eq!(Bm25Params::default().semantic_weight, 0.50);
+    assert_eq!(Bm25Params::default().fusion_centrality, 0.50);
+
+    // Clamping bounds: `fusion_centrality` cannot exceed the RRF top-10 non-hijack bound `0.50`,
+    // and `semantic_weight` clamps to `[0.25, 1.00]`.
+    let out_of_range = Bm25Calib {
+      w_anchor: 9.0,
+      centrality_lambda: 9.0,
+      semantic_weight: 2.5,
+      fusion_centrality: 0.75,
+      accepted: true,
+      fusion_accepted: true,
+      ..accepted
+    };
+    out_of_range.save(&dir).unwrap();
+    let clamped = Bm25Calib::load(&dir, 4242).expect("clamped calib loads");
+    assert_eq!(clamped.w_anchor, FIELD_WEIGHTS_MAX[3]);
+    assert_eq!(clamped.centrality_lambda, 1.25);
+    assert_eq!(clamped.semantic_weight, 1.00);
+    assert_eq!(clamped.fusion_centrality, 0.50);
 
     // Tampered payload rejected by xxh3-64 checksum.
     let path = dir.join(BM25_CALIB_FILE);
@@ -5535,7 +5647,7 @@ mod tests {
     for w_anchor in [0.0f32, 0.25, 0.50, 0.75, 1.0, 1.5] {
       let params = Bm25Params {
         w_anchor,
-        centrality_lambda: 1.0,
+        ..Bm25Params::default()
       };
       let got = postings
         .bm25_ranked_with_bridge_scored_params(&q, &[], &[], 20, |_| true, None, None, params)
