@@ -8,30 +8,30 @@
   "tier_record": {
     "tier": "learned",
     "model_id": "learned-static",
-    "weights_hash": "3cb2879dcebb602f31c6275db20ee83d",
+    "weights_hash": "050f60cae1e78151882dfe5af03861b9",
     "retrofit": "identity",
     "train_kinds": "balance",
     "bm25": true,
-    "bm25_gate": "probes=512 wins=46 losses=25 mean_on=0.7766 mean_off=0.7583"
+    "bm25_gate": "probes=512 wins=51 losses=38 mean_on=0.7630 mean_off=0.7345"
   },
   "dense_channel": null,
   "known_index_misses": [],
   "overall": {
     "queries": 55,
-    "ndcg10": 0.801374,
-    "mrr": 0.796764,
+    "ndcg10": 0.798214,
+    "mrr": 0.792294,
     "recall5": 0.863636
   },
   "per_class": {
     "conjunctive": {
       "queries": 5,
-      "ndcg10": 0.65176,
+      "ndcg10": 0.69259,
       "mrr": 0.74,
       "recall5": 0.9
     },
     "descriptive": {
       "queries": 13,
-      "ndcg10": 0.841903,
+      "ndcg10": 0.840403,
       "mrr": 0.810256,
       "recall5": 0.961538
     },
@@ -43,8 +43,8 @@
     },
     "paraphrase": {
       "queries": 10,
-      "ndcg10": 0.508161,
-      "mrr": 0.467202,
+      "ndcg10": 0.472314,
+      "mrr": 0.442619,
       "recall5": 0.5
     },
     "short-keyword": {
@@ -355,7 +355,7 @@
           "name": "local_moving"
         },
         {
-          "rank": 18,
+          "rank": 23,
           "grade": 1,
           "name": "gain"
         }
@@ -625,7 +625,7 @@
           "name": "quantize_row"
         },
         {
-          "rank": 17,
+          "rank": 16,
           "grade": 2,
           "name": "quantize_row"
         }
@@ -700,12 +700,12 @@
       "class": "descriptive",
       "query": "build symbol table from graph",
       "best_top_grade_rank": 4,
-      "ndcg10": 0.437548,
+      "ndcg10": 0.42039,
       "mrr": 0.2,
       "recall5": 1.0,
       "matched": [
         {
-          "rank": 1,
+          "rank": 2,
           "grade": 1,
           "name": "SymbolTable"
         },
@@ -770,7 +770,7 @@
       "class": "descriptive",
       "query": "spawn detached background warm",
       "best_top_grade_rank": 2,
-      "ndcg10": 0.502342,
+      "ndcg10": 0.5,
       "mrr": 0.333333,
       "recall5": 1.0,
       "matched": [
@@ -780,7 +780,7 @@
           "name": "maybe_spawn"
         },
         {
-          "rank": 6,
+          "rank": 7,
           "grade": 1,
           "name": "run_if_sentinel"
         }
@@ -869,38 +869,22 @@
     {
       "class": "paraphrase",
       "query": "files edited together in git history",
-      "best_top_grade_rank": 16,
+      "best_top_grade_rank": null,
       "ndcg10": 0.0,
-      "mrr": 0.0625,
+      "mrr": 0.0,
       "recall5": 0.0,
-      "matched": [
-        {
-          "rank": 15,
-          "grade": 2,
-          "name": "CochangeEdge"
-        },
-        {
-          "rank": 16,
-          "grade": 3,
-          "name": "Cochange"
-        },
-        {
-          "rank": 17,
-          "grade": 1,
-          "name": "count_pairs"
-        }
-      ]
+      "matched": []
     },
     {
       "class": "paraphrase",
       "query": "serialize a reference to fixed width bytes",
-      "best_top_grade_rank": 9,
-      "ndcg10": 0.227539,
-      "mrr": 0.1,
+      "best_top_grade_rank": 11,
+      "ndcg10": 0.0,
+      "mrr": 0.083333,
       "recall5": 0.0,
       "matched": [
         {
-          "rank": 9,
+          "rank": 11,
           "grade": 3,
           "name": "encode_record"
         }
@@ -909,13 +893,13 @@
     {
       "class": "paraphrase",
       "query": "greedy longest match segmentation",
-      "best_top_grade_rank": 1,
-      "ndcg10": 0.63093,
-      "mrr": 0.5,
+      "best_top_grade_rank": 2,
+      "ndcg10": 0.5,
+      "mrr": 0.333333,
       "recall5": 1.0,
       "matched": [
         {
-          "rank": 1,
+          "rank": 2,
           "grade": 3,
           "name": "word_pieces"
         }
@@ -925,7 +909,7 @@
       "class": "conjunctive",
       "query": "gpu weights resident once",
       "best_top_grade_rank": 0,
-      "ndcg10": 0.955831,
+      "ndcg10": 0.932444,
       "mrr": 1.0,
       "recall5": 1.0,
       "matched": [
@@ -935,7 +919,7 @@
           "name": "make_resident"
         },
         {
-          "rank": 2,
+          "rank": 3,
           "grade": 2,
           "name": "GpuGemm"
         }
@@ -944,8 +928,8 @@
     {
       "class": "conjunctive",
       "query": "bm25 ranking without posting index",
-      "best_top_grade_rank": 11,
-      "ndcg10": 0.337352,
+      "best_top_grade_rank": 9,
+      "ndcg10": 0.564891,
       "mrr": 1.0,
       "recall5": 0.5,
       "matched": [
@@ -955,7 +939,7 @@
           "name": "bm25_ranked"
         },
         {
-          "rank": 11,
+          "rank": 9,
           "grade": 3,
           "name": "bm25_exhaustive"
         }
@@ -995,7 +979,7 @@
           "name": "build_retro_edges"
         },
         {
-          "rank": 11,
+          "rank": 13,
           "grade": 1,
           "name": "retrofit_into"
         }

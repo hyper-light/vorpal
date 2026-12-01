@@ -759,10 +759,23 @@ pub struct FileTable {
 
 impl FileTable {
   pub fn build(kg: &Kg) -> Self {
-    let file_tag = vorpal_kg::SymbolKind::File.tag();
     let mut starts = Vec::new();
     let mut ends = Vec::new();
     let mut runs: Vec<Range<usize>> = Vec::new();
+    if let Some(files) = kg.file_starts() {
+      starts.reserve(files.len());
+      ends.reserve(files.len());
+      for &(_, row_start, rows) in files {
+        starts.push(row_start);
+        ends.push(row_start + u64::from(rows));
+      }
+      if !starts.is_empty() {
+        runs.push(0..starts.len());
+      }
+      let path_of = |file: u32| kg.node_path(NodeId::new(starts[file as usize])).unwrap_or("");
+      return Self::from_runs(starts.clone(), ends, runs, path_of);
+    }
+    let file_tag = vorpal_kg::SymbolKind::File.tag();
     // File rows open blocks: the block of file `i` runs to the next file row, or to the
     // stripe's end (one stripe per bucket, one for a flat graph).
     let stripes: Vec<(Vec<u64>, u64)> = match kg.kind_tag_stripes() {

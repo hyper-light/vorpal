@@ -255,6 +255,13 @@ fn write_sidecar(
     return Err("distill sidecar: row slice shape mismatch".to_string());
   }
   let l = layout(n, dim).ok_or("distill sidecar: size overflows layout")?;
+  let mut perm: Vec<usize> = (0..n).collect();
+  let already_sorted = ids.windows(2).all(|w| w[0] < w[1]);
+  if !already_sorted {
+    perm.sort_unstable_by_key(|&i| ids[i]);
+  }
+  let strictly_sorted = perm.windows(2).all(|w| ids[w[0]] < ids[w[1]]);
+  let flags: u32 = u32::from(strictly_sorted);
   let mut header = [0u8; HEADER_BYTES];
   header[0..4].copy_from_slice(MAGIC);
   header[4..8].copy_from_slice(&VERSION.to_le_bytes());
@@ -262,13 +269,16 @@ fn write_sidecar(
   header[16..24].copy_from_slice(&(base_coverage as u64).to_le_bytes());
   header[24..32].copy_from_slice(&(n as u64).to_le_bytes());
   header[32..36].copy_from_slice(&(dim as u32).to_le_bytes());
+  header[36..40].copy_from_slice(&flags.to_le_bytes());
 
-  // Pass 1: compute per-row f32 scales (`n * 4 B` — tiny even at millions of rows).
+  // Pass 1: compute per-row f32 scales in sorted output order (`n * 4 B` — tiny even at millions).
   let mut scales = vec![0.0f32; n];
   scales
     .par_iter_mut()
-    .zip(rows_f32.par_chunks_exact(dim))
-    .for_each(|(scale, row)| {
+    .enumerate()
+    .for_each(|(out_idx, scale)| {
+      let src_idx = perm[out_idx];
+      let row = &rows_f32[src_idx * dim..(src_idx + 1) * dim];
       let peak = row.iter().fold(0.0f32, |m, v| m.max(v.abs()));
       *scale = if peak == 0.0 || !peak.is_finite() { 0.0 } else { peak / 127.0 };
     });
@@ -279,7 +289,12 @@ fn write_sidecar(
     let mut hw = HashingWriter::new(BufWriter::with_capacity(1 << 20, file));
     hw.write_bytes(&header)?;
     hw.pad_to(l.ids)?;
-    hw.write_bytes(bytemuck::cast_slice(ids))?;
+    if already_sorted {
+      hw.write_bytes(bytemuck::cast_slice(ids))?;
+    } else {
+      let sorted_ids: Vec<u64> = perm.iter().map(|&i| ids[i]).collect();
+      hw.write_bytes(bytemuck::cast_slice(&sorted_ids))?;
+    }
     hw.pad_to(l.scales)?;
     hw.write_bytes(bytemuck::cast_slice(&scales))?;
     drop(scales);
@@ -293,11 +308,12 @@ fn write_sidecar(
     for start in (0..n).step_by(STREAM_CHUNK) {
       let count = (n - start).min(STREAM_CHUNK);
       let dst = &mut code_buf[..count * dim];
-      let src = &rows_f32[start * dim..(start + count) * dim];
+      let chunk_perm = &perm[start..start + count];
       dst
         .par_chunks_exact_mut(dim)
-        .zip(src.par_chunks_exact(dim))
-        .for_each(|(row_codes, row)| {
+        .zip(chunk_perm.par_iter())
+        .for_each(|(row_codes, &src_idx)| {
+          let row = &rows_f32[src_idx * dim..(src_idx + 1) * dim];
           let _ = quantize_row(row, row_codes);
         });
       hw.write_bytes(bytemuck::cast_slice(dst))?;
@@ -3682,7 +3698,10 @@ pub(crate) struct DistillSidecar {
   n: usize,
   dim: usize,
   layout: Layout,
-  /// Lazy sorted `(node_id, row_index)` table for O(log n) Stage-1 cascade lookup.
+  /// True when the on-disk `ids` section is strictly ascending (zero-allocation direct
+  /// binary search over the mmap'd `ids` slice; never allocates or sorts `id_index`).
+  ids_sorted: bool,
+  /// Fallback sorted `(node_id, row_index)` table for legacy unsorted `ann.distill` files.
   id_index: OnceLock<Vec<(u64, u32)>>,
 }
 
@@ -3724,6 +3743,8 @@ impl DistillSidecar {
     if file_dim != dim {
       return None;
     }
+    let flags = u32::from_le_bytes(bytes[36..40].try_into().ok()?);
+    let ids_sorted = (flags & 1) != 0;
     let l = layout(n, dim)?;
     if bytes.len() != l.end {
       return None;
@@ -3747,6 +3768,7 @@ impl DistillSidecar {
       n,
       dim,
       layout: l,
+      ids_sorted,
       id_index: OnceLock::new(),
     })
   }
@@ -3777,12 +3799,16 @@ impl DistillSidecar {
     if query.len() != self.dim {
       return None;
     }
-    let table = self.id_table();
-    let idx = table
-      .binary_search_by_key(&id, |&(node_id, _)| node_id)
-      .ok()?;
-    let row = table[idx].1 as usize;
-    let (_, scales, codes) = self.sections()?;
+    let (ids, scales, codes) = self.sections()?;
+    let row = if self.ids_sorted {
+      ids.binary_search(&id).ok()?
+    } else {
+      let table = self.id_table();
+      let idx = table
+        .binary_search_by_key(&id, |&(node_id, _)| node_id)
+        .ok()?;
+      table[idx].1 as usize
+    };
     let scale = *scales.get(row)? as f64;
     let code_row = codes.get(row * self.dim..(row + 1) * self.dim)?;
     let dot: f64 = code_row
@@ -5178,5 +5204,54 @@ mod tests {
     let mut rows = orig.clone();
     deg.apply_batch_in_place(&mut rows);
     assert_eq!(rows, orig, "degenerate norm2==0 fallback must preserve input row u");
+  }
+
+  #[test]
+  fn distill_sidecar_sorts_ids_and_binary_searches_without_id_index() {
+    let dir = std::env::temp_dir().join(format!(
+      "vorpal-distill-sorted-test-{}-{}",
+      std::process::id(),
+      std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let dim = 8usize;
+    let stamp = 0x1234_5678_9ABC_DEF0u64;
+    // Deliberately unsorted IDs: `write_sidecar` must sort ascending and set `FLAG_IDS_SORTED`.
+    let ids = vec![50u64, 10, 99, 3, 42];
+    let mut rows = vec![0.0f32; ids.len() * dim];
+    for (r, &id) in ids.iter().enumerate() {
+      rows[r * dim + (id as usize % dim)] = 1.0;
+    }
+    write_sidecar(&dir, stamp, 100, dim, &ids, &rows).expect("write sorted sidecar");
+
+    let loaded = DistillSidecar::load(&dir, stamp, 100, dim).expect("load sorted sidecar");
+    assert!(loaded.ids_sorted, "v5 sidecar with distinct IDs must set FLAG_IDS_SORTED");
+    let (disk_ids, _, _) = loaded.sections().expect("sections");
+    assert_eq!(disk_ids, &[3, 10, 42, 50, 99]);
+
+    for &id in &ids {
+      let mut q = vec![0.0f32; dim];
+      q[id as usize % dim] = 1.0;
+      let cos = loaded.row_cosine(id, &q).expect("present id must hit");
+      assert!(
+        (cos - 1.0).abs() < 0.02,
+        "id {id} self-cosine must be ~1.0, got {cos}"
+      );
+    }
+    let q = vec![1.0f32; dim];
+    for missing in [0u64, 2, 4, 11, 41, 43, 51, 98, 100, u64::MAX] {
+      assert!(
+        loaded.row_cosine(missing, &q).is_none(),
+        "missing id {missing} must return None"
+      );
+    }
+    assert!(
+      loaded.id_index.get().is_none(),
+      "sorted sidecar must NOT allocate or populate the fallback id_index"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
   }
 }

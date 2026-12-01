@@ -824,6 +824,25 @@ impl<'a> SurfaceBuilder<'a> {
     }
   }
 
+  /// Zero-I/O builder for query-time [`Self::surface_fast_query`] reranking: reuses the
+  /// caller's already-cached `embed_root` (no full-graph `embedding_root` scan) and skips
+  /// opening `PackReader` since fast query surfaces never read source files.
+  pub(crate) fn new_fast_query(
+    recipe: SurfaceRecipe,
+    sketch: Option<&'a crate::sketch::SketchSidecar>,
+    embed_root: &str,
+  ) -> SurfaceBuilder<'a> {
+    SurfaceBuilder {
+      recipe,
+      pack: None,
+      sketch,
+      embed_root: Some(embed_root.to_string()),
+      files: std::collections::HashMap::new(),
+      fallbacks: 0,
+      truncations: 0,
+    }
+  }
+
   fn root_for(&mut self, kg: &Kg) -> &str {
     self.embed_root.get_or_insert_with(|| crate::embedding_root(kg)).as_str()
   }
@@ -950,6 +969,23 @@ impl<'a> SurfaceBuilder<'a> {
       self.truncations += 1;
     }
     surface
+  }
+
+  /// Like [`Self::surface_fast_query`], returning the already-clamped token IDs directly
+  /// so query-time reranking avoids re-tokenizing the rendered surface string.
+  pub(crate) fn surface_fast_query_tokens(
+    &mut self,
+    kg: &Kg,
+    id: u64,
+    encoder: &CodeEncoder,
+  ) -> Vec<u32> {
+    let sketch = self.sketch;
+    let root = self.root_for(kg);
+    let (_, ids, truncated) = fast_query_surface_tokens(kg, sketch, root, id, encoder);
+    if truncated {
+      self.truncations += 1;
+    }
+    ids
   }
 
   /// Decompose definition `id` into distinct structural code facets for MUVERA Fixed-Dimensional

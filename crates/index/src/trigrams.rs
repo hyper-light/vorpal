@@ -52,6 +52,76 @@ pub struct TextIndex {
   folds: Vec<u64>,
 }
 
+const FOLDS_CACHE_FILE: &str = "trigrams/folds.bin";
+const FOLDS_CACHE_MAGIC: &[u8; 4] = b"VTFD";
+const FOLDS_CACHE_VERSION: u32 = 1;
+const PACK_TOC_REL: &str = "products/toc.bin";
+
+/// Digest of `products/toc.bin` (which commits every bucket's `(entries, len, digest)`),
+/// binding the cached per-bucket `content_folds` to this exact pack generation in ~2 µs.
+fn pack_toc_digest(generation_dir: &Path) -> Option<u128> {
+  let bytes = std::fs::read(generation_dir.join(PACK_TOC_REL)).ok()?;
+  if bytes.is_empty() {
+    return None;
+  }
+  Some(xxhash_rust::xxh3::xxh3_128(&bytes))
+}
+
+fn load_cached_folds(generation_dir: &Path) -> Option<Vec<u64>> {
+  let want_toc = pack_toc_digest(generation_dir)?;
+  let bytes = std::fs::read(generation_dir.join(FOLDS_CACHE_FILE)).ok()?;
+  // Header: magic(4) + version(4) + pack_toc_digest(16) + buckets(4) = 28B, trailer: xxh3_128(16).
+  if bytes.len() < 28 + 16 || &bytes[0..4] != FOLDS_CACHE_MAGIC {
+    return None;
+  }
+  let body_len = bytes.len() - 16;
+  let stored = u128::from_le_bytes(bytes[body_len..].try_into().ok()?);
+  if xxhash_rust::xxh3::xxh3_128(&bytes[..body_len]) != stored {
+    return None;
+  }
+  if u32::from_le_bytes(bytes[4..8].try_into().ok()?) != FOLDS_CACHE_VERSION {
+    return None;
+  }
+  let file_toc = u128::from_le_bytes(bytes[8..24].try_into().ok()?);
+  if file_toc != want_toc {
+    return None;
+  }
+  let buckets = u32::from_le_bytes(bytes[24..28].try_into().ok()?) as usize;
+  if buckets == 0 || body_len != 28 + buckets.checked_mul(8)? {
+    return None;
+  }
+  let mut folds = Vec::with_capacity(buckets);
+  for i in 0..buckets {
+    let at = 28 + i * 8;
+    folds.push(u64::from_le_bytes(bytes[at..at + 8].try_into().ok()?));
+  }
+  Some(folds)
+}
+
+fn save_cached_folds(generation_dir: &Path, folds: &[u64]) {
+  let Some(toc_digest) = pack_toc_digest(generation_dir) else {
+    return;
+  };
+  let Ok(buckets) = u32::try_from(folds.len()) else {
+    return;
+  };
+  let mut buf = Vec::with_capacity(28 + folds.len() * 8 + 16);
+  buf.extend_from_slice(FOLDS_CACHE_MAGIC);
+  buf.extend_from_slice(&FOLDS_CACHE_VERSION.to_le_bytes());
+  buf.extend_from_slice(&toc_digest.to_le_bytes());
+  buf.extend_from_slice(&buckets.to_le_bytes());
+  for &f in folds {
+    buf.extend_from_slice(&f.to_le_bytes());
+  }
+  let digest = xxhash_rust::xxh3::xxh3_128(&buf);
+  buf.extend_from_slice(&digest.to_le_bytes());
+  let path = generation_dir.join(FOLDS_CACHE_FILE);
+  let tmp = generation_dir.join(format!("trigrams/.folds.{}.tmp", std::process::id()));
+  if std::fs::write(&tmp, &buf).is_ok() {
+    let _ = std::fs::rename(&tmp, &path);
+  }
+}
+
 impl TextIndex {
   /// Open the family under `generation_dir`, validated against `pack`. `None` when the
   /// family is absent (nothing to prune with — a heal fills it).
@@ -59,7 +129,25 @@ impl TextIndex {
     if text_index_disabled() {
       return None;
     }
-    let folds = content_folds(pack)?;
+    let folds = match load_cached_folds(generation_dir) {
+      Some(cached) => cached,
+      None => {
+        let computed = content_folds(pack)?;
+        save_cached_folds(generation_dir, &computed);
+        computed
+      }
+    };
+    let store = TrigramStore::open(generation_dir, &folds)?;
+    Some(TextIndex { store, folds })
+  }
+
+  /// Fast O(buckets) open using `trigrams/folds.bin` validated against `products/toc.bin`
+  /// without opening `PackReader` or touching `products/*.pack`.
+  pub fn open_fast(generation_dir: &Path) -> Option<TextIndex> {
+    if text_index_disabled() {
+      return None;
+    }
+    let folds = load_cached_folds(generation_dir)?;
     let store = TrigramStore::open(generation_dir, &folds)?;
     Some(TextIndex { store, folds })
   }
@@ -143,6 +231,41 @@ pub fn cached(generation_dir: &Path, pack: &PackReader) -> Option<Arc<TextIndex>
     }
   }
   let index = Arc::new(TextIndex::open(generation_dir, pack)?);
+  let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+  if let Some(pos) = guard.iter().position(|(dir, _)| dir == generation_dir) {
+    return Some(guard[pos].1.clone());
+  }
+  guard.push((generation_dir.to_path_buf(), index.clone()));
+  if guard.len() > CACHE_CAP {
+    guard.remove(0);
+  }
+  Some(index)
+}
+
+/// Fast cached open: uses `trigrams/folds.bin` without opening `PackReader` when fresh,
+/// falling back to opening the generation pack only when `folds.bin` is absent or stale.
+pub fn cached_fast(generation_dir: &Path) -> Option<Arc<TextIndex>> {
+  if text_index_disabled() {
+    return None;
+  }
+  let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
+  {
+    let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(pos) = guard.iter().position(|(dir, _)| dir == generation_dir) {
+      let entry = guard.remove(pos);
+      let index = entry.1.clone();
+      guard.push(entry);
+      return Some(index);
+    }
+  }
+  let opened = match TextIndex::open_fast(generation_dir) {
+    Some(idx) => idx,
+    None => {
+      let pack = crate::cached_pack(generation_dir)?;
+      TextIndex::open(generation_dir, &pack)?
+    }
+  };
+  let index = Arc::new(opened);
   let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
   if let Some(pos) = guard.iter().position(|(dir, _)| dir == generation_dir) {
     return Some(guard[pos].1.clone());
@@ -444,6 +567,7 @@ pub fn heal(generation_dir: &Path) -> std::io::Result<Option<HealReport>> {
     ..HealReport::default()
   };
   if uncovered.is_empty() {
+    save_cached_folds(generation_dir, &folds);
     return Ok(Some(report));
   }
   vorpal_kg::phase_stamp(&format!("trigrams heal: {} of {} buckets", uncovered.len(), buckets));
@@ -473,6 +597,7 @@ pub fn heal(generation_dir: &Path) -> std::io::Result<Option<HealReport>> {
   vorpal_kg::phase_stamp(&format!("trigrams heal: {} buckets written", healed.len()));
   let rows: Vec<trigramstore::HealRow> = healed.into_iter().map(|(row, _)| row).collect();
   trigramstore::heal_commit_rows(generation_dir, buckets, &folds, &rows)?;
+  save_cached_folds(generation_dir, &folds);
   vorpal_kg::phase_stamp("trigrams heal: committed");
   invalidate(generation_dir);
   report.secs = started.elapsed().as_secs_f64();

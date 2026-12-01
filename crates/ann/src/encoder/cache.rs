@@ -20,6 +20,50 @@ pub(super) fn perf_l2_cache_bytes() -> Option<usize> {
   *PERF_L2.get_or_init(probe_perf_l2)
 }
 
+/// Number of performance-cluster logical CPUs on heterogeneous Apple Silicon (`hw.perflevel0.logicalcpu`).
+/// Returns `None` on homogeneous systems or whenever the OS does not distinguish core tiers.
+pub(super) fn perf_cpu_count() -> Option<usize> {
+  static PERF_CPUS: OnceLock<Option<usize>> = OnceLock::new();
+  *PERF_CPUS.get_or_init(probe_perf_cpus)
+}
+
+#[cfg(all(not(target_arch = "x86_64"), target_os = "macos"))]
+fn probe_perf_cpus() -> Option<usize> {
+  unsafe extern "C" {
+    fn sysctlbyname(
+      name: *const std::ffi::c_char,
+      oldp: *mut std::ffi::c_void,
+      oldlenp: *mut usize,
+      newp: *mut std::ffi::c_void,
+      newlen: usize,
+    ) -> std::ffi::c_int;
+  }
+  let name = c"hw.perflevel0.logicalcpu";
+  let mut value: u32 = 0;
+  let mut len = std::mem::size_of::<u32>();
+  // SAFETY: `name` is NUL-terminated; `value`/`len` are valid locals for read-only sysctl.
+  let rc = unsafe {
+    sysctlbyname(
+      name.as_ptr(),
+      (&mut value as *mut u32).cast(),
+      &mut len,
+      std::ptr::null_mut(),
+      0,
+    )
+  };
+  let total = std::thread::available_parallelism().map_or(0, |n| n.get());
+  if rc == 0 && value > 0 && (value as usize) < total {
+    Some(value as usize)
+  } else {
+    None
+  }
+}
+
+#[cfg(not(all(not(target_arch = "x86_64"), target_os = "macos")))]
+fn probe_perf_cpus() -> Option<usize> {
+  None
+}
+
 #[cfg(all(not(target_arch = "x86_64"), target_os = "macos"))]
 fn probe_perf_l2() -> Option<usize> {
   unsafe extern "C" {

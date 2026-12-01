@@ -497,6 +497,9 @@ pub(super) fn load_int8_cache(
     )
     .ok()?,
   );
+  // Kick non-blocking OS page-in so the first query forward pass avoids serialized cold
+  // minor/major page faults across the 122 MB weight file.
+  let _ = store.advise_willneed();
   let bytes = store.as_bytes();
   if bytes.len() < 48 + 16 || &bytes[0..4] != Q8_CACHE_MAGIC {
     return None;
@@ -1060,6 +1063,45 @@ pub fn gemm_i8_under(
   })
 }
 
+/// On heterogeneous Apple Silicon (e.g. 6 P-cores + 12 E-cores), Rayon's global pool spawns
+/// `ncpu` (18) workers, so even an 8-task `par_iter` wakes sleeping E-core threads while P-cores
+/// stay idle (~30% slower on single-query `M <= 32`). For `rows <= 32`, `forward.rs` runs all
+/// non-GEMM ops (attention, LayerNorm, SiLU) serially, so a dedicated P-biased `QUERY_POOL`
+/// causes zero oversubscription. Larger batches (`rows > 32`) stay on the global pool so GEMMs
+/// never fight awake attention/norm workers. Returns `None` on homogeneous CPUs or when the
+/// caller explicitly configured `RAYON_NUM_THREADS` / `throughput_shards`.
+fn heterogeneous_query_pool(rows: usize) -> Option<&'static rayon::ThreadPool> {
+  if rows > 32
+    || std::env::var_os("RAYON_NUM_THREADS").is_some()
+    || super::forward::explicit_throughput_shards() > 0
+  {
+    return None;
+  }
+  let p_cores = super::cache::perf_cpu_count()?;
+  let total = std::thread::available_parallelism().map_or(p_cores, |n| n.get());
+  if total <= p_cores {
+    return None;
+  }
+  let e_cores = total - p_cores;
+  static QUERY_POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+  QUERY_POOL
+    .get_or_init(|| {
+      let threads = (p_cores + e_cores / 6).clamp(1, total);
+      rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .thread_name(|i| format!("vorpal-q8q-{i}"))
+        .build()
+        .ok()
+    })
+    .as_ref()
+}
+
+/// Pre-initialize the small-M heterogeneous query pool during daemon prewarm so the first
+/// query pays zero thread-spawn latency.
+pub(super) fn prewarm_query_pool() {
+  let _ = heterogeneous_query_pool(16);
+}
+
 fn gemm_i8_prequant_under(
   isa: Int8Isa,
   act: QuantizedActivationsRef<'_>,
@@ -1088,11 +1130,22 @@ fn gemm_i8_prequant_under(
   let xs = act.scales;
 
   let tiles = tiles_for(isa);
-  let max_threads = super::forward::throughput_shards().max(1);
+  let raw_threads = super::forward::throughput_shards().max(1);
+  // On heterogeneous Apple Silicon (e.g. 6 P-cores + 12 E-cores), dispatching 60 tiny
+  // single-query GEMMs across all E-core clusters incurs cross-cluster wakeup/straggler
+  // latency (~35% slower on M <= 32, ~20% slower on large-M). Bound concurrency to the
+  // machine's measured performance-cluster topology (no-op on homogeneous CPUs).
+  let max_threads = match super::cache::perf_cpu_count() {
+    Some(p_cores) if raw_threads > p_cores && rows <= 32 => {
+      let e_cores = raw_threads - p_cores;
+      (p_cores + e_cores / 6).clamp(1, raw_threads)
+    }
+    _ => raw_threads,
+  };
   let panel = panel_rows(stride, tiles.nr);
-  // Scale shard count proportionally to work (~1.5M MACs per shard) so tiny M=1..4 GEMMs
+  // Scale shard count proportionally to work (~4M MACs per shard) so tiny M=1..4 GEMMs
   // stay serial/narrow without Rayon barrier stalls while M=16..256 saturate memory + SMMLA.
-  const MIN_MACS_PER_SHARD: usize = 1_500_000;
+  const MIN_MACS_PER_SHARD: usize = 4_000_000;
   let total_macs = rows.saturating_mul(dim_in).saturating_mul(rows_out);
   let work_shards = (total_macs / MIN_MACS_PER_SHARD).max(1);
   let eff_threads = max_threads.min(work_shards).max(1);
@@ -1119,30 +1172,38 @@ fn gemm_i8_prequant_under(
     return Ok(());
   }
 
-  // Wave B2 + zero-alloc direct write:
-  // For small-M query/mini-batches (`rows < eff_threads * mr`), shard evenly along output
-  // columns N (multiples of `col_align`) writing directly into disjoint `(row, col)` bands
-  // of `out` with ZERO per-shard `Vec<f32>` allocations and ZERO copy-back!
+  // Wave B2 + zero-alloc direct write + dynamic work-stealing:
+  // For small-M query/mini-batches (`rows < eff_threads * mr`), over-partition output
+  // columns N into cache-line-aligned tiles (~4× `eff_threads`, >= 32 cols = 128 B to avoid
+  // false sharing) so Rayon work-stealing balances heterogeneous P/E cores without straggler
+  // stalls, writing directly into disjoint `(row, col)` bands of `out` with zero allocations.
   if rows < eff_threads.saturating_mul(tiles.mr) && rows_out >= tiles.nr.saturating_mul(2) {
-    // Pick the largest cache-line alignment (32→16→nr) that keeps shard load balanced
-    // (avoiding e.g. 24 groups across 18 shards = 2:1 straggler imbalance on `fc2`).
-    let balanced = |align: usize| -> bool {
-      let g = rows_out.div_ceil(align);
-      g >= eff_threads && (g.is_multiple_of(eff_threads) || g >= eff_threads.saturating_mul(4))
-    };
-    // `ArmSme2` shards must stay on 16-column SMOPA panel boundaries, or every shard pays
-    // the portable kernel for its unaligned head and tail.
-    let min_align = if isa == Int8Isa::ArmSme2 { 16 } else { tiles.nr };
-    let col_align = if balanced(min_align.max(32)) {
-      min_align.max(32)
-    } else if balanced(min_align.max(16)) {
-      min_align.max(16)
+    // `ArmSme2` shards must stay on 16-column SMOPA panel boundaries, and >= 32 cols keeps
+    // every task's output slice on 128-byte cache-line boundaries (Apple Silicon + x86).
+    let min_align = if isa == Int8Isa::ArmSme2 {
+      32
     } else {
-      min_align
+      tiles.nr.max(32)
     };
-    let n_groups = rows_out.div_ceil(col_align);
-    let n_shards = eff_threads.min(n_groups).max(1);
-    if n_shards <= 1 {
+    let target_tasks = if rows <= 32 {
+      eff_threads.max(1)
+    } else {
+      eff_threads.saturating_mul(2).max(1)
+    };
+    let col_step = if rows_out >= min_align.saturating_mul(2) {
+      rows_out
+        .div_ceil(target_tasks)
+        .max(min_align)
+        .next_multiple_of(min_align)
+    } else {
+      let base_align = if isa == Int8Isa::ArmSme2 { 16 } else { tiles.nr };
+      rows_out
+        .div_ceil(eff_threads)
+        .max(base_align)
+        .next_multiple_of(base_align)
+    };
+    let n_tasks = rows_out.div_ceil(col_step).max(1);
+    if n_tasks <= 1 {
       // SAFETY: `out` has `rows * rows_out` elements; single thread owns `[0..rows) × [0..rows_out)`.
       unsafe {
         shard_driver_cols(
@@ -1161,42 +1222,50 @@ fn gemm_i8_prequant_under(
         );
       }
     } else {
-      // Even group distribution: first `extra` shards get `base + 1` groups, rest get `base`.
-      let base = n_groups / n_shards;
-      let extra = n_groups % n_shards;
       let out_ptr = SendMutPtr(out.as_mut_ptr());
-      (0..n_shards).into_par_iter().for_each(|shard_idx| {
-        let g_start = shard_idx * base + shard_idx.min(extra);
-        let g_count = base + usize::from(shard_idx < extra);
-        let col_start = g_start * col_align;
-        let col_end = ((g_start + g_count) * col_align).min(rows_out);
-        if col_start >= col_end {
-          return;
-        }
-        let ptr = out_ptr;
-        // SAFETY: `col_start..col_end` partitions `0..rows_out` into disjoint intervals across
-        // shards; each shard writes only `out[r * rows_out + c]` for `r in 0..rows`, `c in col_start..col_end`.
-        unsafe {
-          shard_driver_cols(
-            isa,
-            tiles,
-            xq,
-            xs,
-            w,
-            blocks,
-            rows,
-            col_start,
-            col_end,
-            panel,
-            ptr.0,
-            rows_out,
-          );
-        }
-      });
+      let run_col_tasks = || {
+        (0..n_tasks).into_par_iter().for_each(|task_idx| {
+          let col_start = task_idx * col_step;
+          let col_end = (col_start + col_step).min(rows_out);
+          if col_start >= col_end {
+            return;
+          }
+          let ptr = out_ptr;
+          // SAFETY: `col_start..col_end` partitions `0..rows_out` into disjoint intervals across
+          // tasks; each task writes only `out[r * rows_out + c]` for `r in 0..rows`, `c in col_start..col_end`.
+          unsafe {
+            shard_driver_cols(
+              isa,
+              tiles,
+              xq,
+              xs,
+              w,
+              blocks,
+              rows,
+              col_start,
+              col_end,
+              panel,
+              ptr.0,
+              rows_out,
+            );
+          }
+        });
+      };
+      if let Some(pool) = heterogeneous_query_pool(rows) {
+        pool.install(run_col_tasks);
+      } else {
+        run_col_tasks();
+      }
     }
   } else {
-    let shards = eff_threads.clamp(1, rows);
-    let shard_rows = rows.div_ceil(shards);
+    // Dynamic work-stealing over `mr`-aligned row chunks (~4× `eff_threads` tasks) balances
+    // heterogeneous P/E cores cleanly on the global pool, keeping full `mr` micro-tile rows.
+    let mr = tiles.mr.max(1);
+    let target_tasks = eff_threads.saturating_mul(4).clamp(1, rows);
+    let shard_rows = rows
+      .div_ceil(target_tasks)
+      .max(mr)
+      .next_multiple_of(mr);
     out
       .par_chunks_mut(shard_rows * rows_out)
       .enumerate()

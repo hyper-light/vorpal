@@ -14,13 +14,13 @@ Rankings are deterministic, so a file changes only when the code, the labels, or
 does.
 
 - `readme/<corpus>-<tier>.json`: the README's "Is search any good?" table, refreshed on
-  2026-11-30 on `main` (post-`perf/index-10x` merge + BM25F v9 / self-calibrated BM25F /
-  filtered Vamana / Learned v5): four files per corpus (`default`, `learned`,
-  `learned-f16` scored with `VORPAL_DENSE_CHANNEL=off`, and `learned-f16-dense` with the
-  warm-filled dense channel enabled). `semantic-f16` and `semantic-f32` pack into the same
-  zero-copy mmap Int8 weight cache (`model.vorpal.q8.<isa>.bin`) and rank identically, so
-  separate `*-learned-f32.json` duplicates are not kept. Corpora: Linux at `1590cf032971`,
-  CPython at `b86a41cbf63`, and this repository at `456c189`.
+  2026-11-30 on `main` (post-`perf/index-10x` Wave-3/4 merge + `postings.bin` v10
+  first-search latency pass): four files per corpus (`default`, `learned`, `learned-f16`
+  scored with `VORPAL_DENSE_CHANNEL=off`, and `learned-f16-dense` with the warm-filled dense
+  channel enabled). `semantic-f16` and `semantic-f32` pack into the same zero-copy mmap Int8
+  weight cache (`model.vorpal.q8.<isa>.bin`) and rank identically, so separate
+  `*-learned-f32.json` duplicates are not kept. Corpora: Linux at `1590cf032971`, CPython at
+  `b86a41cbf63`, and this repository on `main`.
 - `ci-cpython-default.json`: the CI gate's expected result (`evals/searcheval_ci.sh`), CPython
   at `b86a41cbf63` from a shallow clone on the default tier. CI fails when an overall metric
   falls below it; a change that moves the numbers re-measures it with

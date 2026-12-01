@@ -1343,6 +1343,11 @@ pub fn set_throughput_shards(shards: usize) {
   THROUGHPUT_SHARDS.store(shards, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// The explicitly configured shard override (`0` if unset).
+pub(super) fn explicit_throughput_shards() -> usize {
+  THROUGHPUT_SHARDS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The effective shard count: the explicit setting, else the machine's parallelism.
 pub fn throughput_shards() -> usize {
   match THROUGHPUT_SHARDS.load(std::sync::atomic::Ordering::Relaxed) {

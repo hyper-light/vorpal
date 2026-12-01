@@ -226,6 +226,33 @@ impl NodesToc {
     }
     Some(NodesToc { total, rows, files })
   }
+
+  /// Fold of per-bucket `vseg_digest` values (matches [`nodes_toc_stamp`]).
+  fn vseg_stamp(&self) -> u64 {
+    fold_vseg_digests(self.rows.iter().map(|r| r.vseg_digest))
+  }
+
+  /// O(buckets) identity stamp over both per-bucket `vseg` and `heap` digests for
+  /// additive sidecars (`ann.stamp`, `postings.bin`, `communities.bin`, `observed.bin`).
+  fn segment_stamp(&self) -> u64 {
+    fold_vseg_digests(
+      self
+        .rows
+        .iter()
+        .flat_map(|r| [r.vseg_digest, r.heap_digest]),
+    )
+  }
+
+  fn to_id_map(&self) -> NodeIdMap {
+    let mut bases = Vec::with_capacity(self.rows.len() + 1);
+    let mut base = 0u64;
+    for row in &self.rows {
+      bases.push(base);
+      base += u64::from(row.rows);
+    }
+    bases.push(base);
+    NodeIdMap::from_parts(bases, self.files.clone())
+  }
 }
 
 /// The dense-id ⇄ `(file_key, ordinal)` map of one bucketed generation — built from the
@@ -792,6 +819,16 @@ pub struct Kg {
   /// The community sidecar (`communities.bin`), loaded on first use and validated against
   /// the node-segment stamp — absent or stale reads as `None` for every node.
   communities: std::sync::OnceLock<Option<Vec<u32>>>,
+  /// Cached node-segment identity stamp: pre-populated in O(buckets) from `nodes/toc.bin`
+  /// digests for bucketed generations (avoiding a 1.4 GB `nodes/*.vseg` re-hash on every
+  /// open), or computed once on demand via streaming `xxh3` for flat / in-memory graphs.
+  segment_stamp: std::sync::OnceLock<u64>,
+  /// Per-file `(file_key, dense_row_start, rows)` table in dense order from `nodes/toc.bin`
+  /// (`None` on flat / in-memory graphs). Enables O(files) file iteration and O(log F)
+  /// `FileKey -> (row_start, rows)` lookups without scanning every node in the graph.
+  toc_files: Option<Vec<(u64, u64, u32)>>,
+  /// Lazily sorted copy of `toc_files` keyed by `file_key` for O(log F) point lookups.
+  toc_files_by_key: std::sync::OnceLock<Vec<(u64, u64, u32)>>,
 }
 
 impl Kg {
@@ -864,6 +901,9 @@ impl Kg {
       graph,
       directory,
       communities: std::sync::OnceLock::new(),
+      segment_stamp: std::sync::OnceLock::new(),
+      toc_files: None,
+      toc_files_by_key: std::sync::OnceLock::new(),
     })
   }
 
@@ -1406,13 +1446,35 @@ impl Kg {
   /// `communities.bin`, `observed.bin`): any regeneration changes it, so stale sidecars
   /// read as absent instead of answering with renumbered ids.
   pub fn node_segment_stamp(&self) -> u64 {
-    // Streaming fold over the slabs in dense-id order. For a single slab this is exactly
-    // `xxh3_64(bytes)` — every stamp persisted by flat generations stays valid.
-    let mut hasher = xxhash_rust::xxh3::Xxh3::new();
-    for slab in self.node_segment_slabs() {
-      hasher.update(slab);
-    }
-    hasher.digest()
+    *self.segment_stamp.get_or_init(|| {
+      // Streaming fold over the slabs in dense-id order. For a single slab this is exactly
+      // `xxh3_64(bytes)` — every stamp persisted by flat generations stays valid.
+      let mut hasher = xxhash_rust::xxh3::Xxh3::new();
+      for slab in self.node_segment_slabs() {
+        hasher.update(slab);
+      }
+      hasher.digest()
+    })
+  }
+
+  /// Dense-order `(file_key, row_start, rows)` table from `nodes/toc.bin` when this graph
+  /// was opened from a bucketed generation (`None` for flat or in-memory graphs).
+  pub fn file_starts(&self) -> Option<&[(u64, u64, u32)]> {
+    self.toc_files.as_deref()
+  }
+
+  /// O(log F) lookup of `(dense_row_start, rows)` for a `FileKey` on bucketed generations
+  /// without scanning nodes (`None` on flat/in-memory graphs or absent key).
+  pub fn file_run_by_key(&self, file_key: u64) -> Option<(u64, u32)> {
+    let files = self.toc_files.as_deref()?;
+    let by_key = self.toc_files_by_key.get_or_init(|| {
+      let mut sorted = files.to_vec();
+      sorted.sort_unstable_by_key(|&(k, _, _)| k);
+      sorted
+    });
+    let idx = by_key.binary_search_by_key(&file_key, |&(k, _, _)| k).ok()?;
+    let (_, start, len) = by_key[idx];
+    Some((start, len))
   }
 
   /// Every `SIMILAR_TO` pair once (`a < b`, ascending) with its confidence label — the
@@ -2418,10 +2480,12 @@ impl Kg {
     let dir = &resolve_index_dir(dir);
     crate::phase_stamp("kg load: nodes");
     let bucketed = dir.join(NODES_TOC).is_file();
-    let (segments, heaps, heap_origin, directory) = if bucketed {
-      Self::open_bucketed_slabs(dir)?
+    let (segments, heaps, heap_origin, directory, toc) = if bucketed {
+      let (s, h, o, d, t) = Self::open_bucketed_slabs(dir)?;
+      (s, h, o, d, Some(t))
     } else {
-      Self::open_flat_slabs(dir)?
+      let (s, h, o, d) = Self::open_flat_slabs(dir)?;
+      (s, h, o, d, None)
     };
     crate::phase_stamp("kg load: map graph");
     let size = segments.iter().map(|s| s.bytes().len() as u64).sum();
@@ -2439,20 +2503,14 @@ impl Kg {
       );
       Graph::open_mapped(graph_store).map_err(SegmentError::from)
     };
-    let graph = if bucketed {
+    let graph = if let Some(toc_ref) = toc.as_ref() {
       // The truth is the per-source-bucket edge slabs; `graph.bin` is a stamped derived
       // cache. Serve the cache only when its stamp matches BOTH the loaded node slabs and
       // the edge TOC; otherwise rebuild from the slabs and re-cache best-effort (the lazy
       // sidecar posture ANN established for committed generations).
       // The node half of the stamp comes from the TOC's per-bucket digests (O(buckets)),
       // never from re-hashing the mapped segments (1.4 GB on the kernel, every load).
-      let node_fold = fs::read(dir.join(NODES_TOC))
-        .ok()
-        .and_then(|toc| nodes_toc_stamp(&toc))
-        .unwrap_or(0);
-      let id_map = NodeIdMap::from_dir(dir).ok_or(SegmentError::Corrupt(
-        "bucketed node store: unreadable TOC for the id map",
-      ))?;
+      let node_fold = toc_ref.vseg_stamp();
       let expected = crate::edgestore::expected_stamp(dir, node_fold);
       let fresh = expected.is_some() && expected == crate::edgestore::cache_stamp_of(dir);
       let cached = if fresh { map_cached_graph().ok() } else { None };
@@ -2460,6 +2518,7 @@ impl Kg {
         Some(graph) => graph,
         // A stale, missing, or unreadable cache all land here — never an error.
         None => {
+          let id_map = toc_ref.to_id_map();
           let graph = crate::edgestore::load_graph(dir, &id_map).map_err(SegmentError::from)?;
           if let Some(stamp) = expected {
             let _ = crate::edgestore::write_cache(dir, &graph, stamp);
@@ -2479,6 +2538,10 @@ impl Kg {
       graph,
       directory,
     )?;
+    if let Some(toc) = toc {
+      let _ = kg.segment_stamp.set(toc.segment_stamp());
+      kg.toc_files = Some(toc.files);
+    }
     // Cross-segment coherence gate: the graph and the node segment must describe the same node
     // universe. A mismatch means the mapped files come from different index generations — a
     // reader that opened while a rebuild was mid-rename. Refuse to serve rather than return
@@ -2563,7 +2626,7 @@ impl Kg {
   fn open_bucketed_slabs(
     dir: &Path,
   ) -> Result<
-    (Vec<Segment>, Vec<HeapSlab>, HeapOrigin, SegmentDirectory),
+    (Vec<Segment>, Vec<HeapSlab>, HeapOrigin, SegmentDirectory, NodesToc),
     SegmentError,
   > {
     let toc = NodesToc::load(&dir.join(NODES_TOC))
@@ -2617,7 +2680,7 @@ impl Kg {
       segments.push(segment);
       heaps.push(HeapSlab::InMemory(heap));
     }
-    Ok((segments, heaps, HeapOrigin::None, directory))
+    Ok((segments, heaps, HeapOrigin::None, directory, toc))
   }
 }
 
@@ -3206,5 +3269,50 @@ mod flat_save_tests {
       assert!(signed_both.exists(), "signed pid/seq must not match temp grammar");
       assert!(live.exists(), "live writer's temp must survive");
     }
+  }
+
+  #[test]
+  fn flat_segment_stamp_and_toc_stamps_are_deterministic_and_sensitive() {
+    let root = TestDir::new("stamp-sensitivity");
+    let dir = root.path();
+
+    let mut w = KgWriter::new();
+    populate_alpha(&mut w);
+    w.seal().save(dir).expect("flat save");
+    let flat_loaded = Kg::load(dir).expect("flat load");
+    let flat_stamp_a = flat_loaded.node_segment_stamp();
+    let flat_stamp_b = flat_loaded.node_segment_stamp();
+    assert_eq!(flat_stamp_a, flat_stamp_b, "flat stamp must be deterministic and cached");
+    assert!(flat_loaded.file_starts().is_none(), "flat KG has no TOC file_starts");
+    assert!(flat_loaded.file_run_by_key(123).is_none());
+
+    let make_toc = |heap1: u64| super::NodesToc {
+      total: 10,
+      rows: vec![
+        super::NodesTocRow {
+          rows: 5,
+          vseg_len: 100,
+          vseg_digest: 0x1111,
+          heap_len: 50,
+          heap_digest: 0xAAAA,
+        },
+        super::NodesTocRow {
+          rows: 5,
+          vseg_len: 100,
+          vseg_digest: 0x2222,
+          heap_len: 50,
+          heap_digest: heap1,
+        },
+      ],
+      files: vec![(70, 0, 5), (90, 5, 5)],
+    };
+    let toc_a = make_toc(0xBBBB);
+    let toc_b = make_toc(0xBBBB ^ 1);
+    assert_eq!(toc_a.vseg_stamp(), toc_b.vseg_stamp(), "vseg_stamp tracks vseg digests only");
+    assert_ne!(
+      toc_a.segment_stamp(),
+      toc_b.segment_stamp(),
+      "segment_stamp must change when a heap digest changes"
+    );
   }
 }

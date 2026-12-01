@@ -12,21 +12,21 @@
     "retrofit": "none",
     "train_kinds": "balance",
     "bm25": true,
-    "bm25_gate": "probes=512 wins=62 losses=60 mean_on=0.5298 mean_off=0.5151"
+    "bm25_gate": "probes=512 wins=45 losses=56 mean_on=0.5797 mean_off=0.5776"
   },
   "dense_channel": "off",
   "known_index_misses": [],
   "overall": {
     "queries": 56,
-    "ndcg10": 0.64831,
-    "mrr": 0.630491,
-    "recall5": 0.642857
+    "ndcg10": 0.648992,
+    "mrr": 0.631405,
+    "recall5": 0.651786
   },
   "per_class": {
     "conjunctive": {
       "queries": 5,
-      "ndcg10": 0.738131,
-      "mrr": 0.688889,
+      "ndcg10": 0.741018,
+      "mrr": 0.691667,
       "recall5": 0.7
     },
     "descriptive": {
@@ -43,9 +43,9 @@
     },
     "paraphrase": {
       "queries": 10,
-      "ndcg10": 0.243734,
-      "mrr": 0.177137,
-      "recall5": 0.1
+      "ndcg10": 0.246109,
+      "mrr": 0.180867,
+      "recall5": 0.15
     },
     "short-keyword": {
       "queries": 13,
@@ -150,7 +150,7 @@
       "class": "short-keyword",
       "query": "import find spec",
       "best_top_grade_rank": 0,
-      "ndcg10": 0.932444,
+      "ndcg10": 0.955831,
       "mrr": 1.0,
       "recall5": 1.0,
       "matched": [
@@ -160,7 +160,7 @@
           "name": "_find_spec"
         },
         {
-          "rank": 3,
+          "rank": 2,
           "grade": 2,
           "name": "find_spec"
         }
@@ -320,7 +320,7 @@
       "class": "short-keyword",
       "query": "allocate new tuple",
       "best_top_grade_rank": 0,
-      "ndcg10": 0.955831,
+      "ndcg10": 0.932444,
       "mrr": 1.0,
       "recall5": 1.0,
       "matched": [
@@ -330,7 +330,7 @@
           "name": "PyTuple_New"
         },
         {
-          "rank": 2,
+          "rank": 3,
           "grade": 2,
           "name": "PyTuple_Pack"
         }
@@ -350,7 +350,7 @@
           "name": "PyErr_SetString"
         },
         {
-          "rank": 24,
+          "rank": 23,
           "grade": 2,
           "name": "PyErr_Format"
         }
@@ -750,13 +750,13 @@
     {
       "class": "paraphrase",
       "query": "binary search for where a key belongs in a sorted run",
-      "best_top_grade_rank": 7,
-      "ndcg10": 0.24832,
-      "mrr": 0.125,
+      "best_top_grade_rank": 6,
+      "ndcg10": 0.262385,
+      "mrr": 0.142857,
       "recall5": 0.0,
       "matched": [
         {
-          "rank": 7,
+          "rank": 6,
           "grade": 3,
           "name": "gallop_left"
         }
@@ -798,13 +798,13 @@
     {
       "class": "paraphrase",
       "query": "turn an error into printable lines",
-      "best_top_grade_rank": 5,
-      "ndcg10": 0.28039,
-      "mrr": 0.166667,
-      "recall5": 0.0,
+      "best_top_grade_rank": 4,
+      "ndcg10": 0.304513,
+      "mrr": 0.2,
+      "recall5": 0.5,
       "matched": [
         {
-          "rank": 5,
+          "rank": 4,
           "grade": 3,
           "name": "format_exception"
         }
@@ -887,13 +887,13 @@
     {
       "class": "conjunctive",
       "query": "regex compile with cache",
-      "best_top_grade_rank": 8,
-      "ndcg10": 0.30103,
-      "mrr": 0.111111,
+      "best_top_grade_rank": 7,
+      "ndcg10": 0.315465,
+      "mrr": 0.125,
       "recall5": 0.0,
       "matched": [
         {
-          "rank": 8,
+          "rank": 7,
           "grade": 3,
           "name": "_compile"
         }
@@ -917,13 +917,13 @@
     {
       "class": "paraphrase",
       "query": "default attribute lookup through descriptors and the instance dict",
-      "best_top_grade_rank": 7,
-      "ndcg10": 0.315465,
-      "mrr": 0.125,
+      "best_top_grade_rank": 8,
+      "ndcg10": 0.30103,
+      "mrr": 0.111111,
       "recall5": 0.0,
       "matched": [
         {
-          "rank": 7,
+          "rank": 8,
           "grade": 3,
           "name": "PyObject_GenericGetAttr"
         }

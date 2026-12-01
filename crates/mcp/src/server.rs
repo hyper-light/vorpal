@@ -644,18 +644,25 @@ impl Server {
     // building it the moment the daemon exists (its own gates decline when there is no
     // generation yet, a committer is mid-write, or the environment is custom).
     server.spawn_overlay_build();
-    // A daemon booting on an existing generation heals its lexical tier and warms its
-    // scope file table (and searcher) now, so a name query, a `scope` call, or a scoped
-    // query before any generation-bound tool pays for neither.
+    // A daemon booting on an existing generation prewarms its searcher (and non-blocking
+    // encoder weight readahead) during MCP startup so the first search hits an already-open
+    // handle. Eager scope-table construction (`FileTable::build`) only runs at boot when a
+    // policy scope is active, avoiding `vm_map` page-fault contention with the first unscoped
+    // search on mega-corpora; unscoped sessions build `FileTable` lazily on the first scoped
+    // call.
     if generation.join("nodes.vseg").exists() || generation.join(vorpal_kg::NODES_TOC).is_file() {
       let index_dir = server.index_dir.clone();
+      let prewarm_scope = server.policy_scope.is_some();
       std::thread::spawn(move || {
-        // The lexical tier first: every name query pays for its absence (the scan over
-        // all names), a scope file table only the scoped ones.
+        // Open the searcher (singleflight-deduplicated with any arriving first search) and
+        // kick non-blocking encoder weight readahead before anything else.
+        let _ = vorpal_index::prewarm_searcher(&index_dir);
         if autowarm_enabled() {
           let _ = vorpal_index::heal_postings(&index_dir);
         }
-        let _ = vorpal_index::prewarm_scope_table(&index_dir);
+        if prewarm_scope {
+          let _ = vorpal_index::prewarm_scope_table(&index_dir);
+        }
       });
     }
     server
@@ -1270,14 +1277,18 @@ impl Server {
       kg.attach_evidence(&dir);
     }
     self.kg_dir = Some(dir);
-    // The generation's scope file table (and searcher) warm in the background, so the
-    // first scoped query after a commit pays neither.
+    // Prewarm the searcher (and scope table only when a scope is active) in the background
+    // so the next query after a commit hits a warm handle without contending on `FileTable`.
     let index_dir = self.index_dir.clone();
+    let prewarm_scope = self.policy_scope.is_some() || self.scope.is_some();
     std::thread::spawn(move || {
+      let _ = vorpal_index::prewarm_searcher(&index_dir);
       if autowarm_enabled() {
         let _ = vorpal_index::heal_postings(&index_dir);
       }
-      let _ = vorpal_index::prewarm_scope_table(&index_dir);
+      if prewarm_scope {
+        let _ = vorpal_index::prewarm_scope_table(&index_dir);
+      }
     });
   }
 

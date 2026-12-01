@@ -2175,12 +2175,7 @@ pub(crate) fn semantic_row_ids(kg: &Kg) -> Vec<u64> {
 /// exist because of this invariance. Empty when the graph holds no File nodes.
 pub(crate) fn embedding_root(kg: &Kg) -> String {
   let mut root: Option<String> = None;
-  for raw in 0..kg.node_count() as u64 {
-    let id = NodeId::new(raw);
-    if kg.node_kind(id) != Some(vorpal_kg::SymbolKind::File) {
-      continue;
-    }
-    let Some(path) = kg.node_path(id) else { continue };
+  let mut visit_path = |path: &str| -> bool {
     match &mut root {
       None => root = Some(path.to_string()),
       Some(prefix) => {
@@ -2193,6 +2188,43 @@ pub(crate) fn embedding_root(kg: &Kg) -> String {
           common -= 1;
         }
         prefix.truncate(common);
+        if !prefix.contains('/') {
+          prefix.clear();
+          return false;
+        }
+      }
+    }
+    true
+  };
+  if let Some(files) = kg.file_starts() {
+    for &(_, row_start, _) in files {
+      if let Some(path) = kg.node_path(NodeId::new(row_start))
+        && !visit_path(path)
+      {
+        break;
+      }
+    }
+  } else if let Some(stripes) = kg.kind_tag_stripes() {
+    let file_tag = vorpal_kg::SymbolKind::File.tag();
+    'stripes: for (base, tags) in stripes {
+      for off in memchr::memchr_iter(file_tag, tags) {
+        if let Some(path) = kg.node_path(NodeId::new(base + off as u64))
+          && !visit_path(path)
+        {
+          break 'stripes;
+        }
+      }
+    }
+  } else {
+    for raw in 0..kg.node_count() as u64 {
+      let id = NodeId::new(raw);
+      if kg.node_kind(id) != Some(vorpal_kg::SymbolKind::File) {
+        continue;
+      }
+      if let Some(path) = kg.node_path(id)
+        && !visit_path(path)
+      {
+        break;
       }
     }
   }
@@ -8544,6 +8576,16 @@ fn tier_build_lock(index_dir: &Path) -> Arc<Mutex<()>> {
   map.entry(index_dir.to_path_buf()).or_default().clone()
 }
 
+/// Open the generation's searcher and pre-map its query-time encoder weight cache (when
+/// configured), hiding open/readahead behind MCP startup without contending on `FileTable`.
+pub fn prewarm_searcher(index_dir: &Path) -> Result<(), Box<dyn Error>> {
+  let searcher = cached_searcher(index_dir)?;
+  if let Some(enc) = searcher.encoder.as_deref() {
+    enc.prewarm_query_weights();
+  }
+  Ok(())
+}
+
 /// Open the generation's searcher and build its scope file table now, so the first scoped
 /// query (or the first query at all) after a commit pays neither. Returns the file count.
 pub fn prewarm_scope_table(index_dir: &Path) -> Result<usize, Box<dyn Error>> {
@@ -8983,6 +9025,24 @@ struct PrimaryProfile {
   bits: Option<Vec<u64>>,
 }
 
+/// Lazy-loaded Conformal Early Exit state (`ann.exit.bin` + `ann.exit.cache`): deferred
+/// until `rerank_with_encoder` actually encounters uncovered candidates so `Searcher::open`
+/// pays zero 2.36 MB file reads, hashes, or heap allocations on open.
+/// Controls whether `channel_lists_inner` computes `self.dense_query(query)` concurrently
+/// with `semantic`/`body` or consumes a caller-supplied embedding.
+enum DenseQueryInput<'a> {
+  Compute,
+  Supplied(Option<&'a [f32]>),
+}
+
+type ChannelListsOut = Result<(Channels, Option<Vec<f32>>), Box<dyn Error>>;
+type DenseAndSemantic = (Option<Vec<f32>>, Vec<u64>, Vec<f32>, Vec<u64>, Vec<f32>);
+
+struct ExitProbeState {
+  probe: Option<exit_probe::ExitProbe>,
+  cache: Mutex<EncoderCache>,
+}
+
 pub struct Searcher {
   generation_dir: PathBuf,
   kg: Kg,
@@ -9059,15 +9119,13 @@ pub struct Searcher {
   /// Corpus-learned 95th-percentile un-reranked fused rank from warm-time self-probes
   /// (`DenseRecord::rerank_p95_rank`), driving the adaptive neural rerank pool floor.
   dense_rerank_p95: Option<usize>,
-  /// Neural vocabulary bridge sidecar (`ann.vocab.dense`, Wave C1), mapping query vectors
-  /// directly to aligned corpus tokens in `< 0.3 ms` for Block-Max WAND BM25F expansion.
-  vocab_dense: Option<distill::VocabDenseSidecar>,
-  /// Conformal Layer-4 Early Exit probe (`ann.exit.bin`, Wave C3.2), projecting intermediate
-  /// Layer-4 CLS states into Layer-12 space with a finite-sample split-conformal error bound.
-  exit_probe: Option<exit_probe::ExitProbe>,
-  /// Separate immutable Layer-4 projected-embedding cache (`ann.exit.cache`) so Conformal
-  /// Layer-4 Early Exit stays 100% bit-exact & cache-invariant across arbitrary query histories.
-  l4_cache: Mutex<EncoderCache>,
+  /// Neural vocabulary bridge sidecar (`ann.vocab.dense`, Wave C1), loaded lazily on the
+  /// first low-lexical query needing BM25F bridge expansion so `Searcher::open` never faults
+  /// or hashes the 2.8+ MB sidecar eagerly.
+  vocab_dense: std::sync::OnceLock<Option<distill::VocabDenseSidecar>>,
+  /// Conformal Layer-4 Early Exit probe (`ann.exit.bin`) + its separate immutable Layer-4
+  /// cache (`ann.exit.cache`), loaded lazily on first uncovered encoder rerank.
+  exit_state: std::sync::OnceLock<ExitProbeState>,
   /// Empirical Null-CDF Fisher Log-Odds + Continuous NQC calibration (`ann.fusion.calib`, Wave C4).
   fusion_calib: Option<fusion_calib::FusionCalib>,
   /// Eval/measurement seam: refuse every approximate tier (base ANN, overlay) and every side
@@ -9079,7 +9137,9 @@ pub struct Searcher {
 impl Searcher {
   /// Open (mmap) every tier for `index_dir`'s current generation, once.
   pub fn open(index_dir: &Path) -> Result<Searcher, Box<dyn Error>> {
+    vorpal_kg::phase_stamp("searcher open: start");
     let (encoder, encoder_note) = open_selected_encoder(index_dir);
+    vorpal_kg::phase_stamp("searcher open: encoder");
     Self::open_with_encoder(index_dir, encoder, encoder_note)
   }
 
@@ -9096,6 +9156,7 @@ impl Searcher {
     let generation_dir = vorpal_kg::resolve_index_dir(index_dir);
     let kg = Kg::load(&generation_dir)?;
     let stamp = stamp_of(&kg);
+    vorpal_kg::phase_stamp("searcher open: kg+stamp");
     // The handle queries through EXACTLY the embedder the persisted tier was built
     // with (coherence-verified; learned models checksum-verified); incoherent or
     // absent artifacts fall back to the lexical default over the exact paths.
@@ -9115,11 +9176,14 @@ impl Searcher {
       }
       None => (None, ActiveEmbedder::Lexical(LexicalEmbedder::default())),
     };
+    vorpal_kg::phase_stamp("searcher open: ann+embedder");
     let postings = postings::Postings::load(&generation_dir)
       .filter(|p| p.stamp() == stamp)
       .map_or_else(std::sync::OnceLock::new, std::sync::OnceLock::from);
+    vorpal_kg::phase_stamp("searcher open: postings");
     let sketch = sketch::SketchSidecar::load(&generation_dir, stamp);
     let abbrev = abbrev::AbbrevTable::load(&generation_dir, stamp);
+    vorpal_kg::phase_stamp("searcher open: sketch+abbrev");
     let semantic_cutover =
       load_ann_calibration(&generation_dir, stamp, kg.node_count()).unwrap_or(kg.node_count());
     let bm25_enabled = persisted_tier_record(&generation_dir)
@@ -9128,35 +9192,6 @@ impl Searcher {
     let bm25_calib = postings::Bm25Calib::load(&generation_dir, stamp);
     let (dense, dense_enabled, dense_eligible, dense_rerank_p95) =
       load_dense_sidecar(index_dir, &generation_dir, stamp, encoder.as_deref());
-    let vocab_dense = encoder.as_deref().and_then(|enc| {
-      distill::VocabDenseSidecar::load(&generation_dir, stamp, enc.model_identity(), enc.dim())
-    });
-    let (exit_probe, l4_cache) = match encoder.as_deref() {
-      Some(enc) if dense.is_some() => {
-        let recipe = rerank_recipe_hash(true, enc.query_gemm_path().label());
-        let probe = exit_probe::ExitProbe::load(
-          &generation_dir,
-          stamp,
-          enc.model_identity(),
-          recipe,
-          enc.dim(),
-        )
-        .filter(exit_probe::ExitProbe::is_accepted);
-        let cache = match probe.as_ref() {
-          Some(active_probe) => EncoderCache::load_named(
-            &generation_dir,
-            EXIT_CACHE_FILE,
-            stamp,
-            enc.model_identity(),
-            exit_cache_recipe_hash(recipe, active_probe),
-            enc.dim(),
-          ),
-          None => EncoderCache::default(),
-        };
-        (probe, cache)
-      }
-      _ => (None, EncoderCache::default()),
-    };
     let fusion_model_id = encoder.as_deref().map_or(0u128, |e| e.model_identity());
     let fusion_calib = fusion_calib::FusionCalib::load(&generation_dir, stamp, fusion_model_id);
     let (reranker, reranker_note) = open_selected_reranker(index_dir);
@@ -9170,10 +9205,19 @@ impl Searcher {
       ),
       None => EncoderCache::default(),
     };
+    vorpal_kg::phase_stamp("searcher open: done");
+    // Pre-populate `embed_root` from `postings.bin` v10 in O(1) (0 page faults on `nodes/`)
+    // whenever postings loaded cleanly and carried a non-empty root (or empty graph).
+    let embed_root = match postings.get() {
+      Some(p) if !p.embed_root().is_empty() || kg.node_count() == 0 => {
+        std::sync::OnceLock::from(p.embed_root().to_string())
+      }
+      _ => std::sync::OnceLock::new(),
+    };
     Ok(Searcher {
       generation_dir,
       kg,
-      embed_root: std::sync::OnceLock::new(),
+      embed_root,
       primary_profile: std::sync::OnceLock::new(),
       file_table: std::sync::OnceLock::new(),
       scan_stats: Mutex::new(ScanStats::default()),
@@ -9196,9 +9240,8 @@ impl Searcher {
       dense_enabled,
       dense_eligible,
       dense_rerank_p95,
-      vocab_dense,
-      exit_probe,
-      l4_cache: Mutex::new(l4_cache),
+      vocab_dense: std::sync::OnceLock::new(),
+      exit_state: std::sync::OnceLock::new(),
       fusion_calib,
       exact_only: false,
     })
@@ -9233,15 +9276,6 @@ impl Searcher {
     let (reranker, reranker_note) = open_selected_reranker(index_dir);
     let (dense, dense_enabled, dense_eligible, dense_rerank_p95) =
       load_dense_sidecar(index_dir, &generation_dir, stamp, encoder.as_deref());
-    let vocab_dense = encoder.as_deref().and_then(|enc| {
-      distill::VocabDenseSidecar::load(&generation_dir, stamp, enc.model_identity(), enc.dim())
-    });
-    let exit_probe = encoder.as_deref().and_then(|enc| {
-      dense.as_ref()?;
-      let recipe = rerank_recipe_hash(true, enc.query_gemm_path().label());
-      exit_probe::ExitProbe::load(&generation_dir, stamp, enc.model_identity(), recipe, enc.dim())
-        .filter(exit_probe::ExitProbe::is_accepted)
-    });
     let fusion_model_id = encoder.as_deref().map_or(0u128, |e| e.model_identity());
     let fusion_calib = fusion_calib::FusionCalib::load(&generation_dir, stamp, fusion_model_id);
     let sketch = sketch::SketchSidecar::load(&generation_dir, stamp);
@@ -9272,9 +9306,8 @@ impl Searcher {
       dense_enabled,
       dense_eligible,
       dense_rerank_p95,
-      vocab_dense,
-      exit_probe,
-      l4_cache: Mutex::new(EncoderCache::default()),
+      vocab_dense: std::sync::OnceLock::new(),
+      exit_state: std::sync::OnceLock::new(),
       fusion_calib,
       exact_only: true,
     })
@@ -10020,6 +10053,59 @@ impl Searcher {
     })
   }
 
+  /// Lazy-load `ann.vocab.dense` on the first low-lexical query needing neural bridge expansion.
+  fn vocab_dense(&self) -> Option<&distill::VocabDenseSidecar> {
+    self
+      .vocab_dense
+      .get_or_init(|| {
+        self.encoder.as_deref().and_then(|enc| {
+          distill::VocabDenseSidecar::load(
+            &self.generation_dir,
+            self.stamp,
+            enc.model_identity(),
+            enc.dim(),
+          )
+        })
+      })
+      .as_ref()
+  }
+
+  /// Lazy-load `ann.exit.bin` and its immutable `ann.exit.cache` on the first uncovered rerank.
+  fn exit_state(&self) -> &ExitProbeState {
+    self.exit_state.get_or_init(|| match self.encoder.as_deref() {
+      Some(enc) if self.dense.is_some() => {
+        let recipe = rerank_recipe_hash(true, enc.query_gemm_path().label());
+        let probe = exit_probe::ExitProbe::load(
+          &self.generation_dir,
+          self.stamp,
+          enc.model_identity(),
+          recipe,
+          enc.dim(),
+        )
+        .filter(exit_probe::ExitProbe::is_accepted);
+        let cache = match probe.as_ref() {
+          Some(active_probe) if !self.exact_only => EncoderCache::load_named(
+            &self.generation_dir,
+            EXIT_CACHE_FILE,
+            self.stamp,
+            enc.model_identity(),
+            exit_cache_recipe_hash(recipe, active_probe),
+            enc.dim(),
+          ),
+          _ => EncoderCache::default(),
+        };
+        ExitProbeState {
+          probe,
+          cache: Mutex::new(cache),
+        }
+      }
+      _ => ExitProbeState {
+        probe: None,
+        cache: Mutex::new(EncoderCache::default()),
+      },
+    })
+  }
+
   /// Whether this generation contains at least 64 primary non-test/non-doc/non-vendor
   /// source definitions (cached once per `Searcher`).
   fn has_primary_code(&self) -> bool {
@@ -10072,7 +10158,10 @@ impl Searcher {
     if !self.dense_enabled || self.dense.is_none() {
       return None;
     }
-    self.query_embedding(query)
+    vorpal_kg::phase_stamp("search: dense_query start");
+    let out = self.query_embedding(query);
+    vorpal_kg::phase_stamp("search: dense_query done");
+    out
   }
 
   /// Which warm tiers this handle holds, as `(ann, postings)` — fresh-and-open vs
@@ -10121,14 +10210,12 @@ impl Searcher {
     if parse_and_phrases(query).is_some() {
       return Ok((self.records(query, k, filter)?, None));
     }
-    let dense_query = self.dense_query(query);
-    let channels = self.channel_lists_with_bm25(
+    let (channels, dense_query) = self.channel_lists_parallel(
       query,
       rerank_pool(k),
       filter,
       self.bm25_enabled,
       None,
-      dense_query.as_deref(),
     )?;
     let scores = ChannelScores::from_channels(&channels);
     let lists = self.fused_lists(channels, dense_query.is_some(), k);
@@ -10523,14 +10610,12 @@ impl Searcher {
   /// name/semantic/in-degree channels fused by RRF, each hit carrying its per-channel ranks.
   /// Reads only the handle's already-open mappings — no `Kg::load`/`AnnIndex::load` per call.
   pub fn run(&self, query: &str, k: usize, filter: &SearchFilter) -> Result<Vec<FusedHit>, Box<dyn Error>> {
-    let dense_query = self.dense_query(query);
-    let channels = self.channel_lists_with_bm25(
+    let (channels, dense_query) = self.channel_lists_parallel(
       query,
       rerank_pool(k),
       filter,
       self.bm25_enabled,
       None,
-      dense_query.as_deref(),
     )?;
     let scores = ChannelScores::from_channels(&channels);
     let lists = self.fused_lists(channels, dense_query.is_some(), k);
@@ -10939,8 +11024,10 @@ impl Searcher {
         for hit in fused.iter().take(superset_end.min(verify_frontier)) {
           frontier.insert(hit.0);
         }
-        // Always include candidates that had NO distilled vector in Stage 2 verification.
-        for &id in &tail_ids {
+        // Include top-frontier candidates that had NO distilled vector in Stage 2 verification,
+        // bounded to `tail_ids[..verify_frontier]` so un-distilled rank-20..64 macros/fields
+        // never bypass `verify_frontier` and blow up cold neural batch latency.
+        for &id in tail_ids.iter().take(verify_frontier) {
           if !sc.contains(id) && !distill_fallback.contains_key(&id) {
             frontier.insert(id);
           }
@@ -11011,11 +11098,27 @@ impl Searcher {
       for &seed in &seed_ids {
         let mut seen_for_seed: HashSet<u64> = HashSet::new();
         let node = seed as u32;
-        for (&nb, &raw) in graph
-          .out_targets(node)
+        // Skip fan-out / fan-in lists of ubiquitous hub seeds (`len > hub_cutoff`, e.g. 30K
+        // callers of `mutex_lock` or `kmalloc`): inverse-hubness means a hub's reverse callers
+        // span unrelated modules across the entire repo AND cause massive random page faults.
+        let out_t = graph.out_targets(node);
+        let out_e = graph.out_edge_types(node);
+        let (out_t, out_e) = if out_t.len() <= hub_cutoff {
+          (out_t, out_e)
+        } else {
+          (&[][..], &[][..])
+        };
+        let in_t = graph.in_targets(node);
+        let in_e = graph.in_edge_types(node);
+        let (in_t, in_e) = if in_t.len() <= hub_cutoff {
+          (in_t, in_e)
+        } else {
+          (&[][..], &[][..])
+        };
+        for (&nb, &raw) in out_t
           .iter()
-          .zip(graph.out_edge_types(node))
-          .chain(graph.in_targets(node).iter().zip(graph.in_edge_types(node)))
+          .zip(out_e)
+          .chain(in_t.iter().zip(in_e))
         {
           if !admissible_edge(raw) {
             continue;
@@ -11150,14 +11253,17 @@ impl Searcher {
         verify_set = Some(frontier);
       }
     }
+    vorpal_kg::phase_stamp("rerank: enter");
     let surfaces = dense::active_surface_pair();
     let miss_recipe = if sidecar.is_some() {
       surfaces.sidecar
     } else {
       surfaces.rerank
     };
+    let embed_root_cached = self.embed_root.get_or_init(|| embedding_root(&self.kg));
     let mut builder =
-      dense::SurfaceBuilder::new(&self.generation_dir, miss_recipe, self.sketch.as_ref());
+      dense::SurfaceBuilder::new_fast_query(miss_recipe, self.sketch.as_ref(), embed_root_cached);
+    vorpal_kg::phase_stamp("rerank: surface_builder ready");
 
     // Wave C3.2 — Conformal Layer-4 Early Exit (100% cache-invariant via `l4_cache` +
     // exact Conformal Interval-Dominance Theorem):
@@ -11173,10 +11279,7 @@ impl Searcher {
     let mut conformal_handled = false;
     if mode == RerankMode::ZScore
       && !Self::early_exit_disabled()
-      && let (Some(probe), Some(qv)) = (
-        self.exit_probe.as_ref().filter(|p| p.is_accepted()),
-        query_vec.as_ref(),
-      )
+      && let Some(qv) = query_vec.as_ref()
     {
       // Immutable list of uncovered candidates inside `verify_set` (zero cache dependence!).
       let uncovered_ids: Vec<u64> = tail_ids
@@ -11189,11 +11292,13 @@ impl Searcher {
         })
         .collect();
       if tail_ids.len() > k_out && !uncovered_ids.is_empty() {
+        let exit_state = self.exit_state();
+        if let Some(probe) = exit_state.probe.as_ref().filter(|p| p.is_accepted()) {
         conformal_handled = true;
         let mut l4_rows: HashMap<u64, Vec<f32>> = HashMap::with_capacity(uncovered_ids.len());
         {
-          let l4c = self
-            .l4_cache
+          let l4c = exit_state
+            .cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
           for &id in &uncovered_ids {
@@ -11202,21 +11307,43 @@ impl Searcher {
             }
           }
         }
-        let mut l4_miss_ids: Vec<u64> = Vec::new();
-        let mut l4_miss_surfaces: Vec<String> = Vec::new();
-        for &id in &uncovered_ids {
-          if !l4_rows.contains_key(&id) {
-            l4_miss_ids.push(id);
-            l4_miss_surfaces.push(builder.surface_fast_query(&self.kg, id, encoder));
-          }
-        }
-        let partial_opt = if !l4_miss_surfaces.is_empty() {
-          let refs: Vec<&str> = l4_miss_surfaces.iter().map(String::as_str).collect();
-          match encoder.embed_batch_prefix(&refs, probe.exit_layer(), gemm_path) {
+        let l4_miss_ids: Vec<u64> = uncovered_ids
+          .iter()
+          .copied()
+          .filter(|id| !l4_rows.contains_key(id))
+          .collect();
+        let partial_opt = if !l4_miss_ids.is_empty() {
+          // Build pre-tokenized capped surfaces in parallel, avoiding redundant WordPiece
+          // re-tokenization inside `embed_batch_prefix`.
+          let l4_miss_tokens: Vec<Vec<u32>> = if l4_miss_ids.len() > 2 {
+            use rayon::prelude::*;
+            l4_miss_ids
+              .par_iter()
+              .map(|&id| {
+                dense::fast_query_surface_tokens(
+                  &self.kg,
+                  self.sketch.as_ref(),
+                  embed_root_cached,
+                  id,
+                  encoder,
+                )
+                .1
+              })
+              .collect()
+          } else {
+            l4_miss_ids
+              .iter()
+              .map(|&id| builder.surface_fast_query_tokens(&self.kg, id, encoder))
+              .collect()
+          };
+          vorpal_kg::phase_stamp("rerank: l4 surfaces built");
+          let refs: Vec<&[u32]> = l4_miss_tokens.iter().map(Vec::as_slice).collect();
+          match encoder.embed_batch_prefix_tokens(&refs, probe.exit_layer(), gemm_path) {
             Ok(partial) => {
+              vorpal_kg::phase_stamp("rerank: l4 prefix done");
               let projected = probe.predict_batch(&partial.intermediate_cls);
-              let mut l4c = self
-                .l4_cache
+              let mut l4c = exit_state
+                .cache
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
               for (&id, proj) in l4_miss_ids.iter().zip(projected) {
@@ -11423,6 +11550,7 @@ impl Searcher {
               );
             }
           }
+        }
         }
       }
     }
@@ -11828,14 +11956,12 @@ impl Searcher {
     filter: &SearchFilter,
     semantic_pool: Vec<u64>,
   ) -> Result<Vec<FusedHit>, Box<dyn Error>> {
-    let dense_query = self.dense_query(query);
-    let channels = self.channel_lists_with_bm25(
+    let (channels, dense_query) = self.channel_lists_parallel(
       query,
       rerank_pool(k),
       filter,
       self.bm25_enabled,
       Some(semantic_pool),
-      dense_query.as_deref(),
     )?;
     let scores = ChannelScores::from_channels(&channels);
     let lists = self.fused_lists(channels, dense_query.is_some(), k);
@@ -11875,7 +12001,40 @@ impl Searcher {
     supplied_pool: Option<Vec<u64>>,
     dense_query: Option<&[f32]>,
   ) -> Result<Channels, Box<dyn Error>> {
-    self.channel_lists_inner(query, pool, filter, want_bm25, supplied_pool, dense_query, None)
+    Ok(
+      self
+        .channel_lists_inner(
+          query,
+          pool,
+          filter,
+          want_bm25,
+          supplied_pool,
+          DenseQueryInput::Supplied(dense_query),
+          None,
+        )?
+        .0,
+    )
+  }
+
+  /// Compute all search channels AND the dense query embedding (when enabled), overlapping
+  /// `dense_query`, `semantic`, `body`, and independent `bm25` concurrently via `rayon::join`.
+  fn channel_lists_parallel(
+    &self,
+    query: &str,
+    pool: usize,
+    filter: &SearchFilter,
+    want_bm25: bool,
+    supplied_pool: Option<Vec<u64>>,
+  ) -> ChannelListsOut {
+    self.channel_lists_inner(
+      query,
+      pool,
+      filter,
+      want_bm25,
+      supplied_pool,
+      DenseQueryInput::Compute,
+      None,
+    )
   }
 
   #[allow(clippy::too_many_arguments)]
@@ -11886,9 +12045,9 @@ impl Searcher {
     filter: &SearchFilter,
     want_bm25: bool,
     supplied_pool: Option<Vec<u64>>,
-    dense_query: Option<&[f32]>,
+    dense_in: DenseQueryInput<'_>,
     mask_bm25_doc: Option<(u32, &[String])>,
-  ) -> Result<Channels, Box<dyn Error>> {
+  ) -> ChannelListsOut {
     let kg = &self.kg;
     let index_dir = self.generation_dir.as_path();
     let compiled_filter = CompiledSearchFilter::compile(filter)?;
@@ -12157,7 +12316,9 @@ impl Searcher {
     // One root per HANDLE: every node vector this search computes strips the same canonical
     // tree prefix (see `embedding_root`), derived on the first query and reused by every
     // later one — the handle's generation is immutable, so the prefix is too.
+    vorpal_kg::phase_stamp("search: embed_root start");
     let embed_root: &str = self.embed_root.get_or_init(|| embedding_root(kg));
+    vorpal_kg::phase_stamp("search: embed_root done");
 
   // Semantic candidate pool, by tier — a search NEVER waits on an ANN build:
   // 1. **Base-fresh**: the persisted tier matches this KG generation → beam search.
@@ -12206,6 +12367,7 @@ impl Searcher {
   // 0.72`) skip pre-filtering and beam oversampling completely (1.0× beam, ZERO per-posting
   // lookups), relying on post-fusion path/kind demotion for sub-3 ms latency & minimal RSS!
   let primary_prof = self.primary_profile();
+  vorpal_kg::phase_stamp("search: primary_profile done");
   let prefer_primary = filter.is_empty() && !wants_non_code && primary_prof.needs_pre_filter;
   let take_exhaustive = take >= self.semantic_cutover;
   enum SemanticCandidates {
@@ -12222,6 +12384,7 @@ impl Searcher {
     /// [`POSITIVE_BOUNDARY`] trim they feed) are the same algebra at code precision.
     Quantized(Vec<(u64, f32)>),
   }
+  let run_semantic = || -> Result<(Vec<u64>, Vec<f32>), String> {
   let candidates: SemanticCandidates = if let Some(supplied) = supplied_pool {
     // The daemon's live tier already picked the pool; the exact rerank below
     // orders it — identical downstream to any approximate tier.
@@ -12279,7 +12442,8 @@ impl Searcher {
     autowarm::maybe_spawn(index_dir);
     // Overfetch by the dead-row count (bounded) so tombstoning cannot starve the pool.
     let bump = (overlay.tombstoned_nodes as usize).min(take);
-    let mut ids: Vec<u64> = AnnIndex::load(&index_dir.join("ann.bin"))?
+    let mut ids: Vec<u64> = AnnIndex::load(&index_dir.join("ann.bin"))
+      .map_err(|e| e.to_string())?
       .search(&query_vec, take + bump)
       .into_iter()
       .filter_map(|(base_id, _)| overlay.remap(base_id))
@@ -12495,8 +12659,10 @@ impl Searcher {
     scored.truncate(pool);
     scored.into_iter().map(|(_, dist, id)| (id, dist)).unzip()
   };
-
   vorpal_kg::phase_stamp("search: semantic ready");
+  Ok((semantic, semantic_dist2))
+  };
+
   // Classify one candidate into the name channel's tiers (exact/ci-exact, token-equal,
   // token-subset) — shared verbatim by the posting-index path and the exhaustive scan.
   // Key tuple: `(tier, path_rank, kind_rank, is_private, case_mismatch, inv_deg_bucket, name_len)` so:
@@ -12763,7 +12929,8 @@ impl Searcher {
   // Runs BEFORE `bm25` (zero extra latency) so Neural-Seeded RM3 + Graph PRF (Yu et al.,
   // SIGIR 2021) can harvest corpus-IDF expansion terms from top transformer hits too.
   let law = dense_fusion();
-  let (dense, dense_scores): (Vec<u64>, Vec<f32>) = match (dense_query, &self.dense) {
+  let run_dense = |dense_query: Option<&[f32]>| -> (Vec<u64>, Vec<f32>) {
+    match (dense_query, &self.dense) {
     (Some(query_vec), Some(sidecar)) => {
       let depth = sidecar.depth(pool);
       let mut scored = if prefer_primary {
@@ -12814,13 +12981,20 @@ impl Searcher {
       (ids, scores)
     }
     _ => (Vec::new(), Vec::new()),
+    }
   };
 
   // The BM25 channel (semantic-tier Stage 4, upgraded in Wave B1 with mined abbreviation
   // soft expansion, SDM bigram proximity, and confidence-gated RM3/graph PRF):
   // Postings fresh → weighted BM25F + SDM; holdout probes keep exact unexpanded masking
   // parity with exhaustive fallback.
-  let bm25 = if want_bm25 {
+  let run_bm25_channel = |dense_query: Option<&[f32]>,
+                          semantic: &[u64],
+                          dense: &[u64]|
+   -> (Vec<u64>, Vec<f32>) {
+    if !want_bm25 {
+      return (Vec::new(), Vec::new());
+    }
     let bm25_admit_primary = |id: u32| {
       if !filter.is_empty() {
         compiled_filter.admits(kg, id as u64)
@@ -12836,32 +13010,32 @@ impl Searcher {
     } else {
       &query_tokens
     };
-    let abbrev_extra = bm25_base_extra;
+    let abbrev_extra = bm25_base_extra.as_slice();
     // Wave C1 — Dense-to-Sparse Neural Vocabulary Bridging (`ann.vocab.dense`):
     // Fires on BOTH dense-filled AND pre-fill (`VORPAL_DENSE_CHANNEL=off`) whenever
     // `ann.vocab.dense` is open and `named.is_empty()`, using the cached query vector
     // (< 0.3 ms SIMD scan, zero extra encoder pass).
-    let bridge_qv_owned: Option<Vec<f32>> = if dense_query.is_none()
-      && mask_bm25_doc.is_none()
+    let vocab_sidecar = if mask_bm25_doc.is_none()
       && named.is_empty()
       && !Self::vocab_bridge_disabled()
-      && self.vocab_dense.is_some()
     {
+      self.vocab_dense()
+    } else {
+      None
+    };
+    let bridge_qv_owned: Option<Vec<f32>> = if dense_query.is_none() && vocab_sidecar.is_some() {
       self.query_embedding(query)
     } else {
       None
     };
     let bridge_qv = dense_query.or(bridge_qv_owned.as_deref());
-    let bridge_extra: Vec<(String, f32)> = if mask_bm25_doc.is_none()
-      && named.is_empty()
-      && !Self::vocab_bridge_disabled()
-      && let (Some(qv), Some(vocab), Some(postings)) =
-        (bridge_qv, &self.vocab_dense, self.postings.get())
-    {
-      vocab.expand_query(qv, bm25_tokens, postings)
-    } else {
-      Vec::new()
-    };
+    let bridge_extra: Vec<(String, f32)> =
+      if let (Some(qv), Some(vocab), Some(postings)) = (bridge_qv, vocab_sidecar, self.postings.get())
+      {
+        vocab.expand_query(qv, bm25_tokens, postings)
+      } else {
+        Vec::new()
+      };
     let sdm_ctx = if mask_bm25_doc.is_none() {
       Some((kg, self.sketch.as_ref(), wants_non_code))
     } else {
@@ -12937,16 +13111,16 @@ impl Searcher {
     // ~3× earlier instead of building a full top-100 heap only to discard it.
     let pass1_pool = if will_prf { 24.min(pool) } else { pool };
     let (mut initial, mut initial_scores) =
-      run_bm25(&abbrev_extra, &bridge_extra, mask_bm25_doc, pass1_pool);
+      run_bm25(abbrev_extra, &bridge_extra, mask_bm25_doc, pass1_pool);
     // Confidence-gated RM3 + 1-hop call-graph Pseudo-Relevance Feedback (Wave B1):
     // fires ONLY on low-lexical-confidence multi-token queries (`named.is_empty()`),
     // harvesting top-4 highest-IDF discriminating terms from the top-8 BM25/dense/semantic
     // hits + their specific non-hub 1-hop callees/callers (λ = 0.36, never overrides
     // literal query terms; `VORPAL_NO_PRF=1` disables for A/B sweeps).
     if will_prf && let Some(postings) = self.postings.get() {
-      let prf_terms = self.rm3_graph_prf(postings, bm25_tokens, &semantic, &initial, &dense);
+      let prf_terms = self.rm3_graph_prf(postings, bm25_tokens, semantic, &initial, dense);
       if !prf_terms.is_empty() {
-        let mut combined_extra = abbrev_extra;
+        let mut combined_extra = abbrev_extra.to_vec();
         for (tok, w) in prf_terms {
           if let Some(existing) = combined_extra.iter_mut().find(|(t, _)| *t == tok) {
             existing.1 = existing.1.max(w);
@@ -12960,18 +13134,117 @@ impl Searcher {
           initial_scores = scores;
         }
       } else if pass1_pool < pool {
-        let (ids, scores) = run_bm25(&abbrev_extra, &bridge_extra, None, pool);
+        let (ids, scores) = run_bm25(abbrev_extra, &bridge_extra, None, pool);
         initial = ids;
         initial_scores = scores;
       }
     }
+    vorpal_kg::phase_stamp("search: bm25 ready");
     (initial, initial_scores)
-  } else {
-    (Vec::new(), Vec::new())
   };
-  let (bm25, bm25_scores) = bm25;
 
-  vorpal_kg::phase_stamp("search: bm25 ready");
+  // Parallel channel execution (100% bit-identical to serial execution):
+  // - `named` already ran above (~0.1 ms), telling us `named.is_empty()`.
+  // - When `need_body` is true, `body` runs concurrently with `(dense_query -> dense) || semantic -> bm25`.
+  // - When `!need_body` and `bm25` does not depend on `semantic`/`dense`/`vocab_dense`
+  //   (`!named.is_empty() || mask_bm25_doc.is_some()`), `bm25` runs concurrently with
+  //   `(dense_query -> dense) || semantic`.
+  let need_body = named.is_empty() && !query_tokens.is_empty() && !Self::body_channel_disabled();
+  let need_dense_compute =
+    matches!(dense_in, DenseQueryInput::Compute) && self.dense_enabled && self.dense.is_some();
+  let run_dense_and_semantic = || -> Result<DenseAndSemantic, String> {
+    let ((dq_owned, (dense, dense_scores)), sem_res) = if need_dense_compute {
+      rayon::join(
+        || {
+          let dq = self.dense_query(query);
+          let d = run_dense(dq.as_deref());
+          (dq, d)
+        },
+        run_semantic,
+      )
+    } else {
+      let dq = match dense_in {
+        DenseQueryInput::Compute => None,
+        DenseQueryInput::Supplied(v) => v.map(ToOwned::to_owned),
+      };
+      let d = run_dense(dq.as_deref());
+      ((dq, d), run_semantic())
+    };
+    let (semantic, semantic_dist2) = sem_res?;
+    Ok((dq_owned, dense, dense_scores, semantic, semantic_dist2))
+  };
+  let (dense_query_owned, dense, dense_scores, semantic, semantic_dist2, bm25, bm25_scores, body) =
+    if need_body {
+      let run_body = || {
+        self.body_channel(
+          &query_tokens,
+          pool,
+          |id| filter.is_empty() || compiled_filter.admits(kg, id),
+          scoped.as_ref().map(|(scope, _)| *scope),
+        )
+      };
+      let (body, core_res) = rayon::join(run_body, || -> Result<_, String> {
+        let (dq_owned, dense, dense_scores, semantic, semantic_dist2) = run_dense_and_semantic()?;
+        let (bm25, bm25_scores) = run_bm25_channel(dq_owned.as_deref(), &semantic, &dense);
+        Ok((
+          dq_owned,
+          dense,
+          dense_scores,
+          semantic,
+          semantic_dist2,
+          bm25,
+          bm25_scores,
+        ))
+      });
+      let (dq_owned, dense, dense_scores, semantic, semantic_dist2, bm25, bm25_scores) =
+        core_res.map_err(|e| -> Box<dyn Error> { e.into() })?;
+      (
+        dq_owned,
+        dense,
+        dense_scores,
+        semantic,
+        semantic_dist2,
+        bm25,
+        bm25_scores,
+        body,
+      )
+    } else if want_bm25 && (!named.is_empty() || mask_bm25_doc.is_some()) {
+      let dq_supplied = match dense_in {
+        DenseQueryInput::Compute => None,
+        DenseQueryInput::Supplied(v) => v,
+      };
+      let ((bm25, bm25_scores), core_res) = rayon::join(
+        || run_bm25_channel(dq_supplied, &[], &[]),
+        run_dense_and_semantic,
+      );
+      let (dq_owned, dense, dense_scores, semantic, semantic_dist2) =
+        core_res.map_err(|e| -> Box<dyn Error> { e.into() })?;
+      (
+        dq_owned,
+        dense,
+        dense_scores,
+        semantic,
+        semantic_dist2,
+        bm25,
+        bm25_scores,
+        Vec::new(),
+      )
+    } else {
+      let (dq_owned, dense, dense_scores, semantic, semantic_dist2) =
+        run_dense_and_semantic().map_err(|e| -> Box<dyn Error> { e.into() })?;
+      let (bm25, bm25_scores) = run_bm25_channel(dq_owned.as_deref(), &semantic, &dense);
+      (
+        dq_owned,
+        dense,
+        dense_scores,
+        semantic,
+        semantic_dist2,
+        bm25,
+        bm25_scores,
+        Vec::new(),
+      )
+    };
+
   if law == DenseFusion::Degree && !dense.is_empty() {
     // Degree support: the in-degree disambiguator ranks the name-matched AND the
     // dense candidates (union, deduplicated), by the same referential-degree key.
@@ -13118,33 +13391,21 @@ impl Searcher {
     }
   }
 
-    // The body channel: whenever no definition name contains all query tokens — a phrase
-    // from a comment, a string, a macro body, or multi-concept conjunctive terms. Decoupled
-    // from BM25 (whose union semantics return noisy partial matches even when no single
-    // identifier matches the full concept) so enabling BM25 never suppresses body evidence.
-    let body = if named.is_empty() && !query_tokens.is_empty() && !Self::body_channel_disabled() {
-      self.body_channel(
-        &query_tokens,
-        pool,
-        |id| filter.is_empty() || compiled_filter.admits(kg, id),
-        scoped.as_ref().map(|(scope, _)| *scope),
-      )
-    } else {
-      Vec::new()
-    };
-
   vorpal_kg::phase_stamp("search: channels ready");
-    Ok(Channels {
-      named,
-      semantic,
-      semantic_dist2,
-      by_degree,
-      bm25,
-      bm25_scores,
-      dense,
-      dense_scores,
-      body,
-    })
+    Ok((
+      Channels {
+        named,
+        semantic,
+        semantic_dist2,
+        by_degree,
+        bm25,
+        bm25_scores,
+        dense,
+        dense_scores,
+        body,
+      },
+      dense_query_owned,
+    ))
   }
 
   /// `VORPAL_NO_EARLY_EXIT=1`: the A/B veto for Conformal Layer-4 Early Exit.
@@ -13638,10 +13899,7 @@ impl Searcher {
       return Vec::new();
     }
     let dir = self.generation_dir.as_path();
-    let Some(pack) = cached_pack(dir) else {
-      return Vec::new();
-    };
-    let Some(tier) = trigrams::cached(dir, &pack) else {
+    let Some(tier) = trigrams::cached_fast(dir) else {
       return Vec::new();
     };
     vorpal_kg::phase_stamp("body: planning");
@@ -13716,8 +13974,24 @@ impl Searcher {
       _ => return Vec::new(),
     };
     vorpal_kg::phase_stamp("body: candidates ready");
-    let runs = cached_runs(&self.kg, Some(dir));
-    let index = trigrams::cached_run_index(dir, &runs, &pack);
+    // Fast O(log F) path on bucketed generations: resolve each admitted FileKey directly via
+    // `Kg::file_run_by_key` (from `nodes/toc.bin`), skipping the 8.9M-node `cached_runs` scan
+    // and 75K `RunIndex` HashMap build. Flat / in-memory graphs fall back seamlessly.
+    type FallbackRunsPack = (
+      Arc<Vec<annfiles::FileRun>>,
+      Arc<trigrams::RunIndex>,
+      Arc<PackReader>,
+    );
+    let mut fallback_runs_pack: Option<FallbackRunsPack> = None;
+    let use_toc_runs = self.kg.file_starts().is_some();
+    if !use_toc_runs {
+      let Some(pack) = cached_pack(dir) else {
+        return Vec::new();
+      };
+      let runs = cached_runs(&self.kg, Some(dir));
+      let index = trigrams::cached_run_index(dir, &runs, &pack);
+      fallback_runs_pack = Some((runs, index, pack));
+    }
     vorpal_kg::phase_stamp("body: runs ready");
     // Build finders: `required_pair` occupies bits `0..req_len` (MUST match inside the span),
     // and any extra stemmed query literals occupy bits `req_len..` to reward higher coverage!
@@ -13747,23 +14021,36 @@ impl Searcher {
     // (16 reads for relaxed pair fallback).
     const DEGREE_SAMPLE_RUNS: usize = 256;
     const DEGREE_SAMPLE_SYMS: u64 = 24;
-    let mut ordered_runs: Vec<(u8, std::cmp::Reverse<usize>, u64, u32)> =
+    let mut ordered_runs: Vec<(u8, std::cmp::Reverse<usize>, u64, u64, u32)> =
       Vec::with_capacity(set.admitted().len().min(DEGREE_SAMPLE_RUNS * 2));
     let mut non_demoted_sampled = 0usize;
     for &key in set.admitted().iter() {
-      let Some(run_i) = index.run_of(key) else { continue };
-      let path = runs[run_i as usize].path.as_str();
+      let (run_start, run_len, path) = if use_toc_runs {
+        let Some((start, len)) = self.kg.file_run_by_key(key) else {
+          continue;
+        };
+        let Some(p) = self.kg.node_path(NodeId::new(start)) else {
+          continue;
+        };
+        (start, len, p)
+      } else {
+        let Some((runs, index, _)) = fallback_runs_pack.as_ref() else {
+          continue;
+        };
+        let Some(run_i) = index.run_of(key) else { continue };
+        let run = &runs[run_i as usize];
+        (run.start, run.len, run.path.as_str())
+      };
       if is_non_code_doc_path(path) || within.is_some_and(|scope| !scope.admits(path)) {
         continue;
       }
       let prio = u8::from(is_demoted_code_path(path));
       let max_deg = if prio == 0 && non_demoted_sampled < DEGREE_SAMPLE_RUNS {
         non_demoted_sampled += 1;
-        let run = &runs[run_i as usize];
-        let step = ((run.len as u64) / DEGREE_SAMPLE_SYMS).max(1);
+        let step = ((run_len as u64) / DEGREE_SAMPLE_SYMS).max(1);
         let mut best = 0usize;
-        let mut id = run.start;
-        let end = run.start + run.len as u64;
+        let mut id = run_start;
+        let end = run_start + run_len as u64;
         while id < end {
           best = best.max(self.kg.in_degree_referential(NodeId::new(id)));
           id = id.saturating_add(step);
@@ -13772,25 +14059,37 @@ impl Searcher {
       } else {
         0
       };
-      ordered_runs.push((prio, std::cmp::Reverse(max_deg), key, run_i));
+      ordered_runs.push((prio, std::cmp::Reverse(max_deg), key, run_start, run_len));
     }
+    if ordered_runs.is_empty() {
+      return Vec::new();
+    }
+    let pack = match fallback_runs_pack {
+      Some((_, _, p)) => p,
+      None => match cached_pack(dir) {
+        Some(p) => p,
+        None => return Vec::new(),
+      },
+    };
     ordered_runs.sort_unstable();
     let file_cap = if relaxed { pool.min(16) } else { pool.min(32) };
     let req_mask = (1u64 << req_len) - 1;
-    for (considered, &(_, _, _, run_i)) in ordered_runs.iter().enumerate() {
+    for (considered, &(_, _, _, run_start, run_len)) in ordered_runs.iter().enumerate() {
       if considered >= file_cap || hits.len() >= pool {
         break;
       }
-      let run = &runs[run_i as usize];
+      let Some(run_path) = self.kg.node_path(NodeId::new(run_start)) else {
+        continue;
+      };
       if pack
-        .get(&run.path)
+        .get(run_path)
         .and_then(vorpal_ingest::peek_product_stamps)
         .is_some_and(|(size, _)| size > trigrams::MAX_INDEXED_FILE_BYTES)
       {
         continue;
       }
       if !matches!(
-        read_indexed_source_into(Some(&pack), &run.path, &mut buf),
+        read_indexed_source_into(Some(&pack), run_path, &mut buf),
         Ok(IndexedReadVerdict::Verified) | Ok(IndexedReadVerdict::Unverified)
       ) {
         continue;
@@ -13799,7 +14098,7 @@ impl Searcher {
       // `gil`, `mro`, `rcu`, `tcp`, `supervisor`) match uppercase/CamelCase source & comments.
       buf.make_ascii_lowercase();
       spans.clear();
-      spans.extend((run.start..run.start + run.len as u64).filter_map(|id| {
+      spans.extend((run_start..run_start + run_len as u64).filter_map(|id| {
         let node = NodeId::new(id);
         if self.kg.node_kind(node)? == vorpal_kg::SymbolKind::File {
           return None;
@@ -14013,13 +14312,20 @@ fn encoder_selection_key(index_root: &Path) -> String {
 }
 
 fn cached_searcher(index_dir: &Path) -> Result<Arc<Searcher>, Box<dyn Error>> {
+  use std::sync::Condvar;
   const CAP: usize = 8;
+  type Key = (PathBuf, String);
+  type SlotState = Mutex<Option<Result<Arc<Searcher>, String>>>;
+  type InFlightSlot = Arc<(SlotState, Condvar)>;
+  type InFlightMap = Mutex<HashMap<Key, InFlightSlot>>;
   static CACHE: OnceLock<SearcherCache> = OnceLock::new();
+  static IN_FLIGHT: OnceLock<InFlightMap> = OnceLock::new();
+
   let generation_dir = vorpal_kg::resolve_index_dir(index_dir);
   let selection = encoder_selection_key(index_dir);
   let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
   {
-    let mut guard = cache.lock().unwrap();
+    let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
     if let Some(pos) = guard
       .iter()
       .position(|(dir, sel, _)| *dir == generation_dir && *sel == selection)
@@ -14030,25 +14336,119 @@ fn cached_searcher(index_dir: &Path) -> Result<Arc<Searcher>, Box<dyn Error>> {
       return Ok(searcher);
     }
   }
-  // Open (mmap all tiers) outside the lock — a load must not serialize searches on other
-  // generations. Opened through the ROOT, never the generation dir: the encoder selection
-  // and the dense sidecar's enablement are root artifacts (`encoder.dir`, `semantic.tier`),
-  // and an open keyed on the generation dir alone read neither — the root's own `encoder.dir`
-  // was ignored and only the global enable applied (probe-reproduced 2026-09-05).
-  let searcher = Arc::new(Searcher::open(index_dir)?);
-  let mut guard = cache.lock().unwrap();
-  // A concurrent caller may have opened the same pair meanwhile; keep a single entry.
-  if let Some(pos) = guard
-    .iter()
-    .position(|(dir, sel, _)| *dir == generation_dir && *sel == selection)
-  {
-    return Ok(guard[pos].2.clone());
+
+  // Per-key singleflight deduplication: concurrent opens for DIFFERENT `(generation_dir,
+  // selection)` keys proceed in parallel, while concurrent opens for the SAME key (e.g.
+  // daemon boot prewarm + the first search arriving milliseconds later) join one shared
+  // `Searcher::open` instead of doubling CPU, I/O, and XNU `vm_map` fault contention.
+  let key = (generation_dir.clone(), selection.clone());
+  let inflight = IN_FLIGHT.get_or_init(|| Mutex::new(HashMap::new()));
+  let (slot, is_owner) = {
+    let mut map = inflight.lock().unwrap_or_else(|p| p.into_inner());
+    // Re-check LRU cache under `inflight` lock to close the miss→finish race window.
+    {
+      let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+      if let Some(pos) = guard
+        .iter()
+        .position(|(dir, sel, _)| *dir == generation_dir && *sel == selection)
+      {
+        let entry = guard.remove(pos);
+        let searcher = entry.2.clone();
+        guard.push(entry);
+        return Ok(searcher);
+      }
+    }
+    if let Some(existing) = map.get(&key) {
+      (existing.clone(), false)
+    } else {
+      let created: InFlightSlot = Arc::new((Mutex::new(None), Condvar::new()));
+      map.insert(key.clone(), created.clone());
+      (created, true)
+    }
+  };
+
+  if !is_owner {
+    let (lock, cv) = &*slot;
+    let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
+    while state.is_none() {
+      state = cv.wait(state).unwrap_or_else(|p| p.into_inner());
+    }
+    return match state.as_ref().unwrap() {
+      Ok(searcher) => Ok(searcher.clone()),
+      Err(msg) => Err(msg.clone().into()),
+    };
   }
-  guard.push((generation_dir, selection, searcher.clone()));
-  if guard.len() > CAP {
-    guard.remove(0);
+
+  // Panic-safe singleflight completion guard: always resolves waiters and clears IN_FLIGHT.
+  struct FlightGuard<'a> {
+    inflight: &'a InFlightMap,
+    key: Key,
+    slot: InFlightSlot,
+    completed: bool,
   }
-  Ok(searcher)
+  impl Drop for FlightGuard<'_> {
+    fn drop(&mut self) {
+      if !self.completed {
+        let mut map = self.inflight.lock().unwrap_or_else(|p| p.into_inner());
+        map.remove(&self.key);
+        let (lock, cv) = &*self.slot;
+        let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
+        *state = Some(Err("searcher open panicked".to_string()));
+        cv.notify_all();
+      }
+    }
+  }
+  let mut flight_guard = FlightGuard {
+    inflight,
+    key: key.clone(),
+    slot: slot.clone(),
+    completed: false,
+  };
+
+  // Open (mmap all tiers) outside the global locks — opened through the ROOT, never the
+  // generation dir, so `encoder.dir` and `semantic.tier` are always honored.
+  let open_res = Searcher::open(index_dir);
+  match open_res {
+    Ok(searcher) => {
+      let searcher = Arc::new(searcher);
+      let mut map = inflight.lock().unwrap_or_else(|p| p.into_inner());
+      {
+        let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(pos) = guard
+          .iter()
+          .position(|(dir, sel, _)| *dir == generation_dir && *sel == selection)
+        {
+          let existing = guard[pos].2.clone();
+          map.remove(&key);
+          let (lock, cv) = &*slot;
+          *lock.lock().unwrap_or_else(|p| p.into_inner()) = Some(Ok(existing.clone()));
+          cv.notify_all();
+          flight_guard.completed = true;
+          return Ok(existing);
+        }
+        guard.push((generation_dir, selection, searcher.clone()));
+        if guard.len() > CAP {
+          guard.remove(0);
+        }
+      }
+      map.remove(&key);
+      let (lock, cv) = &*slot;
+      *lock.lock().unwrap_or_else(|p| p.into_inner()) = Some(Ok(searcher.clone()));
+      cv.notify_all();
+      flight_guard.completed = true;
+      Ok(searcher)
+    }
+    Err(err) => {
+      let msg = err.to_string();
+      let mut map = inflight.lock().unwrap_or_else(|p| p.into_inner());
+      map.remove(&key);
+      let (lock, cv) = &*slot;
+      *lock.lock().unwrap_or_else(|p| p.into_inner()) = Some(Err(msg));
+      cv.notify_all();
+      flight_guard.completed = true;
+      Err(err)
+    }
+  }
 }
 
 /// Benchmark-only internal seams, compiled ONLY under the non-default `bench-internals`
@@ -16875,5 +17275,145 @@ pub fn detached_a(x: u32) -> u32 { x + 1 }
     }
     let dir_kg = dir_writer.seal();
     assert_eq!(crate::embedding_root(&dir_kg), "/repo/");
+  }
+
+  #[test]
+  fn first_search_fast_paths_singleflight_toc_runs_and_trigrams_folds_invariants() {
+    use std::fs;
+    use std::sync::Arc;
+    use super::{
+      ChannelScores, SearchFilter, Searcher, WarmOptions, cached_pack, cached_searcher,
+      embedding_root, rerank_pool, trigrams,
+    };
+    use vorpal_kg::{Kg, NodeId};
+
+    let base = std::env::temp_dir().join(format!(
+      "vorpal-first-search-fast-paths-{}-{}",
+      std::process::id(),
+      std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos()
+    ));
+    let src = base.join("src");
+    let out = base.join("index");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(
+      src.join("alpha.rs"),
+      "/// Handles canonical socket buffer allocation.\npub fn alpha_alloc_skb() -> usize { let magic = \"unique_trigram_needle\"; magic.len() }\n",
+    )
+    .unwrap();
+    fs::write(
+      src.join("beta.rs"),
+      "pub fn beta_release() -> usize { 42 }\npub struct BetaState { pub count: usize }\n",
+    )
+    .unwrap();
+
+    crate::build_index(&src, &out).expect("index src");
+    crate::warm_ann_with(
+      &out,
+      WarmOptions {
+        text_index: true,
+        ..WarmOptions::default()
+      },
+    )
+    .expect("warm ann + trigrams");
+
+    let gen_dir = vorpal_kg::resolve_index_dir(&out);
+    let kg = Kg::load(&gen_dir).expect("load bucketed kg");
+    // 1. Bucketed `file_starts()` and `file_run_by_key()` match linear scan over SymbolKind::File.
+    let file_starts = kg.file_starts().expect("bucketed kg exposes file_starts");
+    let linear_starts: Vec<u64> = (0..kg.node_count() as u64)
+      .filter(|&id| kg.node_kind(NodeId::new(id)) == Some(vorpal_kg::SymbolKind::File))
+      .collect();
+    let mut toc_starts_sorted: Vec<u64> = file_starts.iter().map(|&(_, start, _)| start).collect();
+    toc_starts_sorted.sort_unstable();
+    assert_eq!(toc_starts_sorted, linear_starts);
+
+    let root_prefix = embedding_root(&kg);
+    for &start in &linear_starts {
+      let path = kg.node_path(NodeId::new(start)).expect("file path");
+      let rel = path.strip_prefix(root_prefix.as_str()).unwrap_or(path);
+      let key = vorpal_kg::identity::FileKey::of(rel).0;
+      let (s, count) = kg
+        .file_run_by_key(key)
+        .expect("file_run_by_key must resolve every indexed file");
+      assert_eq!(s, start);
+      assert!(count > 0);
+      for id in s..s + u64::from(count) {
+        assert_eq!(kg.node_path(NodeId::new(id)), Some(path));
+      }
+    }
+    assert!(kg.file_run_by_key(u64::MAX).is_none());
+
+    // 2. `trigrams/folds.bin` fast open matches `TextIndex::open` and rejects corruption.
+    let folds_path = gen_dir.join(vorpal_kg::TRIGRAMS_DIR).join("folds.bin");
+    assert!(folds_path.is_file(), "trigrams::heal must write folds.bin");
+    let pack = cached_pack(&gen_dir).expect("pack");
+    let full_ti = trigrams::TextIndex::open(&gen_dir, &pack).expect("full open");
+    let fast_ti = trigrams::TextIndex::open_fast(&gen_dir).expect("fast open");
+    let full_cands = full_ti
+      .candidates_for_literals(&["unique_trigram_needle"])
+      .expect("full candidates");
+    let fast_cands = fast_ti
+      .candidates_for_literals(&["unique_trigram_needle"])
+      .expect("fast candidates");
+    assert_eq!(full_cands.admitted(), fast_cands.admitted());
+    assert!(!fast_cands.admitted().is_empty());
+
+    let orig_folds = fs::read(&folds_path).unwrap();
+    let mut bad_folds = orig_folds.clone();
+    let last = bad_folds.len() - 1;
+    bad_folds[last] ^= 0xFF;
+    fs::write(&folds_path, &bad_folds).unwrap();
+    // Corrupt folds.bin must be rejected by `open_fast` and recovered via `cached_fast` fallback.
+    assert!(
+      trigrams::TextIndex::open_fast(&gen_dir).is_none(),
+      "open_fast must reject checksum-corrupted folds.bin"
+    );
+    let recovered = trigrams::cached_fast(&gen_dir).expect("cached_fast fallback via PackReader");
+    assert_eq!(
+      recovered
+        .candidates_for_literals(&["unique_trigram_needle"])
+        .unwrap()
+        .admitted(),
+      full_cands.admitted()
+    );
+    // `cached_fast`'s PackReader fallback also heals `folds.bin` back to valid state.
+    assert!(
+      trigrams::TextIndex::open_fast(&gen_dir).is_some(),
+      "open_fast must succeed again after fallback heals folds.bin"
+    );
+
+    // 3. `cached_searcher` singleflight deduplicates concurrent opens to the exact same `Arc`.
+    let results: Vec<Arc<Searcher>> = std::thread::scope(|s| {
+      let handles: Vec<_> = (0..4)
+        .map(|_| s.spawn(|| cached_searcher(&out).expect("concurrent cached_searcher")))
+        .collect();
+      handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    for other in &results[1..] {
+      assert!(
+        Arc::ptr_eq(&results[0], other),
+        "singleflight must share a single Searcher Arc across concurrent callers"
+      );
+    }
+
+    // 4. Parallel channel execution matches supplied-dense sequential execution bit-identically.
+    let s = &results[0];
+    let filter = SearchFilter::default();
+    for q in ["alpha_alloc_skb", "unique_trigram_needle", "canonical socket buffer"] {
+      let hits_run = s.run(q, 5, &filter).expect("parallel run");
+      assert!(!hits_run.is_empty(), "query {q:?} must find results");
+      let channels_seq = s
+        .channel_lists_with_bm25(q, rerank_pool(5), &filter, s.bm25_enabled, None, None)
+        .expect("supplied channel lists");
+      let scores_seq = ChannelScores::from_channels(&channels_seq);
+      let lists_seq = s.fused_lists(channels_seq, false, 5);
+      let hits_seq = s.fuse_and_rerank_scored(q, &lists_seq, Some(&scores_seq), 5, None, &filter);
+      assert_eq!(hits_run, hits_seq, "parallel run must match supplied-dense run for {q:?}");
+    }
+
+    let _ = fs::remove_dir_all(&base);
   }
 }

@@ -187,6 +187,13 @@ impl SafeTensors {
     self.dtype
   }
 
+  /// Borrow the raw JSON header slice and total byte length directly from the existing
+  /// mapping (zero extra file open/read syscalls for `CodeEncoder`'s identity digest).
+  pub fn header_slice(&self) -> (&[u8], u64) {
+    let bytes = self.store.as_bytes();
+    (&bytes[8..self.data_start], bytes.len() as u64)
+  }
+
   /// Whether this file holds F16 weights (kept zero-copy mmap'd; never eagerly upconverted).
   pub fn is_f16(&self) -> bool {
     self.dtype == SafeTensorDtype::F16

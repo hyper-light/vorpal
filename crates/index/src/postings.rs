@@ -42,14 +42,17 @@ use vorpal_kg::{EdgeType, Kg, NodeId, SymbolKind};
 use crate::sketch::{FastMap, FastSet, SketchSidecar, for_each_token, is_test_path};
 
 const MAGIC: &[u8; 4] = b"VPST";
-const VERSION: u32 = 9;
+const VERSION: u32 = 10;
 /// Leading control byte prefixing index-time canonical English stems in `postings.bin`
 /// (`"\x01allocat"`, `"\x01interrupt"`, `"\x01pag"`, `"\x01request"`). Guarantees zero
 /// collision with raw identifier/prose tokens (`candidates()`, `doc_freq()`, holdout probes).
 const STEM_PREFIX: char = '\x01';
 /// Maximum distinct concept groups tracked in stack arrays during Block-Max WAND.
 const MAX_CONCEPT_GROUPS: usize = 16;
-const HEADER_BYTES: usize = 72;
+const HEADER_BYTES: usize = 104;
+/// Byte width of one little-endian serialized token directory record (`str_off: u64`, `df: u32`,
+/// `max_tf_score: f32`, `block_start: u32`, `block_count: u32`) in `postings.bin` v10.
+const TOKEN_META_BYTES: usize = 24;
 /// Byte width of one little-endian serialized [`BlockMeta`] record in `postings.bin`.
 const BLOCK_META_BYTES: usize = 20;
 /// Files at or below this size validate every block's `payload_offset` on `load`; larger
@@ -2303,6 +2306,7 @@ pub fn build_postings(
   write_postings_from_shards(
     dir,
     base_stamp,
+    &embed_root,
     node_count,
     doc_count,
     avgdl_f64,
@@ -2320,6 +2324,7 @@ pub fn build_postings(
 fn write_postings_from_shards(
   dir: &Path,
   base_stamp: u64,
+  embed_root: &str,
   node_count: usize,
   doc_count: u64,
   avgdl_f64: [f64; 4],
@@ -2448,47 +2453,126 @@ fn write_postings_from_shards(
     }
   }
 
+  let eff_doc_count = if node_count == 0 {
+    0u64
+  } else {
+    let rich = lengths_bp
+      .iter()
+      .filter(|dl| dl[1] > 0 || dl[2] > 0 || dl[3] > 0)
+      .count() as u64;
+    if rich == 0 {
+      doc_count.max(1)
+    } else {
+      rich.clamp(1, doc_count.max(1))
+    }
+  };
+  let mut first_byte_counts = [0u32; 256];
+  let mut token_strings_bytes = 0u64;
+  for &(si, ti) in &merge_order {
+    let bytes = encoded_shards[si as usize].tok_bytes(ti);
+    if let Some(&b0) = bytes.first() {
+      first_byte_counts[b0 as usize] += 1;
+    }
+    token_strings_bytes += bytes.len() as u64;
+  }
+  let mut first_byte_buckets = [0u32; 257];
+  let mut acc = 0u32;
+  for b in 0..256 {
+    first_byte_buckets[b] = acc;
+    acc += first_byte_counts[b];
+  }
+  first_byte_buckets[256] = acc;
+  let mut bp_starts_out: Vec<u32> = Vec::with_capacity(bp_runs.len());
+  let mut orig_starts_out: Vec<u32> = Vec::with_capacity(bp_runs.len());
+  let mut bp_acc = 0u32;
+  for &(orig_start, len) in &bp_runs {
+    bp_starts_out.push(bp_acc);
+    orig_starts_out.push(orig_start);
+    bp_acc += len;
+  }
+
   let tmp = dir.join("postings.bin.tmp");
   let path = dir.join("postings.bin");
   {
     let mut out = std::io::BufWriter::with_capacity(1 << 20, fs::File::create(&tmp)?);
-    out.write_all(MAGIC)?;
-    out.write_all(&VERSION.to_le_bytes())?;
-    out.write_all(&base_stamp.to_le_bytes())?;
-    out.write_all(&(node_count as u64).to_le_bytes())?;
-    out.write_all(&doc_count.to_le_bytes())?;
-    for a in &avgdl_f64 {
-      out.write_all(&a.to_le_bytes())?;
+    let mut written = 0usize;
+    fn write_slice(
+      out: &mut std::io::BufWriter<fs::File>,
+      written: &mut usize,
+      s: &[u8],
+    ) -> std::io::Result<()> {
+      out.write_all(s)?;
+      *written += s.len();
+      Ok(())
     }
-    out.write_all(&written_tokens.to_le_bytes())?;
-    out.write_all(bytemuck::cast_slice(&lengths_bp))?;
-    out.write_all(&(bp_runs.len() as u64).to_le_bytes())?;
-    for &(orig_start, len) in &bp_runs {
-      let mut rec = [0u8; 8];
-      rec[0..4].copy_from_slice(&orig_start.to_le_bytes());
-      rec[4..8].copy_from_slice(&len.to_le_bytes());
-      out.write_all(&rec)?;
+    write_slice(&mut out, &mut written, MAGIC)?;
+    write_slice(&mut out, &mut written, &VERSION.to_le_bytes())?;
+    write_slice(&mut out, &mut written, &base_stamp.to_le_bytes())?;
+    write_slice(&mut out, &mut written, &(node_count as u64).to_le_bytes())?;
+    write_slice(&mut out, &mut written, &doc_count.to_le_bytes())?;
+    write_slice(&mut out, &mut written, &eff_doc_count.to_le_bytes())?;
+    for a in &avgdl_f64 {
+      write_slice(&mut out, &mut written, &a.to_le_bytes())?;
+    }
+    write_slice(&mut out, &mut written, &written_tokens.to_le_bytes())?;
+    write_slice(&mut out, &mut written, &token_strings_bytes.to_le_bytes())?;
+    write_slice(&mut out, &mut written, &(bp_runs.len() as u64).to_le_bytes())?;
+    write_slice(&mut out, &mut written, &total_blocks.to_le_bytes())?;
+    debug_assert_eq!(written, HEADER_BYTES);
+
+    let root_bytes = embed_root.as_bytes();
+    write_slice(&mut out, &mut written, &(root_bytes.len() as u32).to_le_bytes())?;
+    write_slice(&mut out, &mut written, root_bytes)?;
+    let pad_root = (8 - (written & 7)) & 7;
+    if pad_root > 0 {
+      write_slice(&mut out, &mut written, &[0u8; 8][..pad_root])?;
     }
 
-    // Stream `token_table`.
+    write_slice(&mut out, &mut written, bytemuck::cast_slice(&lengths_bp))?;
+    for &v in &bp_starts_out {
+      write_slice(&mut out, &mut written, &v.to_le_bytes())?;
+    }
+    for &v in &orig_starts_out {
+      write_slice(&mut out, &mut written, &v.to_le_bytes())?;
+    }
+    for &b in &first_byte_buckets {
+      write_slice(&mut out, &mut written, &b.to_le_bytes())?;
+    }
+    let pad_meta = (8 - (written & 7)) & 7;
+    if pad_meta > 0 {
+      write_slice(&mut out, &mut written, &[0u8; 8][..pad_meta])?;
+    }
+
+    // Stream fixed-stride sorted `token_meta` + trailing string-end sentinel.
+    let mut running_str_off = 0u64;
     let mut running_block_start = 0u32;
     for &(si, ti) in &merge_order {
       let shard = &encoded_shards[si as usize];
       let tok = shard.tokens[ti as usize];
       let bytes = shard.tok_bytes(ti);
-      out.write_all(&(bytes.len() as u16).to_le_bytes())?;
-      out.write_all(bytes)?;
-      let mut meta = [0u8; 16];
-      meta[0..4].copy_from_slice(&tok.df.to_le_bytes());
-      meta[4..8].copy_from_slice(&tok.max_tf_score.to_le_bytes());
-      meta[8..12].copy_from_slice(&running_block_start.to_le_bytes());
-      meta[12..16].copy_from_slice(&tok.block_count.to_le_bytes());
-      out.write_all(&meta)?;
+      let mut meta = [0u8; TOKEN_META_BYTES];
+      meta[0..8].copy_from_slice(&running_str_off.to_le_bytes());
+      meta[8..12].copy_from_slice(&tok.df.to_le_bytes());
+      meta[12..16].copy_from_slice(&tok.max_tf_score.to_le_bytes());
+      meta[16..20].copy_from_slice(&running_block_start.to_le_bytes());
+      meta[20..24].copy_from_slice(&tok.block_count.to_le_bytes());
+      write_slice(&mut out, &mut written, &meta)?;
+      running_str_off += bytes.len() as u64;
       running_block_start += tok.block_count;
+    }
+    write_slice(&mut out, &mut written, &running_str_off.to_le_bytes())?;
+
+    // Stream concatenated UTF-8 `token_strings`, padded to 8-byte alignment.
+    for &(si, ti) in &merge_order {
+      let bytes = encoded_shards[si as usize].tok_bytes(ti);
+      write_slice(&mut out, &mut written, bytes)?;
+    }
+    let pad_blocks = (8 - (written & 7)) & 7;
+    if pad_blocks > 0 {
+      write_slice(&mut out, &mut written, &[0u8; 8][..pad_blocks])?;
     }
 
     // Stream `blocks`.
-    out.write_all(&total_blocks.to_le_bytes())?;
     let mut running_payload_off = 0u64;
     for &(si, ti) in &merge_order {
       let shard = &encoded_shards[si as usize];
@@ -2502,7 +2586,7 @@ fn write_postings_from_shards(
         rec[4..8].copy_from_slice(&b.max_block_tf.to_le_bytes());
         rec[8..16].copy_from_slice(&global_off.to_le_bytes());
         rec[16..20].copy_from_slice(&b.count_flags.to_le_bytes());
-        out.write_all(&rec)?;
+        write_slice(&mut out, &mut written, &rec)?;
       }
       running_payload_off += tok.payload_len as u64;
     }
@@ -2512,7 +2596,7 @@ fn write_postings_from_shards(
       let shard = &encoded_shards[si as usize];
       let tok = shard.tokens[ti as usize];
       let p0 = tok.payload_start as usize;
-      out.write_all(&shard.payload[p0..p0 + tok.payload_len])?;
+      write_slice(&mut out, &mut written, &shard.payload[p0..p0 + tok.payload_len])?;
     }
     out.flush()?;
   }
@@ -2618,6 +2702,7 @@ fn write_v5_postings(
   write_postings_from_shards(
     dir,
     base_stamp,
+    "",
     node_count,
     doc_count,
     avgdl_f64,
@@ -2894,32 +2979,40 @@ impl<'a> BmwCursor<'a> {
   }
 }
 
-/// A loaded v8 zero-copy mmap BP + adaptive SIMD-BP16 + VBMW BM25F posting index.
-/// `lengths`, `blocks`, and `payload` stay zero-copy inside `store` (eliminating ~220 MiB
-/// permanent RSS and ~440 MiB open peak at Linux kernel scale).
+/// A loaded v10 zero-copy mmap BP + adaptive SIMD-BP16 + VBMW BM25F posting index.
+/// `lengths`, `bp_starts`, `orig_starts`, `token_meta`, `token_strings`, `blocks`, and
+/// `payload` ALL stay zero-copy inside `store` — O(1) open (`~0.03 ms`, zero per-token
+/// heap allocations, eliminating ~50–80 MiB permanent RSS and ~25 ms warm / ~250 ms cold
+/// open latency at Linux kernel scale).
 pub struct Postings {
   stamp: u64,
-  store: vorpal_mem::MappedStore,
+  embed_root: String,
+  store: std::sync::Arc<vorpal_mem::MappedStore>,
+  lengths_start: usize,
   lengths_end: usize,
+  token_meta_start: usize,
+  token_strings_start: usize,
+  first_byte_buckets: [u32; 257],
   blocks_start: usize,
   blocks_end: usize,
-  tokens: HashMap<String, TokenMeta>,
-  /// RLE-compressed bijection `bp_id → original KG node_id`: parallel sorted `bp_starts`
-  /// and corresponding `orig_starts` (~600 KB vs 35.6 MB at Linux scale, L2-resident).
-  bp_starts: Vec<u32>,
-  orig_starts: Vec<u32>,
+  /// RLE-compressed bijection `bp_id → original KG node_id`: zero-copy mmap `PodColumn<u32>`.
+  bp_starts: vorpal_mem::PodColumn<u32>,
+  orig_starts: vorpal_mem::PodColumn<u32>,
   /// Participating docs (nodes with ≥1 token in any field) — BM25F's N.
   doc_count: u64,
-  /// Effective corpus definition count (nodes with non-empty context/sketch fields,
-  /// excluding name-only `#define` constants and `File`/`Import` shells), estimated from
-  /// `lengths_bp` at load time so corpus-relative Zipf stop-zones stay scale-invariant across
-  /// macro-heavy and non-macro repositories alike.
+  /// Exact corpus definition count (nodes with non-empty context/sketch/anchor fields),
+  /// persisted in the v10 header so open never touches cold `lengths_bp` pages.
   eff_doc_count: u64,
   /// Mean non-empty field lengths `[avgdl_0, avgdl_1, avgdl_2, avgdl_3]`, cast once from f64.
   avgdl: [f32; 4],
 }
 
 impl Postings {
+  /// Canonical tree prefix persisted with this generation's postings (empty when absent).
+  pub(crate) fn embed_root(&self) -> &str {
+    &self.embed_root
+  }
+
   #[inline]
   fn all_blocks(&self) -> BlocksSlice<'_> {
     BlocksSlice(&self.store.as_bytes()[self.blocks_start..self.blocks_end])
@@ -2931,9 +3024,55 @@ impl Postings {
   }
 
   #[inline]
+  fn token_str_off(&self, idx: usize) -> usize {
+    let mmap = self.store.as_bytes();
+    let at = self.token_meta_start + idx * TOKEN_META_BYTES;
+    u64::from_le_bytes(mmap[at..at + 8].try_into().expect("8B str_off")) as usize
+  }
+
+  #[inline]
+  fn token_bytes_at(&self, idx: usize) -> &[u8] {
+    let s = self.token_str_off(idx);
+    let e = self.token_str_off(idx + 1);
+    let mmap = self.store.as_bytes();
+    mmap
+      .get(self.token_strings_start + s..self.token_strings_start + e)
+      .unwrap_or(&[])
+  }
+
+  #[inline]
+  fn token_meta_at(&self, idx: usize) -> TokenMeta {
+    let mmap = self.store.as_bytes();
+    let at = self.token_meta_start + idx * TOKEN_META_BYTES;
+    TokenMeta {
+      df: u32::from_le_bytes(mmap[at + 8..at + 12].try_into().expect("4B")),
+      max_tf_score: f32::from_le_bytes(mmap[at + 12..at + 16].try_into().expect("4B")),
+      block_start: u32::from_le_bytes(mmap[at + 16..at + 20].try_into().expect("4B")),
+      block_count: u32::from_le_bytes(mmap[at + 20..at + 24].try_into().expect("4B")),
+    }
+  }
+
+  #[inline]
+  fn token_meta(&self, token: &str) -> Option<TokenMeta> {
+    let key = token.as_bytes();
+    let &b0 = key.first()?;
+    let mut lo = self.first_byte_buckets[b0 as usize] as usize;
+    let mut hi = self.first_byte_buckets[b0 as usize + 1] as usize;
+    while lo < hi {
+      let mid = lo + ((hi - lo) >> 1);
+      match self.token_bytes_at(mid).cmp(key) {
+        std::cmp::Ordering::Less => lo = mid + 1,
+        std::cmp::Ordering::Greater => hi = mid,
+        std::cmp::Ordering::Equal => return Some(self.token_meta_at(mid)),
+      }
+    }
+    None
+  }
+
+  #[inline]
   fn doc_lengths(&self, bp_id: u32) -> [u8; 4] {
     let mmap = self.store.as_bytes();
-    let off = HEADER_BYTES + (bp_id as usize) * 4;
+    let off = self.lengths_start + (bp_id as usize) * 4;
     if off + 4 <= self.lengths_end {
       [mmap[off], mmap[off + 1], mmap[off + 2], mmap[off + 3]]
     } else {
@@ -2943,29 +3082,28 @@ impl Postings {
 
   #[inline]
   fn bp_to_orig_id(&self, bp: u32) -> u32 {
-    let idx = self.bp_starts.partition_point(|&s| s <= bp);
+    let bp_starts: &[u32] = &self.bp_starts;
+    let idx = bp_starts.partition_point(|&s| s <= bp);
     if idx == 0 {
       return bp;
     }
     let r = idx - 1;
-    self.orig_starts[r].wrapping_add(bp.wrapping_sub(self.bp_starts[r]))
+    self.orig_starts[r].wrapping_add(bp.wrapping_sub(bp_starts[r]))
   }
 
   /// Inverse lookup `orig_id → bp_id` over RLE `bp_runs` (used only by warm-time masked
   /// holdout calibration probes so BMW pruning remains 100% sound on every unmasked block).
   fn orig_to_bp_id(&self, orig: u32) -> Option<u32> {
-    if self.bp_starts.is_empty() {
+    let bp_starts: &[u32] = &self.bp_starts;
+    let orig_starts: &[u32] = &self.orig_starts;
+    if bp_starts.is_empty() {
       return Some(orig);
     }
-    let total_nodes = (self.lengths_end.saturating_sub(HEADER_BYTES) / 4) as u32;
-    for r in 0..self.bp_starts.len() {
-      let start = self.orig_starts[r];
-      let bp_s = self.bp_starts[r];
-      let bp_e = self
-        .bp_starts
-        .get(r + 1)
-        .copied()
-        .unwrap_or(total_nodes);
+    let total_nodes = (self.lengths_end.saturating_sub(self.lengths_start) / 4) as u32;
+    for r in 0..bp_starts.len() {
+      let start = orig_starts[r];
+      let bp_s = bp_starts[r];
+      let bp_e = bp_starts.get(r + 1).copied().unwrap_or(total_nodes);
       let len = bp_e.saturating_sub(bp_s);
       if orig >= start && orig < start.saturating_add(len) {
         return Some(bp_s + (orig - start));
@@ -2974,20 +3112,22 @@ impl Postings {
     None
   }
 
-  /// Zero-copy mmap load of `dir`'s posting index if present, v9, and structurally sound.
+  /// Zero-copy O(1) mmap load of `dir`'s posting index if present, v10, and structurally sound.
   /// `None` is always safe: callers fall back to exhaustive scans.
   pub fn load(dir: &Path) -> Option<Postings> {
     let path = dir.join("postings.bin");
-    let store = vorpal_mem::MappedStore::map_file(
-      &path,
-      vorpal_mem::StoreKind::AnnCodes,
-      vorpal_mem::AccessPattern::Random,
-      vorpal_mem::Hotness::Hot,
-      &vorpal_mem::ResourcePolicy::probe(vorpal_mem::CorpusProbe::new(0, 0)),
-    )
-    .ok()?;
+    let store = std::sync::Arc::new(
+      vorpal_mem::MappedStore::map_file(
+        &path,
+        vorpal_mem::StoreKind::AnnCodes,
+        vorpal_mem::AccessPattern::Random,
+        vorpal_mem::Hotness::Hot,
+        &vorpal_mem::ResourcePolicy::probe(vorpal_mem::CorpusProbe::new(0, 0)),
+      )
+      .ok()?,
+    );
     let mmap = store.as_bytes();
-    if mmap.len() < HEADER_BYTES || &mmap[0..4] != MAGIC {
+    if mmap.len() < HEADER_BYTES + 4 || &mmap[0..4] != MAGIC {
       return None;
     }
     if u32::from_le_bytes(mmap[4..8].try_into().ok()?) != VERSION {
@@ -2996,82 +3136,111 @@ impl Postings {
     let stamp = u64::from_le_bytes(mmap[8..16].try_into().ok()?);
     let node_count = u64::from_le_bytes(mmap[16..24].try_into().ok()?) as usize;
     let doc_count = u64::from_le_bytes(mmap[24..32].try_into().ok()?);
+    let eff_doc_count = u64::from_le_bytes(mmap[32..40].try_into().ok()?);
     let avgdl = [
-      f64::from_le_bytes(mmap[32..40].try_into().ok()?) as f32,
       f64::from_le_bytes(mmap[40..48].try_into().ok()?) as f32,
       f64::from_le_bytes(mmap[48..56].try_into().ok()?) as f32,
       f64::from_le_bytes(mmap[56..64].try_into().ok()?) as f32,
+      f64::from_le_bytes(mmap[64..72].try_into().ok()?) as f32,
     ];
-    let token_count = u64::from_le_bytes(mmap[64..72].try_into().ok()?) as usize;
-    if token_count > mmap.len() / 18 {
-      return None;
-    }
+    let token_count = u64::from_le_bytes(mmap[72..80].try_into().ok()?) as usize;
+    let token_strings_bytes = u64::from_le_bytes(mmap[80..88].try_into().ok()?) as usize;
+    let bp_run_count = u64::from_le_bytes(mmap[88..96].try_into().ok()?) as usize;
+    let blocks_count = u64::from_le_bytes(mmap[96..104].try_into().ok()?) as usize;
+
+    let root_len = u32::from_le_bytes(mmap[HEADER_BYTES..HEADER_BYTES + 4].try_into().ok()?) as usize;
+    let root_start = HEADER_BYTES + 4;
+    let root_end = root_start.checked_add(root_len)?;
+    let embed_root = std::str::from_utf8(mmap.get(root_start..root_end)?).ok()?.to_string();
+    let lengths_start = root_end.checked_next_multiple_of(8)?;
+
     let lengths_bytes = node_count.checked_mul(4)?;
-    let lengths_end = HEADER_BYTES.checked_add(lengths_bytes)?;
-    if lengths_end > mmap.len() {
-      return None;
-    }
-    let bp_run_count = u64::from_le_bytes(
-      mmap.get(lengths_end..lengths_end + 8)?.try_into().ok()?,
-    ) as usize;
-    let bp_runs_start = lengths_end + 8;
-    let bp_bytes = bp_run_count.checked_mul(8)?;
-    let bp_end = bp_runs_start.checked_add(bp_bytes)?;
-    let raw_bp = mmap.get(bp_runs_start..bp_end)?;
-    let mut bp_starts = Vec::with_capacity(bp_run_count);
-    let mut orig_starts = Vec::with_capacity(bp_run_count);
-    let mut bp_acc = 0u32;
-    for chunk in raw_bp.chunks_exact(8) {
-      let orig_start = u32::from_le_bytes(chunk[0..4].try_into().ok()?);
-      let len = u32::from_le_bytes(chunk[4..8].try_into().ok()?);
-      bp_starts.push(bp_acc);
-      orig_starts.push(orig_start);
-      bp_acc = bp_acc.checked_add(len)?;
-    }
-    if bp_acc as usize != node_count {
-      return None;
-    }
-    let mut tokens = HashMap::with_capacity(token_count);
-    let mut at = bp_end;
-    for _ in 0..token_count {
-      let len = u16::from_le_bytes(mmap.get(at..at + 2)?.try_into().ok()?) as usize;
-      at += 2;
-      let token = std::str::from_utf8(mmap.get(at..at + len)?).ok()?.to_string();
-      at += len;
-      let df = u32::from_le_bytes(mmap.get(at..at + 4)?.try_into().ok()?);
-      at += 4;
-      let max_tf_score = f32::from_le_bytes(mmap.get(at..at + 4)?.try_into().ok()?);
-      at += 4;
-      let block_start = u32::from_le_bytes(mmap.get(at..at + 4)?.try_into().ok()?);
-      at += 4;
-      let block_count = u32::from_le_bytes(mmap.get(at..at + 4)?.try_into().ok()?);
-      at += 4;
-      tokens.insert(
-        token,
-        TokenMeta {
-          df,
-          max_tf_score,
-          block_start,
-          block_count,
-        },
-      );
-    }
-    let blocks_count = u64::from_le_bytes(mmap.get(at..at + 8)?.try_into().ok()?) as usize;
-    let blocks_start = at + 8;
+    let lengths_end = lengths_start.checked_add(lengths_bytes)?;
+    let bp_bytes = bp_run_count.checked_mul(4)?;
+    let bp_starts_start = lengths_end;
+    let orig_starts_start = bp_starts_start.checked_add(bp_bytes)?;
+    let buckets_start = orig_starts_start.checked_add(bp_bytes)?;
+    let buckets_end = buckets_start.checked_add(257 * 4)?;
+    let token_meta_start = buckets_end.checked_next_multiple_of(8)?;
+    let token_meta_bytes = token_count.checked_mul(TOKEN_META_BYTES)?.checked_add(8)?;
+    let token_strings_start = token_meta_start.checked_add(token_meta_bytes)?;
+    let token_strings_end = token_strings_start.checked_add(token_strings_bytes)?;
+    let blocks_start = token_strings_end.checked_next_multiple_of(8)?;
     let blocks_bytes = blocks_count.checked_mul(BLOCK_META_BYTES)?;
     let blocks_end = blocks_start.checked_add(blocks_bytes)?;
     if blocks_end > mmap.len() {
       return None;
     }
-    let payload_len = mmap.len() - blocks_end;
-    for meta in tokens.values() {
-      let end = (meta.block_start as usize).checked_add(meta.block_count as usize)?;
-      if end > blocks_count {
+
+    let bp_starts = if bp_run_count == 0 {
+      vorpal_mem::PodColumn::from_vec(Vec::new())
+    } else {
+      vorpal_mem::PodColumn::from_mapped_le(&store, bp_starts_start, bp_bytes, u32::from_le_bytes)
+        .ok()?
+    };
+    let orig_starts = if bp_run_count == 0 {
+      vorpal_mem::PodColumn::from_vec(Vec::new())
+    } else {
+      vorpal_mem::PodColumn::from_mapped_le(&store, orig_starts_start, bp_bytes, u32::from_le_bytes)
+        .ok()?
+    };
+    if bp_run_count == 0 && node_count != 0 {
+      return None;
+    }
+    if bp_run_count > 0 {
+      let bs: &[u32] = &bp_starts;
+      if bs[0] != 0 || (bs[bp_run_count - 1] as usize) >= node_count {
         return None;
       }
     }
+
+    let mut first_byte_buckets = [0u32; 257];
+    for (i, slot) in first_byte_buckets.iter_mut().enumerate() {
+      let off = buckets_start + i * 4;
+      *slot = u32::from_le_bytes(mmap[off..off + 4].try_into().ok()?);
+    }
+    if first_byte_buckets[0] != 0 || first_byte_buckets[256] as usize != token_count {
+      return None;
+    }
+    if first_byte_buckets.windows(2).any(|w| w[0] > w[1]) {
+      return None;
+    }
+
+    let sentinel_off = token_meta_start + token_count * TOKEN_META_BYTES;
+    let sentinel = u64::from_le_bytes(mmap[sentinel_off..sentinel_off + 8].try_into().ok()?) as usize;
+    if sentinel != token_strings_bytes {
+      return None;
+    }
+    if token_count > 0 {
+      let first_off =
+        u64::from_le_bytes(mmap[token_meta_start..token_meta_start + 8].try_into().ok()?) as usize;
+      if first_off != 0 {
+        return None;
+      }
+    }
+
+    let payload_len = mmap.len() - blocks_end;
     let blocks_slice = BlocksSlice(&mmap[blocks_start..blocks_end]);
     if mmap.len() <= FULL_VALIDATE_BLOCKS_MAX_BYTES {
+      let mut prev_str_off = 0usize;
+      for i in 0..token_count {
+        let at = token_meta_start + i * TOKEN_META_BYTES;
+        let str_off = u64::from_le_bytes(mmap[at..at + 8].try_into().ok()?) as usize;
+        let next_off = u64::from_le_bytes(
+          mmap[at + TOKEN_META_BYTES..at + TOKEN_META_BYTES + 8]
+            .try_into()
+            .ok()?,
+        ) as usize;
+        if str_off < prev_str_off || next_off < str_off || next_off > token_strings_bytes {
+          return None;
+        }
+        prev_str_off = next_off;
+        let block_start = u32::from_le_bytes(mmap[at + 16..at + 20].try_into().ok()?) as usize;
+        let block_count = u32::from_le_bytes(mmap[at + 20..at + 24].try_into().ok()?) as usize;
+        if block_start.checked_add(block_count)? > blocks_count {
+          return None;
+        }
+      }
       for i in 0..blocks_count {
         if (blocks_slice.at(i).payload_offset as usize) > payload_len {
           return None;
@@ -3084,36 +3253,17 @@ impl Postings {
         return None;
       }
     }
-    // Estimate effective definition count (`dl[1] > 0 || dl[2] > 0`) directly from `lengths_bp`
-    // using up to 1,024 evenly strided samples (< 0.003 ms, exact for `node_count <= 1024`).
-    let eff_doc_count = if node_count == 0 {
-      0
-    } else {
-      let stride = (node_count / 1024).max(1);
-      let mut sampled = 0u64;
-      let mut rich = 0u64;
-      let mut idx = 0usize;
-      while idx < node_count {
-        let off = HEADER_BYTES + idx * 4;
-        if mmap[off + 1] > 0 || mmap[off + 2] > 0 || mmap[off + 3] > 0 {
-          rich += 1;
-        }
-        sampled += 1;
-        idx += stride;
-      }
-      if rich == 0 {
-        doc_count.max(1)
-      } else {
-        ((rich * node_count as u64) / sampled.max(1)).clamp(1, doc_count.max(1))
-      }
-    };
     Some(Postings {
       stamp,
+      embed_root,
       store,
+      lengths_start,
       lengths_end,
+      token_meta_start,
+      token_strings_start,
+      first_byte_buckets,
       blocks_start,
       blocks_end,
-      tokens,
       bp_starts,
       orig_starts,
       doc_count,
@@ -3138,7 +3288,7 @@ impl Postings {
     }
     let raw_df = self.doc_freq(tok);
     let stem_df = light_stem_opt(tok)
-      .and_then(|st| self.tokens.get(&stem_posting_key(&st)).map(|m| m.df as u64))
+      .and_then(|st| self.token_meta(&stem_posting_key(&st)).map(|m| m.df as u64))
       .unwrap_or(0);
     let effective_df = raw_df.max(stem_df);
     let rare_df_cutoff = (self.eff_doc_count as f64).sqrt().ceil() as u64;
@@ -3180,7 +3330,7 @@ impl Postings {
 
   /// Document frequency of `token` in the posting index (0 if absent).
   pub fn doc_freq(&self, token: &str) -> u64 {
-    self.tokens.get(token).map_or(0, |m| m.df as u64)
+    self.token_meta(token).map_or(0, |m| m.df as u64)
   }
 
   /// Nonnegative Lucene IDF of `token` (0.0 if absent or `doc_count == 0`).
@@ -3231,8 +3381,8 @@ impl Postings {
     }
     let mut metas: Vec<TokenMeta> = Vec::with_capacity(query_tokens.len());
     for token in query_tokens {
-      match self.tokens.get(token) {
-        Some(&meta) => metas.push(meta),
+      match self.token_meta(token) {
+        Some(meta) => metas.push(meta),
         None => return Some(Vec::new()),
       }
     }
@@ -3471,7 +3621,7 @@ impl Postings {
           && let Some(st) = light_stem_opt(t)
         {
           let skey = stem_posting_key(&st);
-          if let Some(&smeta) = self.tokens.get(&skey) {
+          if let Some(smeta) = self.token_meta(&skey) {
             let stem_df = smeta.df as u64;
             // Scale-invariant Lavrenko & Croft (2001) 5% corpus stop-zone over effective
             // definitions: skip a secondary stem list only when the stem spans > 5% of real
@@ -3567,7 +3717,7 @@ impl Postings {
       .iter()
       .filter(|(tok, _, _, is_lit, _, _)| *is_lit && !tok.starts_with(STEM_PREFIX))
       .filter_map(|(tok, w, _, _, _, _)| {
-        self.tokens.get(tok.as_str()).map(|m| bm25_idf(self.doc_count, m.df as u64) * w)
+        self.token_meta(tok.as_str()).map(|m| bm25_idf(self.doc_count, m.df as u64) * w)
       })
       .sum();
     let rare_idf_floor = (total_lit_idf * 0.50).max(7.5);
@@ -3575,7 +3725,7 @@ impl Postings {
     for (orig_idx, (token, weight, counts_as_concept, is_literal, is_bridge, group_id)) in
       terms.iter().enumerate()
     {
-      let Some(&meta) = self.tokens.get(token.as_str()) else {
+      let Some(meta) = self.token_meta(token.as_str()) else {
         continue;
       };
       let idf = bm25_idf(self.doc_count, meta.df as u64) * *weight;
@@ -4970,7 +5120,10 @@ mod tests {
       lists.into_iter().filter(|(_, p)| !p.is_empty()).collect();
     tokens.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
-    let mut token_table = Vec::new();
+    let mut token_meta_bytes = Vec::new();
+    let mut token_strings = Vec::new();
+    let mut first_byte_counts = [0u32; 256];
+    let mut written_tokens = 0u64;
     let mut blocks = Vec::new();
     let mut payload = Vec::new();
     for (token, mut postings) in tokens {
@@ -5006,13 +5159,40 @@ mod tests {
       }
       payload.extend_from_slice(&local_payload);
       let bytes = token.as_bytes();
-      token_table.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
-      token_table.extend_from_slice(bytes);
-      token_table.extend_from_slice(&df.to_le_bytes());
-      token_table.extend_from_slice(&max_tf_score.to_le_bytes());
-      token_table.extend_from_slice(&block_start.to_le_bytes());
-      token_table.extend_from_slice(&block_count.to_le_bytes());
+      if let Some(&b0) = bytes.first() {
+        first_byte_counts[b0 as usize] += 1;
+      }
+      let str_off = token_strings.len() as u64;
+      token_strings.extend_from_slice(bytes);
+      token_meta_bytes.extend_from_slice(&str_off.to_le_bytes());
+      token_meta_bytes.extend_from_slice(&df.to_le_bytes());
+      token_meta_bytes.extend_from_slice(&max_tf_score.to_le_bytes());
+      token_meta_bytes.extend_from_slice(&block_start.to_le_bytes());
+      token_meta_bytes.extend_from_slice(&block_count.to_le_bytes());
+      written_tokens += 1;
     }
+    token_meta_bytes.extend_from_slice(&(token_strings.len() as u64).to_le_bytes());
+
+    let eff_doc_count = if node_count == 0 {
+      0u64
+    } else {
+      let rich = lengths_bp
+        .iter()
+        .filter(|dl| dl[1] > 0 || dl[2] > 0 || dl[3] > 0)
+        .count() as u64;
+      if rich == 0 {
+        doc_count.max(1)
+      } else {
+        rich.clamp(1, doc_count.max(1))
+      }
+    };
+    let mut first_byte_buckets = [0u32; 257];
+    let mut acc = 0u32;
+    for b in 0..256 {
+      first_byte_buckets[b] = acc;
+      acc += first_byte_counts[b];
+    }
+    first_byte_buckets[256] = acc;
 
     let mut out = Vec::new();
     out.extend_from_slice(MAGIC);
@@ -5020,30 +5200,42 @@ mod tests {
     out.extend_from_slice(&base_stamp.to_le_bytes());
     out.extend_from_slice(&(node_count as u64).to_le_bytes());
     out.extend_from_slice(&doc_count.to_le_bytes());
+    out.extend_from_slice(&eff_doc_count.to_le_bytes());
     for a in &avgdl_f64 {
       out.extend_from_slice(&a.to_le_bytes());
     }
-    let written_tokens = {
-      let mut c = 0u64;
-      let mut pos = 0usize;
-      while pos < token_table.len() {
-        let len = u16::from_le_bytes([token_table[pos], token_table[pos + 1]]) as usize;
-        pos += 2 + len + 16;
-        c += 1;
-      }
-      c
-    };
     out.extend_from_slice(&written_tokens.to_le_bytes());
+    out.extend_from_slice(&(token_strings.len() as u64).to_le_bytes());
+    out.extend_from_slice(&(bp_runs.len() as u64).to_le_bytes());
+    out.extend_from_slice(&(blocks.len() as u64).to_le_bytes());
+    let root_bytes = embed_root.as_bytes();
+    out.extend_from_slice(&(root_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(root_bytes);
+    while out.len() & 7 != 0 {
+      out.push(0);
+    }
     for lens in &lengths_bp {
       out.extend_from_slice(lens);
     }
-    out.extend_from_slice(&(bp_runs.len() as u64).to_le_bytes());
-    for &(s, l) in &bp_runs {
-      out.extend_from_slice(&s.to_le_bytes());
-      out.extend_from_slice(&l.to_le_bytes());
+    let mut bp_acc = 0u32;
+    for &(_, l) in &bp_runs {
+      out.extend_from_slice(&bp_acc.to_le_bytes());
+      bp_acc += l;
     }
-    out.extend_from_slice(&token_table);
-    out.extend_from_slice(&(blocks.len() as u64).to_le_bytes());
+    for &(s, _) in &bp_runs {
+      out.extend_from_slice(&s.to_le_bytes());
+    }
+    for &b in &first_byte_buckets {
+      out.extend_from_slice(&b.to_le_bytes());
+    }
+    while out.len() & 7 != 0 {
+      out.push(0);
+    }
+    out.extend_from_slice(&token_meta_bytes);
+    out.extend_from_slice(&token_strings);
+    while out.len() & 7 != 0 {
+      out.push(0);
+    }
     for b in &blocks {
       out.extend_from_slice(&b.max_doc_id.to_le_bytes());
       out.extend_from_slice(&b.max_block_tf.to_le_bytes());
@@ -5493,5 +5685,81 @@ mod tests {
       state_toks.is_empty(),
       "Struct must NOT inherit REFERENCES tokens: {state_toks:?}"
     );
+  }
+
+  #[test]
+  fn postings_v10_zero_copy_roundtrips_embed_root_and_rejects_corruption() {
+    use vorpal_kg::{KgWriter, NodeDef, SymbolKind};
+    let dir = std::env::temp_dir().join(format!(
+      "vorpal-postings-v10-test-{}-{}",
+      std::process::id(),
+      std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut w = KgWriter::new();
+    for (name, path) in [
+      ("parse_socket_buffer", "/repo/src/net/skb.c"),
+      ("alloc_socket_buffer", "/repo/src/net/alloc.c"),
+      ("flush_writeback_pages", "/repo/src/mm/writeback.c"),
+      ("alloc_page_table", "/repo/src/mm/pgtable.c"),
+    ] {
+      w.define(NodeDef {
+        kind: SymbolKind::File,
+        name: path,
+        entity_path: "",
+        path,
+        signature: "",
+        exported: true,
+        content_hash: 1,
+        span: (0, 100),
+      });
+      w.define(NodeDef {
+        kind: SymbolKind::Function,
+        name,
+        entity_path: name,
+        path,
+        signature: name,
+        exported: true,
+        content_hash: 1,
+        span: (0, 50),
+      });
+    }
+    let kg = w.seal();
+    let stamp = 0xDEAD_BEEF_1234_5678u64;
+    build_postings(&kg, &dir, stamp, None).expect("build v10 postings");
+
+    let loaded = Postings::load(&dir).expect("load v10 postings");
+    assert_eq!(loaded.stamp(), stamp);
+    assert_eq!(loaded.embed_root(), "/repo/src/");
+    assert!(loaded.doc_count() >= 3);
+    assert!(loaded.doc_freq("socket") >= 2);
+    assert!(loaded.doc_freq("buffer") >= 2);
+    assert_eq!(loaded.doc_freq("nonexistent_token_xyz"), 0);
+    // Stem key (`\x01` prefix, first byte = 1) must look up cleanly via the 256-bucket index.
+    let stem_key = stem_posting_key(&light_stem_opt("pages").expect("pages stems"));
+    assert!(
+      loaded.doc_freq(&stem_key) >= 1,
+      "stem key {stem_key:?} must resolve through first-byte bucket binary search"
+    );
+    let cands = loaded
+      .candidates(&["buffer".to_string(), "socket".to_string()])
+      .expect("candidates");
+    assert_eq!(cands.len(), 2);
+
+    // Corrupting version or truncating the file must cleanly return None.
+    let path = dir.join("postings.bin");
+    let orig = std::fs::read(&path).unwrap();
+    let mut bad_ver = orig.clone();
+    bad_ver[4..8].copy_from_slice(&9u32.to_le_bytes());
+    std::fs::write(&path, &bad_ver).unwrap();
+    assert!(Postings::load(&dir).is_none(), "stale v9 version must be rejected");
+
+    std::fs::write(&path, &orig[..HEADER_BYTES / 2]).unwrap();
+    assert!(Postings::load(&dir).is_none(), "truncated header must be rejected");
+
+    let _ = std::fs::remove_dir_all(&dir);
   }
 }

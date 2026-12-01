@@ -298,7 +298,8 @@ impl CodeEncoder {
     }
     let tokenizer_bytes = std::fs::read(model_dir.join("tokenizer.json"))
       .map_err(|e| format!("tokenizer.json: {e}"))?;
-    let tokenizer = tokenizer::WordPiece::from_tokenizer_json(&tokenizer_bytes)?;
+    let tok_digest = xxhash_rust::xxh3::xxh3_128(&tokenizer_bytes);
+    let tokenizer = tokenizer::WordPiece::open_cached(model_dir, &tokenizer_bytes, tok_digest)?;
     let weights_path = model_dir.join("model.safetensors");
     let weights = safetensors::SafeTensors::open(&weights_path)?;
     let identity = {
@@ -306,10 +307,10 @@ impl CodeEncoder {
       // shapes, offsets) + file length + config + tokenizer bytes — everything
       // that decides WHAT this forward computes short of the weight values
       // themselves (whose full digest is build-time evidence, see
-      // `weights_content_digest`). Cheap enough for every open.
+      // `weights_content_digest`). Reuses the mapped safetensors header directly.
       let mut hasher = xxhash_rust::xxh3::Xxh3::new();
-      let (header, file_len) = safetensors::header_bytes(&weights_path)?;
-      hasher.update(&header);
+      let (header, file_len) = weights.header_slice();
+      hasher.update(header);
       hasher.update(&file_len.to_le_bytes());
       hasher.update(&config_bytes);
       hasher.update(&tokenizer_bytes);
@@ -338,7 +339,7 @@ impl CodeEncoder {
     // (header-only check — zero bulk data-page faults and zero 548 MB F32 upconversion!).
     encoder.validate_tensors()?;
     if encoder.weights.is_f16() {
-      encoder.small_f32 = Some(encoder.decode_small_f32_weights()?);
+      encoder.small_f32 = Some(encoder.load_or_decode_small_f32_weights()?);
     }
     Ok(encoder)
   }
@@ -385,6 +386,95 @@ impl CodeEncoder {
         .check_matrix(&format!("{prefix}mlp.fc2.weight"), self.dim, self.inner)?;
     }
     Ok(())
+  }
+
+  /// Load the tiny F32 LayerNorm / `token_type_embeddings` vectors (~156 KB) from the
+  /// sibling cache (`model.vorpal.smallf32.v1.bin`, 1 sequential read instead of 51 scattered
+  /// page faults across the 261 MB F16 `model.safetensors`), decoding and caching on miss.
+  fn load_or_decode_small_f32_weights(&self) -> Result<SmallEncoderWeights, String> {
+    const MAGIC: &[u8; 4] = b"VSMF";
+    const VERSION: u32 = 1;
+    const HEADER: usize = 32;
+    let vec_count = 3usize.saturating_add(self.layers.saturating_mul(4));
+    let payload_bytes = vec_count
+      .checked_mul(self.dim)
+      .and_then(|n| n.checked_mul(4))
+      .ok_or_else(|| "encoder: small_f32 size overflow".to_string())?;
+    let expected_len = HEADER
+      .checked_add(payload_bytes)
+      .and_then(|n| n.checked_add(16))
+      .ok_or_else(|| "encoder: small_f32 file size overflow".to_string())?;
+    let cache_path = self.weights_path.with_file_name("model.vorpal.smallf32.v1.bin");
+    if let Ok(bytes) = std::fs::read(&cache_path)
+      && bytes.len() == expected_len
+      && &bytes[0..4] == MAGIC
+      && u32::from_le_bytes(bytes[4..8].try_into().unwrap_or([0; 4])) == VERSION
+      && u128::from_le_bytes(bytes[8..24].try_into().unwrap_or([0; 16])) == self.identity
+      && u32::from_le_bytes(bytes[24..28].try_into().unwrap_or([0; 4])) as usize == self.dim
+      && u32::from_le_bytes(bytes[28..32].try_into().unwrap_or([0; 4])) as usize == self.layers
+    {
+      let body_len = bytes.len() - 16;
+      let stored = u128::from_le_bytes(bytes[body_len..].try_into().unwrap_or([0; 16]));
+      if xxhash_rust::xxh3::xxh3_128(&bytes[..body_len]) == stored {
+        let mut cursor = HEADER;
+        let stride = self.dim * 4;
+        let mut take_vec = || -> Vec<f32> {
+          let slice = &bytes[cursor..cursor + stride];
+          cursor += stride;
+          slice
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+        };
+        let token_type_row0 = take_vec();
+        let emb_ln_weight = take_vec();
+        let emb_ln_bias = take_vec();
+        let mut layers = Vec::with_capacity(self.layers);
+        for _ in 0..self.layers {
+          layers.push(SmallLayerNorms {
+            norm1_weight: take_vec(),
+            norm1_bias: take_vec(),
+            norm2_weight: take_vec(),
+            norm2_bias: take_vec(),
+          });
+        }
+        return Ok(SmallEncoderWeights {
+          token_type_row0,
+          emb_ln_weight,
+          emb_ln_bias,
+          layers,
+        });
+      }
+    }
+    let decoded = self.decode_small_f32_weights()?;
+    // Best-effort atomic sibling cache write; read-only model dirs stay silently functional.
+    let mut out = Vec::with_capacity(expected_len);
+    out.extend_from_slice(MAGIC);
+    out.extend_from_slice(&VERSION.to_le_bytes());
+    out.extend_from_slice(&self.identity.to_le_bytes());
+    out.extend_from_slice(&(self.dim as u32).to_le_bytes());
+    out.extend_from_slice(&(self.layers as u32).to_le_bytes());
+    let mut push_vec = |v: &[f32]| {
+      for &x in v {
+        out.extend_from_slice(&x.to_le_bytes());
+      }
+    };
+    push_vec(&decoded.token_type_row0);
+    push_vec(&decoded.emb_ln_weight);
+    push_vec(&decoded.emb_ln_bias);
+    for layer in &decoded.layers {
+      push_vec(&layer.norm1_weight);
+      push_vec(&layer.norm1_bias);
+      push_vec(&layer.norm2_weight);
+      push_vec(&layer.norm2_bias);
+    }
+    let checksum = xxhash_rust::xxh3::xxh3_128(&out);
+    out.extend_from_slice(&checksum.to_le_bytes());
+    let tmp = cache_path.with_extension(format!("tmp.{}", std::process::id()));
+    if std::fs::write(&tmp, &out).is_ok() && std::fs::rename(&tmp, &cache_path).is_err() {
+      let _ = std::fs::remove_file(&tmp);
+    }
+    Ok(decoded)
   }
 
   /// Decode only the tiny LayerNorm and `token_type_embeddings` row-0 vectors (~153 KB
@@ -517,6 +607,20 @@ impl CodeEncoder {
   /// Bytes the int8 projections hold once built (0 before the first `Int8` embed).
   pub fn int8_bytes(&self) -> usize {
     self.int8.get().and_then(|r| r.as_ref().ok()).map_or(0, |layers| layers.iter().map(Int8Layer::bytes).sum())
+  }
+
+  /// Pre-map the active query-time weight cache (`model.vorpal.q8.<isa>.bin`) and trigger
+  /// non-blocking OS readahead (`MADV_WILLNEED`) so the daemon's first query doesn't pay
+  /// serialized page-fault latency across all 12 layers. No-op when the cache file is absent
+  /// (never triggers expensive live quantization on a background prewarm thread).
+  pub fn prewarm_query_weights(&self) {
+    if self.query_gemm_path() == GemmPath::Int8 {
+      gemm_i8::prewarm_query_pool();
+      let cache_path = self.weights_path.with_file_name(gemm_i8::int8_cache_filename());
+      if cache_path.is_file() {
+        let _ = self.int8_layers();
+      }
+    }
   }
 
   /// Whether the underlying `model.safetensors` is F16 (kept zero-copy mmap'd).
@@ -1083,8 +1187,20 @@ impl CodeEncoder {
   ) -> Result<PartialForward, String> {
     let sequences = self.tokenize_batch(texts);
     let borrowed: Vec<&[u32]> = sequences.iter().map(Vec::as_slice).collect();
+    self.embed_batch_prefix_tokens(&borrowed, stop_layer, path)
+  }
+
+  /// Run Layers `0..stop_layer` directly on pre-tokenized `sequences` (avoiding redundant
+  /// re-tokenization when the caller already capped token counts) and return a
+  /// [`PartialForward`] with L2-normalized `intermediate_cls` vectors.
+  pub fn embed_batch_prefix_tokens(
+    &self,
+    sequences: &[&[u32]],
+    stop_layer: usize,
+    path: GemmPath<'_>,
+  ) -> Result<PartialForward, String> {
     let weights = self.weights_for_path(path)?;
-    let mut partial = forward::forward_batch_prefix(&weights, &borrowed, stop_layer, path)?;
+    let mut partial = forward::forward_batch_prefix(&weights, sequences, stop_layer, path)?;
     for row in &mut partial.intermediate_cls {
       l2_normalize(row);
     }

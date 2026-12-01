@@ -6713,3 +6713,56 @@ weights packed once into the zero-copy mmap Int8 cache).
 - **Determinism & MCP gates:** `scratch_a == scratch_b` (18/18 files SHA-256 identical) and
   `incremental == scratch` (17/17 files SHA-256 identical); MCP `tools/list` = `11,965 B`
   (`< 12,000 B`).
+
+## 2026-11-30 — First-Search Latency Pass (`postings.bin` v10 + Zero-Copy Open + Parallel Channels + GAR Hub Guard)
+
+Measured 2026-11-30 on `main` (post-`24d2709` Wave-3/4 merge + first-search latency pass)
+with separate full-LTO release builds (`cargo build --release -p vorpal` then
+`cargo build --release -p xtask`). Key changes: `postings.bin` v10 zero-copy mmap open
+(persisting `embed_root`, exact `eff_doc_count`, 257-bucket prefix index, and fixed-stride
+token table — zero per-token heap allocations, cutting Linux daemon RSS by ~1 GB),
+single-parse `NodesToc` O(1) `segment_stamp` and `file_run_by_key`, checksummed
+`trigrams/folds.bin` fast open, zero-copy `tokenizer.vorpal.v1.bin` + `model.vorpal.smallf32.v1.bin`
+sibling caches, sorted `ann.distill` binary search, lazy `vocab_dense` / `exit_state`,
+singleflight `cached_searcher` + MCP `initialize` prewarm, bit-identical parallel channel
+overlap (`rayon::join`), heterogeneous-CPU small-M `QUERY_POOL` + dynamic `4×` work-stealing
+in `gemm_i8`, and inverse-hubness GAR seed guard + bounded un-distilled verification frontier.
+
+### Retrieval quality (`NDCG@10 / MRR / Recall@5`, `cargo xtask searcheval`)
+
+| Corpus (queries) | Default | + learned tier | + encoder (pre-fill) | + encoder (dense filled) |
+|---|---:|---:|---:|---:|
+| Linux kernel (57) | 0.686 / 0.716 / 0.684 | 0.692 / 0.713 / 0.687 | 0.709 / 0.736 / 0.702 | **0.721 / 0.745 / 0.731** |
+| CPython (56) | 0.651 / 0.634 / 0.652 | 0.688 / 0.675 / 0.688 | 0.746 / 0.742 / 0.804 | **0.769 / 0.778 / 0.821** |
+| This repo (55) | 0.779 / 0.763 / 0.855 | 0.773 / 0.765 / 0.827 | **0.806 / 0.800 / 0.900** | 0.798 / 0.792 / 0.864 |
+
+- Shallow-clone CI gate (`evals/searcheval_ci.sh`, CPython default): **`0.649 / 0.631 / 0.652`**
+  (up from `0.648 / 0.630 / 0.643`; mean query latency `5.8 ms → 3.39 ms`).
+
+### Indexing, warm, first-search & steady-state daemon latency, Peak RSS, and disk footprint
+
+| Corpus · tier | Cold index | Index RSS | Warm | Disk | Search med / p95 / first | Graph med | Daemon RSS |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Linux · default | 35.4 s | 3.11 GB | 145.6 s | 8.82 GB | 5.7 / 36.3 / **20.6 ms** (7.9×) | 0.23 ms | **1.00 GB** (2.0×) |
+| Linux · learned | 23.3 s | 3.18 GB | 197.9 s | 9.39 GB | 6.9 / 38.3 / **22.6 ms** (7.1×) | 0.31 ms | **0.62 GB** (2.6×) |
+| Linux · learned + encoder | 24.5 s | 3.19 GB | 596.1 s | 10.23 GB | 9.5 / 216.9 (37.7 warm) / **199.2 ms** cold (**32.0 ms** warm) | 0.18 ms | **1.09 GB** (0.98 warm) |
+| CPython · default | 1.39 s | 0.89 GB | 3.0 s | 266 MB | 1.3 / 3.7 / **7.7 ms** (4.5×) | 0.19 ms | **132 MB** |
+| CPython · learned | 1.05 s | 0.86 GB | 4.9 s | 383 MB | 1.3 / 3.5 / **6.7 ms** (3.7×) | 0.22 ms | **102 MB** |
+| CPython · learned + encoder | 1.36 s | 0.88 GB | 333.4 s | 457 MB | 2.4 / 58.7 (11.0 warm) / **162.5 ms** cold (**22.2 ms** warm) | 0.19 ms | **330 MB** (278 warm) |
+| This repo · default | 9.76 s | 5.30 GB | 1.2 s | 923 MB | 1.0 / 1.4 / **3.7 ms** (3.5×) | 0.12 ms | **81 MB** |
+| This repo · learned | 9.79 s | 5.35 GB | 2.9 s | 974 MB | 1.2 / 1.6 / **4.4 ms** (3.6×) | 0.13 ms | **81 MB** |
+| This repo · learned + encoder | 10.01 s | 5.33 GB | 95.3 s | 997 MB | 1.8 / 67.6 (11.6 warm) / **120.5 ms** cold (**19.1 ms** warm) | 0.16 ms | **262 MB** (231 warm) |
+
+- **One-shot CLI (`vorpal search`, warm page cache):** Linux **`33.6 ms`** (down from `160 ms`,
+  **4.8×**), CPython **`14.1 ms`** (down from `70 ms`, **5.0×**), this repo **`9.0 ms`** (down
+  from `20 ms`, **2.2×**).
+- **GAR hub-seed guard (`mutex lock acquire` on Linux):** Stage-1 + GAR dropped from
+  `1,400 ms` (`17,565` faults scanning 30K callers of `mutex_lock`) to `193 ms` (**7.3×**),
+  while Linux dense Recall@5 rose `+0.009` (`0.722 → 0.731`) and Vorpal/CPython stayed
+  `+0.0000` bit-identical.
+- **Graph completeness checks:** Linux `graph callees vfs_read` returns all 7 callees
+  (`unlikely`, `rw_verify_area`, `new_sync_read`, `access_ok`, `add_rchar`, `inc_syscr`,
+  `fsnotify_access`); this repo `graph reachable run_install` reaches `claude_desktop_config`.
+- **Determinism & MCP gates:** `scratch_a == scratch_b` (124/124 files SHA-256 identical) and
+  `incremental == scratch` (124/124 files SHA-256 identical); MCP `tools/list` = `11,966 B`
+  (`< 12,000 B`).
