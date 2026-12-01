@@ -7741,7 +7741,14 @@ fn is_name_superset(kg: &Kg, id: u64, q_toks: &[String]) -> bool {
     return false;
   };
   let name_toks = vorpal_ann::tokenize(view.name);
-  q_toks.iter().all(|qt| name_toks.iter().any(|nt| nt == qt))
+  q_toks.iter().all(|qt| {
+    name_toks.iter().any(|nt| nt == qt)
+      || name_toks.windows(2).any(|w| {
+        w[0].len() + w[1].len() == qt.len()
+          && qt.starts_with(w[0].as_str())
+          && qt.ends_with(w[1].as_str())
+      })
+  })
 }
 
 /// Leading prefix of `fused` containing name-superset hits (`|Q| >= 1`).
@@ -16696,6 +16703,48 @@ pub fn detached_a(x: u32) -> u32 { x + 1 }
     assert!((zs[1] - 1.0).abs() < 1e-12);
     assert!((zs[2] - (-1_015.0 / 5.0)).abs() < 1e-9);
     assert_eq!(zs[3], -3.0);
+  }
+
+  #[test]
+  fn is_name_superset_matches_camel_case_compound_joins() {
+    use super::is_name_superset;
+    use vorpal_kg::{KgWriter, NodeDef, SymbolKind};
+    let mut w = KgWriter::new();
+    let camel = w.define(NodeDef {
+      kind: SymbolKind::Function,
+      name: "PyObject_RichCompare",
+      entity_path: "PyObject_RichCompare",
+      path: "Objects/object.c",
+      signature: "PyObject *PyObject_RichCompare(PyObject *v, PyObject *w, int op)",
+      exported: true,
+      content_hash: 1,
+      span: (0, 10),
+    });
+    let snake = w.define(NodeDef {
+      kind: SymbolKind::Function,
+      name: "slot_tp_richcompare",
+      entity_path: "slot_tp_richcompare",
+      path: "Objects/typeobject.c",
+      signature: "static PyObject *slot_tp_richcompare(PyObject *self)",
+      exported: false,
+      content_hash: 2,
+      span: (0, 10),
+    });
+    let other = w.define(NodeDef {
+      kind: SymbolKind::Function,
+      name: "compare_strings",
+      entity_path: "compare_strings",
+      path: "Objects/unicodeobject.c",
+      signature: "int compare_strings(void)",
+      exported: false,
+      content_hash: 3,
+      span: (0, 10),
+    });
+    let kg = w.seal();
+    let q = vorpal_ann::tokenize("richcompare");
+    assert!(is_name_superset(&kg, camel.raw(), &q));
+    assert!(is_name_superset(&kg, snake.raw(), &q));
+    assert!(!is_name_superset(&kg, other.raw(), &q));
   }
 
   #[test]

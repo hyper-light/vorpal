@@ -6664,3 +6664,52 @@ Per question (warm medians; refused counts denied shell calls over all 5 runs):
 - **Cold-prefix costs (first run per model × arm × corpus):** Opus grep `$0.170–0.203`, MCP
   `$0.082–0.108`, CLI `$0.073–0.104`; Sonnet grep `$0.082–0.086`, MCP `$0.039–0.054`, CLI
   `$0.036–0.085`.
+
+## 2026-11-30 — BM25F v9 + Self-Calibration + Filtered Vamana + Learned v5 & `perf/index-10x` Merge
+
+Measured 2026-11-30 on `main` (`456c189` + Stage-6 camelCase `is_name_superset` fix) with
+separate release builds (`cargo build --release -p vorpal` then `cargo build --release -p xtask`).
+Corpora: Linux kernel at `1590cf032971` (8.9 M defs, 57 queries), CPython at `b86a41cbf63`
+(163 K defs, 56 queries), and this repository at `456c189` (85 K defs, 55 queries). Dense
+budget caps: `10m` (Vorpal, CPython — complete fill) and `5m` (Linux — partial fill +
+`ann.distill` + Starling 2-bit RaBitQ+ `ann.dense.graph`). All runs 100 % CPU (`f16`
+weights packed once into the zero-copy mmap Int8 cache).
+
+### Retrieval quality (`NDCG@10 / MRR / Recall@5`, `cargo xtask searcheval`)
+
+| Corpus (queries) | Default | + learned tier | + encoder (pre-fill) | + encoder (dense filled) |
+|---|---:|---:|---:|---:|
+| Linux kernel (57) | 0.693 / 0.722 / 0.696 | 0.694 / 0.718 / 0.678 | 0.706 / 0.740 / 0.702 | **0.725 / 0.758 / 0.722** |
+| CPython (56) | 0.642 / 0.634 / 0.661 | 0.678 / 0.657 / 0.696 | 0.704 / 0.685 / 0.741 | **0.761 / 0.765 / 0.777** |
+| This repo (55) | 0.764 / 0.743 / 0.845 | 0.778 / 0.766 / 0.845 | **0.811 / 0.806 / 0.882** | 0.801 / 0.797 / 0.864 |
+
+- Shallow-clone CI gate (`evals/searcheval_ci.sh`, CPython default): `0.648 / 0.630 / 0.643`
+  (mean query latency `5.8 ms`).
+- Per-corpus BM25F self-calibration (`ann.bm25.calib`, sequential 1D-validated coordinate
+  search on 128 fit + 128 val zero-leakage probes): learned `(w_anchor, centrality_lambda)`
+  of `(1.00, 1.00)` on this repo, `(0.00, 0.75)` on CPython, and `(0.00, 1.00)` on Linux.
+
+### Indexing, warm, daemon latency, Peak RSS, and disk footprint
+
+| Corpus · tier | Cold index | Index RSS | Warm | Disk | Search med / p95 / first | Graph med | Daemon RSS |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Linux · default | 23.3 s | 3.00 GB | 197.9 s | 8.55 GB | 9.9 / 40 / 163 ms | 0.28 ms | 2.02 GB |
+| Linux · learned | 17.6 s | 3.09 GB | 190.3 s | 9.10 GB | 9.1 / 43 / 161 ms | 0.29 ms | 1.62 GB |
+| Linux · learned + encoder | 32.8 s | 3.08 GB | 753.0 s | 9.88 GB | 16.6 / 431 / 332 ms | 0.27 ms | 2.04 GB |
+| CPython · default | 1.64 s | 0.88 GB | 7.4 s | 254 MB | 4.5 / 12 / 35 ms | 1.10 ms | 155 MB |
+| CPython · learned | 4.91 s | 0.86 GB | 10.8 s | 368 MB | 2.9 / 7.9 / 25 ms | 0.47 ms | 129 MB |
+| CPython · learned + encoder | 1.80 s | 0.90 GB | 438.5 s | 434 MB | 13.4 / 250 / 150 ms | 0.43 ms | 331 MB |
+| This repo · default | 15.1 s | 5.15 GB | 2.4 s | 890 MB | 1.9 / 2.2 / 13 ms | 0.32 ms | 94 MB |
+| This repo · learned | 14.7 s | 5.15 GB | 6.4 s | 939 MB | 2.5 / 3.9 / 16 ms | 0.32 ms | 94 MB |
+| This repo · learned + encoder | 18.2 s | 5.38 GB | 161.9 s | 958 MB | 5.1 / 422 / 562 ms | 0.36 ms | 276 MB |
+
+- **One-shot CLI (`vorpal search`, warm page cache):** Linux `0.16 s`, CPython `0.07 s`,
+  this repo `0.02 s`. Warm `searcheval` mean (`k = 25`, `learned-f16` dense): Linux
+  `44.4 ms`, CPython `30.6 ms`, this repo `45.2 ms`.
+- **Graph completeness checks:** Linux `graph callees vfs_read` returns all 7 callees
+  (`unlikely`, `rw_verify_area`, `new_sync_read`, `access_ok`, `add_rchar`, `inc_syscr`,
+  `fsnotify_access`); this repo `graph reachable run_install` reaches `claude_desktop_config`
+  at depth 2 via `targets`.
+- **Determinism & MCP gates:** `scratch_a == scratch_b` (18/18 files SHA-256 identical) and
+  `incremental == scratch` (17/17 files SHA-256 identical); MCP `tools/list` = `11,965 B`
+  (`< 12,000 B`).
