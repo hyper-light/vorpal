@@ -2184,11 +2184,14 @@ pub(crate) fn embedding_root(kg: &Kg) -> String {
     match &mut root {
       None => root = Some(path.to_string()),
       Some(prefix) => {
-        let common = prefix
+        let mut common = prefix
           .bytes()
           .zip(path.bytes())
           .take_while(|(a, b)| a == b)
           .count();
+        while common > 0 && !prefix.is_char_boundary(common) {
+          common -= 1;
+        }
         prefix.truncate(common);
       }
     }
@@ -4525,11 +4528,14 @@ fn ensure_ann(
     } else {
       sketch::SketchSidecar::build(&kg, index_dir, current).ok()
     };
-    if !abbrev::is_fresh(index_dir, current) {
-      abbrev::AbbrevTable::build(&kg, index_dir, current, sketch.as_ref())?;
-    }
+    let abbrev_heal = if abbrev::is_fresh(index_dir, current) {
+      Ok(())
+    } else {
+      abbrev::AbbrevTable::build(&kg, index_dir, current, sketch.as_ref()).map(drop)
+    };
     // The vector tier is current, but the lexical tier heals independently (it can be
-    // missing on indexes warmed by older builds, or after a partial cleanup).
+    // missing on indexes warmed by older builds, or after a partial cleanup) — including
+    // when the abbreviation heal failed, whose error is reported once postings are current.
     if !postings::postings_are_fresh(index_dir, current) {
       postings::build_postings(&kg, index_dir, current, sketch.as_ref())?;
     }
@@ -4538,6 +4544,7 @@ fn ensure_ann(
       return Ok(WarmOutcome::Cancelled);
     }
     ensure_bm25_calib(index_dir, &kg, current, sketch.as_ref())?;
+    abbrev_heal?;
     if cancelled() {
       return Ok(WarmOutcome::Cancelled);
     }
@@ -16693,6 +16700,45 @@ pub fn detached_a(x: u32) -> u32 { x + 1 }
   }
 
   #[test]
+  fn fresh_ann_heals_postings_even_when_the_abbreviation_heal_fails() {
+    use std::fs;
+    unsafe { std::env::set_var("VORPAL_NO_AUTOWARM", "1") };
+    let base = std::env::temp_dir().join(format!("vorpal-fresh-ann-heal-{}", std::process::id()));
+    let src = base.join("src");
+    let out = base.join("index");
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&src).unwrap();
+    for i in 0..12 {
+      fs::write(
+        src.join(format!("m{i}.rs")),
+        format!("pub fn alpha_{i}() -> u32 {{ {i} }}\npub fn beta_{i}() -> u32 {{ {i} }}\n"),
+      )
+      .unwrap();
+    }
+    crate::build_index(&src, &out).unwrap();
+    crate::warm_ann(&out).unwrap();
+    let gen_dir = crate::resolve_index_dir(&out);
+    let stamp = crate::stamp_of(&vorpal_kg::Kg::load(&gen_dir).unwrap());
+    fs::remove_file(gen_dir.join("postings.bin")).unwrap();
+    fs::remove_file(gen_dir.join("abbrev.bin")).unwrap();
+    fs::create_dir_all(gen_dir.join("abbrev.bin").join("obstacle")).unwrap();
+
+    assert!(
+      crate::warm_ann(&out).is_err(),
+      "the abbreviation heal cannot persist over a directory"
+    );
+    assert!(
+      crate::postings::postings_are_fresh(&gen_dir, stamp),
+      "postings must heal although the abbreviation heal failed"
+    );
+
+    fs::remove_dir_all(gen_dir.join("abbrev.bin")).unwrap();
+    crate::warm_ann(&out).unwrap();
+    assert!(crate::abbrev::is_fresh(&gen_dir, stamp));
+    let _ = fs::remove_dir_all(&base);
+  }
+
+  #[test]
   fn zscore_values_masked_normalizes_strictly_over_masked_subset() {
     use super::zscore_values_masked;
     // Masked head [10.0, 20.0] has mean=15.0, std=5.0 regardless of extreme unverified tail values.
@@ -16789,5 +16835,45 @@ pub fn detached_a(x: u32) -> u32 { x + 1 }
     );
 
     let _ = fs::remove_dir_all(&base);
+  }
+
+  #[test]
+  fn embedding_root_handles_shared_multibyte_utf8_prefix() {
+    let mut writer = vorpal_kg::KgWriter::new();
+    for path in [
+      "/repo/src/caf\u{e9}.rs",
+      "/repo/src/caf\u{e8}.rs",
+      "/repo/src/\u{1f600}.rs",
+      "/repo/src/\u{1f601}.rs",
+    ] {
+      writer.define(vorpal_kg::NodeDef {
+        kind: vorpal_kg::SymbolKind::File,
+        name: path,
+        entity_path: "",
+        path,
+        signature: "",
+        exported: true,
+        content_hash: 1,
+        span: (0, 0),
+      });
+    }
+    let kg = writer.seal();
+    assert_eq!(crate::embedding_root(&kg), "/repo/src/");
+
+    let mut dir_writer = vorpal_kg::KgWriter::new();
+    for path in ["/repo/caf\u{e9}/a.rs", "/repo/caf\u{e8}/b.rs"] {
+      dir_writer.define(vorpal_kg::NodeDef {
+        kind: vorpal_kg::SymbolKind::File,
+        name: path,
+        entity_path: "",
+        path,
+        signature: "",
+        exported: true,
+        content_hash: 2,
+        span: (0, 0),
+      });
+    }
+    let dir_kg = dir_writer.seal();
+    assert_eq!(crate::embedding_root(&dir_kg), "/repo/");
   }
 }
