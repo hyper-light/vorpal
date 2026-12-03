@@ -9,6 +9,7 @@ rule:
         field: name
         pattern: $NAME
 name: '$NAME'
+transparent: true
 ---
 id: julia-function
 language: Julia

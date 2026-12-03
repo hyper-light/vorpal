@@ -14,7 +14,7 @@
 //!    quoted string literals inside the definition's bounded source span (first 4 KiB).
 //!
 //! Layout (`sketch.bin`, little-endian, deterministic, atomic tmp+rename):
-//!   `[VSKT][version u32 = 1][stamp u64][node_count u64]`
+//!   `[VSKT][version u32 = 9][stamp u64][node_count u64]`
 //!   `doc_offsets: (node_count + 1) × u32`
 //!   `sketch_offsets: (node_count + 1) × u32`
 //!   `doc_blob: u8 × doc_offsets[node_count]`
@@ -117,7 +117,7 @@ pub(crate) fn for_each_token(text: &str, _scratch: &mut String, emit: impl FnMut
 }
 
 const MAGIC: &[u8; 4] = b"VSKT";
-pub(crate) const VERSION: u32 = 7;
+pub(crate) const VERSION: u32 = 9;
 const FILE_NAME: &str = "sketch.bin";
 const HEADER_BYTES: usize = 24;
 
@@ -150,6 +150,12 @@ const MAX_TYPE_REFS: usize = 4;
 const MAX_BODY_COMMENT_TOKENS: usize = 8;
 /// Maximum bytes scanned inside a definition body for in-body comments.
 const MAX_BODY_COMMENT_SCAN_BYTES: usize = 12_288;
+/// Maximum bytes scanned inside a callable body (after the signature head) for compound
+/// domain identifiers.
+const MAX_BODY_IDENT_SCAN_BYTES: usize = 2048;
+/// Maximum Pass-1 candidate compound body identifiers retained per callable before corpus
+/// `sqrt(callables)` hub filtering and rarest-first selection.
+const MAX_BODY_IDENT_CANDIDATES: usize = 12;
 /// Maximum distinct string-literal tokens retained per definition.
 const MAX_STRING_TOKENS: usize = 6;
 /// Maximum bytes scanned inside a single definition body for string literals / docstrings.
@@ -198,6 +204,12 @@ pub(crate) fn is_test_path(path: &str) -> bool {
     || ends_with_ascii_ci(last, ".spec.ts")
     || ends_with_ascii_ci(last, ".spec.js")
     || ends_with_ascii_ci(last, "test.java")
+    || ends_with_ascii_ci(last, "_test.rb")
+    || ends_with_ascii_ci(last, "_spec.rb")
+    || ends_with_ascii_ci(last, "_test.exs")
+    || ends_with_ascii_ci(last, "_test.swift")
+    || ends_with_ascii_ci(last, "tests.swift")
+    || ends_with_ascii_ci(last, "test.kt")
 }
 
 /// Extract the first docstring or leading inline body comment inside a definition span:
@@ -557,6 +569,101 @@ fn parse_param_doc_line(line: &str) -> Option<&str> {
   None
 }
 
+/// Whether `line` is a language-agnostic comment pragma, linter/formatter directive, RDoc
+/// visibility/markup directive, or pure decorative divider line (never domain prose).
+fn is_doc_pragma_or_directive(line: &str) -> bool {
+  let t = line.trim();
+  if t.is_empty() {
+    return false;
+  }
+  if t.len() >= 3
+    && t
+      .bytes()
+      .all(|b| matches!(b, b'-' | b'=' | b'*' | b'#' | b'_' | b'~'))
+  {
+    return true;
+  }
+  let lower = t.to_ascii_lowercase();
+  let s = lower.as_str();
+  if let Some(rest) = s.strip_prefix("typed:") {
+    return matches!(rest.trim(), "ignore" | "false" | "true" | "strict" | "strong");
+  }
+  if let Some(rest) = s.strip_prefix("coding:").or_else(|| s.strip_prefix("encoding:")) {
+    let tok = rest.trim().trim_end_matches("-*-").trim();
+    return !tok.is_empty()
+      && tok.len() <= 32
+      && tok
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+  }
+  const RDOC_DIRECTIVES: [&str; 11] = [
+    ":nodoc:",
+    ":markup:",
+    ":call-seq:",
+    ":yields:",
+    ":category:",
+    ":doc:",
+    ":stopdoc:",
+    ":startdoc:",
+    ":method:",
+    ":singleton-method:",
+    ":include:",
+  ];
+  if RDOC_DIRECTIVES
+    .iter()
+    .any(|&d| s == d || s.strip_prefix(d).is_some_and(|r| r.starts_with(char::is_whitespace)))
+  {
+    return true;
+  }
+  s.starts_with("frozen_string_literal:")
+    || s.starts_with("rubocop:")
+    || (s.starts_with("-*-")
+      && (s.contains("coding:")
+        || s.contains("encoding:")
+        || s.contains("frozen_string_literal:")))
+    || s.starts_with("eslint-")
+    || s.starts_with("pylint:")
+    || s.starts_with("mypy:")
+    || s.starts_with("noqa")
+    || s.starts_with("type: ignore")
+    || s.starts_with("shellcheck ")
+    || s.starts_with("fmt: off")
+    || s.starts_with("fmt: on")
+    || s.starts_with("prettier-ignore")
+    || s.starts_with("clang-format ")
+}
+
+/// Parse a CommonMark fenced code block delimiter line (` ``` ` or `~~~`, run length >= 3),
+/// returning `(fence_byte, run_len, rest_after_fence)`.
+fn parse_code_fence_line(t: &str) -> Option<(u8, usize, &str)> {
+  let bytes = t.as_bytes();
+  let &ch = bytes.first()?;
+  if ch != b'`' && ch != b'~' {
+    return None;
+  }
+  let run_len = bytes.iter().take_while(|&&b| b == ch).count();
+  if run_len >= 3 {
+    Some((ch, run_len, &t[run_len..]))
+  } else {
+    None
+  }
+}
+
+/// Strip leading RDoc/Markdown heading markers (`= `, `== `, `=== `, `# `, `## `, `#### `, etc.)
+/// only when followed by ASCII whitespace, leaving `#method` references untouched.
+fn strip_doc_heading_marker(line: &str) -> &str {
+  let b = line.as_bytes();
+  let mut i = 0usize;
+  while i < b.len() && matches!(b[i], b'=' | b'#') {
+    i += 1;
+  }
+  if i > 0 && b.get(i).is_some_and(u8::is_ascii_whitespace) {
+    line[i..].trim_start()
+  } else {
+    line
+  }
+}
+
 /// Whether `line` begins a boilerplate doc footer section that should end summary collection.
 fn is_doc_footer_line(line: &str) -> bool {
   let t = line.trim();
@@ -571,7 +678,6 @@ fn is_doc_footer_line(line: &str) -> bool {
     || t.starts_with("Args:")
     || t.starts_with("Arguments:")
     || t.starts_with("Returns:")
-    || t.starts_with("Returns ")
     || t.starts_with("Return:")
     || t.starts_with("Raises:")
     || t.starts_with("Parameters:")
@@ -587,15 +693,137 @@ fn is_doc_footer_line(line: &str) -> bool {
     || t.starts_with("# Examples")
 }
 
-/// Line-aware doc cleaner for Kerneldoc, Javadoc, Doxygen, Rustdoc, and Python docstrings:
+/// Count leading visual indentation columns (`' '` = 1, `'\t'` = 4).
+#[inline]
+fn leading_indent(raw: &str) -> usize {
+  let mut col = 0usize;
+  for b in raw.bytes() {
+    match b {
+      b' ' => col += 1,
+      b'\t' => col += 4,
+      _ => break,
+    }
+  }
+  col
+}
+
+/// Whether trimmed line `t` begins a Markdown/RDoc bullet or numbered list item.
+#[inline]
+fn is_list_item_line(t: &str) -> bool {
+  if t.starts_with("- ") || t.starts_with("* ") || t.starts_with("+ ") {
+    return true;
+  }
+  let bytes = t.as_bytes();
+  let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+  digits > 0 && bytes.get(digits) == Some(&b'.') && bytes.get(digits + 1) == Some(&b' ')
+}
+
+/// Whether `t` contains an identifier-adjacent call `ident(...)` (requiring `(` immediately
+/// preceded by an identifier/subscript/call character, never whitespace-preceded English
+/// parentheticals like `(returns NULL on OOM)`).
+#[inline]
+fn has_ident_call(t: &str) -> bool {
+  let bytes = t.as_bytes();
+  for (i, &b) in bytes.iter().enumerate() {
+    if b == b'('
+      && i > 0
+      && {
+        let prev = bytes[i - 1];
+        prev.is_ascii_alphanumeric() || matches!(prev, b'_' | b')' | b']')
+      }
+      && bytes[i + 1..].contains(&b')')
+    {
+      return true;
+    }
+  }
+  false
+}
+
+/// Whether `t` begins directly with an identifier call token (e.g. `remove_column(:t, :c)`,
+/// `@person.try(:name)`, `User.find(1)`).
+#[inline]
+fn starts_with_ident_call(t: &str) -> bool {
+  let first = t.split_whitespace().next().unwrap_or("");
+  let bytes = first.as_bytes();
+  let Some(open) = bytes.iter().position(|&b| b == b'(') else {
+    return false;
+  };
+  open > 0
+    && {
+      let prev = bytes[open - 1];
+      prev.is_ascii_alphanumeric() || matches!(prev, b'_' | b')' | b']')
+    }
+    && t.as_bytes()[open + 1..].contains(&b')')
+}
+
+/// Whether `t` starts like a normal English prose sentence: a capitalized word (`[A-Z][a-zA-Z]*`
+/// with at least one lowercase letter, excluding ALL_CAPS SQL keywords like `ALTER`/`SELECT`)
+/// immediately followed by whitespace (excluding `ClassName.method()` / `Foo::bar`).
+#[inline]
+fn starts_with_capitalized_prose_word(t: &str) -> bool {
+  let bytes = t.as_bytes();
+  if bytes.len() < 3 || !bytes[0].is_ascii_uppercase() {
+    return false;
+  }
+  let mut i = 1usize;
+  let mut has_lower = false;
+  while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+    if bytes[i].is_ascii_lowercase() {
+      has_lower = true;
+    }
+    i += 1;
+  }
+  has_lower && bytes.get(i).is_some_and(u8::is_ascii_whitespace)
+}
+
+/// Whether an indented RDoc/Sphinx line looks like code rather than wrapped prose.
+#[inline]
+fn looks_like_indented_code_line(t: &str) -> bool {
+  let strong_code = t.starts_with("def ")
+    || t.starts_with("class ")
+    || t.starts_with("module ")
+    || t == "end"
+    || t.starts_with("end ")
+    || t.starts_with("end.")
+    || t.starts_with("end;")
+    || t.starts_with("end)")
+    || t.starts_with("ALTER ")
+    || t.starts_with("SELECT ")
+    || t.starts_with("CREATE ")
+    || t.starts_with("INSERT ")
+    || t.starts_with("fn ")
+    || t.starts_with("let ")
+    || t.starts_with("import ")
+    || t.starts_with(">>>")
+    || t.starts_with("$ ")
+    || t.contains("= ")
+    || t.contains("=>")
+    || t.contains("::")
+    || t.contains('{')
+    || t.contains('}')
+    || starts_with_ident_call(t);
+  if strong_code {
+    return true;
+  }
+  !starts_with_capitalized_prose_word(t) && (t.contains("->") || has_ident_call(t))
+}
+
+/// Line-aware doc cleaner for Kerneldoc, Javadoc, Doxygen, Rustdoc, RDoc, and Python docstrings:
 /// preserves BOTH the summary line AND the main description paragraph(s) that follow
 /// `@arg:` parameter blocks (fixing Linux kerneldoc where `@param:` sits between the
-/// one-line title and the detailed description!), plus concise parameter descriptions
-/// appended within [`MAX_DOC_TOKENS`].
+/// one-line title and the detailed description!), skips fenced and indented RDoc/Sphinx code
+/// blocks and comment pragmas, and appends concise parameter descriptions within
+/// [`MAX_DOC_TOKENS`].
 pub(crate) fn clean_doc_sentence_lines(lines: &[String]) -> String {
   if lines.is_empty() {
     return String::new();
   }
+  let base_indent = lines
+    .iter()
+    .filter(|l| !l.trim().is_empty())
+    .map(|l| leading_indent(l))
+    .min()
+    .unwrap_or(0);
   let mut lead_prose: Vec<String> = Vec::new();
   let mut body_prose: Vec<String> = Vec::new();
   let mut param_phrases: Vec<String> = Vec::new();
@@ -603,10 +831,68 @@ pub(crate) fn clean_doc_sentence_lines(lines: &[String]) -> String {
   let mut in_params = false;
   let mut past_params = false;
   let mut first_seen = false;
+  let mut open_fence: Option<(u8, usize)> = None;
+  let mut after_blank_or_colon = false;
+  let mut in_indented_code = false;
+  let mut in_call_seq = false;
 
-  for raw in lines {
+  for (idx, raw) in lines.iter().enumerate() {
     let t = raw.trim();
+    let rel_indent = leading_indent(raw).saturating_sub(base_indent);
+    if let Some((open_ch, open_len)) = open_fence {
+      if let Some((ch, run_len, rest)) = parse_code_fence_line(t)
+        && ch == open_ch
+        && run_len >= open_len
+        && rest.trim().is_empty()
+      {
+        open_fence = None;
+        after_blank_or_colon = true;
+        in_indented_code = false;
+      }
+      continue;
+    }
+    if let Some((ch, run_len, rest)) = parse_code_fence_line(t) {
+      let is_inline_backticks = ch == b'`' && rest.contains('`');
+      let is_tilde_underline = ch == b'~' && run_len > 3 && rest.trim().is_empty();
+      if !is_inline_backticks && !is_tilde_underline {
+        // Require a matching closing fence later in `lines` (respecting any intervening
+        // info-tagged opening fences so an orphan closing ```` ``` ```` before a real
+        // ```` ```lang ... ``` ```` block never swallows prose between them).
+        let mut nested_info_opens = 0usize;
+        let mut has_matching_close = false;
+        for later in &lines[idx + 1..] {
+          if let Some((c_ch, c_len, c_rest)) = parse_code_fence_line(later.trim())
+            && c_ch == ch
+            && c_len >= run_len
+          {
+            let c_inline = c_ch == b'`' && c_rest.contains('`');
+            if !c_inline {
+              if c_rest.trim().is_empty() {
+                if nested_info_opens > 0 {
+                  nested_info_opens -= 1;
+                } else {
+                  has_matching_close = true;
+                  break;
+                }
+              } else {
+                nested_info_opens += 1;
+              }
+            }
+          }
+        }
+        if has_matching_close {
+          open_fence = Some((ch, run_len));
+          in_indented_code = false;
+          continue;
+        }
+        if rest.trim().is_empty() {
+          continue;
+        }
+      }
+    }
     if t.is_empty() {
+      after_blank_or_colon = true;
+      in_call_seq = false;
       if in_params {
         in_params = false;
         past_params = true;
@@ -616,13 +902,37 @@ pub(crate) fn clean_doc_sentence_lines(lines: &[String]) -> String {
       }
       continue;
     }
-    if is_license_boilerplate(t) {
+    if t == ":call-seq:" {
+      in_call_seq = true;
+      after_blank_or_colon = true;
       continue;
     }
-    if is_doc_footer_line(t) {
-      // Footer lines like `Returns:` often sit between `@param:` and the real kerneldoc
-      // body paragraph (e.g. `schedule_work`), OR at the end of a docstring. If we already
-      // have body prose, stop; if only title+params so far, skip just this footer paragraph.
+    if in_call_seq {
+      if rel_indent >= 1 {
+        continue;
+      }
+      in_call_seq = false;
+    }
+    if is_license_boilerplate(t) || is_doc_pragma_or_directive(t) {
+      continue;
+    }
+    if !in_params && (!lead_prose.is_empty() || !body_prose.is_empty()) {
+      if rel_indent >= 2 && !is_list_item_line(t) {
+        if in_indented_code || (after_blank_or_colon && looks_like_indented_code_line(t)) {
+          in_indented_code = true;
+          continue;
+        }
+      } else {
+        in_indented_code = false;
+      }
+    }
+    if is_doc_footer_line(t)
+      || (t.starts_with("Returns ") && (!lead_prose.is_empty() || past_params))
+    {
+      // Footer lines like `Returns:` (or post-summary `Returns %false...`) often sit between
+      // `@param:` and the real kerneldoc body paragraph (e.g. `schedule_work`), OR at the end
+      // of a docstring. Opening summary lines starting with `Returns ` (when `lead_prose` is
+      // still empty and `!past_params`, e.g. Ruby `presence`) are preserved as `lead_prose`.
       if !body_prose.is_empty() || (!in_params && !past_params && lead_prose.len() >= 2) {
         break;
       }
@@ -653,6 +963,10 @@ pub(crate) fn clean_doc_sentence_lines(lines: &[String]) -> String {
       }
       continue;
     }
+    let t = strip_doc_heading_marker(t);
+    if t.is_empty() {
+      continue;
+    }
     let cleaned = if !first_seen {
       first_seen = true;
       strip_doc_title_prefix(t)
@@ -662,6 +976,7 @@ pub(crate) fn clean_doc_sentence_lines(lines: &[String]) -> String {
     if cleaned.is_empty() {
       continue;
     }
+    after_blank_or_colon = cleaned.ends_with(':');
     if past_params {
       body_prose.push(cleaned.to_string());
     } else {
@@ -793,9 +1108,24 @@ fn is_license_boilerplate(line: &str) -> bool {
         || t.ends_with(".py")))
 }
 
+/// Attribution / credit header prefixes (`mm/oom_kill.c:6-7`, etc.) that should not consume
+/// the file-header token budget ahead of the real domain summary — strictly explicit prefixes
+/// so mid-sentence domain prose (`"inspired by SwissTable"`, `"written by workers"`) survives.
+#[inline]
+fn is_credit_header_line(line: &str) -> bool {
+  let lower = line.to_ascii_lowercase();
+  lower.starts_with("thanks go out to")
+    || lower.starts_with("author:")
+    || lower.starts_with("authors:")
+    || lower.starts_with("written by:")
+    || lower.starts_with("copyright")
+    || lower.starts_with("original author")
+}
+
 /// Extract a concise file/module-level header summary (≤ [`MAX_FILE_DOC_TOKENS`] words)
 /// from the top of `bytes` — handles Rust `//!`, Python module docstrings, and leading
-/// C/JS/Go/shell header comments while skipping license/copyright boilerplate.
+/// C/JS/Go/Ruby/shell header comments while skipping license/copyright/credit boilerplate
+/// and stopping at the first non-comment code line.
 pub(crate) fn file_header_doc(bytes: &[u8], path: &str) -> String {
   let slice = &bytes[..bytes.len().min(MAX_FILE_HEADER_BYTES)];
   let text = String::from_utf8_lossy(slice);
@@ -813,12 +1143,13 @@ pub(crate) fn file_header_doc(bytes: &[u8], path: &str) -> String {
       if let Some(after) = rest.strip_prefix(delim) {
         let close = &delim[delim.len() - 3..];
         let body = after.split(close).next().unwrap_or("");
-        let clean_lines: Vec<&str> = body
-          .lines()
-          .map(str::trim)
-          .filter(|l| !l.is_empty() && !is_license_boilerplate(l))
-          .collect();
-        let summary = clean_doc_sentence(&clean_lines.join(" "));
+        // Preserve relative indentation so `clean_doc_sentence_lines` strips indented examples
+        // (e.g. `Lib/copy.py`) without affecting base prose.
+        let clean_lines: Vec<String> = body.lines().map(|l| l.trim_end().to_string()).collect();
+        let summary = clean_doc_sentence_lines(&clean_lines);
+        if is_license_boilerplate(&summary) {
+          return String::new();
+        }
         return summary
           .split_whitespace()
           .take(MAX_FILE_DOC_TOKENS)
@@ -828,27 +1159,46 @@ pub(crate) fn file_header_doc(bytes: &[u8], path: &str) -> String {
     }
   }
   // General leading comment block at top of file (Rust `//!`, C starred & unstarred
-  // `/* ... */`, `# ...`), skipping license/copyright blocks to reach the first domain header.
+  // `/* ... */`, `# ...`), skipping license/copyright/credit blocks and breaking at the
+  // first non-comment code line.
+  let ext_lower = path.rsplit('.').next().map(str::to_ascii_lowercase);
+  let allow_hash = matches!(
+    ext_lower.as_deref(),
+    Some(
+      "py" | "pyi" | "rb" | "sh" | "bash" | "zsh" | "pl" | "pm" | "r" | "jl" | "nix" | "ex"
+        | "exs" | "ps1" | "tf" | "hcl" | "cmake" | "mk" | "tcl" | "cr" | "gql" | "graphql"
+    )
+  );
+  let allow_percent = matches!(ext_lower.as_deref(), Some("erl" | "hrl"));
   let mut lines: Vec<String> = Vec::new();
   let mut started = false;
   let mut in_block_comment = false;
   let mut rust_inner_doc = false;
+  let mut in_credit_para = false;
   for raw_line in text.lines().take(56) {
     let line = raw_line.trim();
     if line.is_empty() {
+      in_credit_para = false;
       if started && !in_block_comment && !lines.is_empty() && !rust_inner_doc {
         break;
       }
       continue;
     }
-    if line.starts_with("#!") {
+    if !in_block_comment && line.starts_with("#!") {
       continue;
     }
+    let mut closed_here = false;
+    let mut trailing_code_after_close = "";
     let stripped = if in_block_comment {
-      if line.ends_with("*/") {
+      if let Some(close_at) = line.find("*/") {
         in_block_comment = false;
+        closed_here = true;
+        trailing_code_after_close = line[close_at + 2..].trim();
+        let before = &line[..close_at];
+        Some(before.strip_prefix('*').unwrap_or(before))
+      } else {
+        Some(line.strip_prefix('*').unwrap_or(line))
       }
-      Some(line.strip_prefix('*').unwrap_or(line))
     } else if let Some(s) = line.strip_prefix("//!") {
       rust_inner_doc = true;
       Some(s)
@@ -857,36 +1207,35 @@ pub(crate) fn file_header_doc(bytes: &[u8], path: &str) -> String {
     } else if let Some(s) = line.strip_prefix("//") {
       Some(s)
     } else if let Some(s) = line.strip_prefix("/**") {
-      if !line.ends_with("*/") {
+      if let Some(close_at) = s.find("*/") {
+        closed_here = true;
+        trailing_code_after_close = s[close_at + 2..].trim();
+        Some(&s[..close_at])
+      } else {
         in_block_comment = true;
+        Some(s)
       }
-      Some(s)
     } else if let Some(s) = line.strip_prefix("/*") {
-      if !line.ends_with("*/") {
+      if let Some(close_at) = s.find("*/") {
+        closed_here = true;
+        trailing_code_after_close = s[close_at + 2..].trim();
+        Some(&s[..close_at])
+      } else {
         in_block_comment = true;
+        Some(s)
       }
-      Some(s)
     } else if line == "*/" {
       if started && !lines.is_empty() {
         break;
       }
+      started = false;
+      in_credit_para = false;
       Some("")
     } else if started && let Some(s) = line.strip_prefix('*') {
       Some(s)
-    } else if matches!(
-      path.rsplit('.').next().map(str::to_ascii_lowercase).as_deref(),
-      Some(
-        "py" | "pyi" | "rb" | "sh" | "bash" | "zsh" | "pl" | "pm" | "r" | "jl" | "nix" | "ex"
-          | "exs" | "ps1" | "tf" | "hcl" | "cmake" | "mk" | "tcl" | "cr" | "gql" | "graphql"
-      )
-    ) && let Some(s) = line.strip_prefix('#')
-    {
+    } else if allow_hash && let Some(s) = line.strip_prefix('#') {
       Some(s)
-    } else if matches!(
-      path.rsplit('.').next().map(str::to_ascii_lowercase).as_deref(),
-      Some("erl" | "hrl")
-    ) && let Some(s) = line.strip_prefix('%')
-    {
+    } else if allow_percent && let Some(s) = line.strip_prefix('%') {
       Some(s)
     } else {
       None
@@ -894,27 +1243,108 @@ pub(crate) fn file_header_doc(bytes: &[u8], path: &str) -> String {
     let Some(content) = stripped else {
       break;
     };
-    started = true;
     let clean = content
       .trim_start_matches(['*', '!', '/', '#', '%'])
       .trim_end_matches("*/")
       .trim();
-    if !clean.is_empty() && !is_license_boilerplate(clean) {
+    if is_doc_pragma_or_directive(clean) && !(started && clean == "~~~") {
+      continue;
+    }
+    started = true;
+    if clean.is_empty() {
+      in_credit_para = false;
+    } else if in_credit_para {
+      if clean.ends_with(['.', '!', '?']) {
+        in_credit_para = false;
+      }
+    } else if is_credit_header_line(clean) {
+      if clean.to_ascii_lowercase().starts_with("thanks go out to")
+        && !clean.ends_with(['.', '!', '?'])
+      {
+        in_credit_para = true;
+      }
+    } else if !is_license_boilerplate(clean) {
       lines.push(clean.to_string());
     }
-    if line.ends_with("*/") && !lines.is_empty() {
-      break;
+    if closed_here {
+      if !lines.is_empty() || !trailing_code_after_close.is_empty() {
+        break;
+      }
+      started = false;
+      in_credit_para = false;
     }
   }
   if lines.is_empty() {
     return String::new();
   }
-  let summary = clean_doc_sentence(&lines.join(" "));
+  let summary = clean_doc_sentence_lines(&lines);
+  if is_license_boilerplate(&summary) {
+    return String::new();
+  }
   summary
     .split_whitespace()
     .take(MAX_FILE_DOC_TOKENS)
     .collect::<Vec<_>>()
     .join(" ")
+}
+
+/// Parse a Ruby RDoc detached method directive line (`# :method: <name>` or
+/// `# :singleton-method: <name>`), returning `<name>`.
+#[inline]
+fn parse_ruby_method_directive(trimmed: &str) -> Option<&str> {
+  let after_hash = trimmed.strip_prefix('#')?.trim_start();
+  let rest = after_hash
+    .strip_prefix(":method:")
+    .or_else(|| after_hash.strip_prefix(":singleton-method:"))?;
+  rest.split_whitespace().next()
+}
+
+/// Extract detached Ruby RDoc method docs (`# :method: <name>` / `# :singleton-method: <name>`)
+/// from a `.rb` file. Uses a fast `memmem` precheck so non-matching files pay zero cost.
+pub(crate) fn extract_ruby_detached_method_docs(bytes: &[u8]) -> HashMap<String, String> {
+  if memchr::memmem::find(bytes, b":method:").is_none()
+    && memchr::memmem::find(bytes, b":singleton-method:").is_none()
+  {
+    return HashMap::new();
+  }
+  let text = String::from_utf8_lossy(bytes);
+  let mut out: HashMap<String, String> = HashMap::new();
+  let mut active: Option<(String, Vec<String>)> = None;
+  let flush = |out: &mut HashMap<String, String>, entry: (String, Vec<String>)| {
+    let (name, lines) = entry;
+    if !lines.is_empty() && !out.contains_key(&name) {
+      let cleaned = clean_doc_sentence_lines(&lines);
+      if !cleaned.is_empty() {
+        out.insert(name, cleaned);
+      }
+    }
+  };
+  for raw in text.lines() {
+    let trimmed = raw.trim();
+    if let Some(name) = parse_ruby_method_directive(trimmed) {
+      if let Some(prev) = active.take() {
+        flush(&mut out, prev);
+      }
+      active = Some((name.to_string(), Vec::new()));
+      continue;
+    }
+    if let Some((_, ref mut lines)) = active {
+      if let Some(after_hash) = trimmed.strip_prefix('#') {
+        let body = after_hash.trim_end();
+        let line = body
+          .strip_prefix(' ')
+          .or_else(|| body.strip_prefix('\t'))
+          .unwrap_or(body);
+        lines.push(line.to_string());
+      } else if let Some(prev) = active.take() {
+        flush(&mut out, prev);
+      }
+    }
+  }
+  if let Some(prev) = active.take() {
+    flush(&mut out, prev);
+  }
+  out
 }
 
 /// Extract up to [`MAX_BODY_COMMENT_TOKENS`] distinct domain words (`len >= 4`, excluding
@@ -951,7 +1381,7 @@ fn extract_body_comment_tokens(
   let mut pos_seq = 0usize;
   let mut feed_comment = |raw: &str| {
     let trimmed = raw.trim();
-    if trimmed.len() < 4 || is_license_boilerplate(trimmed) {
+    if trimmed.len() < 4 || is_license_boilerplate(trimmed) || is_doc_pragma_or_directive(trimmed) {
       return;
     }
     let upper_prefix = trimmed.get(..6).unwrap_or(trimmed).to_ascii_uppercase();
@@ -1071,6 +1501,529 @@ fn extract_body_comment_tokens(
     .take(MAX_BODY_COMMENT_TOKENS)
     .map(|(_, _, t)| t)
     .collect()
+}
+
+/// Comment and string-literal syntax family inferred from a source file path (zero allocation).
+#[derive(Clone, Copy)]
+struct BodyLexSyntax {
+  hash_comment: bool,
+  dash_comment: bool,
+  slash_comment: bool,
+  single_quote_string: bool,
+  triple_single_quote: bool,
+}
+
+#[inline]
+fn body_lex_syntax(path: &str) -> BodyLexSyntax {
+  let file_name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+  let ext = file_name.rsplit_once('.').map_or("", |(_, e)| e);
+  let hash_comment = ext.eq_ignore_ascii_case("py")
+    || ext.eq_ignore_ascii_case("pyi")
+    || ext.eq_ignore_ascii_case("rb")
+    || ext.eq_ignore_ascii_case("sh")
+    || ext.eq_ignore_ascii_case("bash")
+    || ext.eq_ignore_ascii_case("zsh")
+    || ext.eq_ignore_ascii_case("pl")
+    || ext.eq_ignore_ascii_case("pm")
+    || ext.eq_ignore_ascii_case("r")
+    || ext.eq_ignore_ascii_case("jl")
+    || ext.eq_ignore_ascii_case("nix")
+    || ext.eq_ignore_ascii_case("ex")
+    || ext.eq_ignore_ascii_case("exs")
+    || ext.eq_ignore_ascii_case("yml")
+    || ext.eq_ignore_ascii_case("yaml")
+    || ext.eq_ignore_ascii_case("mk")
+    || file_name.eq_ignore_ascii_case("Makefile")
+    || file_name.eq_ignore_ascii_case("GNUmakefile");
+  let dash_comment = ext.eq_ignore_ascii_case("lua")
+    || ext.eq_ignore_ascii_case("hs")
+    || ext.eq_ignore_ascii_case("sql");
+  let slash_comment = !hash_comment && !dash_comment;
+  let triple_single_quote = ext.eq_ignore_ascii_case("py")
+    || ext.eq_ignore_ascii_case("pyi")
+    || ext.eq_ignore_ascii_case("ex")
+    || ext.eq_ignore_ascii_case("exs");
+  let single_quote_string = triple_single_quote
+    || ext.eq_ignore_ascii_case("rb")
+    || ext.eq_ignore_ascii_case("js")
+    || ext.eq_ignore_ascii_case("jsx")
+    || ext.eq_ignore_ascii_case("ts")
+    || ext.eq_ignore_ascii_case("tsx")
+    || ext.eq_ignore_ascii_case("mjs")
+    || ext.eq_ignore_ascii_case("cjs")
+    || ext.eq_ignore_ascii_case("php")
+    || ext.eq_ignore_ascii_case("sh")
+    || ext.eq_ignore_ascii_case("bash")
+    || ext.eq_ignore_ascii_case("zsh")
+    || ext.eq_ignore_ascii_case("pl")
+    || ext.eq_ignore_ascii_case("pm")
+    || ext.eq_ignore_ascii_case("r")
+    || ext.eq_ignore_ascii_case("sql")
+    || ext.eq_ignore_ascii_case("lua")
+    || ext.eq_ignore_ascii_case("yml")
+    || ext.eq_ignore_ascii_case("yaml");
+  BodyLexSyntax {
+    hash_comment,
+    dash_comment,
+    slash_comment,
+    single_quote_string,
+    triple_single_quote,
+  }
+}
+
+/// Whether `ident` is an unambiguous multi-part compound domain identifier (`5..=48` ASCII
+/// bytes, `>= 4` ASCII letters, not purely hex/digits, and either an internal `_` with ASCII
+/// letters on both sides or an internal `lower -> UPPER` CamelCase transition). Rejects
+/// single-word locals (`ret`, `err`, `tmp`, `flags`, `result`), dunders (`__init__`), and
+/// numbered slots (`slot_0`, `arg_1`).
+#[inline]
+fn is_compound_domain_ident(ident: &str) -> bool {
+  let len = ident.len();
+  if !(5..=48).contains(&len) {
+    return false;
+  }
+  let core = ident.trim_matches('_');
+  let cb = core.as_bytes();
+  if cb.len() < 4 {
+    return false;
+  }
+  let mut alpha_count = 0usize;
+  let mut has_non_hex_alpha = false;
+  let mut seen_alpha_before_underscore = false;
+  let mut has_underscore_after_alpha = false;
+  let mut has_alpha_underscore_alpha = false;
+  let mut has_camel = false;
+  let mut prev_lower = false;
+  for &b in cb {
+    if b.is_ascii_alphabetic() {
+      alpha_count += 1;
+      if !b.is_ascii_hexdigit() {
+        has_non_hex_alpha = true;
+      }
+      if has_underscore_after_alpha {
+        has_alpha_underscore_alpha = true;
+      }
+      seen_alpha_before_underscore = true;
+      if prev_lower && b.is_ascii_uppercase() {
+        has_camel = true;
+      }
+      prev_lower = b.is_ascii_lowercase();
+    } else if b == b'_' {
+      if seen_alpha_before_underscore {
+        has_underscore_after_alpha = true;
+      }
+      prev_lower = false;
+    } else {
+      prev_lower = false;
+    }
+  }
+  alpha_count >= 4 && has_non_hex_alpha && (has_alpha_underscore_alpha || has_camel)
+}
+
+#[inline]
+fn hash_body_ident_tok(tok: &str) -> u64 {
+  use std::hash::BuildHasher;
+  FastBuildHasher.hash_one(tok)
+}
+
+/// Reusable per-worker scratch buffers for [`extract_body_ident_tokens`] so scanning callables
+/// at mega-corpus scale performs zero per-node heap allocations.
+#[derive(Default)]
+struct BodyIdentScratch {
+  seen: FastSet<u64>,
+  out_spans: Vec<(usize, usize)>,
+}
+
+impl BodyIdentScratch {
+  #[inline]
+  fn idents<'a>(&'a self, bytes: &'a [u8]) -> impl Iterator<Item = &'a str> + 'a {
+    self
+      .out_spans
+      .iter()
+      .filter_map(|&(s, e)| std::str::from_utf8(&bytes[s..e]).ok())
+  }
+}
+
+struct BodyIdentContext<'a> {
+  path: &'a str,
+  self_name: &'a str,
+  sig_str: &'a str,
+  doc: &'a str,
+  callees: &'a [String],
+}
+
+/// Harvest up to `max_idents` novel Pass-1 candidate multi-part compound domain identifiers
+/// from a callable definition's own body span (`bytes[span.0..span.1]`, bounded to
+/// [`MAX_BODY_IDENT_SCAN_BYTES`] after skipping past the signature head). Skips comments,
+/// string/char literals, and numeric literals in a single linear ASCII pass, deduplicating
+/// exact case-insensitive identifiers and checking novelty ONLY against `self_name`, `sig_str`,
+/// `doc`, and `callees` (never marking candidate sub-tokens into `seen` here so a ubiquitous
+/// hub like `IS_ERR` or `Py_DEBUG` cannot suppress a rarer domain identifier before corpus
+/// hub filtering in [`select_non_hub_body_idents`]).
+fn extract_body_ident_tokens(
+  bytes: &[u8],
+  span: (usize, usize),
+  ctx: &BodyIdentContext<'_>,
+  max_idents: usize,
+  scratch: &mut BodyIdentScratch,
+) {
+  scratch.out_spans.clear();
+  if max_idents == 0 {
+    return;
+  }
+  let full_end = span.1.min(bytes.len());
+  let full_start = span.0.min(full_end);
+  if full_end <= full_start {
+    return;
+  }
+  let full = &bytes[full_start..full_end];
+  // Advance past the signature head (first `{` or `\n`, whichever comes first) so we scan the
+  // body rather than re-scanning the signature line; if neither exists, scan the slice as-is.
+  let body_off = memchr::memchr2(b'{', b'\n', full).map_or(0, |p| p + 1);
+  let scan_start = full_start + body_off;
+  let scan_end = full_end.min(scan_start.saturating_add(MAX_BODY_IDENT_SCAN_BYTES));
+  if scan_end <= scan_start {
+    return;
+  }
+  let slice = &bytes[scan_start..scan_end];
+  let syntax = body_lex_syntax(ctx.path);
+  let mut seen_ready = false;
+
+  let mut i = 0usize;
+  while i < slice.len() && scratch.out_spans.len() < max_idents {
+    let b = slice[i];
+
+    // Skip double-quoted string literals (`"""..."""` and `"..."`).
+    if b == b'"' {
+      if i + 2 < slice.len() && slice[i + 1] == b'"' && slice[i + 2] == b'"' {
+        i += 3;
+        while i < slice.len() {
+          if slice[i] == b'\\' {
+            i = (i + 2).min(slice.len());
+            continue;
+          }
+          if i + 2 < slice.len()
+            && slice[i] == b'"'
+            && slice[i + 1] == b'"'
+            && slice[i + 2] == b'"'
+          {
+            i += 3;
+            break;
+          }
+          i += 1;
+        }
+      } else {
+        i += 1;
+        while i < slice.len() {
+          if slice[i] == b'\\' {
+            i = (i + 2).min(slice.len());
+            continue;
+          }
+          let c = slice[i];
+          i += 1;
+          if c == b'"' || c == b'\n' {
+            break;
+          }
+        }
+      }
+      continue;
+    }
+
+    // Skip single-quoted strings (Python/Ruby/JS/Shell/SQL/...) or closed char literals
+    // (`'x'`, `'\n'`, `'\''`, `'\x7f'`) without letting Rust lifetimes (`'a`, `'static`)
+    // swallow the remainder of the body. Triple-single-quotes (`'''...'''`) are gated to
+    // Python/Elixir so SQL escaped quotes (`''''`) never swallow the rest of a statement.
+    if b == b'\'' {
+      if syntax.single_quote_string {
+        if syntax.triple_single_quote
+          && i + 2 < slice.len()
+          && slice[i + 1] == b'\''
+          && slice[i + 2] == b'\''
+        {
+          i += 3;
+          while i < slice.len() {
+            if slice[i] == b'\\' {
+              i = (i + 2).min(slice.len());
+              continue;
+            }
+            if i + 2 < slice.len()
+              && slice[i] == b'\''
+              && slice[i + 1] == b'\''
+              && slice[i + 2] == b'\''
+            {
+              i += 3;
+              break;
+            }
+            i += 1;
+          }
+        } else {
+          i += 1;
+          while i < slice.len() {
+            if slice[i] == b'\\' {
+              i = (i + 2).min(slice.len());
+              continue;
+            }
+            let c = slice[i];
+            i += 1;
+            if c == b'\'' || c == b'\n' {
+              break;
+            }
+          }
+        }
+        continue;
+      }
+      if i + 2 < slice.len()
+        && slice[i + 1] != b'\\'
+        && slice[i + 1] != b'\n'
+        && slice[i + 2] == b'\''
+      {
+        i += 3;
+        continue;
+      }
+      if i + 1 < slice.len() && slice[i + 1] == b'\\' {
+        let mut j = (i + 3).min(slice.len());
+        let limit = (i + 6).min(slice.len());
+        let mut closed = None;
+        while j < limit {
+          if slice[j] == b'\'' {
+            closed = Some(j + 1);
+            break;
+          }
+          if slice[j] == b'\n' {
+            break;
+          }
+          j += 1;
+        }
+        if let Some(next_i) = closed {
+          i = next_i;
+          continue;
+        }
+      }
+      i += 1;
+      continue;
+    }
+
+    // Skip comments matching the source language family.
+    if syntax.slash_comment && b == b'/' && i + 1 < slice.len() {
+      if slice[i + 1] == b'/' {
+        i = memchr::memchr(b'\n', &slice[i + 2..]).map_or(slice.len(), |off| i + 2 + off + 1);
+        continue;
+      }
+      if slice[i + 1] == b'*' {
+        i = memchr::memmem::find(&slice[i + 2..], b"*/")
+          .map_or(slice.len(), |off| i + 2 + off + 2);
+        continue;
+      }
+    } else if syntax.hash_comment && b == b'#' {
+      i = memchr::memchr(b'\n', &slice[i + 1..]).map_or(slice.len(), |off| i + 1 + off + 1);
+      continue;
+    } else if syntax.dash_comment && b == b'-' && i + 1 < slice.len() && slice[i + 1] == b'-' {
+      i = memchr::memchr(b'\n', &slice[i + 2..]).map_or(slice.len(), |off| i + 2 + off + 1);
+      continue;
+    }
+
+    // Skip numeric literals (`0xdead_beef`, `0b1010_0101`, `1_000u64`) so hex/type suffixes
+    // are never split off as fake identifiers.
+    if b.is_ascii_digit() {
+      i += 1;
+      while i < slice.len() && (slice[i].is_ascii_alphanumeric() || slice[i] == b'_') {
+        i += 1;
+      }
+      continue;
+    }
+
+    // Extract ASCII identifier span `[A-Za-z_][A-Za-z0-9_]*`.
+    if b.is_ascii_alphabetic() || b == b'_' {
+      let id_start = i;
+      i += 1;
+      while i < slice.len() && (slice[i].is_ascii_alphanumeric() || slice[i] == b'_') {
+        i += 1;
+      }
+      let id_end = i;
+      let Ok(ident) = std::str::from_utf8(&slice[id_start..id_end]) else {
+        continue;
+      };
+      if !is_compound_domain_ident(ident) {
+        continue;
+      }
+      let abs_start = scan_start + id_start;
+      let abs_end = scan_start + id_end;
+      if scratch
+        .out_spans
+        .iter()
+        .any(|&(ps, pe)| pe - ps == ident.len() && bytes[ps..pe].eq_ignore_ascii_case(ident.as_bytes()))
+      {
+        continue;
+      }
+      if !seen_ready {
+        seen_ready = true;
+        scratch.seen.clear();
+        let mut seed_text = |text: &str| {
+          vorpal_ann::learned::for_each_token(text, |tok| {
+            if tok.len() >= 3 && !vorpal_ann::is_prose_stopword(tok) {
+              scratch.seen.insert(hash_body_ident_tok(tok));
+            }
+          });
+        };
+        seed_text(ctx.self_name);
+        seed_text(ctx.sig_str);
+        seed_text(ctx.doc);
+        for callee in ctx.callees {
+          seed_text(callee);
+        }
+      }
+      let mut has_novel = false;
+      vorpal_ann::learned::for_each_token(ident, |tok| {
+        if !has_novel
+          && tok.len() >= 3
+          && !vorpal_ann::is_prose_stopword(tok)
+          && !scratch.seen.contains(&hash_body_ident_tok(tok))
+        {
+          has_novel = true;
+        }
+      });
+      if !has_novel {
+        continue;
+      }
+      scratch.out_spans.push((abs_start, abs_end));
+      continue;
+    }
+
+    i += 1;
+  }
+}
+
+/// Corpus-scale hub ceiling for compound body identifiers (exact symmetric mirror of
+/// [`callee_hub_cutoff`]): identifiers appearing in more than `sqrt(scanned_callables)`
+/// callables (floored at 16) are ubiquitous boilerplate hubs (`is_empty`, `with_capacity`,
+/// `IS_ERR`, `PTR_ERR`, `Py_DEBUG`, `SIZEOF_SIZE_T`).
+#[inline]
+fn body_ident_hub_cutoff(scanned_callables: usize) -> usize {
+  ((scanned_callables.max(1) as f64).sqrt().ceil() as usize).max(16)
+}
+
+/// Deterministic zero-allocation 64-bit ASCII-case-folded hash for corpus DF lookup of
+/// compound body identifiers.
+#[inline]
+fn hash_ascii_lower(s: &str) -> u64 {
+  use std::hash::Hasher;
+  let mut stack = [0u8; 64];
+  let mut h = FastHasher(0);
+  for chunk in s.as_bytes().chunks(stack.len()) {
+    for (dst, &b) in stack[..chunk.len()].iter_mut().zip(chunk) {
+      *dst = b.to_ascii_lowercase();
+    }
+    h.write(&stack[..chunk.len()]);
+  }
+  h.write_u8(0xff);
+  h.finish()
+}
+
+struct BodyIdentCorpusStats {
+  df: FastMap<u64, u32>,
+  hub_cutoff: usize,
+}
+
+#[derive(Default)]
+struct BodyIdentSelectScratch {
+  seen: FastSet<u64>,
+  ranked: Vec<(u32, usize, usize, usize)>,
+}
+
+/// Filter space-separated Pass-1 candidate body identifiers by corpus DF (`df <= hub_cutoff`),
+/// sort stably rarest-first (`(df asc, orig_idx asc)`), and greedily emit up to `max_keep`
+/// identifiers maximizing distinct novel sub-tokens (`len >= 3 && !is_prose_stopword`) beyond
+/// `existing_texts` and earlier selected body identifiers.
+fn select_non_hub_body_idents<'a>(
+  candidates: &'a str,
+  corpus: &BodyIdentCorpusStats,
+  max_keep: usize,
+  existing_texts: &[&str],
+  scratch: &mut BodyIdentSelectScratch,
+  mut emit: impl FnMut(&'a str),
+) {
+  if candidates.is_empty() || max_keep == 0 {
+    return;
+  }
+  scratch.ranked.clear();
+  let mut offset = 0usize;
+  for (orig_idx, ident) in candidates.split(' ').enumerate() {
+    let start = offset;
+    let end = start + ident.len();
+    offset = end + 1;
+    if ident.is_empty() {
+      continue;
+    }
+    let df = corpus
+      .df
+      .get(&hash_ascii_lower(ident))
+      .copied()
+      .unwrap_or(1);
+    if (df as usize) <= corpus.hub_cutoff {
+      scratch.ranked.push((df, orig_idx, start, end));
+    }
+  }
+  if scratch.ranked.is_empty() {
+    return;
+  }
+  // Rarest domain identifiers first; ties strictly preserve original source order.
+  scratch
+    .ranked
+    .sort_unstable_by_key(|&(df, orig_idx, _, _)| (df, orig_idx));
+
+  if scratch.ranked.len() == 1 || max_keep == 1 {
+    let (_, _, s, e) = scratch.ranked[0];
+    emit(&candidates[s..e]);
+    return;
+  }
+
+  scratch.seen.clear();
+  for &text in existing_texts {
+    if text.is_empty() {
+      continue;
+    }
+    vorpal_ann::learned::for_each_token(text, |tok| {
+      if tok.len() >= 3 && !vorpal_ann::is_prose_stopword(tok) {
+        scratch.seen.insert(hash_body_ident_tok(tok));
+      }
+    });
+  }
+
+  let mut kept = 0usize;
+  for idx in 0..scratch.ranked.len() {
+    if kept >= max_keep {
+      break;
+    }
+    let (_, _, s, e) = scratch.ranked[idx];
+    let ident = &candidates[s..e];
+    // Candidate #0 is always novel (already verified against `self_name`/`sig`/`doc`/`callees`
+    // in Pass 1); subsequent candidates must contribute at least one sub-token not yet covered
+    // by `existing_texts` or earlier selected body identifiers.
+    if kept > 0 {
+      let mut has_novel = false;
+      vorpal_ann::learned::for_each_token(ident, |tok| {
+        if !has_novel
+          && tok.len() >= 3
+          && !vorpal_ann::is_prose_stopword(tok)
+          && !scratch.seen.contains(&hash_body_ident_tok(tok))
+        {
+          has_novel = true;
+        }
+      });
+      if !has_novel {
+        continue;
+      }
+    }
+    emit(ident);
+    kept += 1;
+    if kept < max_keep {
+      vorpal_ann::learned::for_each_token(ident, |tok| {
+        if tok.len() >= 3 && !vorpal_ann::is_prose_stopword(tok) {
+          scratch.seen.insert(hash_body_ident_tok(tok));
+        }
+      });
+    }
+  }
 }
 
 /// Extract up to [`MAX_STRING_TOKENS`] distinct alphabetic tokens (len ≥ 3) from quoted
@@ -1320,6 +2273,8 @@ fn caller_anchor_tokens(
   self_name: &str,
   hub_cutoff: usize,
 ) -> Vec<String> {
+  let is_code_mod =
+    kind == SymbolKind::Module && kg.node(id).is_some_and(|v| crate::is_code_module(&v));
   let target_edge = if matches!(
     kind,
     SymbolKind::Struct
@@ -1327,7 +2282,8 @@ fn caller_anchor_tokens(
       | SymbolKind::Interface
       | SymbolKind::Enum
       | SymbolKind::Union
-  ) {
+  ) || is_code_mod
+  {
     EdgeType::OF_TYPE
   } else {
     EdgeType::CALLS
@@ -1403,9 +2359,15 @@ fn caller_anchor_tokens(
   }
   // Require multi-caller consensus (`weight >= 3`, i.e. ≥ 2 callers) whenever we sampled ≥ 4
   // callers, preventing any single random driver caller from polluting a core API's sketch.
+  // When only 1–2 callers exist and all have `out_degree > 32` (e.g. `out_of_memory ->
+  // select_bad_process`), allow `min_weight = 1` so sole callers still attach cleanly.
   let min_weight = if sampled_total >= 4 {
     3u32
   } else if specific_callers > 0 {
+    2u32
+  } else if (1..=2).contains(&sampled_total) {
+    1u32
+  } else if sampled_total == 3 {
     2u32
   } else {
     return Vec::new();
@@ -2253,16 +3215,76 @@ impl SketchSidecar {
     let embed_root = crate::embedding_root(kg);
     let ext_docs = collect_external_docs(kg, &runs, pack.as_deref());
 
+    #[inline]
+    fn body_has_comment_delimiter(slice: &[u8], path: &str) -> bool {
+      let ext = path.rsplit('.').next().unwrap_or("");
+      if ext.eq_ignore_ascii_case("py")
+        || ext.eq_ignore_ascii_case("pyi")
+        || ext.eq_ignore_ascii_case("rb")
+        || ext.eq_ignore_ascii_case("sh")
+        || ext.eq_ignore_ascii_case("bash")
+        || ext.eq_ignore_ascii_case("zsh")
+        || ext.eq_ignore_ascii_case("pl")
+        || ext.eq_ignore_ascii_case("pm")
+        || ext.eq_ignore_ascii_case("r")
+        || ext.eq_ignore_ascii_case("jl")
+        || ext.eq_ignore_ascii_case("nix")
+        || ext.eq_ignore_ascii_case("ex")
+        || ext.eq_ignore_ascii_case("exs")
+      {
+        memchr::memchr(b'#', slice).is_some()
+      } else if ext.eq_ignore_ascii_case("lua")
+        || ext.eq_ignore_ascii_case("hs")
+        || ext.eq_ignore_ascii_case("sql")
+      {
+        memchr::memmem::find(slice, b"--").is_some()
+      } else {
+        memchr::memmem::find(slice, b"//").is_some() || memchr::memmem::find(slice, b"/*").is_some()
+      }
+    }
+
+    #[inline]
+    fn push_first_n_words(dst: &mut String, src: &str, max_words: usize) {
+      for w in src.split_whitespace().take(max_words) {
+        if !dst.is_empty() {
+          dst.push(' ');
+        }
+        dst.push_str(w);
+      }
+    }
+
+    struct Pass1Row {
+      id: u32,
+      doc: String,
+      file_ctx_mode: u8,
+      rich_doc: bool,
+      behav_tail: String,
+      body_cands: String,
+      str_tail: String,
+    }
+
+    #[inline]
+    fn push_space_part(dst: &mut String, part: &str) {
+      if !dst.is_empty() {
+        dst.push(' ');
+      }
+      dst.push_str(part);
+    }
+
     // Parallel per-file extraction (each file read once, verified against the pack,
     // deterministic per-node output regardless of scheduling).
-    let per_run: Vec<Vec<(u32, String, String)>> = runs
+    // Returns `(short_file_doc, scanned_callables, rows)` (`file_ctx_mode`: `0` = none,
+    // `1` = front 18w for `own_words < 5`, `2` = tail 12w for `own_words >= 5`), avoiding
+    // per-node `String` clones of file headers at mega-corpus scale.
+    let per_run: Vec<(String, usize, Vec<Pass1Row>)> = runs
       .par_iter()
       .map_init(
-        || Vec::<u8>::with_capacity(16 * 1024),
-        |buf, run| {
+        || (Vec::<u8>::with_capacity(16 * 1024), BodyIdentScratch::default()),
+        |(buf, ident_scratch), run| {
           let mut rows = Vec::new();
+          let mut run_scanned_callables = 0usize;
           if crate::is_non_code_doc_path(&run.path) {
-            return rows;
+            return (String::new(), 0, rows);
           }
           let rel_path = run.path.strip_prefix(embed_root.as_str()).unwrap_or(&run.path);
           let file_too_big = pack
@@ -2277,8 +3299,16 @@ impl SketchSidecar {
             );
           let bytes: Option<&[u8]> = has_bytes.then_some(buf.as_slice());
           let path_is_test = is_test_path(&run.path);
+          let is_ruby_file = run.path.ends_with(".rb");
+          let ruby_method_docs = if is_ruby_file {
+            bytes
+              .map(extract_ruby_detached_method_docs)
+              .unwrap_or_default()
+          } else {
+            HashMap::new()
+          };
           // Extract file/module-level header summary ONCE per file — inherited into
-          // `sketch` (never `doc_sentence`) by non-test definitions in this file.
+          // `sketch` (never `doc_sentence`) by non-test primary definitions in this file.
           let file_doc = bytes
             .map(|b| file_header_doc(b, &run.path))
             .unwrap_or_default();
@@ -2333,17 +3363,24 @@ impl SketchSidecar {
                 continue;
               };
               let callees = non_hub_callees(kg, &ref_in_deg, node, hub_cutoff);
-              let mut sketch = doc.clone();
+              let mut behav_tail = String::new();
               for callee in callees.iter().take(4) {
-                sketch.push(' ');
-                sketch.push_str(callee);
+                push_space_part(&mut behav_tail, callee);
               }
-              rows.push((id as u32, doc, sketch));
+              rows.push(Pass1Row {
+                id: id as u32,
+                doc,
+                file_ctx_mode: 0,
+                rich_doc: false,
+                behav_tail,
+                body_cands: String::new(),
+                str_tail: String::new(),
+              });
               continue;
             }
 
             let is_python_file = run.path.ends_with(".py") || run.path.ends_with(".pyi");
-            let own_doc = if let Some(b) = bytes {
+            let mut own_doc = if let Some(b) = bytes {
               if end > start {
                 if is_python_file {
                   // In Python, the in-body docstring is the canonical API documentation;
@@ -2369,20 +3406,31 @@ impl SketchSidecar {
             } else {
               String::new()
             };
+            if own_doc.is_empty()
+              && is_ruby_file
+              && matches!(kind, SymbolKind::Method | SymbolKind::Function)
+              && let Some(detached) = ruby_method_docs.get(self_name)
+            {
+              own_doc = detached.clone();
+            }
+
+            let node_view = kg.node(node);
+            let is_code_mod =
+              kind == SymbolKind::Module && node_view.as_ref().is_some_and(crate::is_code_module);
 
             // Attach or merge authoritative external docs (`.rst`, sibling `.h` prototype
             // docs, `PyDoc_STRVAR`) onto non-test primary definitions — module-scoped lookup
             // prevents cross-module collisions (`json.loads` vs `pickle.loads`), and
             // `merge_external_doc` combines public API specs with unrelated internal caveats.
             let doc = if !path_is_test
-              && matches!(
+              && (matches!(
                 kind,
                 SymbolKind::Function
                   | SymbolKind::Method
                   | SymbolKind::Class
                   | SymbolKind::Struct
                   | SymbolKind::Interface
-              )
+              ) || is_code_mod)
               && let Some(ext) = ext_docs.lookup(rel_path, self_name)
             {
               merge_external_doc(&own_doc, ext)
@@ -2393,7 +3441,8 @@ impl SketchSidecar {
             let own_words = doc.split_whitespace().count();
             let rich_doc = own_words >= 8;
             let mut callees = non_hub_callees(kg, &ref_in_deg, node, hub_cutoff);
-            let mut callers = caller_anchor_tokens(kg, &ref_in_deg, node, kind, self_name, hub_cutoff);
+            let mut callers =
+              caller_anchor_tokens(kg, &ref_in_deg, node, kind, self_name, hub_cutoff);
             if rich_doc {
               // Preserve crisp Field-2 BM25F length normalization on well-documented APIs
               // (`d_lookup`, `skb_clone`, `PyObject_Str`, `folio_mark_dirty`) while still
@@ -2402,19 +3451,20 @@ impl SketchSidecar {
               callers.truncate(3);
             }
             let members = if !rich_doc
-              && matches!(
+              && (matches!(
                 kind,
                 SymbolKind::Struct
                   | SymbolKind::Class
                   | SymbolKind::Interface
                   | SymbolKind::Enum
                   | SymbolKind::Union
-              ) {
+              ) || is_code_mod)
+            {
               container_members(kg, node, self_name)
             } else {
               Vec::new()
             };
-            let sig_str = kg.node(node).map_or("", |v| v.signature);
+            let sig_str = node_view.as_ref().map_or("", |v| v.signature);
             let type_refs = if !rich_doc
               && matches!(
                 kind,
@@ -2437,7 +3487,8 @@ impl SketchSidecar {
                 | SymbolKind::Class
                 | SymbolKind::Enum
                 | SymbolKind::Interface
-            );
+                | SymbolKind::Union
+            ) || is_code_mod;
             let path_is_demoted = crate::is_demoted_code_path(rel_path);
             let str_tokens = if let Some(b) = bytes {
               if end > start {
@@ -2449,15 +3500,21 @@ impl SketchSidecar {
               Vec::new()
             };
             // Harvest up to 8 distinctive domain words from in-body explanatory comments ONLY
-            // on referenced (`in_degree >= 1`) undocumented/terse primary definitions, keeping
-            // BM25F crisp across mega-corpora while enriching undocumented core APIs
-            // (`select_bad_process`, `mro_implementation_unlocked`, `drop_gil`).
+            // on referenced (`in_degree >= 1`) terse/undocumented (`own_words < 5`) non-demoted
+            // primary definitions, prechecked via `memchr`/`memmem` to avoid `HashSet` allocations
+            // when the bounded body slice has no comment delimiters.
             let body_comments = if is_primary_def
               && !path_is_demoted
               && own_words < 5
               && bounded_in_degree(&ref_in_deg, node) >= 1
               && let Some(b) = bytes
               && end > start
+              && {
+                let b_end = end.min(b.len());
+                let b_start = start.min(b_end);
+                let scan = &b[b_start..b_end.min(b_start + MAX_BODY_COMMENT_SCAN_BYTES)];
+                body_has_comment_delimiter(scan, &run.path)
+              }
             {
               let mut existing_toks: HashSet<String> = HashSet::new();
               for t in tokenize(self_name) {
@@ -2476,18 +3533,60 @@ impl SketchSidecar {
               Vec::new()
             };
 
+            // Harvest up to `MAX_BODY_IDENT_CANDIDATES` (12) novel Pass-1 compound domain
+            // identifiers from non-demoted callable bodies (`bytes[start..end]`, zero extra
+            // disk I/O). Corpus-wide `sqrt(scanned_callables)` hub filtering and rarest-first
+            // selection (capped at 2 for `rich_doc`, 4 for `!rich_doc`) run right after Pass 1
+            // so ubiquitous boilerplate hubs (`is_empty`, `IS_ERR`, `Py_DEBUG`) never crowd out
+            // domain identifiers.
+            ident_scratch.out_spans.clear();
+            let mut body_cands = String::new();
+            if !path_is_demoted
+              && matches!(
+                kind,
+                SymbolKind::Function | SymbolKind::Method | SymbolKind::Constructor
+              )
+              && let Some(b) = bytes
+              && end > start
+            {
+              run_scanned_callables += 1;
+              let ctx = BodyIdentContext {
+                path: &run.path,
+                self_name,
+                sig_str,
+                doc: &doc,
+                callees: &callees,
+              };
+              extract_body_ident_tokens(
+                b,
+                (start, end),
+                &ctx,
+                MAX_BODY_IDENT_CANDIDATES,
+                ident_scratch,
+              );
+              if !ident_scratch.out_spans.is_empty() {
+                let total_bytes: usize = ident_scratch
+                  .out_spans
+                  .iter()
+                  .map(|&(s, e)| e - s)
+                  .sum::<usize>()
+                  + ident_scratch.out_spans.len().saturating_sub(1);
+                body_cands.reserve_exact(total_bytes);
+                for ident in ident_scratch.idents(b) {
+                  push_space_part(&mut body_cands, ident);
+                }
+              }
+            }
+
             // Inherit concise file/module header onto non-test primary definitions:
-            // - When `own_words < 5`: inherit full `short_file_doc` (up to 18 words) right
-            //   after `doc` (e.g. `rb_erase`, `hrtimer_interrupt`, `Supervisor`).
-            // - When `own_words >= 5`: if `< 40%` of `short_file_doc`'s distinctive tokens
-            //   already appear in `doc`, append up to 12 words at the tail of `sketch` so
-            //   functions inherit their module's domain nouns (`observed.rs`, `cochange.rs`,
-            //   `dictobject.c`) without diluting their own doc sentence!
-            let mut inherited_file = String::new();
-            let mut tail_file_doc = String::new();
+            // - Mode `1` (`own_words < 5`): full `short_file_doc` (up to 18 words) right after
+            //   `doc`, BEFORE `behav_tail`.
+            // - Mode `2` (`own_words >= 5` & `< 40%` token overlap): 12-word `tail_file_doc` at
+            //   the TAIL of `sketch`, AFTER `behav_tail`, preventing sibling dilution.
+            let mut file_ctx_mode = 0u8;
             if !path_is_test && is_primary_def && !short_file_doc.is_empty() {
               if own_words < 5 {
-                inherited_file = short_file_doc.clone();
+                file_ctx_mode = 1;
               } else {
                 let doc_set: HashSet<String> = tokenize(&doc)
                   .into_iter()
@@ -2500,107 +3599,137 @@ impl SketchSidecar {
                 if !file_toks.is_empty() {
                   let shared = file_toks.iter().filter(|t| doc_set.contains(*t)).count();
                   if shared * 100 < file_toks.len() * 40 {
-                    tail_file_doc = short_file_doc
-                      .split_whitespace()
-                      .take(12)
-                      .collect::<Vec<_>>()
-                      .join(" ");
+                    file_ctx_mode = 2;
                   }
                 }
               }
             }
 
+            let mut behav_tail = String::new();
+            for part in callees
+              .iter()
+              .chain(callers.iter())
+              .chain(members.iter())
+              .chain(type_refs.iter())
+              .chain(body_comments.iter())
+            {
+              push_space_part(&mut behav_tail, part);
+            }
+            let mut str_tail = String::new();
+            if !str_tokens.is_empty() {
+              for part in &str_tokens {
+                push_space_part(&mut str_tail, part);
+              }
+            }
+
             if doc.is_empty()
-              && inherited_file.is_empty()
-              && tail_file_doc.is_empty()
-              && callees.is_empty()
-              && callers.is_empty()
-              && members.is_empty()
-              && type_refs.is_empty()
-              && body_comments.is_empty()
-              && str_tokens.is_empty()
+              && file_ctx_mode == 0
+              && behav_tail.is_empty()
+              && body_cands.is_empty()
+              && str_tail.is_empty()
             {
               continue;
             }
-            let mut sketch = String::new();
-            if !doc.is_empty() {
-              sketch.push_str(&doc);
-            }
-            if !inherited_file.is_empty() {
-              if !sketch.is_empty() {
-                sketch.push(' ');
-              }
-              sketch.push_str(&inherited_file);
-            }
-            for callee in &callees {
-              if !sketch.is_empty() {
-                sketch.push(' ');
-              }
-              sketch.push_str(callee);
-            }
-            for caller in &callers {
-              if !sketch.is_empty() {
-                sketch.push(' ');
-              }
-              sketch.push_str(caller);
-            }
-            for member in &members {
-              if !sketch.is_empty() {
-                sketch.push(' ');
-              }
-              sketch.push_str(member);
-            }
-            for tref in &type_refs {
-              if !sketch.is_empty() {
-                sketch.push(' ');
-              }
-              sketch.push_str(tref);
-            }
-            for tok in &body_comments {
-              if !sketch.is_empty() {
-                sketch.push(' ');
-              }
-              sketch.push_str(tok);
-            }
-            for tok in &str_tokens {
-              if !sketch.is_empty() {
-                sketch.push(' ');
-              }
-              sketch.push_str(tok);
-            }
-            if !tail_file_doc.is_empty() {
-              if !sketch.is_empty() {
-                sketch.push(' ');
-              }
-              sketch.push_str(&tail_file_doc);
-            }
-            rows.push((id as u32, doc, sketch));
+            rows.push(Pass1Row {
+              id: id as u32,
+              doc,
+              file_ctx_mode,
+              rich_doc,
+              behav_tail,
+              body_cands,
+              str_tail,
+            });
           }
-          rows
+          (short_file_doc, run_scanned_callables, rows)
         },
       )
       .collect();
 
-    // Assemble dense per-node tables in deterministic ascending node-id order.
-    let mut per_node: Vec<(String, String)> = vec![(String::new(), String::new()); node_count];
-    for group in per_run {
-      for (id, doc, sketch) in group {
-        if let Some(slot) = per_node.get_mut(id as usize) {
-          *slot = (doc, sketch);
+    // Pass 1.5 — Corpus-derived `sqrt(scanned_callables)` hub filter + rarest-first selection
+    // for compound body identifiers (exact symmetric mirror of `non_hub_callees`), spliced into
+    // `behav_tail` strictly after `body_comments` and before `str_tokens`.
+    let scanned_callables: usize = per_run.iter().map(|(_, n, _)| *n).sum();
+    let mut ident_df: FastMap<u64, u32> = FastMap::default();
+    for (_, _, group) in &per_run {
+      for row in group {
+        if row.body_cands.is_empty() {
+          continue;
+        }
+        for ident in row.body_cands.split(' ') {
+          if !ident.is_empty() {
+            let entry = ident_df.entry(hash_ascii_lower(ident)).or_insert(0);
+            *entry = entry.saturating_add(1);
+          }
         }
       }
     }
+    let body_ident_corpus = BodyIdentCorpusStats {
+      df: ident_df,
+      hub_cutoff: body_ident_hub_cutoff(scanned_callables),
+    };
 
-    // Thin-wrapper callee doc inheritance (1-hop, reading strictly from immutable own-`doc`
-    // strings so order is 100% deterministic with zero multi-hop drift):
+    // Assemble dense per-node own-doc & behavioral-tail tables plus compact per-run file docs
+    // (`(run_idx, is_tail)` per node — zero per-node `String` clones). `docs` stays immutable
+    // across Pass 2.
+    let mut docs: Vec<String> = vec![String::new(); node_count];
+    let mut behav_tails: Vec<String> = vec![String::new(); node_count];
+    let mut run_short_file_docs: Vec<String> = Vec::with_capacity(per_run.len());
+    let mut file_refs: FastMap<usize, (u32, bool)> = FastMap::default();
+    let mut select_scratch = BodyIdentSelectScratch::default();
+    for (run_idx, (short_file_doc, _, group)) in per_run.into_iter().enumerate() {
+      let ridx = run_idx as u32;
+      run_short_file_docs.push(short_file_doc);
+      for mut row in group {
+        let idx = row.id as usize;
+        if idx < node_count {
+          if !row.body_cands.is_empty() {
+            let node_view = kg.node(NodeId::new(row.id as u64));
+            let self_name = node_view.as_ref().map_or("", |v| v.name);
+            let sig_str = node_view.as_ref().map_or("", |v| v.signature);
+            let max_keep = if row.rich_doc { 2 } else { 4 };
+            let existing = [self_name, sig_str, row.doc.as_str()];
+            let mut picked = [""; 4];
+            let mut n_picked = 0usize;
+            select_non_hub_body_idents(
+              &row.body_cands,
+              &body_ident_corpus,
+              max_keep,
+              &existing,
+              &mut select_scratch,
+              |ident| {
+                if n_picked < picked.len() {
+                  picked[n_picked] = ident;
+                  n_picked += 1;
+                }
+              },
+            );
+            for ident in &picked[..n_picked] {
+              push_space_part(&mut row.behav_tail, ident);
+            }
+          }
+          if !row.str_tail.is_empty() {
+            push_space_part(&mut row.behav_tail, &row.str_tail);
+          }
+          docs[idx] = row.doc;
+          behav_tails[idx] = row.behav_tail;
+          if row.file_ctx_mode != 0 {
+            file_refs.insert(idx, (ridx, row.file_ctx_mode == 2));
+          }
+        }
+      }
+    }
+    drop(body_ident_corpus);
+
+    // Pass 2a — Thin-wrapper callee doc inheritance (1-hop, reading strictly from immutable
+    // `docs` so order is 100% deterministic with zero multi-hop drift):
     // When a compact non-test callable (`span <= 1024 B`, `out_degree <= 4`) has `< 4` words
     // of own doc (`robust_prune`, `schedule_work`, `request_irq`, `submit_bio`,
-    // `PyDict_SetItemString`, `kern_path`), prepend up to 18 words of its primary non-hub
+    // `PyDict_SetItemString`, `kern_path`), inherit up to 18 words of its primary non-hub
     // callee's own doc into `sketch` (never `doc_sentence`), preferring same-file callees.
     let inherited_wrapper_docs: Vec<(usize, String)> = (0..node_count)
       .into_par_iter()
       .filter_map(|i| {
-        if per_node[i].0.split_whitespace().count() >= 4 {
+        if docs[i].split_whitespace().count() >= 4 {
           return None;
         }
         let node = NodeId::new(i as u64);
@@ -2635,7 +3764,7 @@ impl SketchSidecar {
             continue;
           }
           let tid = target.raw() as usize;
-          let Some((callee_doc, _)) = per_node.get(tid) else {
+          let Some(callee_doc) = docs.get(tid) else {
             continue;
           };
           if callee_doc.split_whitespace().count() < 5 {
@@ -2677,27 +3806,64 @@ impl SketchSidecar {
         (!snippet.is_empty()).then_some((i, snippet))
       })
       .collect();
+    let mut wrapper_docs: FastMap<usize, String> =
+      FastMap::with_capacity_and_hasher(inherited_wrapper_docs.len(), FastBuildHasher);
     for (i, snippet) in inherited_wrapper_docs {
-      if per_node[i].1.is_empty() {
-        per_node[i].1 = snippet;
-      } else {
-        per_node[i].1 = format!("{snippet} {}", per_node[i].1);
-      }
+      wrapper_docs.insert(i, snippet);
     }
 
     let mut doc_offsets = Vec::with_capacity(node_count + 1);
     let mut sketch_offsets = Vec::with_capacity(node_count + 1);
     let mut doc_blob = Vec::new();
     let mut sketch_blob = Vec::new();
+    let mut sketch_buf = String::with_capacity(256);
     doc_offsets.push(0u32);
     sketch_offsets.push(0u32);
-    for (doc, sketch) in &per_node {
+    for i in 0..node_count {
+      let doc = &docs[i];
+      sketch_buf.clear();
+      if !doc.is_empty() {
+        sketch_buf.push_str(doc);
+      }
+      if let Some(wrapper) = wrapper_docs.get(&i) {
+        if !sketch_buf.is_empty() {
+          sketch_buf.push(' ');
+        }
+        sketch_buf.push_str(wrapper);
+      }
+      // Front context (right after `doc`, BEFORE `behav_tail`):
+      // for terse/undocumented defs (`own_words < 5`), full 18-word `short_file_doc`.
+      let file_entry = file_refs.get(&i).copied();
+      if let Some((ridx, false)) = file_entry {
+        let fdoc = &run_short_file_docs[ridx as usize];
+        if !fdoc.is_empty() {
+          if !sketch_buf.is_empty() {
+            sketch_buf.push(' ');
+          }
+          sketch_buf.push_str(fdoc);
+        }
+      }
+      let tail = &behav_tails[i];
+      if !tail.is_empty() {
+        if !sketch_buf.is_empty() {
+          sketch_buf.push(' ');
+        }
+        sketch_buf.push_str(tail);
+      }
+      // Tail context (AFTER `behav_tail`, preventing sibling dilution on `own_words >= 5`):
+      // 12-word `tail_file_doc`.
+      if let Some((ridx, true)) = file_entry {
+        let fdoc = &run_short_file_docs[ridx as usize];
+        if !fdoc.is_empty() {
+          push_first_n_words(&mut sketch_buf, fdoc, 12);
+        }
+      }
       // Guard against u32 overflow on absurdly large corpora (>4 GB of sketches).
       if doc_blob.len().saturating_add(doc.len()) <= u32::MAX as usize {
         doc_blob.extend_from_slice(doc.as_bytes());
       }
-      if sketch_blob.len().saturating_add(sketch.len()) <= u32::MAX as usize {
-        sketch_blob.extend_from_slice(sketch.as_bytes());
+      if sketch_blob.len().saturating_add(sketch_buf.len()) <= u32::MAX as usize {
+        sketch_blob.extend_from_slice(sketch_buf.as_bytes());
       }
       doc_offsets.push(doc_blob.len() as u32);
       sketch_offsets.push(sketch_blob.len() as u32);
@@ -3027,6 +4193,12 @@ mod tests {
         || last.ends_with(".spec.ts")
         || last.ends_with(".spec.js")
         || last.ends_with("test.java")
+        || last.ends_with("_test.rb")
+        || last.ends_with("_spec.rb")
+        || last.ends_with("_test.exs")
+        || last.ends_with("_test.swift")
+        || last.ends_with("tests.swift")
+        || last.ends_with("test.kt")
     };
     for p in [
       "",
@@ -3037,6 +4209,12 @@ mod tests {
       "pkg/Foo_Test.RS",
       "pkg/Bar.Spec.TS",
       "pkg/MyTest.JAVA",
+      "app/Foo_Test.RB",
+      "app/Foo_Spec.RB",
+      "lib/Foo_Test.EXS",
+      "Sources/FooTests.SWIFT",
+      "Sources/foo_test.swift",
+      "src/FooTest.KT",
       "pkg/testing/not_a_test.rs",
       "pkg/my_test_helper.c",
     ] {
@@ -3224,5 +4402,1619 @@ mod tests {
         );
       }
     }
+  }
+
+  #[test]
+  fn doc_cleaning_handles_long_line_comments_returns_pragmas_acronyms_and_test_paths() {
+    // 1. 120-line `#` (Ruby) and `///` (Rust) doc blocks preserve opening summary sentences
+    //    past the old 64-line cliff and skip fenced code blocks + heading markers.
+    let mut rb_src = String::from(
+      "# = Active Model Dirty\n\
+       # Tracks unsaved attribute mutations before persistence.\n\
+       # :nodoc:\n\
+       # -----\n\
+       # ```ruby\n\
+       # secret_fenced_example_token = 1\n\
+       # ```\n",
+    );
+    for i in 0..115usize {
+      rb_src.push_str(&format!("# Additional detail line {i}.\n"));
+    }
+    let rb_def_start = rb_src.len();
+    rb_src.push_str("def track_dirty\nend\n");
+    let rb_lines = leading_comment_lines(rb_src.as_bytes(), rb_def_start, "app/dirty.rb");
+    let rb_doc = clean_doc_sentence_lines(&rb_lines);
+    assert!(
+      rb_doc.contains("Active Model Dirty")
+        && rb_doc.contains("Tracks unsaved attribute mutations before persistence"),
+      "120-line Ruby doc block must preserve opening summary & stripped heading: {rb_doc:?}"
+    );
+    assert!(
+      !rb_doc.contains("secret_fenced_example_token") && !rb_doc.contains(":nodoc:"),
+      "fenced code blocks and RDoc directives must be skipped: {rb_doc:?}"
+    );
+
+    let mut rs_src = String::from(
+      "/// Schedules background compaction across dirty buckets.\n\
+       /// ```rust\n\
+       /// rust_fenced_example_ident();\n\
+       /// ```\n",
+    );
+    for i in 0..118usize {
+      rs_src.push_str(&format!("/// Extended explanation line {i}.\n"));
+    }
+    let rs_def_start = rs_src.len();
+    rs_src.push_str("pub fn compact_buckets() {}\n");
+    let rs_lines = leading_comment_lines(rs_src.as_bytes(), rs_def_start, "src/store.rs");
+    let rs_doc = clean_doc_sentence_lines(&rs_lines);
+    assert!(
+      rs_doc.contains("Schedules background compaction across dirty buckets"),
+      "120-line Rust doc block must preserve opening summary: {rs_doc:?}"
+    );
+    assert!(
+      !rs_doc.contains("rust_fenced_example_ident"),
+      "Rustdoc fenced example must be skipped: {rs_doc:?}"
+    );
+
+    // 2. Context-aware `Returns ` handling:
+    //    - Opening `Returns ...` prose sentence (e.g. Ruby `presence`) is preserved.
+    //    - Linux Kerneldoc `schedule_work` shape (`title` + `@param:` + `Returns %false...` + body)
+    //      skips the intermediate `Returns %false...` paragraph while keeping BOTH the title and
+    //      the main body paragraph.
+    //    - Trailing `Returns:` section after prose still stops collection.
+    let returns_lines = vec![
+      "Returns the receiver if it's present otherwise returns nil.".to_string(),
+      "Useful for chaining fallback expressions cleanly.".to_string(),
+      "Returns:".to_string(),
+      "footer_trailing_marker_value".to_string(),
+    ];
+    let returns_doc = clean_doc_sentence_lines(&returns_lines);
+    assert!(
+      returns_doc.contains("Returns the receiver if it's present otherwise returns nil."),
+      "opening `Returns ...` summary sentence must be preserved: {returns_doc:?}"
+    );
+    assert!(
+      !returns_doc.contains("footer_trailing_marker_value"),
+      "trailing `Returns:` section after prose must stop collection: {returns_doc:?}"
+    );
+
+    let kdoc_schedule_work = vec![
+      "schedule_work - put work task in per-CPU workqueue".to_string(),
+      "@work: job to be done".to_string(),
+      String::new(),
+      "Returns %false if @work was already queued.".to_string(),
+      String::new(),
+      "This puts a job in the system per-CPU workqueue.".to_string(),
+    ];
+    let kdoc_doc = clean_doc_sentence_lines(&kdoc_schedule_work);
+    assert!(
+      kdoc_doc.contains("put work task in per-CPU workqueue")
+        && kdoc_doc.contains("This puts a job in the system per-CPU workqueue."),
+      "Kerneldoc title and post-Returns body paragraph must both be retained: {kdoc_doc:?}"
+    );
+    assert!(
+      !kdoc_doc.contains("Returns %false"),
+      "intermediate Kerneldoc `Returns %false...` footer must be skipped: {kdoc_doc:?}"
+    );
+
+    // 3. `file_header_doc` ignores `# frozen_string_literal: true` (both alone and before real docs).
+    let pragma_only = b"# frozen_string_literal: true\n\nclass EmptyHeader\nend\n";
+    assert!(
+      file_header_doc(pragma_only, "lib/empty.rb").is_empty(),
+      "pragma-only file header must return empty"
+    );
+    let pragma_then_doc = b"# frozen_string_literal: true\n\n# Coordinates distributed lock leases.\nclass LockManager\nend\n";
+    let hdr_doc = file_header_doc(pragma_then_doc, "lib/lock.rb");
+    assert!(
+      hdr_doc.contains("Coordinates distributed lock leases")
+        && !hdr_doc.contains("frozen_string_literal"),
+      "real header comment after pragma + blank line must be preserved without pragma: {hdr_doc:?}"
+    );
+
+    // 4. `extract_body_comment_tokens` keeps `len >= 4` domain words while filtering short
+    //    3-letter fragments and linter pragmas (`rubocop:disable ...`).
+    let c_body = b"void helper(void) {\n  /* Protect reader under lock, release killer; bit int map tmp err */\n}\n";
+    let body_toks = extract_body_comment_tokens(c_body, (0, c_body.len()), "mm/vm.c", &HashSet::new());
+    for expected in ["protect", "reader", "lock", "release", "killer"] {
+      assert!(
+        body_toks.iter().any(|t| t == expected),
+        "domain word `{expected}` (len >= 4) must be retained, got {body_toks:?}"
+      );
+    }
+    for short_or_noise in ["bit", "int", "map", "tmp", "err"] {
+      assert!(
+        !body_toks.iter().any(|t| t == short_or_noise),
+        "3-letter fragment `{short_or_noise}` must stay filtered under len >= 4, got {body_toks:?}"
+      );
+    }
+
+    // 5. CommonMark fence edge cases (reST `~~~~~~` underline, inline ```` ```foo``` ````,
+    //    `~~~` inside ```` ``` ````, orphan closing ```` ``` ```` before a ```` ```ruby ... ``` ```` block).
+    let rest_underline = clean_doc_sentence_lines(&[
+      "Module Title".to_string(),
+      "~~~~~~".to_string(),
+      "Prose after reST tilde underline survives intact.".to_string(),
+    ]);
+    assert!(
+      rest_underline.contains("Prose after reST tilde underline survives intact."),
+      "reST tilde underline must not swallow prose: {rest_underline:?}"
+    );
+    let inline_ticks = clean_doc_sentence_lines(&["```foo``` explains behavior.".to_string()]);
+    assert!(
+      inline_ticks.contains("explains behavior"),
+      "inline triple-backtick span must not open a fence: {inline_ticks:?}"
+    );
+    let mismatched_fence = clean_doc_sentence_lines(&[
+      "Valid summary before fence.".to_string(),
+      "```".to_string(),
+      "~~~".to_string(),
+      "hidden_code_after_tilde()".to_string(),
+      "```".to_string(),
+      "Trailing prose after close.".to_string(),
+    ]);
+    assert!(
+      mismatched_fence.contains("Valid summary before fence.")
+        && mismatched_fence.contains("Trailing prose after close.")
+        && !mismatched_fence.contains("hidden_code_after_tilde"),
+      "`~~~` inside backtick fence must not close it prematurely: {mismatched_fence:?}"
+    );
+    let orphan_close = clean_doc_sentence_lines(&[
+      "```".to_string(),
+      "Summary between orphan close and real fenced block.".to_string(),
+      "```ruby".to_string(),
+      "fenced_ruby_example_call()".to_string(),
+      "```".to_string(),
+    ]);
+    assert!(
+      orphan_close.contains("Summary between orphan close and real fenced block.")
+        && !orphan_close.contains("fenced_ruby_example_call"),
+      "orphan closing fence before ```ruby...``` must not swallow prose: {orphan_close:?}"
+    );
+
+    // 6. Tightened pragma/directive rules preserve domain prose starting with `Encoding:`,
+    //    `Typed:`, and Sphinx `:doc:`guide`` roles, while still filtering real pragmas.
+    assert!(is_doc_pragma_or_directive("typed: strict"));
+    assert!(is_doc_pragma_or_directive("coding: utf-8"));
+    assert!(is_doc_pragma_or_directive("encoding: latin-1 -*-"));
+    assert!(is_doc_pragma_or_directive(":nodoc:"));
+    assert!(is_doc_pragma_or_directive(":nodoc: all"));
+    for prose in [
+      "Encoding: UTF-8 length-prefixed frames.",
+      "Typed: enforces schema contracts.",
+      ":doc:`guide` explains usage.",
+    ] {
+      assert!(
+        !is_doc_pragma_or_directive(prose),
+        "legitimate prose must not match is_doc_pragma_or_directive: {prose:?}"
+      );
+      let out = clean_doc_sentence_lines(&[prose.to_string()]);
+      assert!(!out.is_empty(), "prose must survive clean_doc_sentence_lines: {prose:?}");
+    }
+
+    // 7. `file_header_doc` strips fenced code blocks in both Python docstrings and line headers.
+    let py_header = b"\"\"\"Manages worker pools.\n\n```python\nhidden_py_header_code()\n```\n\"\"\"\n";
+    let py_hdr_doc = file_header_doc(py_header, "pkg/pool.py");
+    assert!(
+      py_hdr_doc.contains("Manages worker pools") && !py_hdr_doc.contains("hidden_py_header_code"),
+      "Python file_header_doc must skip fenced code blocks: {py_hdr_doc:?}"
+    );
+    let rs_header = b"//! # Pool Engine\n//! Schedules jobs.\n//! ```rust\n//! hidden_rs_header_code();\n//! ```\n";
+    let rs_hdr_doc = file_header_doc(rs_header, "src/pool.rs");
+    assert!(
+      rs_hdr_doc.contains("Pool Engine")
+        && rs_hdr_doc.contains("Schedules jobs")
+        && !rs_hdr_doc.contains("hidden_rs_header_code"),
+      "line-comment file_header_doc must skip fenced code blocks and headings: {rs_hdr_doc:?}"
+    );
+    let multiline_gpl = b"/*\n * This file is subject to the terms and conditions of the GNU General\n * Public License. See the file COPYING.\n */\n";
+    assert!(
+      file_header_doc(multiline_gpl, "drivers/foo.c").is_empty(),
+      "multi-line GPL boilerplate header must return empty"
+    );
+    let multiline_py_gpl = b"\"\"\"This file is subject to the terms and conditions of the GNU General\nPublic License. See the file COPYING.\n\"\"\"\n";
+    assert!(
+      file_header_doc(multiline_py_gpl, "pkg/foo.py").is_empty(),
+      "multi-line Python docstring GPL boilerplate must return empty"
+    );
+
+    // 8. Expanded `is_test_path` language coverage.
+    for path in [
+      "app/models/foo_test.rb",
+      "app/models/foo_spec.rb",
+      "lib/foo_test.exs",
+      "Sources/FooTests.swift",
+      "Sources/foo_test.swift",
+      "src/FooTest.kt",
+    ] {
+      assert!(is_test_path(path), "expected `{path}` to be classified as a test path");
+    }
+    assert!(!is_test_path("app/models/dirty.rb"));
+  }
+
+  #[test]
+  fn arm_h3a_file_header_detached_ruby_and_indented_rdoc_cleaning() {
+    // 1. `file_header_doc`: stops at the first non-comment code line (`#include`/`require`)
+    //    while skipping license/copyright/credit boilerplate at the top of the file.
+    let c_oom = br#"// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * linux/mm/oom_kill.c
+ *
+ * Copyright (C) 1998,2000 Rik van Riel
+ * Thanks go out to Claus Fischer for some serious inspiration and
+ * for goading me into coding this file...
+ *
+ * The routines in this file are used to kill a process when
+ * we're seriously out of memory.
+ */
+#include <linux/oom.h>
+"#;
+    let oom_doc = file_header_doc(c_oom, "mm/oom_kill.c");
+    assert!(
+      oom_doc.contains("routines in this file are used to kill a process")
+        && !oom_doc.contains("Thanks go out")
+        && !oom_doc.contains("goading"),
+      "credit lines must be skipped in mm/oom_kill.c header: {oom_doc:?}"
+    );
+
+    let c_post_include_blank = b"#include <linux/mm.h>\n#include <linux/oom.h>\n\n/* Slab reclamation helpers for memory pressure. */\n\nstatic void reclaim_slab(void) {}\n";
+    assert!(
+      file_header_doc(c_post_include_blank, "mm/slab.c").is_empty(),
+      "file_header_doc must stop at the first non-comment code line (#include)"
+    );
+
+    let c_post_include_steal = b"#include <linux/mm.h>\n\n/* Allocate one single cache slot. */\nstatic void *alloc_slot(void) {}\n";
+    assert!(
+      file_header_doc(c_post_include_steal, "mm/slab.c").is_empty(),
+      "post-#include comment immediately above first definition must NOT be stolen"
+    );
+
+    let c_post_include_more_includes = b"#include <linux/mm.h>\n/* Virtual memory region primitives. */\n#include \"internal.h\"\nvoid vma_init(void) {}\n";
+    assert!(
+      file_header_doc(c_post_include_more_includes, "mm/vma.c").is_empty(),
+      "file_header_doc must stop at the first #include without scanning past preamble"
+    );
+
+    let rb_post_require_blank = b"# frozen_string_literal: true\nrequire \"active_support/concern\"\n\n# Coordinates durable queue leases across workers.\n\nmodule ActiveJob\nend\n";
+    assert!(
+      file_header_doc(rb_post_require_blank, "lib/queue.rb").is_empty(),
+      "file_header_doc must stop at the first non-comment code line (require)"
+    );
+
+    let rb_post_require_steal = b"# frozen_string_literal: true\nrequire \"active_support/concern\"\n\n# Validates individual key options.\ndef validate_keys\nend\n";
+    assert!(
+      file_header_doc(rb_post_require_steal, "lib/keys.rb").is_empty(),
+      "post-require comment immediately above a def must NOT be stolen"
+    );
+
+    // 2. Detached Ruby `# :method: <name>` / `# :singleton-method: <name>` RDoc.
+    let rb_detached = br#"
+# :method: try
+#
+# :call-seq:
+#   try(*a, &b)
+#   try(&b)
+#
+# Invokes the public method whose name goes as first argument safely.
+#
+#   @person.try(:name)
+
+# :singleton-method: fetch_global
+# Looks up the global registry slot for the active tenant.
+def try(*args)
+end
+"#;
+    let map = extract_ruby_detached_method_docs(rb_detached);
+    let try_doc = map.get("try").expect("`try` detached RDoc must be extracted");
+    assert!(
+      try_doc.contains("Invokes the public method whose name goes as first argument safely.")
+        && !try_doc.contains("try(*a, &b)")
+        && !try_doc.contains("@person.try(:name)"),
+      "detached `# :method: try` must keep prose while stripping :call-seq: & indented code: {try_doc:?}"
+    );
+    assert!(
+      map
+        .get("fetch_global")
+        .is_some_and(|d| d.contains("Looks up the global registry slot")),
+      "detached `# :singleton-method:` must be extracted: {map:?}"
+    );
+
+    // 3. Indented RDoc/Sphinx code blocks stripped while preserving bullets & numbered lists.
+    let rdoc_src = concat!(
+      "# Removes the given column from the table:\n",
+      "#\n",
+      "#   remove_column(:suppliers, :qualification)\n",
+      "#   ALTER TABLE suppliers DROP COLUMN qualification\n",
+      "#\n",
+      "# Accepts options:\n",
+      "#   - :if_exists - skips missing columns safely\n",
+      "#   1. Validates adapter schema locks\n",
+      "def remove_column(table, col)\nend\n",
+    );
+    let def_at = rdoc_src.find("def remove_column").unwrap();
+    let lines = leading_comment_lines(rdoc_src.as_bytes(), def_at, "lib/migration.rb");
+    let cleaned = clean_doc_sentence_lines(&lines);
+    assert!(
+      cleaned.contains("Removes the given column from the table:")
+        && cleaned.contains(":if_exists - skips missing columns safely")
+        && cleaned.contains("Validates adapter schema locks"),
+      "indented bullets and numbered lists must survive RDoc code stripping: {cleaned:?}"
+    );
+    assert!(
+      !cleaned.contains("remove_column(:suppliers") && !cleaned.contains("ALTER TABLE"),
+      "indented RDoc code examples must be stripped: {cleaned:?}"
+    );
+
+    // 3a. RDoc `:include:` directive lines (`:include: ../README.md`) must be skipped cleanly.
+    assert!(
+      is_doc_pragma_or_directive(":include: ../README.md")
+        && is_doc_pragma_or_directive(":include:")
+        && !is_doc_pragma_or_directive("include: regular prose"),
+      ":include: RDoc directive must be classified as pragma/directive without matching prose"
+    );
+    let rdoc_inc_src = concat!(
+      "# :include: ../README.md\n",
+      "# Manages encrypted HTTP browser cookies across middleware requests.\n",
+      "module Cookies\nend\n",
+    );
+    let mod_at = rdoc_inc_src.find("module Cookies").unwrap();
+    let inc_lines = leading_comment_lines(rdoc_inc_src.as_bytes(), mod_at, "lib/cookies.rb");
+    let inc_clean = clean_doc_sentence_lines(&inc_lines);
+    assert!(
+      inc_clean.contains("Manages encrypted HTTP browser cookies")
+        && !inc_clean.contains("README.md")
+        && !inc_clean.contains(":include:"),
+      "RDoc `:include:` directive must be stripped while preserving module prose: {inc_clean:?}"
+    );
+
+    // 3b. Linux `*\t` kerneldoc with `(returns NULL on OOM)` AND `netif_receive_skb()` inside
+    //     a prose paragraph must drop ZERO prose lines!
+    let kdoc_tab_src = concat!(
+      "/**\n",
+      " *\tnetif_rx_ni - post buffer to network code\n",
+      " *\t@skb: buffer to post\n",
+      " *\n",
+      " *\tMore direct receive version of netif_receive_skb().\n",
+      " *\tAllocates descriptor (returns NULL on OOM).\n",
+      " */\n",
+      "int netif_rx_ni(struct sk_buff *skb) {}\n",
+    );
+    let kdoc_at = kdoc_tab_src.find("int netif_rx_ni").unwrap();
+    let kdoc_lines = leading_comment_lines(kdoc_tab_src.as_bytes(), kdoc_at, "net/core/dev.c");
+    let kdoc_clean = clean_doc_sentence_lines(&kdoc_lines);
+    assert!(
+      kdoc_clean.contains("post buffer to network code")
+        && kdoc_clean.contains("More direct receive version of netif_receive_skb().")
+        && kdoc_clean.contains("Allocates descriptor (returns NULL on OOM)."),
+      "tab-after-star kerneldoc prose with netif_receive_skb() and (returns NULL on OOM) must survive: {kdoc_clean:?}"
+    );
+
+    // 3c. Uniformly 3-space padded `*   Prose (note).` comments must never trip indented-code mode.
+    let padded_src = concat!(
+      "/*\n",
+      " *   Summary line:\n",
+      " *\n",
+      " *   Prose paragraph (note) with helper_fn() mention.\n",
+      " */\n",
+      "void padded_fn(void) {}\n",
+    );
+    let padded_at = padded_src.find("void padded_fn").unwrap();
+    let padded_lines = leading_comment_lines(padded_src.as_bytes(), padded_at, "mm/pad.c");
+    let padded_clean = clean_doc_sentence_lines(&padded_lines);
+    assert!(
+      padded_clean.contains("Summary line:")
+        && padded_clean.contains("Prose paragraph (note) with helper_fn() mention."),
+      "uniformly 3-space padded comment must not trip indented-code mode: {padded_clean:?}"
+    );
+
+    // 3d. Mid-sentence `"inspired by SwissTable"` preserved in `file_header_doc`, and post-`#include`
+    //     `/** alloc_slot - ... */` kerneldoc followed by blank line NOT stolen as `file_header_doc`.
+    let swisstable_hdr = b"/* Open-addressed hash table inspired by SwissTable SIMD probing. */\n\nstruct Map {};\n";
+    assert!(
+      file_header_doc(swisstable_hdr, "src/map.c").contains("inspired by SwissTable"),
+      "mid-sentence `inspired by` must be preserved in file_header_doc"
+    );
+    let post_inc_kdoc = b"#include <linux/mm.h>\n\n/**\n * alloc_slot - allocate a single cache slot.\n * @size: bytes to reserve\n */\n\nvoid *alloc_slot(size_t size) {}\n";
+    assert!(
+      file_header_doc(post_inc_kdoc, "mm/slab.c").is_empty(),
+      "post-#include /** kerneldoc */ followed by blank line must NOT be stolen as file_header_doc"
+    );
+    let py_copy_hdr = b"\"\"\"Generic (shallow and deep) copying operations.\n\nInterface summary:\n\n        import copy\n\n        x = copy.copy(y)\n\"\"\"\n";
+    let py_copy_doc = file_header_doc(py_copy_hdr, "Lib/copy.py");
+    assert!(
+      py_copy_doc.contains("Generic (shallow and deep) copying operations.")
+        && !py_copy_doc.contains("import copy")
+        && !py_copy_doc.contains("copy.copy(y)"),
+      "Python module docstring must strip indented example code while keeping prose: {py_copy_doc:?}"
+    );
+
+    // 4. `caller_anchor_tokens`:
+    //    - sole caller with `out_degree > 32` attaches via `min_weight = 1`,
+    //    - `sampled_total == 3 && specific_callers == 0` uses monotone `min_weight = 2`,
+    //    - `is_code_module` uses `OF_TYPE` incoming edges.
+    use vorpal_kg::KgWriter;
+    let mut w = KgWriter::new();
+    let def_n = |w: &mut KgWriter, kind: SymbolKind, name: &str, path: &str, sig: &str| {
+      w.define(vorpal_kg::NodeDef {
+        kind,
+        name,
+        entity_path: name,
+        path,
+        signature: sig,
+        exported: true,
+        content_hash: 1,
+        span: (0, 20),
+      })
+    };
+    let select_bad = def_n(&mut w, SymbolKind::Function, "select_bad_process", "mm/oom_kill.c", "select_bad_process()");
+    let oom_caller = def_n(&mut w, SymbolKind::Function, "out_of_memory", "mm/oom_kill.c", "out_of_memory()");
+    w.add_edge(oom_caller, select_bad, EdgeType::CALLS);
+    // Give `out_of_memory` out_degree > 32 (`MAX_CALLER_OUT_DEGREE`).
+    for i in 0..35usize {
+      let d = def_n(&mut w, SymbolKind::Function, &format!("oom_aux_{i}"), "mm/oom_kill.c", "fn");
+      w.add_edge(oom_caller, d, EdgeType::CALLS);
+    }
+    // 3 non-specific callers (`out_degree > 32`) all sharing `"reclaim"` (`weight = 3 >= 2`),
+    // plus unique per-caller words (`alpha`, `beta`, `gamma` with `weight = 1 < 2`).
+    let tri_target = def_n(&mut w, SymbolKind::Function, "shrink_zone", "mm/vmscan.c", "shrink_zone()");
+    for (ci, cname) in [
+      "reclaim_alpha_pass",
+      "reclaim_beta_pass",
+      "reclaim_gamma_pass",
+    ]
+    .iter()
+    .enumerate()
+    {
+      let caller = def_n(&mut w, SymbolKind::Function, cname, "mm/vmscan.c", "fn");
+      w.add_edge(caller, tri_target, EdgeType::CALLS);
+      for j in 0..34usize {
+        let d = def_n(&mut w, SymbolKind::Function, &format!("tri_aux_{ci}_{j}"), "mm/vmscan.c", "fn");
+        w.add_edge(caller, d, EdgeType::CALLS);
+      }
+    }
+    let code_mod = def_n(&mut w, SymbolKind::Module, "Cookies", "lib/cookies.rb", "module Cookies");
+    let ref_a = def_n(&mut w, SymbolKind::Class, "DispatchRequest", "lib/dispatch.rb", "class DispatchRequest");
+    w.add_edge(ref_a, code_mod, EdgeType::OF_TYPE);
+    let kg = w.seal();
+    let hub_cutoff = callee_hub_cutoff(kg.node_count());
+    let ref_in_deg = bounded_referential_in_degrees(&kg, hub_cutoff);
+    let anchors = caller_anchor_tokens(&kg, &ref_in_deg, select_bad, SymbolKind::Function, "select_bad_process", hub_cutoff);
+    assert!(
+      anchors.iter().any(|t| t == "memory"),
+      "sole caller with out_degree > 32 must attach anchor tokens via min_weight=1: {anchors:?}"
+    );
+    let tri_anchors = caller_anchor_tokens(&kg, &ref_in_deg, tri_target, SymbolKind::Function, "shrink_zone", hub_cutoff);
+    assert!(
+      tri_anchors.iter().any(|t| t == "reclaim") && !tri_anchors.iter().any(|t| t == "alpha"),
+      "sampled_total == 3 && specific_callers == 0 must require min_weight=2 consensus: {tri_anchors:?}"
+    );
+    let mod_anchors = caller_anchor_tokens(&kg, &ref_in_deg, code_mod, SymbolKind::Module, "Cookies", hub_cutoff);
+    assert!(
+      mod_anchors.iter().any(|t| t == "dispatch"),
+      "is_code_module must resolve caller anchors via OF_TYPE edges: {mod_anchors:?}"
+    );
+  }
+
+  #[test]
+  fn arm_h3a_build_container_inheritance_body_comments_and_rich_members() {
+    use vorpal_kg::{KgWriter, NodeDef};
+    let dir = std::env::temp_dir().join(format!(
+      "vorpal-sketch-h3a-{}-{}",
+      std::process::id(),
+      std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    // 1. Ruby file with:
+    //    - generic file header (front 18w on `own_words < 5`, 12w tail on `own_words >= 5`),
+    //    - `module Cookies` with `:include: ../README.md` directive (stripped) and `def permanent`
+    //      (must NOT inherit `Cookies`'s docstring),
+    //    - `class CookieJar` (`rich_doc == true`, explicit `HAS_METHOD` edges to terse `signed`,
+    //      documented `documented_sibling` (`own_words >= 5`), plus 6 `jar_member_*` methods
+    //      verifying `!rich_doc` gates `container_members` and no container doc inheritance),
+    //    - `module UndocMod` (`is_code_module == true`, `!rich_doc`) verifying undocumented code
+    //      modules still populate `container_members`,
+    //    - detached `# :method: try` adopted by undocumented `def try`.
+    let rb_path = dir.join("cookies.rb");
+    let rb_src = concat!(
+      "# Generic file banner about transport pipelines.\n\n",
+      "# :method: try\n",
+      "# Invokes the named method safely on non-nil targets.\n\n",
+      "# :include: ../README.md\n",
+      "# Manages encrypted HTTP browser cookies across middleware requests.\n",
+      "module Cookies\n",
+      "  def permanent\n",
+      "    cookie_store_helper()\n",
+      "  end\n",
+      "end\n\n",
+      "# Stores signed session tokens for rotation keys and tamper verification.\n",
+      "class CookieJar\n",
+      "  # Returns jar handle.\n",
+      "  def signed\n",
+      "    jar_dispatch_helper()\n",
+      "  end\n",
+      "  # Decrypts incoming header payloads into immutable token structs.\n",
+      "  def documented_sibling\n",
+      "    jar_dispatch_helper()\n",
+      "  end\n",
+      "  def try\n",
+      "  end\n",
+      "end\n\n",
+      "module UndocMod\n",
+      "  def undoc_member_0\n",
+      "  end\n",
+      "  def undoc_member_1\n",
+      "  end\n",
+      "end\n",
+    );
+    fs::write(&rb_path, rb_src).unwrap();
+
+    // 1b. Rust LSP file verifying undocumented methods (`on_code_action`) NEVER inherit
+    //     arbitrary enclosing struct/field docstrings from `Backend` (no sibling dilution).
+    let rs_path = dir.join("lsp.rs");
+    let rs_src = concat!(
+      "use std::collections::HashMap;\n\n",
+      "/// Interner for rule ids to note, to avoid duplication across diagnostics.\n",
+      "struct Backend {\n",
+      "  fn on_code_action(&self) {\n",
+      "    dispatch_lsp_action();\n",
+      "  }\n",
+      "}\n",
+    );
+    fs::write(&rs_path, rs_src).unwrap();
+
+    // 2. C file with BOTH:
+    //    - well-documented `select_victim` (`own_words >= 5`): keeps 12-word `tail_file_doc` at
+    //      the TAIL (AFTER callees, avoiding sibling dilution) and skips body comments,
+    //    - terse/undocumented `select_victim_terse` (`own_words < 5`, referenced): inherits full
+    //      18-word `short_file_doc` BEFORE callees and harvests up to 8 body-comment tokens.
+    let c_path = dir.join("reclaim.c");
+    let c_src = concat!(
+      "/* Coordinates virtual memory pageframe eviction heuristics across numa zones during allocation stalls and swapback pressure. */\n\n",
+      "/* Scans candidate processes and picks one victim based on score. */\n",
+      "int select_victim(void) {\n",
+      "  /* Evaluate cgroup oomscoreadj threshold hysteresis throttling reclaimable watermark slabinfo. */\n",
+      "  return helper_victim_eval();\n",
+      "}\n\n",
+      "int select_victim_terse(void) {\n",
+      "  int score = helper_victim_eval();\n",
+      "  if (score < 0) return -1;\n",
+      "  score += 1;\n",
+      "  score += 2;\n",
+      "  score += 3;\n",
+      "  score += 4;\n",
+      "  score += 5;\n",
+      "  score += 6;\n",
+      "  score += 7;\n",
+      "  score += 8;\n",
+      "  /* Evaluate cgroup oomscoreadj threshold hysteresis throttling reclaimable watermark slabinfo. */\n",
+      "  return score;\n",
+      "}\n",
+    );
+    fs::write(&c_path, c_src).unwrap();
+
+    let rb_p = rb_path.to_str().unwrap();
+    let rs_p = rs_path.to_str().unwrap();
+    let c_p = c_path.to_str().unwrap();
+    let span_of = |src: &str, needle: &str, end_needle: &str| -> (u32, u32) {
+      let s = src.find(needle).unwrap();
+      let e = src[s..].find(end_needle).unwrap() + s + end_needle.len();
+      (s as u32, e as u32)
+    };
+
+    let mut w = KgWriter::new();
+    let def = |w: &mut KgWriter, kind: SymbolKind, name: &str, path: &str, sig: &str, span: (u32, u32)| {
+      w.define(NodeDef {
+        kind,
+        name,
+        entity_path: name,
+        path,
+        signature: sig,
+        exported: true,
+        content_hash: 1,
+        span,
+      })
+    };
+
+    let _rb_file = def(&mut w, SymbolKind::File, rb_p, rb_p, "", (0, rb_src.len() as u32));
+    let mod_cookies = def(
+      &mut w,
+      SymbolKind::Module,
+      "Cookies",
+      rb_p,
+      "module Cookies",
+      span_of(rb_src, "module Cookies", "end\n"),
+    );
+    let fn_permanent = def(
+      &mut w,
+      SymbolKind::Function,
+      "permanent",
+      rb_p,
+      "def permanent",
+      span_of(rb_src, "def permanent", "  end"),
+    );
+    let cls_jar = def(
+      &mut w,
+      SymbolKind::Class,
+      "CookieJar",
+      rb_p,
+      "class CookieJar",
+      span_of(rb_src, "class CookieJar", "  end\nend"),
+    );
+    let m_signed = def(
+      &mut w,
+      SymbolKind::Method,
+      "signed",
+      rb_p,
+      "def signed",
+      span_of(rb_src, "def signed", "  end"),
+    );
+    let m_doc_sibling = def(
+      &mut w,
+      SymbolKind::Method,
+      "documented_sibling",
+      rb_p,
+      "def documented_sibling",
+      span_of(rb_src, "def documented_sibling", "  end"),
+    );
+    let m_try = def(
+      &mut w,
+      SymbolKind::Method,
+      "try",
+      rb_p,
+      "def try",
+      span_of(rb_src, "def try", "  end"),
+    );
+    let mod_undoc = def(
+      &mut w,
+      SymbolKind::Module,
+      "UndocMod",
+      rb_p,
+      "module UndocMod",
+      span_of(rb_src, "module UndocMod", "  end\nend"),
+    );
+    let undoc_m0 = def(
+      &mut w,
+      SymbolKind::Method,
+      "undoc_member_0",
+      rb_p,
+      "def undoc_member_0",
+      span_of(rb_src, "def undoc_member_0", "  end"),
+    );
+    let undoc_m1 = def(
+      &mut w,
+      SymbolKind::Method,
+      "undoc_member_1",
+      rb_p,
+      "def undoc_member_1",
+      span_of(rb_src, "def undoc_member_1", "  end"),
+    );
+    let callee_store = def(&mut w, SymbolKind::Function, "cookie_store_helper", rb_p, "def cookie_store_helper", (0, 0));
+    let callee_jar = def(&mut w, SymbolKind::Function, "jar_dispatch_helper", rb_p, "def jar_dispatch_helper", (0, 0));
+    // Extra methods on `CookieJar` (`rich_doc == true`) to confirm `!rich_doc` suppresses
+    // `container_members` on well-documented containers.
+    for i in 0..6usize {
+      let extra_m = def(
+        &mut w,
+        SymbolKind::Method,
+        &format!("jar_member_{i}"),
+        rb_p,
+        "def jar_member",
+        (0, 0),
+      );
+      w.add_edge(cls_jar, extra_m, EdgeType::HAS_METHOD);
+    }
+    w.add_edge(cls_jar, m_signed, EdgeType::HAS_METHOD);
+    w.add_edge(cls_jar, m_doc_sibling, EdgeType::HAS_METHOD);
+    w.add_edge(mod_undoc, undoc_m0, EdgeType::HAS_METHOD);
+    w.add_edge(mod_undoc, undoc_m1, EdgeType::HAS_METHOD);
+    w.add_edge(fn_permanent, callee_store, EdgeType::CALLS);
+    w.add_edge(m_signed, callee_jar, EdgeType::CALLS);
+    w.add_edge(m_doc_sibling, callee_jar, EdgeType::CALLS);
+
+    let _rs_file = def(&mut w, SymbolKind::File, rs_p, rs_p, "", (0, rs_src.len() as u32));
+    let struct_backend = def(
+      &mut w,
+      SymbolKind::Struct,
+      "Backend",
+      rs_p,
+      "struct Backend",
+      span_of(rs_src, "struct Backend", "}\n"),
+    );
+    let fn_code_action = def(
+      &mut w,
+      SymbolKind::Method,
+      "on_code_action",
+      rs_p,
+      "fn on_code_action(&self)",
+      span_of(rs_src, "fn on_code_action(&self)", "  }"),
+    );
+    let callee_lsp = def(&mut w, SymbolKind::Function, "dispatch_lsp_action", rs_p, "fn dispatch_lsp_action()", (0, 0));
+    w.add_edge(struct_backend, fn_code_action, EdgeType::HAS_METHOD);
+    w.add_edge(fn_code_action, callee_lsp, EdgeType::CALLS);
+
+    let _c_file = def(&mut w, SymbolKind::File, c_p, c_p, "", (0, c_src.len() as u32));
+    let fn_victim = def(
+      &mut w,
+      SymbolKind::Function,
+      "select_victim",
+      c_p,
+      "int select_victim(void)",
+      span_of(c_src, "int select_victim(void)", "}\n"),
+    );
+    let fn_victim_terse = def(
+      &mut w,
+      SymbolKind::Function,
+      "select_victim_terse",
+      c_p,
+      "int select_victim_terse(void)",
+      span_of(c_src, "int select_victim_terse(void)", "}\n"),
+    );
+    let caller_oom = def(&mut w, SymbolKind::Function, "trigger_oom", c_p, "void trigger_oom(void)", (0, 0));
+    let callee_eval = def(&mut w, SymbolKind::Function, "helper_victim_eval", c_p, "int helper_victim_eval(void)", (0, 0));
+    w.add_edge(caller_oom, fn_victim, EdgeType::CALLS);
+    w.add_edge(fn_victim, callee_eval, EdgeType::CALLS);
+    w.add_edge(caller_oom, fn_victim_terse, EdgeType::CALLS);
+    w.add_edge(fn_victim_terse, callee_eval, EdgeType::CALLS);
+
+    let kg = w.seal();
+    let built = SketchSidecar::build(&kg, &dir, 12345).expect("build sketch v9");
+
+    // A. Undocumented/terse methods must NEVER inherit arbitrary enclosing struct/class/module
+    //    docstrings (preventing sibling dilution like `Backend` -> `on_code_action`):
+    let action_sk = built.sketch(fn_code_action.raw());
+    assert!(
+      !action_sk.contains("Interner") && !action_sk.contains("duplication"),
+      "undocumented `on_code_action` must stay clean of enclosing `Backend` doc: {action_sk:?}"
+    );
+    assert!(
+      action_sk.contains("dispatch_lsp_action"),
+      "`on_code_action` must still retain its own callee context: {action_sk:?}"
+    );
+
+    assert!(
+      built.doc_sentence(fn_permanent.raw()).is_empty(),
+      "undocumented `permanent` doc_sentence must stay empty"
+    );
+    let perm_sk = built.sketch(fn_permanent.raw());
+    assert!(
+      !perm_sk.contains("encrypted HTTP browser cookies"),
+      "undocumented `permanent` must NOT inherit enclosing `module Cookies` doc: {perm_sk:?}"
+    );
+    let perm_file_pos = perm_sk
+      .find("Generic file banner")
+      .expect("undocumented def (`own_words < 5`) gets front file_header_doc");
+    let perm_callee_pos = perm_sk.find("cookie_store_helper").expect("callee present");
+    assert!(
+      perm_file_pos < perm_callee_pos,
+      "front file_header_doc must precede callees on own_words < 5: {perm_sk:?}"
+    );
+
+    // B. Front (`own_words < 5`) vs 12-word tail (`own_words >= 5`) `file_header_doc` placement,
+    //    with zero container docstring leakage onto child methods:
+    let signed_sk = built.sketch(m_signed.raw());
+    assert!(
+      !signed_sk.contains("Stores signed session tokens"),
+      "terse method `signed` must NOT inherit enclosing `CookieJar` doc: {signed_sk:?}"
+    );
+    let own_pos = signed_sk.find("Returns jar handle.").unwrap();
+    let signed_file_pos = signed_sk
+      .find("Generic file banner")
+      .expect("terse method (`own_words < 5`) gets front file_header_doc");
+    let jar_callee_pos = signed_sk.find("jar_dispatch_helper").unwrap();
+    assert!(
+      own_pos < signed_file_pos && signed_file_pos < jar_callee_pos,
+      "front file_header_doc must sit right after own_doc and before callees: {signed_sk:?}"
+    );
+    assert_eq!(
+      built.doc_sentence(m_signed.raw()),
+      "Returns jar handle.",
+      "own doc_sentence must stay unchanged"
+    );
+
+    let doc_sib_sk = built.sketch(m_doc_sibling.raw());
+    assert!(
+      !doc_sib_sk.contains("Stores signed session tokens"),
+      "documented method (`own_words >= 5`) must NOT inherit enclosing container doc: {doc_sib_sk:?}"
+    );
+    let sib_callee_pos = doc_sib_sk.find("jar_dispatch_helper").unwrap();
+    let sib_file_pos = doc_sib_sk
+      .find("Generic file banner")
+      .expect("documented method keeps normal 12-word tail file_header_doc");
+    assert!(
+      sib_callee_pos < sib_file_pos,
+      "documented method tail file_header_doc must remain AFTER callees: {doc_sib_sk:?}"
+    );
+
+    // C. Detached Ruby `# :method: try` adopted into `own_doc` (`doc_sentence`), and `:include:`
+    //    stripped cleanly from `module Cookies`'s `doc_sentence`:
+    assert!(
+      built
+        .doc_sentence(m_try.raw())
+        .contains("Invokes the named method safely on non-nil targets"),
+      "detached Ruby `# :method: try` must populate own_doc: {:?}",
+      built.doc_sentence(m_try.raw())
+    );
+    let cookies_doc = built.doc_sentence(mod_cookies.raw());
+    assert!(
+      cookies_doc.contains("Manages encrypted HTTP browser cookies")
+        && !cookies_doc.contains("README.md")
+        && !cookies_doc.contains(":include:"),
+      "is_code_module `Cookies` must populate doc_sentence while stripping `:include:`: {cookies_doc:?}"
+    );
+
+    // D. `!rich_doc` gates `container_members`: `rich_doc` `CookieJar` emits 0 member names,
+    //    while undocumented `is_code_module` `UndocMod` still emits its `container_members`.
+    let jar_sk = built.sketch(cls_jar.raw());
+    let member_hits = (0..6usize)
+      .filter(|i| jar_sk.contains(&format!("jar_member_{i}")))
+      .count();
+    assert_eq!(
+      member_hits, 0,
+      "rich_doc container must NOT append container_members: {jar_sk:?}"
+    );
+    let undoc_sk = built.sketch(mod_undoc.raw());
+    assert!(
+      undoc_sk.contains("undoc_member_0") && undoc_sk.contains("undoc_member_1"),
+      "undocumented is_code_module (!rich_doc) must populate container_members: {undoc_sk:?}"
+    );
+
+    // E. `select_victim` (`own_words >= 5`): keeps 12-word `tail_file_doc` at the TAIL (AFTER
+    //    callees) and does NOT inject body comments; `select_victim_terse` (`own_words < 5`,
+    //    referenced) gets full 18-word `short_file_doc` BEFORE callees + up to 8 body tokens.
+    let victim_sk = built.sketch(fn_victim.raw());
+    let file_pos = victim_sk
+      .find("Coordinates virtual memory pageframe eviction")
+      .expect("tail_file_doc must be appended for own_words >= 5");
+    let eval_pos = victim_sk.find("helper_victim_eval").expect("callee present");
+    assert!(
+      eval_pos < file_pos,
+      "own_words >= 5 tail_file_doc must stay at TAIL after callees: {victim_sk:?}"
+    );
+    assert!(
+      !victim_sk.contains("swapback pressure"),
+      "own_words >= 5 tail_file_doc must stay capped at 12 words: {victim_sk:?}"
+    );
+    assert!(
+      !victim_sk.contains("oomscoreadj"),
+      "own_words >= 5 must not inject body-comment tokens: {victim_sk:?}"
+    );
+
+    let terse_sk = built.sketch(fn_victim_terse.raw());
+    let terse_file_pos = terse_sk
+      .find("Coordinates virtual memory pageframe eviction")
+      .expect("terse def inherits full 18-word short_file_doc");
+    let terse_eval_pos = terse_sk.find("helper_victim_eval").expect("callee present");
+    assert!(
+      terse_file_pos < terse_eval_pos && terse_sk.contains("swapback pressure"),
+      "terse def (own_words < 5) must keep full 18-word short_file_doc BEFORE callees: {terse_sk:?}"
+    );
+    assert!(
+      terse_sk.contains("oomscoreadj") && terse_sk.contains("hysteresis"),
+      "terse referenced def (own_words < 5) must harvest body-comment tokens: {terse_sk:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+  }
+
+  fn harvest_body_idents_for_test(
+    src: &str,
+    path: &str,
+    self_name: &str,
+    sig_str: &str,
+    doc: &str,
+    callees: &[&str],
+    max_idents: usize,
+  ) -> Vec<String> {
+    let callees_owned: Vec<String> = callees.iter().map(|s| (*s).to_string()).collect();
+    let ctx = BodyIdentContext {
+      path,
+      self_name,
+      sig_str,
+      doc,
+      callees: &callees_owned,
+    };
+    let mut scratch = BodyIdentScratch::default();
+    extract_body_ident_tokens(
+      src.as_bytes(),
+      (0, src.len()),
+      &ctx,
+      MAX_BODY_IDENT_CANDIDATES,
+      &mut scratch,
+    );
+    let mut cands = String::new();
+    let mut df: FastMap<u64, u32> = FastMap::default();
+    for ident in scratch.idents(src.as_bytes()) {
+      if !cands.is_empty() {
+        cands.push(' ');
+      }
+      cands.push_str(ident);
+      *df.entry(hash_ascii_lower(ident)).or_insert(0) += 1;
+    }
+    let corpus = BodyIdentCorpusStats {
+      df,
+      hub_cutoff: body_ident_hub_cutoff(1),
+    };
+    let mut select_scratch = BodyIdentSelectScratch::default();
+    let mut out = Vec::new();
+    let existing = [self_name, sig_str, doc];
+    select_non_hub_body_idents(
+      &cands,
+      &corpus,
+      max_idents,
+      &existing,
+      &mut select_scratch,
+      |ident| out.push(ident.to_string()),
+    );
+    out
+  }
+
+  #[test]
+  fn body_ident_harvester_c_macros_and_flags() {
+    // 1a. `unicode_hash`: `Py_HashBuffer` and `PyUnicode_DATA` contribute novel sub-tokens
+    //     (`buffer`, `data`), while `PyUnicode_HASH` (`py` < 3, `unicode`/`hash` already in
+    //     `self_name`) is deduplicated by the novelty filter; when the function name doesn't
+    //     already cover `unicode`/`hash` (e.g. `string_digest`), `PyUnicode_HASH` IS harvested.
+    let unicode_hash_src = "\
+static Py_hash_t unicode_hash(PyObject *self) {
+    Py_hash_t x = PyUnicode_HASH(self);
+    if (x != -1) return x;
+    void *data = PyUnicode_DATA(self);
+    x = Py_HashBuffer(data, len);
+    return x;
+}";
+    let got_uh = harvest_body_idents_for_test(
+      unicode_hash_src,
+      "Objects/unicodeobject.c",
+      "unicode_hash",
+      "static Py_hash_t unicode_hash(PyObject *self)",
+      "",
+      &[],
+      4,
+    );
+    assert_eq!(
+      got_uh,
+      vec!["PyUnicode_DATA", "Py_HashBuffer"],
+      "unicode_hash must harvest novel C macros while skipping sub-token-redundant PyUnicode_HASH: {got_uh:?}"
+    );
+
+    let digest_src = "\
+static Py_hash_t string_digest(PyObject *obj) {
+    Py_hash_t x = PyUnicode_HASH(obj);
+    return Py_HashBuffer(obj, x);
+}";
+    let got_digest = harvest_body_idents_for_test(
+      digest_src,
+      "Objects/unicodeobject.c",
+      "string_digest",
+      "static Py_hash_t string_digest(PyObject *obj)",
+      "",
+      &[],
+      4,
+    );
+    assert_eq!(
+      got_digest,
+      vec!["PyUnicode_HASH", "Py_HashBuffer"],
+      "string_digest must harvest both PyUnicode_HASH and Py_HashBuffer: {got_digest:?}"
+    );
+
+    // 1b. `wake_up_process` -> `TASK_NORMAL`.
+    let wake_src = "\
+int wake_up_process(struct task_struct *p) {
+    return try_to_wake_up(p, TASK_NORMAL, 0);
+}";
+    let got_wake = harvest_body_idents_for_test(
+      wake_src,
+      "kernel/sched/core.c",
+      "wake_up_process",
+      "int wake_up_process(struct task_struct *p)",
+      "",
+      &["try_to_wake_up"],
+      4,
+    );
+    assert_eq!(
+      got_wake,
+      vec!["TASK_NORMAL"],
+      "wake_up_process must harvest TASK_NORMAL while skipping callee try_to_wake_up: {got_wake:?}"
+    );
+
+    // 1c. `handle_mm_fault` -> `FAULT_FLAG_USER`, `is_vm_hugetlb_page`; also verify
+    //     sub-token novelty dedup across slots (`USER_FLAG` skipped, `FAULT_FLAG_WRITE`
+    //     admitted only when `write` is novel).
+    let fault_src = "\
+vm_fault_t handle_mm_fault(struct vm_area_struct *vma, unsigned long address, unsigned int flags) {
+    if (is_vm_hugetlb_page(vma)) {
+        flags |= FAULT_FLAG_USER;
+        flags |= USER_FLAG;
+        flags |= FAULT_FLAG_WRITE;
+    }
+    return 0;
+}";
+    let got_fault = harvest_body_idents_for_test(
+      fault_src,
+      "mm/memory.c",
+      "handle_mm_fault",
+      "vm_fault_t handle_mm_fault(struct vm_area_struct *vma, unsigned long address, unsigned int flags)",
+      "",
+      &[],
+      4,
+    );
+    assert_eq!(
+      got_fault,
+      vec!["is_vm_hugetlb_page", "FAULT_FLAG_USER", "FAULT_FLAG_WRITE"],
+      "handle_mm_fault must harvest is_vm_hugetlb_page, FAULT_FLAG_USER, and novel FAULT_FLAG_WRITE while skipping USER_FLAG: {got_fault:?}"
+    );
+    let got_fault_write_covered = harvest_body_idents_for_test(
+      fault_src,
+      "mm/memory.c",
+      "handle_mm_fault",
+      "vm_fault_t handle_mm_fault(struct vm_area_struct *vma, unsigned long address, unsigned int flags)",
+      "Handles page write access.",
+      &[],
+      4,
+    );
+    assert_eq!(
+      got_fault_write_covered,
+      vec!["is_vm_hugetlb_page", "FAULT_FLAG_USER"],
+      "FAULT_FLAG_WRITE must be skipped once `write` is already covered by doc: {got_fault_write_covered:?}"
+    );
+
+    // 1d. Candidate whose sub-tokens are split across `doc` and winner #0 (`PAGE_BUFFER`:
+    //     `page` covered by winner #0 `PAGE_ALLOC`, `buffer` covered by `doc`)
+    //     must NOT burn a second slot.
+    let split_cov_src = "\
+int prepare_slot(void) {
+    alloc_buffer();
+    return PAGE_ALLOC + PAGE_BUFFER + ZONE_WATERMARK;
+}";
+    let got_split = harvest_body_idents_for_test(
+      split_cov_src,
+      "mm/page_alloc.c",
+      "prepare_slot",
+      "int prepare_slot(void)",
+      "Allocate buffer slot.",
+      &["alloc_buffer"],
+      4,
+    );
+    assert_eq!(
+      got_split,
+      vec!["PAGE_ALLOC", "ZONE_WATERMARK"],
+      "PAGE_BUFFER (split across doc `buffer` and winner #0 `PAGE_ALLOC`) must be skipped: {got_split:?}"
+    );
+  }
+
+  #[test]
+  fn body_ident_harvester_ruby_and_python_dynamic_calls() {
+    let strip_links_src = "\
+def strip_links(html)
+  # comment_ignored_ident should not be harvested
+  link_sanitizer.sanitize(html)
+end";
+    assert_eq!(
+      harvest_body_idents_for_test(
+        strip_links_src,
+        "actionview/lib/action_view/helpers/sanitize_helper.rb",
+        "strip_links",
+        "def strip_links(html)",
+        "",
+        &[],
+        4,
+      ),
+      vec!["link_sanitizer"]
+    );
+
+    // One-liner Ruby method without `{` or `\n` still scans the slice as-is.
+    let permanent_src = "def permanent; @permanent ||= PermanentCookieJar.new(self); end";
+    assert_eq!(
+      harvest_body_idents_for_test(
+        permanent_src,
+        "actionpack/lib/action_dispatch/middleware/cookies.rb",
+        "permanent",
+        "def permanent",
+        "",
+        &[],
+        4,
+      ),
+      vec!["PermanentCookieJar"]
+    );
+
+    let lease_src = "\
+def lease_connection
+  msg = 'single_quoted_ignored_ident'
+  @pinned_connection || checkout_lease
+end";
+    assert_eq!(
+      harvest_body_idents_for_test(
+        lease_src,
+        "activerecord/lib/active_record/connection_adapters/abstract/connection_pool.rb",
+        "lease_connection",
+        "def lease_connection",
+        "",
+        &[],
+        4,
+      ),
+      vec!["pinned_connection", "checkout_lease"]
+    );
+
+    // Python triple-quoted docstring, single-quoted string, and `#` comment must all be skipped.
+    let py_src = "\
+def track_changes(obj):
+    \"\"\"Docstring mentioning FakeDocIdent and ignored_doc_token.\"\"\"
+    note = '''triple_single_ignored_ident'''
+    # comment_macro_ignored
+    return AttributeMutationTracker(mutations_from_database(obj))
+";
+    assert_eq!(
+      harvest_body_idents_for_test(
+        py_src,
+        "lib/tracker.py",
+        "track_changes",
+        "def track_changes(obj)",
+        "",
+        &[],
+        4,
+      ),
+      vec!["AttributeMutationTracker", "mutations_from_database"]
+    );
+  }
+
+  #[test]
+  fn body_ident_harvester_rust_lifetimes_and_char_literals() {
+    let rs_src = "\
+pub fn encode_record<'a, 'b>(dst: &'a mut [u8], tag: &'b str, val: u64) -> &'static str {
+    let sep = ',';
+    let esc = '\\'';
+    let slash = '\\\\';
+    let raw: &'a [u8] = &val.to_le_bytes();
+    if is_resolution_candidate(raw) {
+        let _s: &'static str = tag;
+        dst.copy_from_slice(raw);
+    }
+    \"STRING_IGNORED_IDENT\"
+}";
+    let got = harvest_body_idents_for_test(
+      rs_src,
+      "crates/index/src/codec.rs",
+      "encode_record",
+      "pub fn encode_record<'a, 'b>(dst: &'a mut [u8], tag: &'b str, val: u64) -> &'static str",
+      "",
+      &[],
+      4,
+    );
+    assert_eq!(
+      got,
+      vec!["to_le_bytes", "is_resolution_candidate", "copy_from_slice"],
+      "Rust lifetimes `'a`/`'b`/`'static` and escaped char literals must NOT swallow the body (and trailing string literal must be skipped): {got:?}"
+    );
+  }
+
+  #[test]
+  fn body_ident_harvester_exclusions_caps_and_sketch_build_placement() {
+    // Exclusions: single-word locals, dunders, numbered slots, hex/numeric literals,
+    // comments, string literals, and already-covered tokens.
+    let noisy_src = "\
+int check_item(int flags) {
+    int ret = 0, err = 0, tmp = 0, len = 0, idx = 0, val = 0, ptr = 0, buf = 0;
+    int state = 0, result = 0, slot_0 = 0, arg_1 = 0, __init__ = 0;
+    unsigned int mask = 0xdead_beef | 0xFFFF_FFFFu;
+    int magic = DEAD_BEEF + CAFE_BABE;
+    // LINE_COMMENT_IDENT must be skipped
+    /* BLOCK_COMMENT_IDENT must be skipped */
+    const char *s = \"STRING_LITERAL_IDENT\";
+    covered_by_sig_helper();
+    covered_by_doc_helper();
+    covered_by_callee_helper();
+    return reclaim_order + LOOKUP_FOLLOW + RCU_LOCKDEP_WARN + PyDictKeysObject + extra_fifth_ident;
+}";
+    let got_four = harvest_body_idents_for_test(
+      noisy_src,
+      "mm/vmscan.c",
+      "check_item",
+      "int check_item(int flags, int covered_by_sig_helper)",
+      "Uses covered_by_doc_helper internally.",
+      &["covered_by_callee_helper"],
+      4,
+    );
+    assert_eq!(
+      got_four,
+      vec![
+        "reclaim_order",
+        "LOOKUP_FOLLOW",
+        "RCU_LOCKDEP_WARN",
+        "PyDictKeysObject",
+      ],
+      "!rich_doc cap (4) must admit only novel compound domain idents and reject all noise: {got_four:?}"
+    );
+    let got_two = harvest_body_idents_for_test(
+      noisy_src,
+      "mm/vmscan.c",
+      "check_item",
+      "int check_item(int flags, int covered_by_sig_helper)",
+      "Uses covered_by_doc_helper internally.",
+      &["covered_by_callee_helper"],
+      2,
+    );
+    assert_eq!(
+      got_two,
+      vec!["reclaim_order", "LOOKUP_FOLLOW"],
+      "rich_doc cap (2) must stop after 2 novel compound domain idents: {got_two:?}"
+    );
+
+    // End-to-end `SketchSidecar::build`: verify `!rich_doc` (cap 4), `rich_doc` (cap 2),
+    // placement in `behav_tail` AFTER callees/body_comments and BEFORE str_tokens, untouched
+    // `doc_sentence`, and exclusion on demoted test paths.
+    let dir = std::env::temp_dir().join(format!(
+      "vorpal_sketch_h4c_{}_{}",
+      std::process::id(),
+      std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::create_dir_all(dir.join("tests")).unwrap();
+
+    let prod_src = "\
+// Brief note.
+int terse_worker(int x) {
+    /* hysteresis throttling */
+    helper_callee(x);
+    int a = reclaim_order + LOOKUP_FOLLOW + TASK_NORMAL + FAULT_FLAG_USER + fifth_overflow_ident;
+    return puts(\"quorum_banner\") + a;
+}
+
+// Reclaims cold memory pages across NUMA zones under sustained allocation pressure with deterministic backoff.
+int rich_worker(int x) {
+    helper_callee(x);
+    return reclaim_order + LOOKUP_FOLLOW + TASK_NORMAL + FAULT_FLAG_USER + fifth_overflow_ident;
+}
+";
+    let test_src = "\
+int test_only_worker(int x) {
+    return reclaim_order + LOOKUP_FOLLOW;
+}
+";
+    let prod_path = dir.join("src/vmscan.c");
+    let test_path = dir.join("tests/vmscan_test.c");
+    fs::write(&prod_path, prod_src).unwrap();
+    fs::write(&test_path, test_src).unwrap();
+
+    let span_of = |src: &str, needle: &str, end_needle: &str| -> (u32, u32) {
+      let s = src.find(needle).expect(needle);
+      let e = src[s..].find(end_needle).expect(end_needle) + s + end_needle.len();
+      (s as u32, e as u32)
+    };
+
+    let mut w = KgWriter::new();
+    let def = |w: &mut KgWriter,
+               kind: SymbolKind,
+               name: &str,
+               path: &str,
+               sig: &str,
+               span: (u32, u32)| {
+      w.define(NodeDef {
+        kind,
+        name,
+        entity_path: name,
+        path,
+        signature: sig,
+        exported: true,
+        content_hash: 1,
+        span,
+      })
+    };
+    let prod_p = prod_path.to_str().unwrap();
+    let test_p = test_path.to_str().unwrap();
+    let _f1 = def(&mut w, SymbolKind::File, prod_p, prod_p, "", (0, prod_src.len() as u32));
+    let fn_terse = def(
+      &mut w,
+      SymbolKind::Function,
+      "terse_worker",
+      prod_p,
+      "int terse_worker(int x)",
+      span_of(prod_src, "int terse_worker", "}\n"),
+    );
+    let fn_rich = def(
+      &mut w,
+      SymbolKind::Function,
+      "rich_worker",
+      prod_p,
+      "int rich_worker(int x)",
+      span_of(prod_src, "int rich_worker", "}\n"),
+    );
+    let fn_callee = def(
+      &mut w,
+      SymbolKind::Function,
+      "helper_callee",
+      prod_p,
+      "void helper_callee(int x)",
+      (0, 0),
+    );
+    let fn_caller = def(
+      &mut w,
+      SymbolKind::Function,
+      "outer_driver",
+      prod_p,
+      "void outer_driver(void)",
+      (0, 0),
+    );
+    let _f2 = def(&mut w, SymbolKind::File, test_p, test_p, "", (0, test_src.len() as u32));
+    let fn_test = def(
+      &mut w,
+      SymbolKind::Function,
+      "test_only_worker",
+      test_p,
+      "int test_only_worker(int x)",
+      span_of(test_src, "int test_only_worker", "}\n"),
+    );
+    w.add_edge(fn_caller, fn_terse, EdgeType::CALLS);
+    w.add_edge(fn_terse, fn_callee, EdgeType::CALLS);
+    w.add_edge(fn_rich, fn_callee, EdgeType::CALLS);
+
+    let kg = w.seal();
+    let built = SketchSidecar::build(&kg, &dir, 54321).expect("build sketch");
+
+    // `terse_worker`: `!rich_doc` harvests 4 body idents (never the 5th), placed AFTER
+    // callees & body_comments and BEFORE str_tokens, with `doc_sentence` untouched.
+    assert_eq!(built.doc_sentence(fn_terse.raw()), "Brief note.");
+    let terse_sk = built.sketch(fn_terse.raw());
+    let p_callee = terse_sk.find("helper_callee").expect("callee present");
+    let p_comment = terse_sk.find("hysteresis").expect("body_comment present");
+    let p_ident = terse_sk.find("reclaim_order").expect("body_ident #1 present");
+    let p_str = terse_sk.find("quorum").expect("str_token present");
+    assert!(
+      p_callee < p_comment && p_comment < p_ident && p_ident < p_str,
+      "ordering must be callees < body_comments < body_idents < str_tokens: {terse_sk:?}"
+    );
+    assert!(
+      terse_sk.contains("LOOKUP_FOLLOW")
+        && terse_sk.contains("TASK_NORMAL")
+        && terse_sk.contains("FAULT_FLAG_USER")
+        && !terse_sk.contains("fifth_overflow_ident"),
+      "!rich_doc must cap body_idents at 4: {terse_sk:?}"
+    );
+
+    // `rich_worker`: `rich_doc` (`own_words >= 8`) caps body_idents at 2 and leaves
+    // `doc_sentence` untouched.
+    assert!(
+      built.doc_sentence(fn_rich.raw()).contains("Reclaims cold memory pages")
+        && !built.doc_sentence(fn_rich.raw()).contains("reclaim_order"),
+      "doc_sentence must stay untouched: {:?}",
+      built.doc_sentence(fn_rich.raw())
+    );
+    let rich_sk = built.sketch(fn_rich.raw());
+    assert!(
+      rich_sk.contains("reclaim_order")
+        && rich_sk.contains("LOOKUP_FOLLOW")
+        && !rich_sk.contains("TASK_NORMAL")
+        && !rich_sk.contains("FAULT_FLAG_USER"),
+      "rich_doc must cap body_idents at 2: {rich_sk:?}"
+    );
+
+    // Demoted test path must NOT harvest body idents.
+    let test_sk = built.sketch(fn_test.raw());
+    assert!(
+      !test_sk.contains("reclaim_order") && !test_sk.contains("LOOKUP_FOLLOW"),
+      "demoted test path must skip body_ident harvesting: {test_sk:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+  }
+
+  #[test]
+  fn body_ident_harvester_hub_filter_rarest_first_and_sql_quotes() {
+    // 1. SQL escaped single quotes (`''''`, `'it''s'`) must NOT be treated as Python
+    //    triple-single-quoted strings (reviewer P4 fix), while real SQL strings are still
+    //    skipped and Python/Elixir `'''...'''` remain skipped.
+    let sql_src = "\
+CREATE FUNCTION escape_quote() RETURNS text AS $$
+    SELECT '''', query_plan_cache, 'it''s', 'single_quoted_ignored_ident', index_scan_cost
+    FROM planner_stats;
+$$;";
+    assert_eq!(
+      harvest_body_idents_for_test(
+        sql_src,
+        "db/queries.sql",
+        "escape_quote",
+        "CREATE FUNCTION escape_quote()",
+        "",
+        &[],
+        4,
+      ),
+      vec!["query_plan_cache", "index_scan_cost", "planner_stats"],
+      "SQL `''''` must not swallow following compound identifiers (while skipping single-quoted strings)"
+    );
+
+    let ex_src = "\
+def inspect_record(row) do
+  doc = '''triple_single_elixir_ignored'''
+  resolve_schema_alias(row)
+end";
+    assert_eq!(
+      harvest_body_idents_for_test(
+        ex_src,
+        "lib/schema.ex",
+        "inspect_record",
+        "def inspect_record(row)",
+        "",
+        &[],
+        4,
+      ),
+      vec!["resolve_schema_alias"],
+      "Elixir `'''...'''` triple-single-quoted string must still be skipped"
+    );
+
+    // 2. End-to-end `SketchSidecar::build` corpus-DF `sqrt(callables)` hub filtering &
+    //    rarest-first selection across 20 non-demoted callables (`hub_cutoff == 16`):
+    //    - `is_empty` and `IS_ERR` appear in all 20 callables (`df == 20 > 16`) -> DROPPED.
+    //    - `shared_ctx_pool` appears in 6 callables (`df == 6 <= 16`).
+    //    - `FAULT_FLAG_USER` appears in 2 callables (`df == 2 <= 16`).
+    //    - `reclaim_order` (`df == 1`) and `set_err_io` (`df == 1`, sharing `"err"` with hub
+    //      `IS_ERR` to prove Pass 1 never lets an early hub block a rarer ident!) appear in 1
+    //      callable.
+    let dir = std::env::temp_dir().join(format!(
+      "vorpal_sketch_h4c_v2_{}_{}",
+      std::process::id(),
+      std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("src")).unwrap();
+
+    let mut src = String::new();
+    let mut fn_specs: Vec<(String, String, usize, usize)> = Vec::new();
+    let push_fn = |src: &mut String,
+                   fn_specs: &mut Vec<(String, String, usize, usize)>,
+                   doc_line: &str,
+                   name: &str,
+                   body: &str| {
+      if !doc_line.is_empty() {
+        src.push_str(doc_line);
+        src.push('\n');
+      }
+      let start = src.len();
+      let sig = format!("int {name}(int x)");
+      src.push_str(&sig);
+      src.push_str(" {\n");
+      src.push_str(body);
+      src.push_str("\n}\n\n");
+      let end = src.len();
+      fn_specs.push((name.to_string(), sig, start, end));
+    };
+
+    // Target #0 (`rich_doc`, cap 2): hubs `IS_ERR`/`is_empty` and mid-freq `shared_ctx_pool`
+    // appear FIRST in source order, followed by rarer `FAULT_FLAG_USER` (`df=2`) and rarest
+    // `reclaim_order` (`df=1`). Must drop hubs and select `reclaim_order` then `FAULT_FLAG_USER`.
+    push_fn(
+      &mut src,
+      &mut fn_specs,
+      "// Reclaims cold memory pages across NUMA zones under sustained allocation pressure with deterministic backoff.",
+      "rich_target",
+      "    if (IS_ERR(x) || is_empty(x)) return shared_ctx_pool(x) + FAULT_FLAG_USER + reclaim_order;",
+    );
+
+    // Target #1 (`!rich_doc`, cap 4, `self_name = "set_status"`): hub `IS_ERR` appears BEFORE
+    // `set_err_io` (`df=1`, whose only novel sub-token beyond `set_status` is `"err"`!).
+    // Must drop `IS_ERR`/`is_empty`, keep `set_err_io` (`df=1`) first, then `FAULT_FLAG_USER`
+    // (`df=2`), then `shared_ctx_pool` (`df=6`).
+    push_fn(
+      &mut src,
+      &mut fn_specs,
+      "",
+      "set_status",
+      "    if (IS_ERR(x) || is_empty(x)) return shared_ctx_pool(x) + FAULT_FLAG_USER + set_err_io(x);",
+    );
+
+    // 4 more callables referencing `shared_ctx_pool` (total df = 6) + both hubs.
+    for i in 0..4usize {
+      push_fn(
+        &mut src,
+        &mut fn_specs,
+        "",
+        &format!("mid_worker_{i}"),
+        "    return IS_ERR(x) + is_empty(x) + shared_ctx_pool(x);",
+      );
+    }
+
+    // 14 more callables referencing both hubs (total 20 callables; hub df = 20 > cutoff 16).
+    for i in 0..14usize {
+      push_fn(
+        &mut src,
+        &mut fn_specs,
+        "",
+        &format!("filler_worker_{i}"),
+        "    return IS_ERR(x) + is_empty(x);",
+      );
+    }
+
+    let c_path = dir.join("src/mm.c");
+    fs::write(&c_path, &src).unwrap();
+    let c_p = c_path.to_str().unwrap();
+
+    let mut w = KgWriter::new();
+    let _f = w.define(NodeDef {
+      kind: SymbolKind::File,
+      name: c_p,
+      entity_path: c_p,
+      path: c_p,
+      signature: "",
+      exported: true,
+      content_hash: 1,
+      span: (0, src.len() as u32),
+    });
+    let mut ids = Vec::with_capacity(fn_specs.len());
+    for (name, sig, start, end) in &fn_specs {
+      let id = w.define(NodeDef {
+        kind: SymbolKind::Function,
+        name,
+        entity_path: name,
+        path: c_p,
+        signature: sig,
+        exported: true,
+        content_hash: 1,
+        span: (*start as u32, *end as u32),
+      });
+      ids.push(id);
+    }
+
+    let kg = w.seal();
+    let built = SketchSidecar::build(&kg, &dir, 67890).expect("build sketch h4c-v2");
+
+    // `rich_target` (cap 2): hubs dropped, rarest-first selects `reclaim_order` (df=1) then
+    // `FAULT_FLAG_USER` (df=2), excluding `shared_ctx_pool` (df=6).
+    let rich_sk = built.sketch(ids[0].raw());
+    let p_reclaim = rich_sk
+      .find("reclaim_order")
+      .expect("rarest ident reclaim_order must be selected");
+    let p_fault = rich_sk
+      .find("FAULT_FLAG_USER")
+      .expect("second-rarest ident FAULT_FLAG_USER must be selected");
+    assert!(
+      p_reclaim < p_fault,
+      "rarest-first ordering must place df=1 before df=2: {rich_sk:?}"
+    );
+    assert!(
+      !rich_sk.contains("IS_ERR")
+        && !rich_sk.contains("is_empty")
+        && !rich_sk.contains("shared_ctx_pool"),
+      "rich_target must drop hubs (IS_ERR/is_empty) and cap at 2 rarest idents: {rich_sk:?}"
+    );
+
+    // `set_status` (cap 4): hubs dropped, Pass-1 did NOT let hub `IS_ERR` block `set_err_io`,
+    // and ordering is rarest-first: `set_err_io` (df=1) < `FAULT_FLAG_USER` (df=2) <
+    // `shared_ctx_pool` (df=6).
+    let status_sk = built.sketch(ids[1].raw());
+    let p_err_io = status_sk
+      .find("set_err_io")
+      .expect("hub IS_ERR must not block rarer set_err_io sharing sub-token `err`");
+    let p_fault2 = status_sk
+      .find("FAULT_FLAG_USER")
+      .expect("FAULT_FLAG_USER present");
+    let p_shared = status_sk
+      .find("shared_ctx_pool")
+      .expect("shared_ctx_pool present");
+    assert!(
+      p_err_io < p_fault2 && p_fault2 < p_shared,
+      "rarest-first ordering must be df=1 < df=2 < df=6: {status_sk:?}"
+    );
+    assert!(
+      !status_sk.contains("IS_ERR") && !status_sk.contains("is_empty"),
+      "hubs must be excluded from set_status sketch: {status_sk:?}"
+    );
+
+    // Hub-only filler worker should have an empty sketch after dropping both hubs.
+    let filler_sk = built.sketch(ids[6].raw());
+    assert!(
+      !filler_sk.contains("IS_ERR") && !filler_sk.contains("is_empty"),
+      "filler worker must not retain hub idents: {filler_sk:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
   }
 }

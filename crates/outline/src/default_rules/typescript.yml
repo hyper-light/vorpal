@@ -924,24 +924,34 @@ role: item
 symbolType: module
 rule:
   any:
-    - kind: internal_module
-      has:
-        field: name
-        pattern: $NAME
-    - kind: ambient_declaration
-      has:
-        kind: internal_module
-        stopBy: neighbor
-        has:
-          field: name
-          pattern: $NAME
+    - all:
+        - kind: internal_module
+        - has:
+            field: name
+            pattern: $NAME
+        - not:
+            inside:
+              kind: export_statement
+              stopBy: neighbor
+        - not:
+            inside:
+              kind: ambient_declaration
+              stopBy: neighbor
+    - all:
+        - kind: ambient_declaration
+        - not:
+            inside:
+              kind: export_statement
+              stopBy: neighbor
+        - has:
+            kind: internal_module
+            stopBy: neighbor
+            has:
+              field: name
+              pattern: $NAME
 name: $NAME
 isExported:
-  any:
-    - kind: ambient_declaration
-    - inside:
-        kind: export_statement
-        stopBy: neighbor
+  kind: ambient_declaration
 transparent: true
 
 ---
@@ -966,6 +976,7 @@ rule:
           pattern: $NAME
 name: $NAME
 isExported: true
+transparent: true
 
 ---
 
@@ -974,16 +985,21 @@ language: TypeScript
 role: item
 symbolType: module
 rule:
-  kind: ambient_declaration
-  has:
-    kind: module
-    stopBy: neighbor
-    has:
-      field: name
-      kind: string
-      has:
-        kind: string_fragment
-        pattern: $NAME
+  all:
+    - kind: ambient_declaration
+    - not:
+        inside:
+          kind: export_statement
+          stopBy: neighbor
+    - has:
+        kind: module
+        stopBy: neighbor
+        has:
+          field: name
+          kind: string
+          has:
+            kind: string_fragment
+            pattern: $NAME
 name: $NAME
 isExported: true
 transparent: true
@@ -1022,24 +1038,34 @@ role: item
 symbolType: module
 rule:
   any:
-    - kind: internal_module
-      has:
-        field: name
-        pattern: $NAME
-    - kind: ambient_declaration
-      has:
-        kind: internal_module
-        stopBy: neighbor
-        has:
-          field: name
-          pattern: $NAME
+    - all:
+        - kind: internal_module
+        - has:
+            field: name
+            pattern: $NAME
+        - not:
+            inside:
+              kind: export_statement
+              stopBy: neighbor
+        - not:
+            inside:
+              kind: ambient_declaration
+              stopBy: neighbor
+    - all:
+        - kind: ambient_declaration
+        - not:
+            inside:
+              kind: export_statement
+              stopBy: neighbor
+        - has:
+            kind: internal_module
+            stopBy: neighbor
+            has:
+              field: name
+              pattern: $NAME
 name: $NAME
 isExported:
-  any:
-    - kind: ambient_declaration
-    - inside:
-        kind: export_statement
-        stopBy: neighbor
+  kind: ambient_declaration
 transparent: true
 
 ---
@@ -1064,6 +1090,7 @@ rule:
           pattern: $NAME
 name: $NAME
 isExported: true
+transparent: true
 
 ---
 
@@ -1072,16 +1099,21 @@ language: Tsx
 role: item
 symbolType: module
 rule:
-  kind: ambient_declaration
-  has:
-    kind: module
-    stopBy: neighbor
-    has:
-      field: name
-      kind: string
-      has:
-        kind: string_fragment
-        pattern: $NAME
+  all:
+    - kind: ambient_declaration
+    - not:
+        inside:
+          kind: export_statement
+          stopBy: neighbor
+    - has:
+        kind: module
+        stopBy: neighbor
+        has:
+          field: name
+          kind: string
+          has:
+            kind: string_fragment
+            pattern: $NAME
 name: $NAME
 isExported: true
 transparent: true

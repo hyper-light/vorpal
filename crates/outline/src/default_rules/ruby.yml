@@ -19,6 +19,7 @@ rule:
     pattern: $NAME
 name: $NAME
 isExported: true
+transparent: true
 ---
 id: ruby-class
 language: Ruby
@@ -46,38 +47,52 @@ rule:
         inside:
           kind: class
           stopBy: end
+name: $NAME
+---
+id: ruby-top-level-singleton-method
+language: Ruby
+role: item
+symbolType: function
+rule:
+  all:
+    - kind: singleton_method
+    - has:
+        field: name
+        pattern: $NAME
     - not:
         inside:
-          kind: module
+          kind: class
           stopBy: end
 name: $NAME
 ---
-id: ruby-module-member-class
+id: ruby-top-level-constant
 language: Ruby
-role: member
-parentRuleIds: [ruby-module]
-symbolType: class
+role: item
+symbolType: constant
 rule:
-  kind: class
-  has:
-    field: name
-    pattern: $NAME
+  all:
+    - kind: assignment
+    - has:
+        field: left
+        kind: constant
+        pattern: $NAME
+    - not:
+        inside:
+          kind: class
+          stopBy: end
+    - not:
+        inside:
+          kind: method
+          stopBy: end
+    - not:
+        inside:
+          kind: singleton_method
+          stopBy: end
 name: $NAME
-isPublic: true
 ---
-id: ruby-module-member-method
-language: Ruby
-role: member
-parentRuleIds: [ruby-module]
-symbolType: function
-rule:
-  kind: method
-  has:
-    field: name
-    pattern: $NAME
-name: $NAME
-isPublic: true
----
+# `ruby-class` intentionally omits nested `class`/`module` leaf member rules (matching java/scala/swift/cpp):
+# `collect_scoped_members` calls `skip_subtree()` on matched members, which would silently drop methods inside
+# idiomatic Ruby `class -> module` / `class -> class` namespaces (e.g. `Mapper::Base#mount`, `Cookies::ChainedCookieJars#permanent`).
 id: ruby-class-method
 language: Ruby
 role: member
@@ -94,7 +109,7 @@ isPublic: true
 id: ruby-singleton-method
 language: Ruby
 role: member
-parentRuleIds: [ruby-class, ruby-module]
+parentRuleIds: [ruby-class]
 symbolType: method
 rule:
   kind: singleton_method
@@ -107,7 +122,7 @@ isPublic: true
 id: ruby-constant
 language: Ruby
 role: member
-parentRuleIds: [ruby-class, ruby-module]
+parentRuleIds: [ruby-class]
 symbolType: constant
 rule:
   kind: assignment

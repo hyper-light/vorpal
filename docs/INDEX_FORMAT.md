@@ -65,7 +65,7 @@ migration, policy #1). The format is a property of a generation, never mixed wit
 <!-- BEGIN GENERATED VERSION TABLE -->
 | Artifact | Constant | Value | On mismatch |
 |---|---|---|---|
-| extraction products (`products/*.vpb`, pack bodies) | `PRODUCT_FORMAT_VERSION` (crates/ingest/src/product.rs) | 23 | cache miss → re-parse |
+| extraction products (`products/*.vpb`, pack bodies) | `PRODUCT_FORMAT_VERSION` (crates/ingest/src/product.rs) | 25 | cache miss → re-parse |
 | product pack, bucketed layout (`products/<k>.pack` + `products/toc.bin`) — the default | `BUCKET_VERSION` (crates/ingest/src/pack.rs) | 1 | pack ignored → rebuilt by next build |
 | product pack, legacy flat layout (`products.pack`/`products.idx`) — deprecated, written only under `VORPAL_FORMAT=flat`; reads retained | `PACK_VERSION` (crates/ingest/src/pack.rs) | 2 | pack ignored → rebuilt by next build |
 | graph segments (`*.vseg`, `strings.heap`, `graph.bin`) | `FORMAT_VERSION` (crates/segment/src/format.rs) | 1 | `Kg::load` fails loudly → rebuild |
@@ -80,10 +80,10 @@ migration, policy #1). The format is a property of a generation, never mixed wit
 | embedding semantics (`ann.model.json`) | `LEXICAL_EMBED_VERSION` (crates/ann/src/embed.rs) | 4 | ANN tier distrusted → exact fallback → warm rebuilds |
 | calls-graph communities (`communities.bin`) | `VERSION` (crates/kg/src/communities.rs) | 1 | sidecar treated as absent → `community` answers `null`, `architecture` says not built → warm rebuilds |
 | semantic engine calibration (`ann.calib`) | `ANN_CALIB_VERSION` (crates/index/src/lib.rs) | 1 | calibration treated as absent → structural routing floor (full-population fetches scan; the beam keeps everything below) → next warm re-measures |
-| primary definition bitset (`primary.bits`), a warm sidecar outside generation identity | `PRIMARY_BITS_VERSION` (crates/index/src/lib.rs) | 1 | sidecar treated as absent → strided in-memory profile fallback → warm rebuilds |
+| primary definition bitset (`primary.bits`), a warm sidecar outside generation identity | `PRIMARY_BITS_VERSION` (crates/index/src/lib.rs) | 2 | sidecar treated as absent → strided in-memory profile fallback → warm rebuilds |
 | learned embedding model (`ann.model.bin`) | `LEARNED_MODEL_VERSION` (crates/ann/src/learned/persist.rs) | 5 | model unreadable/stale → lexical fallback stated in provenance → warm retrains |
 | text tier — trigram postings per file bucket (`trigrams/<k>.tri` + `trigrams/toc.bin`), a sidecar outside generation identity | `VERSION` (crates/kg/src/trigramstore.rs) | 1 | bucket treated as absent → its files scan exhaustively → the daemon's next warm heals it from source |
-| behaviour sketches (`sketch.bin`), a warm sidecar outside generation identity | `VERSION` (crates/index/src/sketch.rs) | 7 | sidecar treated as absent → head-only surfaces → warm rebuilds |
+| behaviour sketches (`sketch.bin`), a warm sidecar outside generation identity | `VERSION` (crates/index/src/sketch.rs) | 9 | sidecar treated as absent → head-only surfaces → warm rebuilds |
 | mined corpus abbreviations (`abbrev.bin`), a warm sidecar outside generation identity | `VERSION` (crates/index/src/abbrev.rs) | 4 | sidecar treated as absent → no abbreviation expansion → warm rebuilds |
 | doc-side dense encoder sidecar (`ann.dense`), a warm sidecar outside generation identity | `VERSION` (crates/index/src/dense.rs) | 3 | sidecar treated as absent → dense channel off → warm rebuilds |
 | distilled dense complement (`ann.distill`), a warm sidecar outside generation identity | `VERSION` (crates/index/src/distill.rs) | 6 | sidecar treated as absent → partial `ann.dense` serves alone → warm rebuilds |

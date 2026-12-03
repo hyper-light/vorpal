@@ -138,6 +138,7 @@ pub struct SerializableTextRule {
 pub enum SerializableTextAction {
   SkipDefinition,
   ImportFirstArg,
+  ImplementsArgs,
 }
 
 impl From<SerializableTextAction> for TextAction {
@@ -145,6 +146,7 @@ impl From<SerializableTextAction> for TextAction {
     match action {
       SerializableTextAction::SkipDefinition => TextAction::SkipDefinition,
       SerializableTextAction::ImportFirstArg => TextAction::ImportFirstArg,
+      SerializableTextAction::ImplementsArgs => TextAction::ImplementsArgs,
     }
   }
 }
@@ -154,6 +156,7 @@ impl From<TextAction> for SerializableTextAction {
     match action {
       TextAction::SkipDefinition => SerializableTextAction::SkipDefinition,
       TextAction::ImportFirstArg => SerializableTextAction::ImportFirstArg,
+      TextAction::ImplementsArgs => SerializableTextAction::ImplementsArgs,
     }
   }
 }

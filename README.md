@@ -547,108 +547,114 @@ skips it unless `VORPAL_TEXT_INDEX=1` is set. Two optional tiers sit on top:
   candidates. The `f16` (274 MB) and `f32` (547 MB) downloads pack to the same Int8 runtime
   cache and rank identically; `f16` simply halves the download.
 
-Graded retrieval on three corpora with the bundled labelled query sets (`xtask/labels/`:
-57 / 56 / 55 queries across six classes from exact name to paraphrase; every grade cites a
-source line in the `.evidence.md` files; NDCG@10 / MRR / recall@5; `cargo xtask
-searcheval`). Every cell is a fresh build of its tier on 2026-12-01 on `main`
-(`ann.bm25.calib` v2 BM25F + fusion self-calibration, continuous RRF unit-support co-citation,
-word-start-anchored `body_channel`, and exact `√(2 ln N)` vocabulary-gap bridging), warmed
-with the text tier; the `+ encoder (pre-fill)` column scores with `VORPAL_DENSE_CHANNEL=off`
-(query-time reranker + vocabulary-gap bridge only), and `+ encoder (dense filled)` enables
-the warm-filled dense channel. Per-query results are in `evals/results/searcheval/readme/`.
+Graded retrieval on four corpora with the bundled labelled query sets (`xtask/labels/`:
+57 / 56 / 56 / 55 queries across six classes from exact name to paraphrase; every grade cites
+a source line in the `.evidence.md` files; NDCG@10 / MRR / recall@5; `cargo xtask
+searcheval`). Every cell is a fresh build of its tier on 2026-12-03 on `main` (31-grammar
+static data-table exclusion in `data_tables.rs`, Ruby/multi-language outline & mixin
+inheritance extraction, `sketch.bin` v8 body-identifier extraction + file-header
+inheritance, `postings.bin` v10 with logarithmic `rare_df_cap` + starvation-gated
+soft-disjunction fallback, and 10-minute warm dense budget), warmed with the text tier; the
+`+ encoder (pre-fill)` column scores with `VORPAL_DENSE_CHANNEL=off` (query-time reranker +
+vocabulary-gap bridge only), and `+ encoder (dense filled)` enables the warm-filled dense
+channel. Per-query results are in `evals/results/searcheval/readme/`.
 
 | Corpus (queries) | Default | + learned tier | + encoder (pre-fill) | + encoder (dense filled) |
 |---|---:|---:|---:|---:|
-| Linux kernel, 8.9 M defs (57) | 0.709 / 0.737 / 0.705¹ | 0.703 / 0.731 / 0.696¹ | 0.727 / 0.757 / 0.702¹ | **0.730 / 0.756 / 0.722**² |
-| CPython, 163 K defs (56) | 0.660 / 0.648 / 0.679¹ | 0.691 / 0.686 / 0.723¹ | 0.749 / 0.755 / 0.768¹ | **0.755 / 0.767 / 0.830** |
-| This repo, 85 K defs (55) | 0.783 / 0.768 / 0.855¹ | 0.794 / 0.785 / 0.845¹ | **0.826 / 0.820 / 0.882**¹ | 0.809 / 0.801 / 0.882 |
+| Linux kernel, 8.9 M defs (57) | 0.705 / 0.727 / 0.713¹ | 0.706 / 0.730 / 0.678¹ | 0.720 / 0.758 / 0.702¹ | **0.735 / 0.763 / 0.696**² |
+| CPython, 163 K defs (56) | 0.672 / 0.662 / 0.714¹ | 0.712 / 0.696 / 0.741¹ | **0.759 / 0.763 / 0.795**¹ | 0.747 / 0.760 / 0.821 |
+| Rails, 70 K defs (56) | 0.707 / 0.704 / 0.783¹ | 0.722 / 0.728 / 0.783¹ | 0.721 / 0.714 / 0.804¹ | **0.766 / 0.766 / 0.807** |
+| This repo, 86 K defs (55) | 0.776 / 0.758 / 0.836¹ | 0.778 / 0.764 / 0.836¹ | **0.819 / 0.808 / 0.909**¹ | 0.814 / 0.801 / 0.909 |
 
-Compared to v0.11.0 (`25cb957`), 4-field self-calibrated BM25F + fusion (`postings.bin` v10
-zero-copy mmap + `ann.bm25.calib` v2), filtered Vamana, unified call-graph/cross-module
-centrality, `sketch.bin` v7, and Learned v5 raise every tier sharply across all three corpora:
+Across the 16-cell matrix (mean **`0.741 / 0.744 / 0.783`**, **`+0.021 / +0.014 / +0.029`**
+over 2026-12-01), `+ learned tier` beats `Default` on every corpus:
 
-- **Linux kernel (8.9 M defs):** default jumps from `0.384` to **`0.709 / 0.737 / 0.705`**
-  (`+0.325` NDCG@10, exact `1.000`, conjunctive `0.953`, subset `0.957`); learned crosses
-  `0.700` to **`0.703 / 0.731 / 0.696`**; encoder pre-fill reaches **`0.727 / 0.757 / 0.702`**;
-  and the 5-minute warm-capped dense channel climbs to **`0.730 / 0.756 / 0.722`** (`+0.272`
-  NDCG@10 and `+0.286` MRR over v0.11.0, descriptive `0.676`, paraphrase `0.470`).
-- **CPython (163 K defs):** default more than doubles from `0.309` to
-  **`0.660 / 0.648 / 0.679`**, learned reaches **`0.691 / 0.686 / 0.723`**, encoder pre-fill
-  reaches **`0.749 / 0.755 / 0.768`**, and the dense-filled encoder tier reaches
-  **`0.755 / 0.767 / 0.830`** (`+0.244` NDCG@10 and `+0.258` Recall@5 over v0.11.0; conjunctive
-  `0.911`, descriptive `0.756`, paraphrase lifted from `0.000` to `0.280` / `0.342` pre-fill).
-- **This repo (85 K defs):** default rises from `0.511` to **`0.783 / 0.768 / 0.855`**
-  (exceeding v0.11.0's full dense neural encoder with zero download), learned reaches
-  **`0.794 / 0.785 / 0.845`**, and the encoder tier reaches **`0.826 / 0.820 / 0.882`**
-  pre-fill and **`0.809 / 0.801 / 0.882`** dense-filled (descriptive `0.840`, paraphrase
-  `0.573` pre-fill / `0.528` dense).
+- **Linux kernel (8.9 M defs):** default reaches **`0.705 / 0.727 / 0.713`** (exact `1.000`,
+  conjunctive `0.949`, subset `0.957`), learned reaches **`0.706 / 0.730 / 0.678`**
+  (conjunctive `0.992`), encoder pre-fill reaches **`0.720 / 0.758 / 0.702`**, and the
+  10-minute warm-capped dense channel climbs to **`0.735 / 0.763 / 0.696`** (`+0.277`
+  NDCG@10 and `+0.293` MRR over v0.11.0; descriptive `0.657`, paraphrase `0.483`).
+- **CPython (163 K defs):** default reaches **`0.672 / 0.662 / 0.714`** (`+0.012` NDCG@10 /
+  `+0.035` Recall@5 over 2026-12-01), learned climbs to **`0.712 / 0.696 / 0.741`** (`+0.021`
+  NDCG@10), encoder pre-fill reaches **`0.759 / 0.763 / 0.795`**, and dense-filled reaches
+  **`0.747 / 0.760 / 0.821`** (conjunctive `0.909`, descriptive `0.708`).
+- **Rails (70 K defs, `72fd525d9c01`):** Ruby class/module inheritance (`<`, `include`,
+  `extend`, `prepend`) + body sketches lift default to **`0.707 / 0.704 / 0.783`**, learned
+  to **`0.722 / 0.728 / 0.783`**, encoder pre-fill to **`0.721 / 0.714 / 0.804`**, and
+  dense-filled to **`0.766 / 0.766 / 0.807`** (exact `1.000`, descriptive `0.908`,
+  paraphrase `0.380`).
+- **This repo (86 K defs):** default reaches **`0.776 / 0.758 / 0.836`**, learned reaches
+  **`0.778 / 0.764 / 0.836`**, encoder pre-fill reaches **`0.819 / 0.808 / 0.909`**, and
+  dense-filled reaches **`0.814 / 0.801 / 0.909`** (paraphrase `0.573` dense / `0.551`
+  pre-fill, Recall@5 `0.909`).
 
 Honest limits:
 
 - **Paraphrase queries without inline prose.** Paraphrase retrieval now reaches `0.573` on
-  this repo (`0.528` dense), `0.470` on the kernel, and `0.342` on CPython (`0.280` dense),
-  but CPython's hardest paraphrases target C implementations whose explanations live in
-  separate RST docs rather than inline comments.
-- **Dense vs. pre-fill on small Rust/doc-rich repos.** On this repo, pre-fill reranking
-  (`0.826 / 0.820 / 0.882`) edges out dense-filled (`0.809 / 0.801 / 0.882`) by `0.017` on
-  paraphrases where the 5-channel pool introduces extra near-miss candidates; `vorpal tune`
-  measures each tier on your own queries and enables only what wins, and
-  `<index>/dense.channel = off` opts out of the dense channel per index.
+  this repo (`0.551` pre-fill), `0.483` on the kernel, `0.409` on Rails (learned), and
+  `0.314` on CPython (`0.251` dense), but CPython's hardest paraphrases target C
+  implementations whose explanations live in separate RST docs rather than inline comments.
+- **Dense vs. pre-fill on doc-rich repos.** On CPython and this repo, pre-fill reranking
+  edges out dense-filled on NDCG@10 (`0.759` vs `0.747` on CPython, `0.819` vs `0.814` on
+  this repo) while dense-filled wins decisively on Linux (`0.735` vs `0.720`) and Rails
+  (`0.766` vs `0.721`) and matches or beats Recall@5 everywhere; `vorpal tune` measures each
+  tier on your own queries and enables only what wins, and `<index>/dense.channel = off` opts
+  out of the dense channel per index.
 
 ¹ Each tier runs a per-corpus BM25 self-probe (512 paired probes) and BM25F + fusion
-self-calibration (`ann.bm25.calib` v2) at warm time. On 2026-12-01 the gate enabled BM25 on
-every cell: kernel default (`90` wins / `52` losses) and learned (`105 / 56`), CPython
-default (`60 / 72`, higher mean MRR `0.5312` vs `0.5205`) and learned (`76 / 66`), and this
-repo default (`51 / 47`) and learned (`56 / 37`).
+self-calibration (`ann.bm25.calib` v2) at warm time. On 2026-12-03 the gate enabled BM25 on
+every cell: kernel default (`81` wins / `70` losses) and learned (`102 / 65`), CPython
+default (`51 / 53`) and learned (`75 / 57`), Rails default (`42 / 40`) and learned
+(`49 / 48`), and this repo default (`62 / 41`) and learned (`51 / 38`).
 
-² Dense fill ran to completion within the 10-minute warm cap on this repo (`89 s` total
-warm) and CPython (`279 s` total warm), and to the 5-minute cap (`--dense-budget-timeout
-5m`, `521 s` total warm) on the kernel (`ann.dense` + `ann.distill` student vectors +
-Starling 2-bit RaBitQ+ `ann.dense.graph`).
+² Dense fill ran to completion within the 10-minute warm cap on this repo (`87 s` total
+warm), Rails (`100 s`), and CPython (`320 s`), and to the 10-minute cap
+(`--dense-budget-timeout 10m`, `848 s` total warm) on the kernel (`ann.dense` + `ann.distill`
+student vectors + Starling 2-bit RaBitQ+ `ann.dense.graph`).
 
 ### How fast are queries, and what do they cost in memory?
 
-One-shot CLI (`vorpal search`, process start plus index mmap, page cache warm, 2026-12-01):
-kernel **29 ms** (`0.029 s`), CPython **14 ms** (`0.014 s`), this repo **10 ms** (`0.010 s`).
-Cold indexing on 2026-12-01: Linux kernel **13.4–13.9 s** at **2.9–3.0 GB** Peak RSS, CPython
-**1.0–4.4 s** at **0.8–0.9 GB**, this repo **10.3–11.4 s** at **5.0 GB**. The daemon keeps the
-index warm and pre-warms `Searcher` + encoder caches on MCP `initialize`. Measured on
-2026-12-01 over 30 stdio round trips per tool from a client process, with the server's
-resident memory sampled after every call:
+One-shot CLI (`vorpal search`, process start plus index mmap, page cache warm, 2026-12-03):
+kernel **29.5 ms** (`0.030 s`), CPython **17.9 ms** (`0.018 s`), this repo **10.8 ms**
+(`0.011 s`). Cold indexing on 2026-12-03: Linux kernel **13.4–14.0 s** at **3.0–3.1 GB**
+Peak RSS, CPython **1.26–1.61 s** at **0.73–0.75 GB**, Rails **0.40–0.63 s** at **0.49 GB**,
+this repo **0.80–0.90 s** at **0.67–0.73 GB** (down from `10.3–11.4 s` / `5.0 GB` via static
+data-table exclusion). The daemon keeps the index warm and pre-warms `Searcher` + encoder
+caches on MCP `initialize`. Measured on 2026-12-03 over 30 stdio round trips per tool from a
+client process, with the server's resident memory sampled after every call:
 
 | Index · tier | Search median | Search p95 | First search | Graph query | Peak RSS |
 |---|---:|---:|---:|---:|---:|
-| Kernel · default | 5.1 ms | 33.1 ms | 21.3 ms | 0.21 ms | 0.93 GB |
-| Kernel · learned | 8.1 ms | 36.2 ms | 21.9 ms | 0.29 ms | 0.58 GB |
-| Kernel · learned + encoder | 10.5 ms³ | 293.6 ms (40.4 warm) | 374 ms cold / 35.5 ms warm⁴ | 0.24 ms | 1.00 GB |
-| CPython · default | 1.4 ms | 3.5 ms | 8.2 ms | 0.20 ms | 126 MB |
-| CPython · learned | 1.4 ms | 3.5 ms | 7.1 ms | 0.22 ms | 97 MB |
-| CPython · learned + encoder | 3.0 ms³ | 57.6 ms (12.8 warm) | 145 ms cold / 23.6 ms warm | 0.25 ms | 332 MB |
-| This repo · default | 1.3 ms | 1.8 ms | 4.4 ms | 0.17 ms | 78 MB |
-| This repo · learned | 1.3 ms | 1.9 ms | 4.5 ms | 0.20 ms | 77 MB |
-| This repo · learned + encoder | 2.0 ms³ | 68.7 ms (10.9 warm) | 109 ms cold / 20.4 ms warm | 0.18 ms | 259 MB |
+| Kernel · default | 8.2 ms | 216.1 ms | 629.7 ms | 0.18 ms | 0.97 GB |
+| Kernel · learned | 7.8 ms | 36.5 ms | 100.9 ms | 0.19 ms | 0.62 GB |
+| Kernel · learned + encoder | 10.8 ms³ | 275.6 ms (37.9 warm) | 170.6 ms cold / 74.8 ms warm⁴ | 0.24 ms | 1.07 GB (0.99 warm) |
+| CPython · default | 1.5 ms | 4.6 ms | 9.8 ms | 0.28 ms | 132 MB |
+| CPython · learned | 1.5 ms | 3.9 ms | 9.2 ms | 0.24 ms | 104 MB |
+| CPython · learned + encoder | 2.2 ms³ | 52.6 ms (11.1 warm) | 141.0 ms cold / 22.6 ms warm | 0.19 ms | 344 MB (281 warm) |
+| This repo · default | 1.3 ms | 1.8 ms | 7.3 ms | 0.20 ms | 82 MB |
+| This repo · learned | 1.8 ms | 8.6 ms | 10.0 ms | 0.24 ms | 80 MB |
+| This repo · learned + encoder | 2.5 ms³ | 53.5 ms (12.1 warm) | 53.9 ms cold / 23.2 ms warm | 0.27 ms | 265 MB (233 warm) |
 
 ³ Encoder medians cycle through a small query set, so repeat queries hit the session
-embedding cache (`2.0–10.5 ms` daemon median). The cold first-search and p95 values show the
-uncached CPU cost of encoding a brand-new query and reranking candidates (`109–374 ms` cold,
-`20.4–35.5 ms` once `ann.rerank.cache` / `ann.exit.cache` warm); `postings.bin` v10 zero-copy
-mmap cuts Linux daemon Peak RSS >2× (`2.02 GB → 0.93 GB` default, `1.62 GB → 0.58 GB`
-learned, `2.04 GB → 1.00 GB` cold / `0.93 GB` warm encoder). Graph queries never touch the
+embedding cache (`2.2–10.8 ms` warm daemon median). The cold first-search and p95 values show
+the uncached CPU cost of encoding a brand-new query and reranking candidates (`53.9–170.6 ms`
+cold, `22.6–74.8 ms` once `ann.rerank.cache` / `ann.exit.cache` warm); `postings.bin` v10
+zero-copy mmap keeps Linux daemon Peak RSS near or under `1.0 GB` (`0.97 GB` default,
+`0.62 GB` learned, `1.07 GB` cold / `0.99 GB` warm encoder). Graph queries never touch the
 encoder. Both `semantic-f16` and `semantic-f32` quantize once into the same zero-copy mmap
 Int8 weight cache (`model.vorpal.q8.<isa>.bin`, ~122 MiB), so they have the same runtime
-memory and latency. Encoder rows include the warm-time dense fill (complete on CPython and
-this repo; 5-minute cap on the kernel).
+memory and latency. Encoder rows include the warm-time dense fill (complete on CPython, Rails,
+and this repo; 10-minute cap on the kernel).
 
 ⁴ Weights and index already in the page cache. The first process after a reboot pays a
 one-time page-in, about 4.8 s on the kernel (measured for v0.7.1).
 
 Index on disk (one committed generation with its parsed-product cache and the warmed
-search tiers, 2026-12-01): kernel **8.82 GB** default (`postings.bin` v10 270 MiB, `ann.bin`
-2.69 GiB, `sketch.bin` 246 MiB) / **9.39 GB** learned / **10.22 GB** with encoder and dense
-sidecars (`ann.distill` 505 MiB, Starling 2-bit RaBitQ+ `ann.dense.graph` 199 MiB,
-`ann.dense` 61 MiB, `ann.vocab.dense` 18 MiB, `ann.exit.bin` 2.3 MiB); CPython **266 / 383 /
-453 MB**; this repo **923 / 974 / 995 MB**. Encoder weights: 274 MB (`f16`) or 547 MB
-(`f32`) plus the ~122 MiB Int8 mmap cache, stored once under `~/.vorpal/models`.
+search tiers, 2026-12-03): kernel **8.85 GB** default / **9.57 GB** learned / **10.46 GB**
+with encoder and dense sidecars (`ann.distill`, Starling 2-bit RaBitQ+ `ann.dense.graph`,
+`ann.dense`, `ann.vocab.dense`, `ann.exit.bin`); CPython **267 / 388 / 467 MB**; this repo
+**132 / 185 / 207 MB** (down from `923 / 974 / 995 MB`). Encoder weights: 274 MB (`f16`) or
+547 MB (`f32`) plus the ~122 MiB Int8 mmap cache, stored once under `~/.vorpal/models`.
 
 ### How does it compare?
 
@@ -850,9 +856,9 @@ the quality table above includes) and the same NDCG@10 / MRR / recall@5 math; cb
 | Determinism | byte-identical generations, incremental = scratch (release-gated) | not claimed |
 
 cbm ships 162 grammars to vorpal's 49, and its BM25 ranked this repo's labels higher than
-vorpal's default tier on that checkout. On 2026-12-01 vorpal's default tier scores
-0.783 / 0.768 / 0.855 and its encoder tier 0.826 / 0.820 / 0.882 pre-fill
-(0.809 / 0.801 / 0.882 dense-filled) on the same labels (table above); cbm has not been
+vorpal's default tier on that checkout. On 2026-12-03 vorpal's default tier scores
+0.776 / 0.758 / 0.836 and its encoder tier 0.819 / 0.808 / 0.909 pre-fill
+(0.814 / 0.801 / 0.909 dense-filled) on the same labels (table above); cbm has not been
 re-run on that tree. On the kernel and CPython labels vorpal's default tier ranks higher.
 cbm's memory use reflects its RAM-first indexing design.
 

@@ -1,0 +1,426 @@
+{
+  "description": "rails graded set: 56 source-verified queries across all 10 Rails gems (activesupport, activerecord, activemodel, actionpack, actionview, activejob, actionmailer, actioncable, activestorage, railties) against rails 72fd525d9c (source citations in rails.evidence.md).",
+  "queries": [
+    {
+      "class": "exact",
+      "query": "MessageEncryptor",
+      "relevant": [{ "name": "MessageEncryptor", "path": "activesupport/lib/active_support/message_encryptor.rb", "grade": 3 }]
+    },
+    {
+      "class": "exact",
+      "query": "CurrentAttributes",
+      "relevant": [{ "name": "CurrentAttributes", "path": "activesupport/lib/active_support/current_attributes.rb", "grade": 3 }]
+    },
+    {
+      "class": "exact",
+      "query": "ConnectionPool",
+      "relevant": [{ "name": "ConnectionPool", "path": "activerecord/lib/active_record/connection_adapters/abstract/connection_pool.rb", "grade": 3 }]
+    },
+    {
+      "class": "exact",
+      "query": "TimeWithZone",
+      "relevant": [{ "name": "TimeWithZone", "path": "activesupport/lib/active_support/time_with_zone.rb", "grade": 3 }]
+    },
+    {
+      "class": "exact",
+      "query": "RequestForgeryProtection",
+      "relevant": [{ "name": "RequestForgeryProtection", "path": "actionpack/lib/action_controller/metal/request_forgery_protection.rb", "grade": 3 }]
+    },
+    {
+      "class": "exact",
+      "query": "has_secure_password",
+      "relevant": [{ "name": "has_secure_password", "path": "activemodel/lib/active_model/secure_password.rb", "grade": 3 }]
+    },
+    {
+      "class": "exact",
+      "query": "accepts_nested_attributes_for",
+      "relevant": [{ "name": "accepts_nested_attributes_for", "path": "activerecord/lib/active_record/nested_attributes.rb", "grade": 3 }]
+    },
+    {
+      "class": "exact",
+      "query": "delegate_missing_to",
+      "relevant": [{ "name": "delegate_missing_to", "path": "activesupport/lib/active_support/core_ext/module/delegation.rb", "grade": 3 }]
+    },
+    {
+      "class": "subset",
+      "query": "cache key",
+      "relevant": [
+        { "name": "expand_cache_key", "path": "activesupport/lib/active_support/cache.rb", "grade": 3 },
+        { "name": "cache_fragment_name", "path": "actionview/lib/action_view/helpers/cache_helper.rb", "grade": 1 }
+      ]
+    },
+    {
+      "class": "subset",
+      "query": "load hooks",
+      "relevant": [
+        { "name": "run_load_hooks", "path": "activesupport/lib/active_support/lazy_load_hooks.rb", "grade": 3 },
+        { "name": "LazyLoadHooks", "path": "activesupport/lib/active_support/lazy_load_hooks.rb", "grade": 2 },
+        { "name": "guard_load_hooks", "path": "railties/lib/rails/railtie.rb", "grade": 1 }
+      ]
+    },
+    {
+      "class": "subset",
+      "query": "validates",
+      "relevant": [
+        { "name": "validates", "path": "activemodel/lib/active_model/validations/validates.rb", "grade": 3 },
+        { "name": "validates!", "path": "activemodel/lib/active_model/validations/validates.rb", "grade": 2 },
+        { "name": "validates_each", "path": "activemodel/lib/active_model/validations.rb", "grade": 1 }
+      ]
+    },
+    {
+      "class": "subset",
+      "query": "stream from",
+      "relevant": [
+        { "name": "stream_from", "path": "actioncable/lib/action_cable/channel/streams.rb", "grade": 3 },
+        { "name": "stop_stream_from", "path": "actioncable/lib/action_cable/channel/streams.rb", "grade": 1 }
+      ]
+    },
+    {
+      "class": "subset",
+      "query": "indifferent access",
+      "relevant": [
+        { "name": "with_indifferent_access", "path": "activesupport/lib/active_support/core_ext/hash/indifferent_access.rb", "grade": 3 }
+      ]
+    },
+    {
+      "class": "subset",
+      "query": "forgery protection",
+      "relevant": [
+        { "name": "RequestForgeryProtection", "path": "actionpack/lib/action_controller/metal/request_forgery_protection.rb", "grade": 3 },
+        { "name": "protect_from_forgery", "path": "actionpack/lib/action_controller/metal/request_forgery_protection.rb", "grade": 2 },
+        { "name": "skip_forgery_protection", "path": "actionpack/lib/action_controller/metal/request_forgery_protection.rb", "grade": 1 }
+      ]
+    },
+    {
+      "class": "subset",
+      "query": "find batches",
+      "relevant": [
+        { "name": "find_in_batches", "path": "activerecord/lib/active_record/relation/batches.rb", "grade": 3 },
+        { "name": "in_batches", "path": "activerecord/lib/active_record/relation/batches.rb", "grade": 2 },
+        { "name": "find_each", "path": "activerecord/lib/active_record/relation/batches.rb", "grade": 1 }
+      ]
+    },
+    {
+      "class": "short-keyword",
+      "query": "encrypt and sign",
+      "relevant": [
+        { "name": "encrypt_and_sign", "path": "activesupport/lib/active_support/message_encryptor.rb", "grade": 3 },
+        { "name": "decrypt_and_verify", "path": "activesupport/lib/active_support/message_encryptor.rb", "grade": 1 }
+      ]
+    },
+    {
+      "class": "short-keyword",
+      "query": "decrypt verify message",
+      "relevant": [
+        { "name": "decrypt_and_verify", "path": "activesupport/lib/active_support/message_encryptor.rb", "grade": 3 },
+        { "name": "verified", "path": "activesupport/lib/active_support/message_verifier.rb", "grade": 1 }
+      ]
+    },
+    {
+      "class": "short-keyword",
+      "query": "run callbacks",
+      "relevant": [
+        { "name": "run_callbacks", "path": "activesupport/lib/active_support/callbacks.rb", "grade": 3 },
+        { "name": "Callbacks", "path": "activesupport/lib/active_support/callbacks.rb", "grade": 2 }
+      ]
+    },
+    {
+      "class": "short-keyword",
+      "query": "eager load associations",
+      "relevant": [
+        { "name": "eager_load", "path": "activerecord/lib/active_record/relation/query_methods.rb", "grade": 3 },
+        { "name": "includes", "path": "activerecord/lib/active_record/relation/query_methods.rb", "grade": 2 },
+        { "name": "preload", "path": "activerecord/lib/active_record/relation/query_methods.rb", "grade": 2 }
+      ]
+    },
+    {
+      "class": "short-keyword",
+      "query": "after commit callback",
+      "relevant": [
+        { "name": "after_commit", "path": "activerecord/lib/active_record/transactions.rb", "grade": 3 }
+      ]
+    },
+    {
+      "class": "short-keyword",
+      "query": "retry job exception",
+      "relevant": [
+        { "name": "retry_on", "path": "activejob/lib/active_job/exceptions.rb", "grade": 3 },
+        { "name": "retry_job", "path": "activejob/lib/active_job/exceptions.rb", "grade": 2 }
+      ]
+    },
+    {
+      "class": "short-keyword",
+      "query": "discard job exception",
+      "relevant": [
+        { "name": "discard_on", "path": "activejob/lib/active_job/exceptions.rb", "grade": 3 },
+        { "name": "after_discard", "path": "activejob/lib/active_job/exceptions.rb", "grade": 1 }
+      ]
+    },
+    {
+      "class": "short-keyword",
+      "query": "sanitize html tags",
+      "relevant": [
+        { "name": "sanitize", "path": "actionview/lib/action_view/helpers/sanitize_helper.rb", "grade": 3 },
+        { "name": "strip_tags", "path": "actionview/lib/action_view/helpers/sanitize_helper.rb", "grade": 2 },
+        { "name": "SanitizeHelper", "path": "actionview/lib/action_view/helpers/sanitize_helper.rb", "grade": 1 }
+      ]
+    },
+    {
+      "class": "short-keyword",
+      "query": "optimistic locking column",
+      "relevant": [
+        { "name": "locking_column=", "path": "activerecord/lib/active_record/locking/optimistic.rb", "grade": 3 },
+        { "name": "reset_locking_column", "path": "activerecord/lib/active_record/locking/optimistic.rb", "grade": 2 },
+        { "name": "locking_enabled?", "path": "activerecord/lib/active_record/locking/optimistic.rb", "grade": 2 },
+        { "name": "Optimistic", "path": "activerecord/lib/active_record/locking/optimistic.rb", "grade": 1 }
+      ]
+    },
+    {
+      "class": "short-keyword",
+      "query": "controller rate limit",
+      "relevant": [
+        { "name": "rate_limit", "path": "actionpack/lib/action_controller/metal/rate_limiting.rb", "grade": 3 }
+      ]
+    },
+    {
+      "class": "short-keyword",
+      "query": "connection pool checkout",
+      "relevant": [
+        { "name": "lease_connection", "path": "activerecord/lib/active_record/connection_adapters/abstract/connection_pool.rb", "grade": 3 },
+        { "name": "with_connection", "path": "activerecord/lib/active_record/connection_adapters/abstract/connection_pool.rb", "grade": 2 },
+        { "name": "ConnectionPool", "path": "activerecord/lib/active_record/connection_adapters/abstract/connection_pool.rb", "grade": 1 }
+      ]
+    },
+    {
+      "class": "short-keyword",
+      "query": "attach file model",
+      "relevant": [
+        { "name": "has_one_attached", "path": "activestorage/lib/active_storage/attached/model.rb", "grade": 3 },
+        { "name": "has_many_attached", "path": "activestorage/lib/active_storage/attached/model.rb", "grade": 3 }
+      ]
+    },
+    {
+      "class": "short-keyword",
+      "query": "reload routes",
+      "relevant": [
+        { "name": "reload_routes!", "path": "railties/lib/rails/application.rb", "grade": 3 }
+      ]
+    },
+    {
+      "class": "conjunctive",
+      "query": "monotonic time event subscribe",
+      "relevant": [
+        { "name": "monotonic_subscribe", "path": "activesupport/lib/active_support/notifications.rb", "grade": 3 },
+        { "name": "subscribe", "path": "activesupport/lib/active_support/notifications.rb", "grade": 1 }
+      ]
+    },
+    {
+      "class": "conjunctive",
+      "query": "disable ddl transaction migration",
+      "relevant": [
+        { "name": "disable_ddl_transaction!", "path": "activerecord/lib/active_record/migration.rb", "grade": 3 }
+      ]
+    },
+    {
+      "class": "conjunctive",
+      "query": "verify same origin request forgery",
+      "relevant": [
+        { "name": "verify_same_origin_request", "path": "actionpack/lib/action_controller/metal/request_forgery_protection.rb", "grade": 3 },
+        { "name": "verify_request_for_forgery_protection", "path": "actionpack/lib/action_controller/metal/request_forgery_protection.rb", "grade": 2 }
+      ]
+    },
+    {
+      "class": "conjunctive",
+      "query": "cache view fragment conditional",
+      "relevant": [
+        { "name": "cache_if", "path": "actionview/lib/action_view/helpers/cache_helper.rb", "grade": 3 },
+        { "name": "cache_unless", "path": "actionview/lib/action_view/helpers/cache_helper.rb", "grade": 3 },
+        { "name": "cache", "path": "actionview/lib/action_view/helpers/cache_helper.rb", "grade": 1 }
+      ]
+    },
+    {
+      "class": "conjunctive",
+      "query": "pool transaction isolation level",
+      "relevant": [
+        { "name": "with_pool_transaction_isolation_level", "path": "activerecord/lib/active_record/transactions.rb", "grade": 3 },
+        { "name": "pool_transaction_isolation_level", "path": "activerecord/lib/active_record/transactions.rb", "grade": 2 }
+      ]
+    },
+    {
+      "class": "descriptive",
+      "query": "remove least recently accessed entries from memory cache",
+      "relevant": [
+        { "name": "prune", "path": "activesupport/lib/active_support/cache/memory_store.rb", "grade": 3 },
+        { "name": "cleanup", "path": "activesupport/lib/active_support/cache/memory_store.rb", "grade": 1 }
+      ]
+    },
+    {
+      "class": "descriptive",
+      "query": "convert string to upper camel case",
+      "relevant": [
+        { "name": "camelize", "path": "activesupport/lib/active_support/inflector/methods.rb", "grade": 3 }
+      ]
+    },
+    {
+      "class": "descriptive",
+      "query": "convert camel case module name to underscored path",
+      "relevant": [
+        { "name": "underscore", "path": "activesupport/lib/active_support/inflector/methods.rb", "grade": 3 }
+      ]
+    },
+    {
+      "class": "descriptive",
+      "query": "build hash keyed by block result from enumerable",
+      "relevant": [
+        { "name": "index_by", "path": "activesupport/lib/active_support/core_ext/enumerable.rb", "grade": 3 },
+        { "name": "index_with", "path": "activesupport/lib/active_support/core_ext/enumerable.rb", "grade": 1 }
+      ]
+    },
+    {
+      "class": "descriptive",
+      "query": "find exactly one matching record or raise if multiple",
+      "relevant": [
+        { "name": "sole", "path": "activerecord/lib/active_record/relation/finder_methods.rb", "grade": 3 },
+        { "name": "find_sole_by", "path": "activerecord/lib/active_record/relation/finder_methods.rb", "grade": 3 }
+      ]
+    },
+    {
+      "class": "descriptive",
+      "query": "wrap block in transaction after acquiring row lock",
+      "relevant": [
+        { "name": "with_lock", "path": "activerecord/lib/active_record/locking/pessimistic.rb", "grade": 3 },
+        { "name": "lock!", "path": "activerecord/lib/active_record/locking/pessimistic.rb", "grade": 2 }
+      ]
+    },
+    {
+      "class": "descriptive",
+      "query": "encrypt model attribute with key provider",
+      "relevant": [
+        { "name": "encrypts", "path": "activerecord/lib/active_record/encryption/encryptable_record.rb", "grade": 3 },
+        { "name": "EncryptableRecord", "path": "activerecord/lib/active_record/encryption/encryptable_record.rb", "grade": 2 }
+      ]
+    },
+    {
+      "class": "descriptive",
+      "query": "push background job onto queue for later execution",
+      "relevant": [
+        { "name": "perform_later", "path": "activejob/lib/active_job/enqueuing.rb", "grade": 3 },
+        { "name": "enqueue", "path": "activejob/lib/active_job/enqueuing.rb", "grade": 2 }
+      ]
+    },
+    {
+      "class": "descriptive",
+      "query": "register callback invoked before sending mail",
+      "relevant": [
+        { "name": "register_interceptor", "path": "actionmailer/lib/action_mailer/base.rb", "grade": 3 },
+        { "name": "register_interceptors", "path": "actionmailer/lib/action_mailer/base.rb", "grade": 3 }
+      ]
+    },
+    {
+      "class": "descriptive",
+      "query": "check http etag and last modified response freshness",
+      "relevant": [
+        { "name": "fresh?", "path": "actionpack/lib/action_dispatch/http/cache.rb", "grade": 3 }
+      ]
+    },
+    {
+      "class": "descriptive",
+      "query": "mount rack application at route path",
+      "relevant": [
+        { "name": "mount", "path": "actionpack/lib/action_dispatch/routing/mapper.rb", "grade": 3 }
+      ]
+    },
+    {
+      "class": "descriptive",
+      "query": "expose contained object methods on enclosing class",
+      "relevant": [
+        { "name": "delegate", "path": "activesupport/lib/active_support/core_ext/module/delegation.rb", "grade": 3 }
+      ]
+    },
+    {
+      "class": "descriptive",
+      "query": "remove anchor tags keeping only inner text",
+      "relevant": [
+        { "name": "strip_links", "path": "actionview/lib/action_view/helpers/sanitize_helper.rb", "grade": 3 }
+      ]
+    },
+    {
+      "class": "paraphrase",
+      "query": "test whether a value is nil false empty or whitespace",
+      "relevant": [
+        { "name": "blank?", "path": "activesupport/lib/active_support/core_ext/object/blank.rb", "grade": 3 },
+        { "name": "present?", "path": "activesupport/lib/active_support/core_ext/object/blank.rb", "grade": 2 }
+      ]
+    },
+    {
+      "class": "paraphrase",
+      "query": "return receiver when non empty otherwise nil",
+      "relevant": [
+        { "name": "presence", "path": "activesupport/lib/active_support/core_ext/object/blank.rb", "grade": 3 }
+      ]
+    },
+    {
+      "class": "paraphrase",
+      "query": "invoke method safely returning nil on missing receiver",
+      "relevant": [
+        { "name": "try", "path": "activesupport/lib/active_support/core_ext/object/try.rb", "grade": 3 },
+        { "name": "try!", "path": "activesupport/lib/active_support/core_ext/object/try.rb", "grade": 2 }
+      ]
+    },
+    {
+      "class": "paraphrase",
+      "query": "track unsaved attribute mutations on a model",
+      "relevant": [
+        { "name": "Dirty", "path": "activemodel/lib/active_model/dirty.rb", "grade": 3 },
+        { "name": "changed?", "path": "activemodel/lib/active_model/dirty.rb", "grade": 2 },
+        { "name": "changes_applied", "path": "activemodel/lib/active_model/dirty.rb", "grade": 1 }
+      ]
+    },
+    {
+      "class": "paraphrase",
+      "query": "prevent mass assignment by filtering allowed input fields",
+      "relevant": [
+        { "name": "Parameters", "path": "actionpack/lib/action_controller/metal/strong_parameters.rb", "grade": 3 },
+        { "name": "to_h", "path": "actionpack/lib/action_controller/metal/strong_parameters.rb", "grade": 1 }
+      ]
+    },
+    {
+      "class": "paraphrase",
+      "query": "store expiring browser data with twenty year lifetime",
+      "relevant": [
+        { "name": "permanent", "path": "actionpack/lib/action_dispatch/middleware/cookies.rb", "grade": 3 }
+      ]
+    },
+    {
+      "class": "paraphrase",
+      "query": "invoke deferred callback when a framework module initializes",
+      "relevant": [
+        { "name": "on_load", "path": "activesupport/lib/active_support/lazy_load_hooks.rb", "grade": 3 },
+        { "name": "run_load_hooks", "path": "activesupport/lib/active_support/lazy_load_hooks.rb", "grade": 2 }
+      ]
+    },
+    {
+      "class": "paraphrase",
+      "query": "thread isolated per request global state container",
+      "relevant": [
+        { "name": "CurrentAttributes", "path": "activesupport/lib/active_support/current_attributes.rb", "grade": 3 }
+      ]
+    },
+    {
+      "class": "paraphrase",
+      "query": "send json payload to websocket pubsub subscribers",
+      "relevant": [
+        { "name": "broadcast", "path": "actioncable/lib/action_cable/server/broadcasting.rb", "grade": 3 },
+        { "name": "broadcaster_for", "path": "actioncable/lib/action_cable/server/broadcasting.rb", "grade": 2 }
+      ]
+    },
+    {
+      "class": "paraphrase",
+      "query": "forbid undoing a one way schema change",
+      "relevant": [
+        { "name": "IrreversibleMigration", "path": "activerecord/lib/active_record/migration.rb", "grade": 3 },
+        { "name": "reversible", "path": "activerecord/lib/active_record/migration.rb", "grade": 1 }
+      ]
+    }
+  ]
+}

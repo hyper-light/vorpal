@@ -131,8 +131,8 @@ const CANARIES: &[Canary] = &[
   Canary {
     lang: SupportLang::Ruby,
     path: "vorpal-selfcheck/canary.rb",
-    source: "require \"canary\"\n\nclass Canary\n  def run\n    helper()\n  end\nend\n",
-    min_items: 1,
+    source: "require \"canary\"\n\nmodule CanaryMod\n  class Canary\n    def run\n      helper()\n    end\n  end\nend\n",
+    min_items: 3,
     min_refs: 1,
   },
   Canary {
@@ -327,8 +327,8 @@ const CANARIES: &[Canary] = &[
   Canary {
     lang: SupportLang::OCaml,
     path: "vorpal-selfcheck/canary.ml",
-    source: "open Dep\n\nlet canary x = helper x\n",
-    min_items: 1,
+    source: "open Dep\n\nmodule CanaryMod = struct\n  let canary x = helper x\nend\n",
+    min_items: 2,
     min_refs: 2,
   },
   Canary {
@@ -341,8 +341,8 @@ const CANARIES: &[Canary] = &[
   Canary {
     lang: SupportLang::Julia,
     path: "vorpal-selfcheck/canary.jl",
-    source: "using Dep\n\nfunction canary(x)\n    helper(x)\nend\n",
-    min_items: 1,
+    source: "module CanaryMod\nusing Dep\n\nfunction canary(x)\n    helper(x)\nend\nend\n",
+    min_items: 2,
     min_refs: 2,
   },
   Canary {

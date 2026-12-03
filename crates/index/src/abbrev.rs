@@ -189,59 +189,61 @@ pub(crate) fn matches_phrase_skeleton(abbr: &str, phrase: &[&str]) -> bool {
   if phrase[0].as_bytes()[0] != ab[0] {
     return false;
   }
-  // Recursive DP/backtracking over tiny sizes (abbr <= 8, phrase <= 4):
-  // `ai`: index in `ab`, `wi`: index in `phrase`.
-  fn match_rec(ab: &[u8], ai: usize, phrase: &[&str], wi: usize) -> bool {
-    if wi == phrase.len() {
-      return ai == ab.len();
-    }
-    let word = phrase[wi].as_bytes();
+  // Iterative bitmask DP over `ai ∈ 0..=ab.len()` (MAX_ABBR_LEN = 8 <= 15, fits in u16;
+  // zero runtime recursion): bit `ai` is set iff prefix `ab[..ai]` matches `phrase[..wi]`.
+  debug_assert!(ab.len() < u16::BITS as usize);
+  let mut reachable: u16 = 1u16;
+  for (wi, &word_str) in phrase.iter().enumerate() {
+    let word = word_str.as_bytes();
     // Stop words strictly inside a 3-4 word phrase may be skipped.
-    if wi > 0 && wi + 1 < phrase.len() && is_stop_word(phrase[wi]) && match_rec(ab, ai, phrase, wi + 1) {
-      return true;
-    }
-    if ai >= ab.len() {
-      return false;
-    }
-    // Every participating word MUST match its initial byte at `ab[ai]` (strongly suppresses
-    // coincidental substring hits while accepting `skb` ← `socket buffer`, `vma` ← `virtual
-    // memory area`, `bio` ← `block io`, `rb` ← `red black`, `cwnd` ← `congestion window`,
-    // `hrtimer` ← `high resolution timer`, `lru` ← `least recently used`, `mro` ← `method
-    // resolution order`).
-    if word[0] != ab[ai] {
-      return false;
-    }
-    // Advance `k >= 1` bytes of `ab` as an ordered subsequence inside `word`, starting at
-    // `word[0] == ab[ai]`.
-    let mut w_pos = 1usize;
-    let mut next_ai = ai + 1;
-    // Try consuming 1 byte from this word first, then more if they appear in order in `word`.
-    loop {
-      if match_rec(ab, next_ai, phrase, wi + 1) {
-        return true;
+    let mut next: u16 = if wi > 0 && wi + 1 < phrase.len() && is_stop_word(word_str) {
+      reachable
+    } else {
+      0
+    };
+    let mut mask = reachable;
+    while mask != 0 {
+      let ai = mask.trailing_zeros() as usize;
+      mask &= mask - 1;
+      if ai >= ab.len() || word[0] != ab[ai] {
+        continue;
       }
-      if next_ai >= ab.len() {
-        return false;
-      }
-      let target = ab[next_ai];
-      let mut found = None;
-      while w_pos < word.len() {
-        if word[w_pos] == target {
-          found = Some(w_pos + 1);
+      // Every participating word MUST match its initial byte at `ab[ai]` (strongly suppresses
+      // coincidental substring hits while accepting `skb` ← `socket buffer`, `vma` ← `virtual
+      // memory area`, `bio` ← `block io`, `rb` ← `red black`, `cwnd` ← `congestion window`,
+      // `hrtimer` ← `high resolution timer`, `lru` ← `least recently used`, `mro` ← `method
+      // resolution order`). Advance `k >= 1` bytes of `ab` as an ordered subsequence in `word`.
+      let mut w_pos = 1usize;
+      let mut next_ai = ai + 1;
+      loop {
+        next |= 1u16 << next_ai;
+        if next_ai >= ab.len() {
           break;
         }
-        w_pos += 1;
-      }
-      match found {
-        Some(pos) => {
-          w_pos = pos;
-          next_ai += 1;
+        let target = ab[next_ai];
+        let mut found = None;
+        while w_pos < word.len() {
+          if word[w_pos] == target {
+            found = Some(w_pos + 1);
+            break;
+          }
+          w_pos += 1;
         }
-        None => return false,
+        match found {
+          Some(pos) => {
+            w_pos = pos;
+            next_ai += 1;
+          }
+          None => break,
+        }
       }
     }
+    reachable = next;
+    if reachable == 0 {
+      return false;
+    }
   }
-  match_rec(ab, 0, phrase, 0)
+  (reachable & (1u16 << ab.len())) != 0
 }
 
 /// Tokens of one text packed into a reusable buffer (`vorpal_ann::tokenize` order, no
@@ -2070,21 +2072,7 @@ mod tests {
       let mut p_seen: HashSet<String> = HashSet::new();
       let mut i_seen: HashSet<String> = HashSet::new();
 
-      let is_bridge_prose = |t: &str| -> bool {
-        t.len() >= 4
-          && t.len() <= 24
-          && t.bytes().all(|b| b.is_ascii_lowercase())
-          && !is_stop_word(t)
-          && !vorpal_ann::is_query_function_word(t)
-          && !vorpal_ann::is_prose_stopword(t)
-          && !matches!(
-            t,
-            "return" | "returns" | "returned" | "value" | "values" | "function" | "method"
-              | "struct" | "class" | "null" | "none" | "true" | "false" | "self" | "pointer"
-              | "argument" | "arguments" | "param" | "parameter" | "parameters" | "note"
-              | "called" | "caller" | "default" | "static" | "inline" | "const" | "void"
-          )
-      };
+      let is_bridge_prose = |t: &str| -> bool { super::is_bridge_prose(t) };
       let is_bridge_ident = |t: &str| -> bool {
         t.len() >= 2
           && t.len() <= 24

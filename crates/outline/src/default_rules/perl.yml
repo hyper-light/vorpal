@@ -21,6 +21,7 @@ rule:
         kind: package_name
         pattern: $NAME
 name: '$NAME'
+transparent: true
 ---
 id: perl-variable
 language: Perl

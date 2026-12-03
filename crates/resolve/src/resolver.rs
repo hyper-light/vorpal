@@ -378,12 +378,12 @@ impl Resolver {
     let mut masked_macro_candidates = 0usize;
     let candidates: &[Symbol<'i>] = if unfiltered
       .iter()
-      .any(|s| s.kind == SymbolKind::Macro || !candidate_admissible(s, reference))
+      .any(|s| s.kind == SymbolKind::Macro || !candidate_admissible(interner, s, reference))
     {
       reachable.clear();
       let mut compatible = 0usize;
       for &s in unfiltered {
-        if !candidate_admissible(&s, reference) {
+        if !candidate_admissible(interner, &s, reference) {
           continue;
         }
         compatible += 1;
@@ -579,11 +579,16 @@ impl Resolver {
 /// RefKind↔SymbolKind and bare-call ownership gate:
 /// - `Call` only targets callable symbol kinds (never JSON/YAML/TOML `Property` keys or
 ///   non-callable type/container declarations);
-/// - `Bare` calls additionally reject `Field` and cross-file owned members so a struct
-///   field or unrelated class method in another file can never hijack a bare function call;
+/// - `Bare` calls additionally reject `Field` and cross-file owned members EXCEPT Ruby mixin
+///   module `Function`s (`extension == Some("rb")`), since Ruby `include Module` invokes module
+///   functions bare across files while Rust `mod tests` helpers and class methods stay blocked;
 /// - `Type` / `Implements` reject structural `Property` keys.
 #[inline]
-fn candidate_admissible<'i>(s: &Symbol<'i>, reference: &Reference<'i>) -> bool {
+fn candidate_admissible<'i>(
+  interner: &Interner,
+  s: &Symbol<'i>,
+  reference: &Reference<'i>,
+) -> bool {
   match reference.kind {
     RefKind::Call => {
       if !s.kind.is_callable() {
@@ -591,7 +596,10 @@ fn candidate_admissible<'i>(s: &Symbol<'i>, reference: &Reference<'i>) -> bool {
       }
       if reference.form == RefForm::Bare
         && (s.kind == SymbolKind::Field
-          || (s.owner.is_some() && s.path != reference.from_path))
+          || (s.owner.is_some()
+            && s.path != reference.from_path
+            && !(s.kind == SymbolKind::Function
+              && extension(interner.text_of(s.path)) == Some("rb"))))
       {
         return false;
       }
@@ -1775,8 +1783,8 @@ mod tests {
   #[test]
   fn method_form_requires_a_unique_visible_candidate() {
     let mut table = SymbolTable::new();
-    table.insert(itn(), "map", symbol(1, "a.rs", true, Some("Chart")));
-    table.insert(itn(), "map", symbol(2, "b.rs", true, Some("Grid")));
+    table.insert(itn(), "map", symbol_kind(1, SymbolKind::Method, "a.rs", true, Some("Chart")));
+    table.insert(itn(), "map", symbol_kind(2, SymbolKind::Method, "b.rs", true, Some("Grid")));
 
     // `x.map()` with two visible candidates: no edge, counted as masked.
     table.finalize();
@@ -1799,7 +1807,7 @@ mod tests {
 
     // A unique candidate binds for methods too.
     let mut unique = SymbolTable::new();
-    unique.insert(itn(), "map", symbol(7, "a.rs", true, Some("Chart")));
+    unique.insert(itn(), "map", symbol_kind(7, SymbolKind::Method, "a.rs", true, Some("Chart")));
     unique.finalize();
     let r = Resolver::new().resolve(
       itn(),
@@ -2195,6 +2203,80 @@ mod tests {
     assert_eq!(stats.external, 1);
     assert_eq!(stats.masked, 1);
     assert_eq!(stats.unresolved(), 2);
+  }
+
+  #[test]
+  fn bare_cross_file_call_resolves_module_owned_function_but_blocks_class_method() {
+    let mut table = SymbolTable::new();
+    table.insert(
+      itn(),
+      "verify_authenticity_token",
+      Symbol {
+        id: NodeId::new(10),
+        kind: SymbolKind::Function,
+        path: itn().intern("concern.rb"),
+        exported: true,
+        owner: Some(itn().intern("RequestForgeryProtection")),
+      },
+    );
+    table.insert(
+      itn(),
+      "save_record",
+      Symbol {
+        id: NodeId::new(11),
+        kind: SymbolKind::Method,
+        path: itn().intern("user.rb"),
+        exported: true,
+        owner: Some(itn().intern("User")),
+      },
+    );
+    table.insert(
+      itn(),
+      "test_only_helper",
+      Symbol {
+        id: NodeId::new(12),
+        kind: SymbolKind::Function,
+        path: itn().intern("crates/index/src/lib.rs"),
+        exported: true,
+        owner: Some(itn().intern("tests")),
+      },
+    );
+    table.finalize();
+
+    let resolver = Resolver::new();
+    let rb_mod_fn = resolver.resolve(
+      itn(),
+      &table,
+      &call("verify_authenticity_token", "controller.rb").with_form(RefForm::Bare),
+      None,
+    );
+    assert_eq!(
+      rb_mod_fn.target,
+      Some(NodeId::new(10)),
+      "cross-file bare call to Ruby Module-owned Function must resolve"
+    );
+
+    let rb_class_method = resolver.resolve(
+      itn(),
+      &table,
+      &call("save_record", "controller.rb").with_form(RefForm::Bare),
+      None,
+    );
+    assert_eq!(
+      rb_class_method.target, None,
+      "cross-file bare call to Ruby Class-owned Method must stay blocked"
+    );
+
+    let rs_mod_fn = resolver.resolve(
+      itn(),
+      &table,
+      &call("test_only_helper", "crates/index/src/other.rs").with_form(RefForm::Bare),
+      None,
+    );
+    assert_eq!(
+      rs_mod_fn.target, None,
+      "cross-file bare call to Rust Module-owned Function (`mod tests`) must stay blocked"
+    );
   }
 }
 

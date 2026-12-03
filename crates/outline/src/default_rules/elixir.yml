@@ -105,6 +105,7 @@ rule:
           kind: alias
           pattern: $NAME
 name: '$NAME'
+transparent: true
 ---
 id: elixir-impl
 language: Elixir
@@ -122,6 +123,7 @@ rule:
           kind: alias
           pattern: $NAME
 name: '$NAME'
+transparent: true
 ---
 id: elixir-struct
 language: Elixir

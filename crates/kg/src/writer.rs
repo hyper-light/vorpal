@@ -361,7 +361,16 @@ impl KgWriter {
     // by construction (no lockstep to assert), and the per-file layout `Vec<String>` this
     // replaces was ~9 % of stream-phase allocation samples at kernel scale.
     let mut entity_buf = String::new();
+    let mut containers: Vec<(usize, usize, NodeId)> = Vec::new();
     for item in items {
+      let item_start = item.entry.range.byte_offset.start;
+      let item_end = item.entry.range.byte_offset.end;
+      while containers
+        .last()
+        .is_some_and(|&(s, e, _)| item_start < s || item_start >= e)
+      {
+        containers.pop();
+      }
       let name = item.entry.name.as_ref();
       let signature = item.entry.signature.as_ref();
       let kind = SymbolKind::from_symbol_type(item.entry.symbol_type, item.is_import);
@@ -378,6 +387,17 @@ impl KgWriter {
         span: clamp_span(&item.entry.range.byte_offset),
       });
       self.add_edge(file_id, item_id, EdgeType::DEFINES);
+      if !item.is_import
+        && let Some(&(ps, pe, parent_id)) = containers.last()
+        && item_end <= pe
+        && (item_start > ps || item_end < pe)
+        && parent_id != item_id
+      {
+        self.add_edge(parent_id, item_id, EdgeType::DEFINES);
+      }
+      if !item.is_import && item_end > item_start && kind == SymbolKind::Module {
+        containers.push((item_start, item_end, item_id));
+      }
       spans.push((item.entry.range.byte_offset.clone(), item_id));
 
       for member in &item.members {
@@ -1964,5 +1984,117 @@ mod entity_identity_tests {
     assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
 
     let _ = std::fs::remove_file(&path);
+  }
+
+  #[test]
+  fn ingest_file_with_spans_emits_transparent_container_defines_and_guards_out_of_order_items() {
+    use std::borrow::Cow;
+    use vorpal_outline::model::{
+      EntryRole, OutlineEntry, OutlineItem, SourcePosition, SourceRange, SymbolType,
+    };
+
+    let mk_item = |symbol_type: SymbolType,
+                   name: &'static str,
+                   sig: &'static str,
+                   start: usize,
+                   end: usize,
+                   is_import: bool| OutlineItem {
+      entry: OutlineEntry {
+        role: EntryRole::Item,
+        symbol_type,
+        name: Cow::Borrowed(name),
+        range: SourceRange {
+          byte_offset: start..end,
+          start: SourcePosition { line: 0, column: 0 },
+          end: SourcePosition { line: 0, column: 0 },
+        },
+        signature: Cow::Borrowed(sig),
+        ast_kind: Cow::Borrowed("item"),
+      },
+      is_import,
+      is_exported: true,
+      members: Vec::new(),
+    };
+
+    let items = vec![
+      mk_item(SymbolType::Module, "ActiveRecord", "module ActiveRecord", 0, 200, false),
+      mk_item(SymbolType::Function, "helper", "def helper", 10, 40, false),
+      mk_item(SymbolType::Module, "NestedMod", "module NestedMod", 45, 195, false),
+      mk_item(SymbolType::Class, "Base", "class Base", 50, 180, false),
+      mk_item(SymbolType::Function, "save", "def save", 60, 100, false),
+      mk_item(SymbolType::Module, "LateMod", "module LateMod", 250, 400, false),
+      mk_item(SymbolType::Function, "same_span_sibling", "def same_span_sibling", 250, 400, false),
+      mk_item(SymbolType::Function, "req", "require 'x'", 260, 280, true),
+      mk_item(SymbolType::Function, "overhang", "def overhang", 380, 420, false),
+      mk_item(SymbolType::Function, "out_of_order_route", "def out_of_order_route", 210, 230, false),
+    ];
+
+    let mut w = KgWriter::new();
+    let spans = w.ingest_file_with_spans("/repo/lib/base.rb", &items);
+    let file_id = spans[0].1;
+    let active_record = spans[1].1;
+    let helper = spans[2].1;
+    let nested_mod = spans[3].1;
+    let base = spans[4].1;
+    let save = spans[5].1;
+    let late_mod = spans[6].1;
+    let same_span_sibling = spans[7].1;
+    let req = spans[8].1;
+    let overhang = spans[9].1;
+    let out_of_order = spans[10].1;
+
+    let kg = w.seal();
+    let defines = |src: NodeId| -> Vec<NodeId> {
+      kg.outgoing_with_confidence(src, EdgeType::DEFINES)
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect()
+    };
+
+    // File still DEFINES every item (alignment invariant).
+    let file_defs = defines(file_id);
+    for id in [
+      active_record,
+      helper,
+      nested_mod,
+      base,
+      save,
+      late_mod,
+      same_span_sibling,
+      req,
+      overhang,
+      out_of_order,
+    ] {
+      assert!(file_defs.contains(&id), "file must still DEFINE {id:?}");
+    }
+
+    // Transparent Module DEFINES edges attach to the innermost enclosing Module; non-Module
+    // items (`Class`) do not push onto `containers` (they own their direct `item.members`).
+    let ar_defs = defines(active_record);
+    assert!(ar_defs.contains(&helper), "Module must DEFINE enclosed Function");
+    assert!(ar_defs.contains(&nested_mod), "outer Module must DEFINE nested Module");
+    assert!(
+      !ar_defs.contains(&base),
+      "outer Module must not steal DEFINES from inner Module"
+    );
+    let nested_defs = defines(nested_mod);
+    assert!(nested_defs.contains(&base), "inner Module must DEFINE enclosed Class");
+    assert!(
+      !defines(base).contains(&save),
+      "non-Module Class must not push onto transparent-module container stack"
+    );
+
+    // Same-span siblings, imports, overhanging spans, and out-of-order items never mis-attach.
+    let late_defs = defines(late_mod);
+    assert!(
+      !late_defs.contains(&same_span_sibling),
+      "identical-span sibling must not attach to container"
+    );
+    assert!(!late_defs.contains(&req), "imports must not attach to enclosing container");
+    assert!(!late_defs.contains(&overhang), "item_end > pe must not attach");
+    assert!(
+      !late_defs.contains(&out_of_order),
+      "out-of-order item_start < s must not attach to unrelated container"
+    );
   }
 }

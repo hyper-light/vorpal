@@ -2558,7 +2558,7 @@ impl ExtractScratch {
 /// Because `lpt_threshold <= LARGE_FILE_BYTES`, every AST-weighted file (`> 1 MiB`) enters
 /// `GiantScheduler` rather than the normal queue, so normal workers never park on AST budget
 /// while holding a `ByteBudget` reservation.
-const MIN_LPT_BYTES: u64 = 128 << 10;
+pub(crate) const MIN_LPT_BYTES: u64 = 128 << 10;
 const LARGE_FILE_BYTES: u64 = 1 << 20;
 const GIANT_CLEANUP_BYTES: u64 = 4 << 20;
 const GIANT_CAP_BYTES: u64 = 16 << 20;

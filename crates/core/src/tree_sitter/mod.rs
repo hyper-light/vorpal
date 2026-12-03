@@ -154,6 +154,21 @@ impl<L: LanguageExt> StrDoc<L> {
     })
   }
 
+  /// [`StrDoc::try_new_ranged`] taking an already-owned `String` without cloning it.
+  pub fn from_owned_ranged(
+    src: String,
+    lang: L,
+    ranges: Option<&[tree_sitter::Range]>,
+  ) -> Result<Self, String> {
+    match ranges {
+      Some(r) if !r.is_empty() => {
+        let tree = parse_ranges(&src, &lang, r)?;
+        Ok(Self { src, lang, tree })
+      }
+      _ => Self::from_owned(src, lang),
+    }
+  }
+
   /// A document from parts already in hand — the source string and a tree parsed over it
   /// ([`parse_ranges`]) — so a caller parsing one file chunk by chunk moves one `String`
   /// through each document instead of copying the file per chunk (see [`Root::into_doc`]).
@@ -165,14 +180,27 @@ impl<L: LanguageExt> StrDoc<L> {
 /// The tree of `ranges` of `src` alone (tree-sitter included ranges), nodes at their
 /// absolute offsets. A dedicated per-thread parser: every call sets its own ranges and
 /// clears them after, so the whole-file slot never carries range state.
-pub fn parse_ranges<L: LanguageExt>(src: &str, lang: &L, ranges: &[tree_sitter::Range]) -> Result<Tree, String> {
+pub fn parse_ranges<L: LanguageExt>(
+  src: &str,
+  lang: &L,
+  ranges: &[tree_sitter::Range],
+) -> Result<Tree, String> {
+  parse_ranges_with_history(src, lang, ranges, None)
+}
+
+fn parse_ranges_with_history<L: LanguageExt>(
+  src: &str,
+  lang: &L,
+  ranges: &[tree_sitter::Range],
+  old_tree: Option<&Tree>,
+) -> Result<Tree, String> {
   let ts_lang = lang.get_ts_language();
   if src.len() > GIANT_PARSE_BYTES {
     let mut parser = Parser::new();
     parser.set_included_ranges(ranges).map_err(|e| format!("{e:?}"))?;
     parser.set_language(&ts_lang).map_err(|e| e.to_string())?;
     return parser
-      .parse(src.as_bytes(), None)
+      .parse(src.as_bytes(), old_tree)
       .ok_or_else(|| TSParseError::TreeUnavailable.to_string());
   }
   RANGED_PARSER.with(|slot| -> Result<Tree, String> {
@@ -180,7 +208,7 @@ pub fn parse_ranges<L: LanguageExt>(src: &str, lang: &L, ranges: &[tree_sitter::
     let parser = slot.get_or_insert_with(Parser::new);
     parser.set_included_ranges(ranges).map_err(|e| format!("{e:?}"))?;
     parser.set_language(&ts_lang).map_err(|e| e.to_string())?;
-    let parsed = parser.parse(src.as_bytes(), None);
+    let parsed = parser.parse(src.as_bytes(), old_tree);
     // Leave no range state behind for the next caller (every use sets its own, but a
     // failed set above would otherwise inherit these).
     let _ = parser.set_included_ranges(&[]);
@@ -200,7 +228,7 @@ impl<L: LanguageExt> StrDoc<L> {
     lang: L,
     history: Option<(&str, &Tree)>,
   ) -> Result<Self, String> {
-    Ok(Self::incremental_inner(Cow::Borrowed(src), lang, history, false)?.0)
+    Ok(Self::incremental_inner(Cow::Borrowed(src), lang, history, None, false)?.0)
   }
 
   /// [`StrDoc::try_new_incremental`] that also reports the reparse's delta — the spanning
@@ -211,7 +239,18 @@ impl<L: LanguageExt> StrDoc<L> {
     lang: L,
     history: Option<(&str, &Tree)>,
   ) -> Result<(Self, Option<IncrementalDelta>), String> {
-    Self::incremental_inner(Cow::Borrowed(src), lang, history, true)
+    Self::incremental_inner(Cow::Borrowed(src), lang, history, None, true)
+  }
+
+  /// [`StrDoc::try_new_incremental_ranged`] restricted to optional tree-sitter `included`
+  /// ranges (e.g., skipping giant pure static C/C++ data tables without copying `src`).
+  pub fn try_new_incremental_ranged_with_included(
+    src: &str,
+    lang: L,
+    history: Option<(&str, &Tree)>,
+    included: Option<&[tree_sitter::Range]>,
+  ) -> Result<(Self, Option<IncrementalDelta>), String> {
+    Self::incremental_inner(Cow::Borrowed(src), lang, history, included, true)
   }
 
   /// [`StrDoc::try_new_incremental`] taking an already-owned `String` without cloning it.
@@ -220,7 +259,7 @@ impl<L: LanguageExt> StrDoc<L> {
     lang: L,
     history: Option<(&str, &Tree)>,
   ) -> Result<Self, String> {
-    Ok(Self::incremental_inner(Cow::Owned(src), lang, history, false)?.0)
+    Ok(Self::incremental_inner(Cow::Owned(src), lang, history, None, false)?.0)
   }
 
   /// [`StrDoc::try_new_incremental_ranged`] taking an already-owned `String` without cloning it.
@@ -229,17 +268,18 @@ impl<L: LanguageExt> StrDoc<L> {
     lang: L,
     history: Option<(&str, &Tree)>,
   ) -> Result<(Self, Option<IncrementalDelta>), String> {
-    Self::incremental_inner(Cow::Owned(src), lang, history, true)
+    Self::incremental_inner(Cow::Owned(src), lang, history, None, true)
   }
 
   fn incremental_inner(
     src: Cow<'_, str>,
     lang: L,
     history: Option<(&str, &Tree)>,
+    included: Option<&[tree_sitter::Range]>,
     want_delta: bool,
   ) -> Result<(Self, Option<IncrementalDelta>), String> {
     let Some((old_src, old_tree)) = history else {
-      return Ok((Self::from_owned(src.into_owned(), lang)?, None));
+      return Ok((Self::from_owned_ranged(src.into_owned(), lang, included)?, None));
     };
     let ts_lang = lang.get_ts_language();
     let old = old_src.as_bytes();
@@ -272,13 +312,20 @@ impl<L: LanguageExt> StrDoc<L> {
     let mut seed = old_tree.clone();
     seed.edit(&edit);
     let src = src.into_owned();
-    let force_fresh = src.len() > GIANT_PARSE_BYTES;
-    let tree = parse_lang_with(
-      |p| p.parse(src.as_bytes(), Some(&seed)),
-      ts_lang.clone(),
-      force_fresh,
-    )
-    .map_err(|e| e.to_string())?;
+    let tree = match included {
+      Some(ranges) if !ranges.is_empty() => {
+        parse_ranges_with_history(&src, &lang, ranges, Some(&seed))?
+      }
+      _ => {
+        let force_fresh = src.len() > GIANT_PARSE_BYTES;
+        parse_lang_with(
+          |p| p.parse(src.as_bytes(), Some(&seed)),
+          ts_lang.clone(),
+          force_fresh,
+        )
+        .map_err(|e| e.to_string())?
+      }
+    };
     let delta = want_delta.then(|| IncrementalDelta {
       prefix,
       suffix,
@@ -631,6 +678,29 @@ impl<L: LanguageExt> Root<StrDoc<L>> {
   ) -> Result<(Self, Option<IncrementalDelta>), String> {
     let (doc, delta) = StrDoc::try_new_incremental_ranged(src, lang, history)?;
     Ok((Self { doc }, delta))
+  }
+
+  /// [`StrDoc::try_new_incremental_ranged_with_included`], wrapped as a root.
+  pub fn try_new_incremental_ranged_with_included(
+    src: &str,
+    lang: L,
+    history: Option<(&str, &Tree)>,
+    included: Option<&[tree_sitter::Range]>,
+  ) -> Result<(Self, Option<IncrementalDelta>), String> {
+    let (doc, delta) =
+      StrDoc::try_new_incremental_ranged_with_included(src, lang, history, included)?;
+    Ok((Self { doc }, delta))
+  }
+
+  /// [`StrDoc::from_owned_ranged`], wrapped as a root.
+  pub fn from_owned_ranged(
+    src: String,
+    lang: L,
+    ranges: Option<&[tree_sitter::Range]>,
+  ) -> Result<Self, String> {
+    Ok(Self {
+      doc: StrDoc::from_owned_ranged(src, lang, ranges)?,
+    })
   }
 
   /// [`StrDoc::from_owned_incremental`], wrapped as a root (avoids cloning an owned `String`).

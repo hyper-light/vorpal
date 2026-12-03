@@ -230,8 +230,11 @@ const PINNED_BASELINES: &[(Class, usize, u32)] = &[
   // 2026-11-30 (v0.12.0): BM25F v9 + self-calibrated BM25F + unified centrality + filtered
   // Vamana lifted SparseName from (0, 6) to (2, 41) (2/2 recall@5!), Conjunctive from (2, 66)
   // to (2, 75), and restored Paraphrase to (0, 8) (up from (0, 5)).
-  (Class::Paraphrase, 0, 8),
-  (Class::SparseName, 2, 41),
+  // 2026-12-03 (H12b-v3): postings v10 + sketch v9 + starvation-gated soft-disjunction
+  // BM25F precision ladder + code-module containers lifted Paraphrase from (0, 8) to (2, 23)
+  // (2/3 recall@5!) and SparseName from (2, 41) to (2, 50).
+  (Class::Paraphrase, 2, 23),
+  (Class::SparseName, 2, 50),
   (Class::Conjunctive, 2, 75),
 ];
 

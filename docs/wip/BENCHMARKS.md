@@ -6829,3 +6829,66 @@ changes (zero arbitrary constants):
 - **Determinism & MCP gates:** `scratch_a == scratch_b` (124/124 files SHA-256 identical) and
   `incremental == scratch` (124/124 files SHA-256 identical); MCP `tools/list` = `11,965 B`
   (`< 12,000 B`).
+
+
+## 2026-12-03 — H12b-v3 Merge (`data_tables.rs` + `sketch.bin` v8 + `rare_df_cap` + Starvation Soft Fallback + Rails 16-Cell Matrix)
+
+Measured 2026-12-03 on `main` (over base `3af641b`) with separate full-LTO release builds
+(`cargo build --release -p vorpal` then `cargo build --release -p xtask`). Key changes
+(100% codebase-agnostic, zero unbacked arbitrary ranking constants, zero runtime recursion
+across all modified and new files):
+- **31-grammar static data-table exclusion** (`crates/ingest/src/data_tables.rs`, iterative
+  scanner with heap stack): skips giant pure static data tables before tree-sitter parsing
+  with exact byte spans, cutting cold indexing of this repo from `11.42 s / 4.97 GB RSS / 923 MB`
+  to **`0.80 s / 0.67 GB RSS / 132 MB`** (14.3× faster, 7.4× lower peak RSS, 7.0× smaller disk).
+- **Multi-language outline & Ruby inheritance/mixin edges** (`crates/outline/src/default_rules/`,
+  `crates/ingest/src/references.rs`): Ruby class inheritance (`<`) and bare mixin calls
+  (`include`/`extend`/`prepend`) emit `RefKind::Implements`, plus `xtask/labels/rails.{json,evidence.md}`
+  (56 graded queries on Rails `72fd525d9c01`, expanding the standing quality matrix to 16 cells).
+- **`sketch.bin` v8** (`crates/index/src/sketch.rs`): callable body-identifier extraction +
+  tiered file-header doc inheritance onto primary definitions.
+- **Scale-invariant BM25F rare-literal cap & starvation-gated soft fallback**
+  (`crates/index/src/postings.rs`, `crates/index/src/lib.rs`): `rare_df_cap_for_corpus`
+  (`floor(ln(N_eff))` gated on Lavrenko & Croft's 5% stop-zone `cap * 20 <= N_eff`, shared
+  verbatim between `bm25_ranked` and `bm25_exhaustive_masked`), starvation-gated soft-disjunction
+  secondary Block-Max WAND pass (`initial.len() < pass1_pool / 4` on warmed generations), and
+  exact `z = 3.29` sign-test statistical power floor (`MIN_POWER_PROBES = 11`) in
+  `bm25_self_probe_verdict`.
+
+### Retrieval quality (`NDCG@10 / MRR / Recall@5`, `cargo xtask searcheval`, 16 cells)
+
+| Corpus (queries) | Default | + learned tier | + encoder (pre-fill) | + encoder (dense filled) |
+|---|---:|---:|---:|---:|
+| Linux kernel, `1590cf032971` (57) | 0.705 / 0.727 / 0.713 | 0.706 / 0.730 / 0.678 | 0.720 / 0.758 / 0.702 | **0.735 / 0.763 / 0.696** |
+| CPython, `b86a41cbf631` (56) | 0.672 / 0.662 / 0.714 | 0.712 / 0.696 / 0.741 | **0.759 / 0.763 / 0.795** | 0.747 / 0.760 / 0.821 |
+| Rails, `72fd525d9c01` (56) | 0.707 / 0.704 / 0.783 | 0.722 / 0.728 / 0.783 | 0.721 / 0.714 / 0.804 | **0.766 / 0.766 / 0.807** |
+| This repo, `main` (55) | 0.776 / 0.758 / 0.836 | 0.778 / 0.764 / 0.836 | **0.819 / 0.808 / 0.909** | 0.814 / 0.801 / 0.909 |
+
+- **16-cell mean:** **`0.7412 / 0.7439 / 0.7830`** (**`+0.0212 / +0.0144 / +0.0285`** over the
+  locked Layer-A baseline), with `+ learned tier > Default` on all 4 corpora.
+- **Shallow-clone CI gate (`evals/searcheval_ci.sh`, CPython default):**
+  **`0.672 / 0.662 / 0.714`** (up from `0.664 / 0.648 / 0.661`, `+0.008 / +0.014 / +0.053`).
+
+### Indexing, warm, first-search & steady-state daemon latency, Peak RSS, and disk footprint
+
+| Corpus · tier | Cold index | Index RSS | Unchanged | Warm | Disk | Search med / p95 / first | Graph med | Daemon RSS |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Linux · default | 13.80 s | 3.10 GB | 0.132 s | 107.5 s | 8.85 GB | 8.2 / 216.1 / 629.7 ms | 0.18 ms | **0.97 GB** |
+| Linux · learned | 13.98 s | 3.00 GB | 0.196 s | 136.7 s | 9.57 GB | 7.8 / 36.5 / 100.9 ms | 0.19 ms | **0.62 GB** |
+| Linux · learned + encoder | 13.35 s | 3.00 GB | 0.145 s | 848.3 s | 10.46 GB | 10.8 / 275.6 (37.9 warm) / 170.6 ms cold (74.8 warm) | 0.24 ms | **1.07 GB** (0.99 warm) |
+| CPython · default | 1.61 s | 0.75 GB | 0.032 s | 4.4 s | 267 MB | 1.5 / 4.6 / 9.8 ms | 0.28 ms | **132 MB** |
+| CPython · learned | 1.31 s | 0.73 GB | 0.024 s | 5.9 s | 388 MB | 1.5 / 3.9 / 9.2 ms | 0.24 ms | **104 MB** |
+| CPython · learned + encoder | 1.26 s | 0.75 GB | 0.033 s | 319.8 s | 467 MB | 2.2 / 52.6 (11.1 warm) / 141.0 ms cold (22.6 warm) | 0.19 ms | **344 MB** (281 warm) |
+| This repo · default | **0.80 s** | **0.67 GB** | 0.021 s | 1.4 s | **132 MB** | 1.3 / 1.8 / 7.3 ms | 0.20 ms | **82 MB** |
+| This repo · learned | **0.85 s** | **0.73 GB** | 0.022 s | 3.4 s | **185 MB** | 1.8 / 8.6 / 10.0 ms | 0.24 ms | **80 MB** |
+| This repo · learned + encoder | **0.90 s** | **0.70 GB** | 0.027 s | 87.2 s | **207 MB** | 2.5 / 53.5 (12.1 warm) / 53.9 ms cold (23.2 warm) | 0.27 ms | **265 MB** (233 warm) |
+
+- **One-shot CLI (`vorpal search`, warm page cache):** Linux `29.5 ms`, CPython `17.9 ms`,
+  this repo `10.8 ms`.
+- **Giant-file save bench (`evals/readme_bench.py --phases giant`, byte-verified):**
+  `julia parser.c 54 MB` (`278 ms` prime / `233–238 ms` walk-splice vs `274–289 ms` fresh),
+  `cpp parser.c 17 MB` (`93 ms` prime / `89 ms` walk-splice), `cpython Parser/parser.c 1.4 MB`
+  (`127 ms` prime / `34 ms` cached vs `120–128 ms` fresh).
+- **Determinism, graph & MCP gates:** double cold index byte-identical
+  (`gen/693d991c7427251f29a1eadc3ae208bf`), MCP `graph callers tool_result` OK (`1,074 B`),
+  MCP `tools/list` = **`11,965 B`** (`< 12,000 B`).

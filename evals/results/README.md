@@ -14,14 +14,15 @@ Rankings are deterministic, so a file changes only when the code, the labels, or
 does.
 
 - `readme/<corpus>-<tier>.json`: the README's "Is search any good?" table, refreshed on
-  2026-12-01 on `main` (`ann.bm25.calib` v2 BM25F + fusion self-calibration, continuous RRF
-  unit-support co-citation, word-start-anchored `body_channel`, and exact `√(2 ln N)`
-  vocabulary-gap bridging): four files per corpus (`default`, `learned`, `learned-f16`
-  scored with `VORPAL_DENSE_CHANNEL=off`, and `learned-f16-dense` with the warm-filled dense
-  channel enabled). `semantic-f16` and `semantic-f32` pack into the same zero-copy mmap Int8
-  weight cache (`model.vorpal.q8.<isa>.bin`) and rank identically, so separate
-  `*-learned-f32.json` duplicates are not kept. Corpora: Linux at `1590cf032971`, CPython at
-  `b86a41cbf63`, and this repository on `main`.
+  2026-12-03 on `main` (31-grammar static data-table exclusion, Ruby/multi-language outline &
+  mixin inheritance, `sketch.bin` v8 body-identifier + file-header inheritance, logarithmic
+  `rare_df_cap`, and starvation-gated soft-disjunction fallback): four files per corpus
+  (`default`, `learned`, `learned-f16` scored with `VORPAL_DENSE_CHANNEL=off`, and
+  `learned-f16-dense` with the warm-filled dense channel enabled). `semantic-f16` and
+  `semantic-f32` pack into the same zero-copy mmap Int8 weight cache
+  (`model.vorpal.q8.<isa>.bin`) and rank identically, so separate `*-learned-f32.json`
+  duplicates are not kept. Corpora: Linux at `1590cf032971`, CPython at `b86a41cbf631`,
+  Rails at `72fd525d9c01`, and this repository on `main`.
 - `ci-cpython-default.json`: the CI gate's expected result (`evals/searcheval_ci.sh`), CPython
   at `b86a41cbf63` from a shallow clone on the default tier. CI fails when an overall metric
   falls below it; a change that moves the numbers re-measures it with

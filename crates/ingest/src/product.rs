@@ -58,7 +58,7 @@ use vorpal_resolve::{RefForm, RefKind};
 // Header-relative so `peek_product_cuts` never decodes items or refs; a `refs_off` u32
 // before the cuts (offset 52) lets `peek_product_refs` read the reference rows without the
 // outline; every call reference carries its call shape (`arity << 2 | opaque << 1 | plain`).
-pub const PRODUCT_FORMAT_VERSION: u32 = 23;
+pub const PRODUCT_FORMAT_VERSION: u32 = 25;
 
 /// Cap on recorded top-level cuts per file: a file with more direct root children than this
 /// records none (chunk-scoped parsing degrades to the whole-file parse, never to a wrong one).

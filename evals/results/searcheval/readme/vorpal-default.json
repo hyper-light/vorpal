@@ -12,27 +12,27 @@
     "retrofit": "none",
     "train_kinds": "balance",
     "bm25": true,
-    "bm25_gate": "probes=512 wins=51 losses=47 mean_on=0.7544 mean_off=0.7409"
+    "bm25_gate": "probes=512 wins=62 losses=41 mean_on=0.7440 mean_off=0.7065"
   },
   "dense_channel": "off",
   "known_index_misses": [],
   "overall": {
     "queries": 55,
-    "ndcg10": 0.783421,
-    "mrr": 0.76806,
-    "recall5": 0.854545
+    "ndcg10": 0.775811,
+    "mrr": 0.758038,
+    "recall5": 0.836364
   },
   "per_class": {
     "conjunctive": {
       "queries": 5,
-      "ndcg10": 0.76386,
-      "mrr": 0.74,
-      "recall5": 1.0
+      "ndcg10": 0.767072,
+      "mrr": 0.733333,
+      "recall5": 0.8
     },
     "descriptive": {
       "queries": 13,
-      "ndcg10": 0.786921,
-      "mrr": 0.769231,
+      "ndcg10": 0.775051,
+      "mrr": 0.75641,
       "recall5": 0.884615
     },
     "exact": {
@@ -43,14 +43,14 @@
     },
     "paraphrase": {
       "queries": 10,
-      "ndcg10": 0.393622,
-      "mrr": 0.337662,
+      "ndcg10": 0.402142,
+      "mrr": 0.352543,
       "recall5": 0.45
     },
     "short-keyword": {
       "queries": 12,
-      "ndcg10": 0.941933,
-      "mrr": 0.958333,
+      "ndcg10": 0.911477,
+      "mrr": 0.916667,
       "recall5": 0.916667
     },
     "subset": {
@@ -95,7 +95,7 @@
       "class": "short-keyword",
       "query": "warm ann",
       "best_top_grade_rank": 0,
-      "ndcg10": 0.888708,
+      "ndcg10": 0.899605,
       "mrr": 1.0,
       "recall5": 0.5,
       "matched": [
@@ -105,7 +105,7 @@
           "name": "warm_ann"
         },
         {
-          "rank": 8,
+          "rank": 6,
           "grade": 2,
           "name": "ensure_ann"
         }
@@ -364,13 +364,13 @@
     {
       "class": "short-keyword",
       "query": "greedy beam search",
-      "best_top_grade_rank": 0,
-      "ndcg10": 1.0,
-      "mrr": 1.0,
+      "best_top_grade_rank": 1,
+      "ndcg10": 0.63093,
+      "mrr": 0.5,
       "recall5": 1.0,
       "matched": [
         {
-          "rank": 0,
+          "rank": 1,
           "grade": 3,
           "name": "greedy_search"
         }
@@ -420,7 +420,7 @@
       "class": "short-keyword",
       "query": "canary extraction verify",
       "best_top_grade_rank": 0,
-      "ndcg10": 0.859023,
+      "ndcg10": 0.851717,
       "mrr": 1.0,
       "recall5": 0.5,
       "matched": [
@@ -430,7 +430,7 @@
           "name": "verify_extraction"
         },
         {
-          "rank": 5,
+          "rank": 6,
           "grade": 2,
           "name": "verify_default_extraction"
         }
@@ -675,7 +675,7 @@
       "class": "descriptive",
       "query": "can this file event change the index",
       "best_top_grade_rank": 0,
-      "ndcg10": 0.955831,
+      "ndcg10": 0.932444,
       "mrr": 1.0,
       "recall5": 1.0,
       "matched": [
@@ -685,7 +685,7 @@
           "name": "event_is_relevant"
         },
         {
-          "rank": 2,
+          "rank": 3,
           "grade": 2,
           "name": "path_is_relevant"
         }
@@ -709,13 +709,13 @@
     {
       "class": "descriptive",
       "query": "total order for evidence rows",
-      "best_top_grade_rank": 1,
-      "ndcg10": 0.63093,
-      "mrr": 0.5,
+      "best_top_grade_rank": 2,
+      "ndcg10": 0.5,
+      "mrr": 0.333333,
       "recall5": 1.0,
       "matched": [
         {
-          "rank": 1,
+          "rank": 2,
           "grade": 3,
           "name": "sort_canonical"
         }
@@ -779,13 +779,13 @@
     {
       "class": "paraphrase",
       "query": "definition text presented to encoder",
-      "best_top_grade_rank": 2,
-      "ndcg10": 0.393577,
-      "mrr": 0.333333,
+      "best_top_grade_rank": 1,
+      "ndcg10": 0.496639,
+      "mrr": 0.5,
       "recall5": 0.5,
       "matched": [
         {
-          "rank": 2,
+          "rank": 1,
           "grade": 3,
           "name": "SurfaceRecipe"
         }
@@ -829,13 +829,13 @@
     {
       "class": "paraphrase",
       "query": "why no edge to a name",
-      "best_top_grade_rank": 6,
-      "ndcg10": 0.333333,
-      "mrr": 0.142857,
+      "best_top_grade_rank": 7,
+      "ndcg10": 0.315465,
+      "mrr": 0.125,
       "recall5": 0.0,
       "matched": [
         {
-          "rank": 6,
+          "rank": 7,
           "grade": 3,
           "name": "explain_absence_on"
         }
@@ -893,7 +893,7 @@
       "class": "conjunctive",
       "query": "gpu weights resident once",
       "best_top_grade_rank": 0,
-      "ndcg10": 0.955831,
+      "ndcg10": 1.0,
       "mrr": 1.0,
       "recall5": 1.0,
       "matched": [
@@ -903,7 +903,7 @@
           "name": "make_resident"
         },
         {
-          "rank": 2,
+          "rank": 1,
           "grade": 2,
           "name": "GpuGemm"
         }
@@ -952,13 +952,13 @@
     {
       "class": "conjunctive",
       "query": "retrofit edges from graph relations",
-      "best_top_grade_rank": 4,
-      "ndcg10": 0.398549,
-      "mrr": 0.2,
-      "recall5": 1.0,
+      "best_top_grade_rank": 5,
+      "ndcg10": 0.370438,
+      "mrr": 0.166667,
+      "recall5": 0.0,
       "matched": [
         {
-          "rank": 4,
+          "rank": 5,
           "grade": 3,
           "name": "build_retro_edges"
         },

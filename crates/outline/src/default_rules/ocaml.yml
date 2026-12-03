@@ -24,6 +24,7 @@ rule:
         kind: module_name
         pattern: $NAME
 name: '$NAME'
+transparent: true
 ---
 id: ocaml-type
 language: OCaml
@@ -144,6 +145,7 @@ rule:
     kind: module_type_name
     pattern: $NAME
 name: '$NAME'
+transparent: true
 ---
 id: ocaml-exception
 language: OCaml

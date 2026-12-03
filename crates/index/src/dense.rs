@@ -163,19 +163,10 @@ pub(crate) fn fast_query_surface_tokens(
     return (String::new(), encoder.clamped_token_ids(""), false);
   };
   let mut head = surface_of(&view, embed_root);
-  if matches!(
-    view.kind,
-    vorpal_kg::SymbolKind::Method
-      | vorpal_kg::SymbolKind::Constructor
-      | vorpal_kg::SymbolKind::Field
-      | vorpal_kg::SymbolKind::Property
-  ) {
-    let containers = crate::postings::enclosing_container_names(kg, NodeId::new(id));
-    if let Some(parent) = containers.first()
-      && !view.name.contains(parent.as_str())
-    {
-      head = format!("{parent} {head}");
-    }
+  if let Some(parent) =
+    crate::postings::primary_enclosing_container_for_surface(kg, NodeId::new(id), &view)
+  {
+    head = format!("{parent} {head}");
   }
   let extra = sketch
     .map(|s| s.sketch(id).trim())
@@ -537,11 +528,15 @@ fn comment_text(line: &str, family: CommentFamily) -> Option<&str> {
     CommentFamily::Semicolon => line.strip_prefix(';')?,
     CommentFamily::Percent => line.strip_prefix('%')?,
   };
+  let body = stripped
+    .trim_start_matches(['#', '!', '*', '-', ';', '/', '%'])
+    .trim_end_matches("*/")
+    .trim_end();
   Some(
-    stripped
-      .trim_start_matches(['#', '!', '*', '-', ';', '/', '%'])
-      .trim_end_matches("*/")
-      .trim(),
+    body
+      .strip_prefix(' ')
+      .or_else(|| body.strip_prefix('\t'))
+      .unwrap_or(body),
   )
 }
 
@@ -589,7 +584,7 @@ pub(crate) fn leading_comment_lines(bytes: &[u8], span_start: usize, path: &str)
   let mut from_blank_block = false;
   let mut opened_doc_block = false;
   let mut scanned = 0usize;
-  while end > 0 && scanned < if in_block_comment { 256 } else { 64 } {
+  while end > 0 && scanned < 256 {
     let start = bytes[..end - 1]
       .iter()
       .rposition(|&b| b == b'\n')
@@ -619,7 +614,11 @@ pub(crate) fn leading_comment_lines(bytes: &[u8], span_start: usize, path: &str)
         end = start;
         continue;
       }
-      let cleaned = trimmed.trim_start_matches('*').trim();
+      let body = trimmed.trim_start_matches('*').trim_end();
+      let cleaned = body
+        .strip_prefix(' ')
+        .or_else(|| body.strip_prefix('\t'))
+        .unwrap_or(body);
       lines.push(cleaned.to_string());
       end = start;
       continue;
@@ -644,11 +643,15 @@ pub(crate) fn leading_comment_lines(bytes: &[u8], span_start: usize, path: &str)
       if skipped_blank && lines.is_empty() {
         from_blank_block = true;
       }
-      let before_close = trimmed
+      let before_body = trimmed
         .strip_suffix("*/")
         .unwrap_or("")
         .trim_start_matches('*')
-        .trim();
+        .trim_end();
+      let before_close = before_body
+        .strip_prefix(' ')
+        .or_else(|| before_body.strip_prefix('\t'))
+        .unwrap_or(before_body);
       if !before_close.is_empty() {
         lines.push(before_close.to_string());
       }
@@ -679,10 +682,10 @@ pub(crate) fn leading_comment_lines(bytes: &[u8], span_start: usize, path: &str)
   }
   lines.reverse();
   // Trim leading/trailing blank lines.
-  while lines.first().is_some_and(String::is_empty) {
+  while lines.first().is_some_and(|l| l.trim().is_empty()) {
     lines.remove(0);
   }
-  while lines.last().is_some_and(String::is_empty) {
+  while lines.last().is_some_and(|l| l.trim().is_empty()) {
     lines.pop();
   }
   lines
@@ -693,7 +696,10 @@ pub(crate) fn leading_comment_lines(bytes: &[u8], span_start: usize, path: &str)
 pub(crate) fn leading_comment(bytes: &[u8], span_start: usize, path: &str) -> String {
   leading_comment_lines(bytes, span_start, path)
     .into_iter()
-    .filter(|l| !l.is_empty())
+    .filter_map(|l| {
+      let t = l.trim();
+      (!t.is_empty()).then(|| t.to_string())
+    })
     .collect::<Vec<_>>()
     .join(" ")
 }
@@ -807,6 +813,14 @@ pub(crate) struct SurfaceBuilder<'a> {
   pub truncations: usize,
 }
 
+/// Whether `HeadDocBody` should append `body_head`: retained only when combined
+/// `doc + sketch_tail` is sparse (`< 12` words), preventing raw macro/syntax boilerplate from
+/// polluting zero/terse-doc symbols that already carry a rich behavioral sketch (`>= 12` words).
+#[inline]
+fn needs_body_head(recipe: SurfaceRecipe, doc_words: usize, tail_words: usize) -> bool {
+  recipe == SurfaceRecipe::HeadDocBody && doc_words + tail_words < 12
+}
+
 impl<'a> SurfaceBuilder<'a> {
   pub(crate) fn new(
     generation_dir: &Path,
@@ -870,19 +884,10 @@ impl<'a> SurfaceBuilder<'a> {
       return (String::new(), String::new());
     };
     let mut head = surface_of(&view, &root);
-    if matches!(
-      view.kind,
-      vorpal_kg::SymbolKind::Method
-        | vorpal_kg::SymbolKind::Constructor
-        | vorpal_kg::SymbolKind::Field
-        | vorpal_kg::SymbolKind::Property
-    ) {
-      let containers = crate::postings::enclosing_container_names(kg, NodeId::new(id));
-      if let Some(parent) = containers.first()
-        && !view.name.contains(parent.as_str())
-      {
-        head = format!("{parent} {head}");
-      }
+    if let Some(parent) =
+      crate::postings::primary_enclosing_container_for_surface(kg, NodeId::new(id), &view)
+    {
+      head = format!("{parent} {head}");
     }
     if !self.recipe.reads_source() {
       return (head, String::new());
@@ -894,9 +899,10 @@ impl<'a> SurfaceBuilder<'a> {
     //    paragraphs, `.rst`/`.h`/`PyDoc_STRVAR` docs, unstarred block comments, and file
     //    header fallbacks); fall back to cleaned `leading_comment_lines` when `sketch` is
     //    absent or empty.
-    // 2. Append concise behavior sketch (non-hub callees + strings).
-    // 3. Append `body_head` ONLY when doc has < 12 words, so well-documented core APIs keep
-    //    crisp, body-unpolluted embeddings with zero shift vs query-time `surface_fast_query`.
+    // 2. Append concise behavior sketch (non-hub callees + callers + body idents + strings).
+    // 3. Append `body_head` only when combined `doc + sketch_tail` has < 12 words, keeping
+    //    documented APIs and rich-sketch zero-doc functions concise while still enriching
+    //    genuinely sparse symbols with statement structure and in-body comments.
     let sketch_doc = self
       .sketch
       .map(|s| s.doc_sentence(id).trim())
@@ -909,15 +915,19 @@ impl<'a> SurfaceBuilder<'a> {
     let mut doc_text = sketch_doc.to_string();
     let mut body_text = String::new();
     let need_source_doc = doc_text.is_empty();
-    let need_body = recipe == SurfaceRecipe::HeadDocBody
-      && doc_text.split_whitespace().count() < 12;
+    let tail_words = if recipe == SurfaceRecipe::HeadDocBody {
+      sketch_tail.split_whitespace().count()
+    } else {
+      0
+    };
+    let need_body = needs_body_head(recipe, doc_text.split_whitespace().count(), tail_words);
     if end > start && (need_source_doc || need_body) {
       if let Some(bytes) = self.file_bytes(&path) {
         if need_source_doc {
           let lines = leading_comment_lines(bytes, start, &path);
           doc_text = crate::sketch::clean_doc_sentence_lines(&lines);
         }
-        if recipe == SurfaceRecipe::HeadDocBody && doc_text.split_whitespace().count() < 12 {
+        if needs_body_head(recipe, doc_text.split_whitespace().count(), tail_words) {
           body_text = body_head(bytes, (start, end));
         }
       }
@@ -959,7 +969,7 @@ impl<'a> SurfaceBuilder<'a> {
   /// Fast zero-I/O query-time surface for uncached rerank candidates: combines `head`
   /// (`[parent] name signature basename`) with `sketch.sketch(id)` (doc comment / docstring /
   /// `.rst` / `.h` doc + file header fallback + callees + strings) capped at
-  /// `SURFACE_TOKEN_CAP` (112 tokens) — aligned with `surface()` so covered (`ann.dense`)
+  /// `SURFACE_TOKEN_CAP` (96 tokens) — aligned with `surface()` so covered (`ann.dense`)
   /// and uncovered query-time candidates share one unified distribution with zero I/O.
   pub(crate) fn surface_fast_query(&mut self, kg: &Kg, id: u64, encoder: &CodeEncoder) -> String {
     let sketch = self.sketch;
@@ -998,19 +1008,10 @@ impl<'a> SurfaceBuilder<'a> {
       return Vec::new();
     };
     let mut head = surface_of(&view, &root);
-    if matches!(
-      view.kind,
-      vorpal_kg::SymbolKind::Method
-        | vorpal_kg::SymbolKind::Constructor
-        | vorpal_kg::SymbolKind::Field
-        | vorpal_kg::SymbolKind::Property
-    ) {
-      let containers = crate::postings::enclosing_container_names(kg, NodeId::new(id));
-      if let Some(parent) = containers.first()
-        && !view.name.contains(parent.as_str())
-      {
-        head = format!("{parent} {head}");
-      }
+    if let Some(parent) =
+      crate::postings::primary_enclosing_container_for_surface(kg, NodeId::new(id), &view)
+    {
+      head = format!("{parent} {head}");
     }
     let mut out = vec![head];
     let (start, end) = (view.span.0 as usize, view.span.1 as usize);
@@ -1195,7 +1196,36 @@ pub(crate) fn write_record(dir: &Path, record: &DenseRecord) -> std::io::Result<
   fs::rename(tmp, dir.join(RECORD_FILE))
 }
 
-/// The head surface (`SurfaceRecipe::Head`): name, signature, `[parent_dir/]basename` —
+#[inline]
+fn is_ascii_ident_byte(b: u8) -> bool {
+  b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// Whether `name` appears in `sig` at ASCII identifier boundaries (preceded by start-of-str
+/// or a non-identifier byte, and followed by end-of-str or a non-identifier byte). Scans all
+/// occurrences so `sig = "fn foo_bar(foo: i32)"` still matches the second occurrence.
+fn signature_contains_ident(sig: &str, name: &str) -> bool {
+  if name.is_empty() || name.len() > sig.len() {
+    return false;
+  }
+  let bytes = sig.as_bytes();
+  let mut offset = 0usize;
+  while let Some(rel) = sig[offset..].find(name) {
+    let start = offset + rel;
+    let end = start + name.len();
+    let left_ok = start == 0 || !is_ascii_ident_byte(bytes[start - 1]);
+    let right_ok = end == bytes.len() || !is_ascii_ident_byte(bytes[end]);
+    if left_ok && right_ok {
+      return true;
+    }
+    let step = sig[start..].chars().next().map_or(1, char::len_utf8);
+    offset = start + step;
+  }
+  false
+}
+
+/// The head surface (`SurfaceRecipe::Head`): name/signature (deduplicated when `view.name`
+/// already appears at identifier boundaries in `view.signature`), `[parent_dir/]basename` —
 /// the rerank's pinned field and the base every richer recipe extends. Preserves module
 /// identity for files like `json/__init__.py`, `asyncio/tasks.py`, `rcu/tree.c`, and
 /// `crates/index/src/lib.rs` while staying 100% invariant to checkout location.
@@ -1214,7 +1244,14 @@ pub(crate) fn surface_of(view: &vorpal_kg::NodeView<'_>, embed_root: &str) -> St
     }
     _ => basename.to_string(),
   };
-  format!("{} {} {path_label}", view.name, view.signature)
+  let sig = view.signature.trim();
+  if sig.is_empty() {
+    format!("{} {path_label}", view.name)
+  } else if signature_contains_ident(sig, view.name) {
+    format!("{sig} {path_label}")
+  } else {
+    format!("{} {sig} {path_label}", view.name)
+  }
 }
 
 /// The stop rule's population, split for the record.
@@ -1287,6 +1324,7 @@ pub(crate) fn coverage_order(
   let mut referenced = 0usize;
   let mut exported_only = 0usize;
   let mut primary: Vec<(usize, u64)> = Vec::new();
+  let mut documented_public: Vec<u64> = Vec::new();
   let mut secondary: Vec<(usize, u64)> = Vec::new();
   let mut tertiary: Vec<(usize, u64)> = Vec::new();
 
@@ -1306,18 +1344,6 @@ pub(crate) fn coverage_order(
     } else {
       raw_degree
     };
-    let admitted = if degree >= 1 {
-      referenced += 1;
-      true
-    } else if rule == CoverageRule::ReferencedOrExported && view.exported {
-      exported_only += 1;
-      true
-    } else {
-      false
-    };
-    if !admitted {
-      continue;
-    }
     let is_primary_kind = matches!(
       view.kind,
       SymbolKind::Function
@@ -1329,14 +1355,31 @@ pub(crate) fn coverage_order(
         | SymbolKind::Union
         | SymbolKind::TypeAlias
         | SymbolKind::Constructor
-    ) || crate::is_callable_macro(&view);
+    ) || crate::is_callable_macro(&view)
+      || crate::is_code_module(&view);
+    let is_public_api = !view.name.starts_with('_')
+      && (view.exported || crate::is_c_header_path(rel_path));
+    let has_doc = !is_noise
+      && is_primary_kind
+      && is_public_api
+      && sketch.is_some_and(|s| s.doc_sentence(id).split_whitespace().count() >= 4);
+    if degree == 0 {
+      if !is_noise && is_primary_kind && is_public_api && has_doc {
+        exported_only += 1;
+        documented_public.push(id);
+        continue;
+      } else if rule == CoverageRule::ReferencedOrExported && view.exported {
+        exported_only += 1;
+      } else {
+        continue;
+      }
+    } else {
+      referenced += 1;
+    }
     if !is_noise && is_primary_kind {
       // Prioritize documented, cross-module public APIs ahead of single-directory or
       // undocumented internal leaf helpers within time-capped fills without altering the
       // eligible population.
-      let is_public_api = !view.name.starts_with('_')
-        && (view.exported || crate::is_c_header_path(rel_path));
-      let has_doc = sketch.is_some_and(|s| s.doc_sentence(id).split_whitespace().count() >= 4);
       let base_prio = if is_public_api {
         degree.saturating_mul(2)
       } else {
@@ -1405,11 +1448,14 @@ pub(crate) fn coverage_order(
     kept.extend(deferred);
     primary = kept;
   }
+  documented_public.sort_unstable();
   secondary.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
   tertiary.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
 
   let primary_len = primary.len();
-  let mut order = Vec::with_capacity(primary_len + secondary.len() + tertiary.len());
+  let mut order = Vec::with_capacity(
+    primary_len + documented_public.len() + secondary.len() + tertiary.len(),
+  );
   if primary_len > STRATIFY_FLOOR {
     // 80% top-degree core API hubs (4 slots) + 20% subsystem-diverse strided definitions
     // (1 slot) so mega-corpora cover core APIs deeply while keeping distillation unbiased.
@@ -1459,6 +1505,7 @@ pub(crate) fn coverage_order(
   } else {
     order.extend(primary.into_iter().map(|(_, id)| id));
   }
+  order.extend(documented_public);
   // Skip non-code/test/vendor/doc `tertiary` rows when the repo has real primary source
   // code (>= 64 defs): avoids spending minutes embedding `vendor/`, `grammars/`,
   // `Lib/test/`, `.md`, and `.json`, slashing warm time 4×–9× and shrinking `ann.dense`!
@@ -2836,5 +2883,416 @@ mod surface_tests {
     // Uncapped resumed fill keeps full BUCKET_WINDOW; fresh fill keeps BATCH_SEQUENCES.
     assert_eq!(next_window_limit(256, 0, 0, None, 0.0, &rec, false), BUCKET_WINDOW);
     assert_eq!(next_window_limit(0, 0, 0, Some(1.0), 0.0, &rec, false), BATCH_SEQUENCES);
+  }
+
+  #[test]
+  fn head_doc_body_gates_body_head_on_combined_doc_and_sketch_tail_words() {
+    use super::{SurfaceBuilder, SurfaceRecipe, needs_body_head};
+    use std::fs;
+    use vorpal_kg::Kg;
+
+    // Direct boundary checks on `needs_body_head`.
+    assert!(!needs_body_head(SurfaceRecipe::HeadDocBody, 0, 12));
+    assert!(!needs_body_head(SurfaceRecipe::HeadDocBody, 0, 20));
+    assert!(!needs_body_head(SurfaceRecipe::HeadDocBody, 3, 9));
+    assert!(needs_body_head(SurfaceRecipe::HeadDocBody, 0, 11));
+    assert!(needs_body_head(SurfaceRecipe::HeadDocBody, 3, 8));
+    assert!(needs_body_head(SurfaceRecipe::HeadDocBody, 4, 7));
+    assert!(!needs_body_head(SurfaceRecipe::HeadDocBody, 4, 8));
+    assert!(!needs_body_head(SurfaceRecipe::HeadDocBody, 12, 0));
+    assert!(!needs_body_head(SurfaceRecipe::HeadDoc, 0, 0));
+    assert!(!needs_body_head(SurfaceRecipe::Head, 0, 0));
+
+    let base = std::env::temp_dir().join(format!(
+      "vorpal-dense-h5e-surface-{}",
+      std::process::id()
+    ));
+    let src = base.join("src");
+    let idx = base.join("index");
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&src).unwrap();
+
+    // File 1 has a rich >= 12-word file header plus:
+    // - `documented_worker`: >= 4 doc words and >= 12 combined words -> skips `body_head`.
+    // - `rich_tail_worker`: 0 own doc words but >= 12-word sketch_tail -> skips `body_head`.
+    // - `terse_doc_worker`: 2 own doc words and >= 12 combined words -> skips `body_head`.
+    fs::write(
+      src.join("rich_tail.rs"),
+      "//! Greedy beam search frontier traversal with quantized distance pruning and neighbor expansion.\n\
+       \n\
+       pub const MODULE_TAG: u32 = 1;\n\
+       \n\
+       /// Greedy beam search frontier traversal with quantized distance pruning and neighbor expansion.\n\
+       pub fn documented_worker(slot: usize) -> usize {\n\
+         let doc_body_sentinel_marker = slot.wrapping_mul(17);\n\
+         doc_body_sentinel_marker + 1\n\
+       }\n\
+       \n\
+       pub fn rich_tail_worker(slot: usize) -> usize {\n\
+         let raw_body_sentinel_marker = slot.wrapping_mul(31);\n\
+         raw_body_sentinel_marker + 1\n\
+       }\n\
+       \n\
+       /// Short note.\n\
+       pub fn terse_doc_worker(slot: usize) -> usize {\n\
+         let terse_body_sentinel = slot.wrapping_mul(19);\n\
+         terse_body_sentinel + 1\n\
+       }\n",
+    )
+    .unwrap();
+
+    // File 2 has NO file header and tiny undocumented / terse-doc bodies (< 12 combined words),
+    // so `HeadDocBody` must still enrich both by appending `body_head`.
+    fs::write(
+      src.join("sparse.rs"),
+      "pub fn sparse_stub(x: usize) -> usize {\n\
+         let sparse_body_literal = x + 7;\n\
+         sparse_body_literal\n\
+       }\n\
+       \n\
+       /// Short note.\n\
+       pub fn sparse_terse_stub(x: usize) -> usize {\n\
+         let terse_sparse_literal = x + 9;\n\
+         terse_sparse_literal\n\
+       }\n",
+    )
+    .unwrap();
+
+    unsafe { std::env::set_var("VORPAL_NO_AUTOWARM", "1") };
+    crate::build_index(&base, &idx).unwrap();
+    let gen_dir = vorpal_kg::resolve_index_dir(&idx);
+    let kg = Kg::load(&gen_dir).unwrap();
+    let stamp = crate::stamp_of(&kg);
+    let sketch = crate::sketch::SketchSidecar::build(&kg, &gen_dir, stamp).unwrap();
+
+    let doc_id = kg.nodes_named("documented_worker")[0].raw();
+    let rich_id = kg.nodes_named("rich_tail_worker")[0].raw();
+    let terse_id = kg.nodes_named("terse_doc_worker")[0].raw();
+    let sparse_id = kg.nodes_named("sparse_stub")[0].raw();
+    let sparse_terse_id = kg.nodes_named("sparse_terse_stub")[0].raw();
+
+    assert!(
+      sketch.doc_sentence(doc_id).split_whitespace().count() >= 4
+        && sketch.sketch(doc_id).split_whitespace().count() >= 12,
+      "documented_worker must have >= 4 doc words and >= 12 combined words: doc={:?} full={:?}",
+      sketch.doc_sentence(doc_id),
+      sketch.sketch(doc_id)
+    );
+    assert!(
+      sketch.doc_sentence(rich_id).trim().is_empty(),
+      "rich_tail_worker has no own doc comment"
+    );
+    assert!(
+      sketch.sketch(rich_id).split_whitespace().count() >= 12,
+      "rich_tail_worker sketch_tail must carry >= 12 words: {:?}",
+      sketch.sketch(rich_id)
+    );
+    let terse_doc_words = sketch.doc_sentence(terse_id).split_whitespace().count();
+    assert!(
+      (1..4).contains(&terse_doc_words) && sketch.sketch(terse_id).split_whitespace().count() >= 12,
+      "terse_doc_worker must have 1..4 doc words and >= 12 combined words, got {terse_doc_words}: doc={:?} full={:?}",
+      sketch.doc_sentence(terse_id),
+      sketch.sketch(terse_id)
+    );
+    assert!(
+      sketch.sketch(sparse_id).split_whitespace().count() < 12,
+      "sparse_stub sketch must have < 12 words: {:?}",
+      sketch.sketch(sparse_id)
+    );
+    assert!(
+      sketch.sketch(sparse_terse_id).split_whitespace().count() < 12,
+      "sparse_terse_stub sketch must have < 12 words: {:?}",
+      sketch.sketch(sparse_terse_id)
+    );
+
+    let mut builder = SurfaceBuilder::new(&gen_dir, SurfaceRecipe::HeadDocBody, Some(&sketch));
+
+    // Documented (>= 4 doc words, >= 12 combined words) suppresses raw `body_head`.
+    let (_, doc_extra) = builder.prepare_raw_surface(&kg, doc_id);
+    assert_eq!(
+      doc_extra,
+      sketch.sketch(doc_id).trim(),
+      "documented (>= 4 doc words, >= 12 combined) function must suppress raw body_head"
+    );
+    assert!(
+      !doc_extra.contains("wrapping_mul(17)"),
+      "raw body_head syntax must not pollute documented function: {doc_extra:?}"
+    );
+
+    // Undocumented (`doc_words == 0`) with rich `sketch_tail >= 12` words suppresses `body_head`.
+    let (_, rich_extra) = builder.prepare_raw_surface(&kg, rich_id);
+    assert_eq!(
+      rich_extra,
+      sketch.sketch(rich_id).trim(),
+      "zero-doc function with >= 12-word sketch_tail must suppress raw body_head"
+    );
+    assert!(
+      !rich_extra.contains("wrapping_mul(31)"),
+      "raw body_head boilerplate must not pollute rich-sketch zero-doc function: {rich_extra:?}"
+    );
+
+    // Terse-doc (`doc_words < 4`) with rich combined `doc + sketch_tail >= 12` also suppresses `body_head`.
+    let (_, terse_extra) = builder.prepare_raw_surface(&kg, terse_id);
+    assert_eq!(
+      terse_extra,
+      sketch.sketch(terse_id).trim(),
+      "terse-doc function with >= 12 combined words must suppress raw body_head"
+    );
+    assert!(
+      !terse_extra.contains("wrapping_mul(19)"),
+      "raw body_head boilerplate must not pollute rich-sketch terse-doc function: {terse_extra:?}"
+    );
+
+    // Genuinely sparse (< 12 combined words) zero-doc and terse-doc stubs still append `body_head`.
+    let (_, sparse_extra) = builder.prepare_raw_surface(&kg, sparse_id);
+    assert!(
+      sparse_extra.contains("sparse_body_literal = x + 7"),
+      "genuinely sparse (< 12 combined words) zero-doc stub must still append body_head: {sparse_extra:?}"
+    );
+    let (_, sparse_terse_extra) = builder.prepare_raw_surface(&kg, sparse_terse_id);
+    assert!(
+      sparse_terse_extra.contains("terse_sparse_literal = x + 9"),
+      "genuinely sparse (< 12 combined words) terse-doc stub must still append body_head: {sparse_terse_extra:?}"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+  }
+
+  #[test]
+  fn surface_of_deduplicates_name_at_ident_boundary_and_handles_empty_signature() {
+    use super::{signature_contains_ident, surface_of};
+    use vorpal_kg::{NodeView, SymbolKind};
+
+    let mk = |name: &'static str, signature: &'static str, path: &'static str| NodeView {
+      kind: SymbolKind::Function,
+      name,
+      path,
+      signature,
+      content_hash: 0,
+      external_id: None,
+      exported: true,
+      span: (0, 0),
+    };
+    let root = "/repo/";
+
+    // Exact identifier-boundary matches across Python, Rust, and C omit redundant leading name.
+    assert_eq!(
+      surface_of(
+        &mk("format_exception", "def format_exception(etype, value, tb)", "/repo/Lib/traceback.py"),
+        root
+      ),
+      "def format_exception(etype, value, tb) Lib/traceback.py"
+    );
+    assert_eq!(
+      surface_of(
+        &mk("greedy_search", "pub fn greedy_search(&self, beam: usize)", "/repo/crates/ann/src/vamana.rs"),
+        root
+      ),
+      "pub fn greedy_search(&self, beam: usize) ann/vamana.rs"
+    );
+    assert_eq!(
+      surface_of(
+        &mk("handle_mm_fault", "int handle_mm_fault(struct vm_area_struct *vma)", "/repo/mm/memory.c"),
+        root
+      ),
+      "int handle_mm_fault(struct vm_area_struct *vma) mm/memory.c"
+    );
+
+    // Substring inside a longer identifier does NOT deduplicate, while subsequent boundary hits do.
+    assert_eq!(
+      surface_of(&mk("foo", "fn foo_bar()", "/repo/demo.rs"), root),
+      "foo fn foo_bar() demo.rs"
+    );
+    assert_eq!(
+      surface_of(&mk("foo", "fn foo_bar(foo: i32)", "/repo/demo.rs"), root),
+      "fn foo_bar(foo: i32) demo.rs"
+    );
+    assert_eq!(
+      surface_of(&mk("foo", "fn foo_bar() -> foo", "/repo/demo.rs"), root),
+      "fn foo_bar() -> foo demo.rs"
+    );
+
+    // Empty / whitespace-only signature avoids double space.
+    assert_eq!(
+      surface_of(&mk("orphan", "", "/repo/demo.rs"), root),
+      "orphan demo.rs"
+    );
+    assert_eq!(
+      surface_of(&mk("orphan", "   ", "/repo/demo.rs"), root),
+      "orphan demo.rs"
+    );
+
+    // Empty name and UTF-8 signatures stay safe.
+    assert!(!signature_contains_ident("fn foo()", ""));
+    assert!(signature_contains_ident("fn αβ(foo: i32)", "foo"));
+    assert!(!signature_contains_ident("fn αβ(foo_x: i32)", "foo"));
+  }
+
+  #[test]
+  fn coverage_order_appends_documented_public_apis_after_referenced_hubs_and_before_secondary() {
+    use super::{CoverageRule, coverage_order};
+    use std::fs;
+    use vorpal_kg::{EdgeType, KgWriter, NodeDef, SymbolKind};
+
+    let base = std::env::temp_dir().join(format!(
+      "vorpal-dense-h8a-coverage-{}",
+      std::process::id()
+    ));
+    let src = base.join("src");
+    let tests_dir = base.join("tests");
+    let idx = base.join("index");
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&src).unwrap();
+    fs::create_dir_all(&tests_dir).unwrap();
+    fs::create_dir_all(&idx).unwrap();
+
+    let lib_src = "/// Referenced primary hub called by caller_entry.\n\
+       pub fn core_hub() -> usize { 1 }\n\
+       \n\
+       pub const CORE_CONST: usize = 42;\n\
+       \n\
+       pub fn caller_entry() -> usize { core_hub() + CORE_CONST }\n\
+       \n\
+       /// Format detailed exception traces across call frames.\n\
+       pub fn documented_public_api() -> usize { 7 }\n\
+       \n\
+       pub fn undocumented_public_api() -> usize { 8 }\n\
+       \n\
+       /// Internal unexported helper formatting internal state.\n\
+       fn private_documented() -> usize { 9 }\n\
+       \n\
+       /// Leading underscore public symbol should not enter public API tail.\n\
+       pub fn _underscore_documented() -> usize { 10 }\n";
+    let test_src = "/// Documented public test helper inside demoted tests directory.\n\
+       pub fn test_documented_public() -> usize { 11 }\n";
+
+    let lib_path_buf = src.join("lib.rs");
+    let test_path_buf = tests_dir.join("helper_test.rs");
+    fs::write(&lib_path_buf, lib_src).unwrap();
+    fs::write(&test_path_buf, test_src).unwrap();
+    let lib_path = lib_path_buf.to_str().unwrap();
+    let test_path = test_path_buf.to_str().unwrap();
+
+    let span_of = |haystack: &str, needle: &str| -> (u32, u32) {
+      let start = haystack.find(needle).expect("needle in fixture");
+      (start as u32, (start + needle.len()) as u32)
+    };
+
+    let mut w = KgWriter::new();
+    let core_hub = w.define(NodeDef {
+      kind: SymbolKind::Function,
+      name: "core_hub",
+      entity_path: "core_hub",
+      path: lib_path,
+      signature: "pub fn core_hub() -> usize",
+      exported: true,
+      content_hash: 1,
+      span: span_of(lib_src, "pub fn core_hub() -> usize { 1 }"),
+    });
+    let core_const = w.define(NodeDef {
+      kind: SymbolKind::Constant,
+      name: "CORE_CONST",
+      entity_path: "CORE_CONST",
+      path: lib_path,
+      signature: "pub const CORE_CONST: usize = 42;",
+      exported: true,
+      content_hash: 2,
+      span: span_of(lib_src, "pub const CORE_CONST: usize = 42;"),
+    });
+    let caller_entry = w.define(NodeDef {
+      kind: SymbolKind::Function,
+      name: "caller_entry",
+      entity_path: "caller_entry",
+      path: lib_path,
+      signature: "pub fn caller_entry() -> usize",
+      exported: true,
+      content_hash: 3,
+      span: span_of(lib_src, "pub fn caller_entry() -> usize { core_hub() + CORE_CONST }"),
+    });
+    let doc_pub = w.define(NodeDef {
+      kind: SymbolKind::Function,
+      name: "documented_public_api",
+      entity_path: "documented_public_api",
+      path: lib_path,
+      signature: "pub fn documented_public_api() -> usize",
+      exported: true,
+      content_hash: 4,
+      span: span_of(lib_src, "pub fn documented_public_api() -> usize { 7 }"),
+    });
+    let undoc_pub = w.define(NodeDef {
+      kind: SymbolKind::Function,
+      name: "undocumented_public_api",
+      entity_path: "undocumented_public_api",
+      path: lib_path,
+      signature: "pub fn undocumented_public_api() -> usize",
+      exported: true,
+      content_hash: 5,
+      span: span_of(lib_src, "pub fn undocumented_public_api() -> usize { 8 }"),
+    });
+    let priv_doc = w.define(NodeDef {
+      kind: SymbolKind::Function,
+      name: "private_documented",
+      entity_path: "private_documented",
+      path: lib_path,
+      signature: "fn private_documented() -> usize",
+      exported: false,
+      content_hash: 6,
+      span: span_of(lib_src, "fn private_documented() -> usize { 9 }"),
+    });
+    let under_doc = w.define(NodeDef {
+      kind: SymbolKind::Function,
+      name: "_underscore_documented",
+      entity_path: "_underscore_documented",
+      path: lib_path,
+      signature: "pub fn _underscore_documented() -> usize",
+      exported: true,
+      content_hash: 7,
+      span: span_of(lib_src, "pub fn _underscore_documented() -> usize { 10 }"),
+    });
+    let test_doc = w.define(NodeDef {
+      kind: SymbolKind::Function,
+      name: "test_documented_public",
+      entity_path: "test_documented_public",
+      path: test_path,
+      signature: "pub fn test_documented_public() -> usize",
+      exported: true,
+      content_hash: 8,
+      span: span_of(test_src, "pub fn test_documented_public() -> usize { 11 }"),
+    });
+    w.add_edge(caller_entry, core_hub, EdgeType::CALLS);
+    w.add_edge(caller_entry, core_const, EdgeType::REFERENCES);
+
+    let kg = w.seal();
+    let stamp = crate::stamp_of(&kg);
+    let sketch = crate::sketch::SketchSidecar::build(&kg, &idx, stamp).unwrap();
+
+    assert!(kg.in_degree_referential(core_hub) >= 1);
+    assert!(kg.in_degree_referential(core_const) >= 1);
+    assert_eq!(kg.in_degree_referential(doc_pub), 0);
+    assert!(sketch.doc_sentence(doc_pub.raw()).split_whitespace().count() >= 4);
+
+    let eligible = coverage_order(&kg, CoverageRule::Referenced, Some(&sketch));
+    let pos = |id: u64| eligible.order.iter().position(|&x| x == id);
+
+    let hub_pos = pos(core_hub.raw()).expect("referenced primary hub admitted");
+    let doc_pub_pos = pos(doc_pub.raw()).expect("documented public degree==0 API admitted");
+    let const_pos = pos(core_const.raw()).expect("referenced secondary constant admitted");
+    assert!(
+      hub_pos < doc_pub_pos && doc_pub_pos < const_pos,
+      "expected primary hub ({hub_pos}) < documented_public ({doc_pub_pos}) < secondary const ({const_pos}); order={:?}",
+      eligible.order
+    );
+    assert_eq!(eligible.exported_only, 1);
+
+    assert!(pos(undoc_pub.raw()).is_none(), "undocumented degree==0 export must stay excluded");
+    assert!(pos(priv_doc.raw()).is_none(), "private documented degree==0 fn must stay excluded");
+    assert!(pos(under_doc.raw()).is_none(), "underscore-prefixed degree==0 fn must stay excluded");
+    assert!(pos(test_doc.raw()).is_none(), "demoted test path degree==0 fn must stay excluded");
+
+    // Without sketch, documented_public tail stays empty.
+    let without_sketch = coverage_order(&kg, CoverageRule::Referenced, None);
+    assert!(!without_sketch.order.contains(&doc_pub.raw()));
+
+    let _ = fs::remove_dir_all(&base);
   }
 }

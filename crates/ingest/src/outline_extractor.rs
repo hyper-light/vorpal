@@ -523,8 +523,9 @@ impl OutlineExtractor {
       let grep = crate::tree_cache::grep_cached(lang, path, source.as_str());
       return self.extract_from_grep(lang, path, source.as_str(), &grep, finish);
     }
+    let ranges = crate::data_tables::static_data_table_included_ranges(lang, source.as_str());
     let owned = std::mem::take(source);
-    let Ok(grep) = vorpal_core::Vorpal::from_owned_incremental(owned, lang, None) else {
+    let Ok(grep) = vorpal_core::Vorpal::from_owned_ranged(owned, lang, ranges.as_deref()) else {
       return None;
     };
     let result = self.extract_from_grep(lang, path, grep.source(), &grep, finish);

@@ -29,7 +29,10 @@ end
     r#"
 - Module import private "json"
 - Module item exported Demo
-  - Class public Parser
+- Class item exported Parser
+  - Constant public CONSTANT
+  - Method public initialize
+  - Method public parse
 - Function item exported helper
 "#,
   );

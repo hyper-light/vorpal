@@ -134,6 +134,12 @@ fn cache() -> &'static Mutex<Cache> {
 pub(crate) fn grep_cached(lang: SgLang, path: &str, source: &str) -> Root {
   let policy = policy();
   if !policy.enabled || source.len() < policy.min_bytes {
+    if let Some(ranges) =
+      crate::data_tables::static_data_table_included_ranges(lang, source)
+      && let Ok(root) = vorpal_core::Vorpal::try_new_ranged(source, lang, &ranges)
+    {
+      return root;
+    }
     return vorpal_core::tree_sitter::LanguageExt::grep(&lang, source);
   }
   grep_cached_unpoliced(lang, path, source)
@@ -166,13 +172,20 @@ pub(crate) fn grep_cached_unpoliced(lang: SgLang, path: &str, source: &str) -> R
       history.is_some()
     );
   }
+  let ranges = crate::data_tables::static_data_table_included_ranges(lang, source);
   let parsed = match &history {
-    Some(entry) => vorpal_core::Vorpal::try_new_incremental_ranged(
+    Some(entry) => vorpal_core::Vorpal::try_new_incremental_ranged_with_included(
       source,
       lang,
       Some((entry.source.as_str(), &entry.tree)),
+      ranges.as_deref(),
     ),
-    None => vorpal_core::Vorpal::try_new_incremental_ranged(source, lang, None),
+    None => vorpal_core::Vorpal::try_new_incremental_ranged_with_included(
+      source,
+      lang,
+      None,
+      ranges.as_deref(),
+    ),
   };
   let (root, delta) = match parsed {
     Ok(parsed) => parsed,

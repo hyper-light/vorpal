@@ -19,8 +19,8 @@
 //!      `W(B) = |B|·max(B) - Σ(B)` by ≥ 50% (zero arbitrary score cutoffs, zero recursion),
 //!      preserving **100% bit-identical** BM25F ranking vs exhaustive!
 //!
-//! Layout (`postings.bin` v8, little-endian, deterministic, atomic tmp+rename):
-//!   `[VPST][version u32 = 8][stamp u64][node_count u64][doc_count u64]`
+//! Layout (`postings.bin` v10, little-endian, deterministic, atomic tmp+rename):
+//!   `[VPST][version u32 = 10][stamp u64][node_count u64][doc_count u64]`
 //!   `[avgdl_0 f64][avgdl_1 f64][avgdl_2 f64][token_count u64]`
 //!   `doc_lengths_bp: node_count × [u8; 4]` (lengths indexed by `bp_id`)
 //!   `bp_run_count: u64`, `bp_runs: bp_run_count × { orig_start u32, len u32 }` (RLE bijection `bp_id → orig_node_id`)
@@ -1124,15 +1124,71 @@ pub(crate) fn enclosing_container_names(kg: &Kg, node: NodeId) -> Vec<String> {
   let mut out = Vec::with_capacity(parents.len());
   for raw in parents {
     let p = NodeId::new(raw);
-    if let Some(kind) = kg.node_kind(p)
-      && !matches!(kind, SymbolKind::File | SymbolKind::Import)
-      && let Some(name) = kg.node_name(p)
-      && !name.is_empty()
+    if let Some(pv) = kg.node(p)
+      && !matches!(pv.kind, SymbolKind::File | SymbolKind::Import)
+      && !pv.name.is_empty()
     {
-      out.push(name.to_string());
+      out.push(pv.name.to_string());
     }
   }
   out
+}
+
+/// Primary enclosing container name to attach to an embedding/dense surface for `node`:
+/// - Always attaches for true members (`Method`, `Constructor`, `Field`, `Property`);
+/// - Also attaches for `Function`s defined directly inside a real code module
+///   (`crate::is_code_module`, e.g. Ruby `module`, Elixir `defmodule`, OCaml `module`,
+///   TS/C++ `namespace`), while excluding Rust `mod`/`mod tests` and non-member type
+///   declarations (`Struct`/`Class`/`Enum`) so dense surfaces stay unpolluted.
+pub(crate) fn primary_enclosing_container_for_surface(
+  kg: &Kg,
+  node: NodeId,
+  view: &vorpal_kg::NodeView<'_>,
+) -> Option<String> {
+  if matches!(
+    view.kind,
+    SymbolKind::Method | SymbolKind::Constructor | SymbolKind::Field | SymbolKind::Property
+  ) {
+    return enclosing_container_names(kg, node)
+      .into_iter()
+      .next()
+      .filter(|c| !view.name.contains(c.as_str()));
+  }
+  if view.kind != SymbolKind::Function {
+    return None;
+  }
+  if !kg.in_edge_types_of(node).iter().any(|&tag| {
+    matches!(
+      EdgeType(tag).base(),
+      EdgeType::HAS_METHOD | EdgeType::HAS_FIELD | EdgeType::DEFINES
+    )
+  }) {
+    return None;
+  }
+  let mut parents: Vec<u64> = Vec::new();
+  for (parent, edge) in kg.in_neighbors(node) {
+    if parent != node
+      && matches!(
+        edge.base(),
+        EdgeType::HAS_METHOD | EdgeType::HAS_FIELD | EdgeType::DEFINES
+      )
+    {
+      parents.push(parent.raw());
+    }
+  }
+  parents.sort_unstable();
+  parents.dedup();
+  for raw in parents {
+    let p = NodeId::new(raw);
+    if let Some(pv) = kg.node(p)
+      && crate::is_code_module(&pv)
+      && !pv.name.is_empty()
+      && !view.name.contains(pv.name)
+    {
+      return Some(pv.name.to_string());
+    }
+  }
+  None
 }
 
 struct NodeTokenScratch<'kg> {
@@ -1287,12 +1343,11 @@ fn for_each_node_field_token<'kg>(
     scratch.containers.dedup();
     for ci in 0..scratch.containers.len() {
       let p = NodeId::new(scratch.containers[ci]);
-      if let Some(pkind) = kg.node_kind(p)
-        && !matches!(pkind, SymbolKind::File | SymbolKind::Import)
-        && let Some(pname) = kg.node_name(p)
-        && !pname.is_empty()
+      if let Some(pv) = kg.node(p)
+        && !matches!(pv.kind, SymbolKind::File | SymbolKind::Import)
+        && !pv.name.is_empty()
       {
-        for_each_token(pname, &mut scratch.tok_buf, |tok| {
+        for_each_token(pv.name, &mut scratch.tok_buf, |tok| {
           lens[1] += 1;
           emit(1, tok);
         });
@@ -1691,6 +1746,25 @@ impl StemScratch {
   }
 }
 
+/// Effective definition count `N_eff`: count of rich non-stub nodes (`len1 + len2 + len3 > 0`),
+/// falling back to `doc_count.max(1)` when all nodes have Field 0 only.
+#[inline]
+fn effective_doc_count(node_count: usize, doc_count: u64, lengths: &[[u8; 4]]) -> u64 {
+  if node_count == 0 {
+    0
+  } else {
+    let rich = lengths
+      .iter()
+      .filter(|dl| dl[1] > 0 || dl[2] > 0 || dl[3] > 0)
+      .count() as u64;
+    if rich == 0 {
+      doc_count.max(1)
+    } else {
+      rich.clamp(1, doc_count.max(1))
+    }
+  }
+}
+
 /// Flat arena-backed string interner with open-addressed hashing (`xxh3_64` used for both
 /// lookup and deterministic radix shard routing) — zero per-token heap allocations.
 struct ChunkInterner {
@@ -1871,7 +1945,7 @@ impl BlockMeta {
   }
 }
 
-/// Build and atomically persist the v9 BP + SIMD-BP16 + VBMW 4-field posting index for `kg`
+/// Build and atomically persist the v10 BP + SIMD-BP16 + VBMW 4-field posting index for `kg`
 /// into `dir`, stamped with `base_stamp` using streaming sharded parallel passes (100%
 /// byte-identical across thread counts).
 pub fn build_postings(
@@ -2180,6 +2254,7 @@ pub fn build_postings(
     .into_iter()
     .filter_map(|(key, single)| single.is_some().then_some(key))
     .collect();
+  let eff_doc_count = effective_doc_count(node_count, doc_count, &lengths);
 
   let avgdl_f64 = [
     if field_docs[0] > 0 { field_len_sums[0] as f64 / field_docs[0] as f64 } else { 0.0 },
@@ -2370,6 +2445,7 @@ pub fn build_postings(
     &embed_root,
     node_count,
     doc_count,
+    eff_doc_count,
     avgdl_f64,
     avgdl_f32,
     lengths,
@@ -2388,6 +2464,7 @@ fn write_postings_from_shards(
   embed_root: &str,
   node_count: usize,
   doc_count: u64,
+  eff_doc_count: u64,
   avgdl_f64: [f64; 4],
   avgdl_f32: [f32; 4],
   lengths: Vec<[u8; 4]>,
@@ -2514,19 +2591,6 @@ fn write_postings_from_shards(
     }
   }
 
-  let eff_doc_count = if node_count == 0 {
-    0u64
-  } else {
-    let rich = lengths_bp
-      .iter()
-      .filter(|dl| dl[1] > 0 || dl[2] > 0 || dl[3] > 0)
-      .count() as u64;
-    if rich == 0 {
-      doc_count.max(1)
-    } else {
-      rich.clamp(1, doc_count.max(1))
-    }
-  };
   let mut first_byte_counts = [0u32; 256];
   let mut token_strings_bytes = 0u64;
   for &(si, ti) in &merge_order {
@@ -2665,7 +2729,7 @@ fn write_postings_from_shards(
   Ok(())
 }
 
-/// The corpus-level statistics a hand-built v9 postings fixture carries beside its lists.
+/// The corpus-level statistics a hand-built v10 postings fixture carries beside its lists.
 #[cfg(test)]
 struct V5Corpus<'a> {
   node_count: usize,
@@ -2760,12 +2824,14 @@ fn write_v5_postings(
     }
   }
 
+  let eff_doc_count = effective_doc_count(node_count, doc_count, lengths);
   write_postings_from_shards(
     dir,
     base_stamp,
     "",
     node_count,
     doc_count,
+    eff_doc_count,
     avgdl_f64,
     avgdl_f32,
     lengths.to_vec(),
@@ -3608,7 +3674,36 @@ impl Postings {
     sdm_ctx: Option<(&Kg, Option<&SketchSidecar>, bool)>,
     params: Bm25Params,
   ) -> Option<Vec<(u64, f32)>> {
-    let mut rows = self.bm25_scored_pre_centrality(
+    self.bm25_ranked_with_bridge_scored_params_fallback(
+      query_tokens,
+      extra_terms,
+      bridge_terms,
+      pool,
+      admit,
+      mask_doc,
+      sdm_ctx,
+      params,
+      false,
+    )
+  }
+
+  /// Like [`Postings::bm25_ranked_with_bridge_scored_params`], optionally enabling one
+  /// starvation-gated soft-disjunction (`req_concepts = 1`) secondary Block-Max WAND pass
+  /// when strict `required > 1` matching yields fewer than `(pool / 4).max(1)` candidates.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn bm25_ranked_with_bridge_scored_params_fallback(
+    &self,
+    query_tokens: &[String],
+    extra_terms: &[(String, f32)],
+    bridge_terms: &[(String, f32)],
+    pool: usize,
+    admit: impl Fn(u32) -> bool,
+    mask_doc: Option<(u32, &[String])>,
+    sdm_ctx: Option<(&Kg, Option<&SketchSidecar>, bool)>,
+    params: Bm25Params,
+    allow_soft_fallback: bool,
+  ) -> Option<Vec<(u64, f32)>> {
+    let mut rows = self.bm25_scored_pre_centrality_with_fallback(
       query_tokens,
       extra_terms,
       bridge_terms,
@@ -3617,6 +3712,7 @@ impl Postings {
       mask_doc,
       sdm_ctx,
       params.w_anchor,
+      allow_soft_fallback,
     )?;
     if let Some((kg, _, _)) = sdm_ctx
       && kg.edge_count() > 0
@@ -3644,6 +3740,34 @@ impl Postings {
     mask_doc: Option<(u32, &[String])>,
     sdm_ctx: Option<(&Kg, Option<&SketchSidecar>, bool)>,
     w_anchor: f32,
+  ) -> Option<Vec<PreCentralityRow>> {
+    self.bm25_scored_pre_centrality_with_fallback(
+      query_tokens,
+      extra_terms,
+      bridge_terms,
+      pool,
+      admit,
+      mask_doc,
+      sdm_ctx,
+      w_anchor,
+      false,
+    )
+  }
+
+  /// Internal implementation of [`Postings::bm25_scored_pre_centrality`] with optional
+  /// starvation-gated soft-disjunction (`req_concepts = 1`) secondary WAND pass.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn bm25_scored_pre_centrality_with_fallback(
+    &self,
+    query_tokens: &[String],
+    extra_terms: &[(String, f32)],
+    bridge_terms: &[(String, f32)],
+    pool: usize,
+    admit: impl Fn(u32) -> bool,
+    mask_doc: Option<(u32, &[String])>,
+    sdm_ctx: Option<(&Kg, Option<&SketchSidecar>, bool)>,
+    w_anchor: f32,
+    allow_soft_fallback: bool,
   ) -> Option<Vec<PreCentralityRow>> {
     if query_tokens.is_empty() || self.doc_count == 0 || pool == 0 {
       return None;
@@ -3782,37 +3906,44 @@ impl Postings {
       })
       .sum();
     let rare_idf_floor = (total_lit_idf * 0.50).max(7.5);
-    let mut cursors: Vec<BmwCursor<'_>> = Vec::with_capacity(terms.len());
-    for (orig_idx, (token, weight, counts_as_concept, is_literal, is_bridge, group_id)) in
-      terms.iter().enumerate()
-    {
-      let Some(meta) = self.token_meta(token.as_str()) else {
-        continue;
-      };
-      let idf = bm25_idf(self.doc_count, meta.df as u64) * *weight;
-      if idf <= 0.0 {
-        continue;
+    let rare_df_cap = rare_df_cap_for_corpus(self.eff_doc_count);
+    let build_cursors = || -> Vec<BmwCursor<'_>> {
+      let mut out: Vec<BmwCursor<'_>> = Vec::with_capacity(terms.len());
+      for (orig_idx, (token, weight, counts_as_concept, is_literal, is_bridge, group_id)) in
+        terms.iter().enumerate()
+      {
+        let Some(meta) = self.token_meta(token.as_str()) else {
+          continue;
+        };
+        let idf = bm25_idf(self.doc_count, meta.df as u64) * *weight;
+        if idf <= 0.0 {
+          continue;
+        }
+        let is_stem = token.starts_with(STEM_PREFIX);
+        // Only actual raw query content tokens (never synthetic expansions like bigram joins or
+        // mined abbreviations) may satisfy single-term rare-literal admissibility on their own.
+        let is_raw_literal = *is_literal && !is_stem && raw_content_tokens.contains(&token.as_str());
+        let is_rare_literal =
+          is_raw_literal && (idf >= rare_idf_floor || (meta.df as u64) <= rare_df_cap);
+        if let Some(c) = BmwCursor::new(
+          orig_idx,
+          meta,
+          idf,
+          *counts_as_concept,
+          *is_literal,
+          *is_bridge,
+          is_rare_literal,
+          *group_id,
+          all_blocks,
+          payload,
+        ) {
+          out.push(c);
+        }
       }
-      let is_stem = token.starts_with(STEM_PREFIX);
-      // Only actual raw query content tokens (never synthetic expansions like bigram joins or
-      // mined abbreviations) may satisfy single-term rare-literal admissibility on their own.
-      let is_raw_literal = *is_literal && !is_stem && raw_content_tokens.contains(&token.as_str());
-      let is_rare_literal = is_raw_literal && idf >= rare_idf_floor;
-      if let Some(c) = BmwCursor::new(
-        orig_idx,
-        meta,
-        idf,
-        *counts_as_concept,
-        *is_literal,
-        *is_bridge,
-        is_rare_literal,
-        *group_id,
-        all_blocks,
-        payload,
-      ) {
-        cursors.push(c);
-      }
-    }
+      out
+    };
+    let cursors = build_cursors();
+    let had_cursors = !cursors.is_empty();
     // Require ≥1 literal query match whenever at least one literal query token exists in
     // the corpus — EXCEPT when ≥2 high-confidence neural bridge concepts match a doc
     // (unblocking pure paraphrases like "clone object recursively" -> `deepcopy`).
@@ -3844,308 +3975,366 @@ impl Postings {
     // WAND speed (100% bit-identical to unpruned!).
     let mid_bp: Option<u32> = mask_doc.and_then(|(mid, _)| self.orig_to_bp_id(mid));
     let bmw_prune = mask_doc.is_none() || mid_bp.is_some();
-    let clamp_target = |cur: u32, target: u32| -> u32 {
-      match mid_bp {
-        Some(mbp) if cur < mbp && mbp < target => mbp,
-        _ => target,
-      }
-    };
 
-    let mut top: BinaryHeap<TopHeapDoc> = BinaryHeap::with_capacity(heap_k + 1);
-    let mut eval_order: Vec<usize> = Vec::with_capacity(cursors.len());
-
-    loop {
-      cursors.retain(|c| c.cur_doc != u32::MAX);
-      let mut active_c_mask = 0u32;
-      let mut active_c_ungrouped = 0usize;
-      let mut active_l_mask = 0u32;
-      let mut active_l_ungrouped = 0usize;
-      let mut active_bridge = 0usize;
-      let mut active_rare = 0usize;
-      for c in &cursors {
-        if c.counts_as_concept {
-          if let Some(g) = c.group_id {
-            active_c_mask |= 1u32 << g;
-          } else {
-            active_c_ungrouped += 1;
-          }
-        }
-        if c.is_literal {
-          if let Some(g) = c.group_id {
-            active_l_mask |= 1u32 << g;
-          } else {
-            active_l_ungrouped += 1;
-          }
-        }
-        if c.is_bridge {
-          active_bridge += 1;
-        }
-        if c.is_rare_literal {
-          active_rare += 1;
-        }
+    struct BmwPass<'a> {
+      req_concepts: usize,
+      allow_bridge_only: bool,
+      allow_rare_single: bool,
+      target_k: usize,
+      mid_bp: Option<u32>,
+      bmw_prune: bool,
+      exclude: Option<&'a HashSet<u32>>,
+    }
+    let run_bmw_pass = |mut cursors: Vec<BmwCursor<'_>>, pass: &BmwPass<'_>| -> BinaryHeap<TopHeapDoc> {
+      if pass.target_k == 0 || cursors.is_empty() {
+        return BinaryHeap::new();
       }
-      let active_concepts = active_c_mask.count_ones() as usize + active_c_ungrouped;
-      let active_literals = active_l_mask.count_ones() as usize + active_l_ungrouped;
-      let can_satisfy = (active_concepts >= required && active_literals >= min_literals)
-        || (allow_bridge_only && active_bridge >= 2)
-        || (allow_rare_single && active_rare >= 1);
-      if !can_satisfy {
-        break;
-      }
-      cursors.sort_unstable_by(|a, b| a.cur_doc.cmp(&b.cur_doc).then(a.orig_idx.cmp(&b.orig_idx)));
-
-      let at_masked = mid_bp.is_some_and(|mbp| cursors.iter().any(|c| c.cur_doc == mbp));
-      let theta = if bmw_prune && !at_masked && top.len() >= heap_k {
-        top.peek().map_or(0.0, |w| w.score)
-      } else {
-        0.0
+      let clamp_target = |cur: u32, target: u32| -> u32 {
+        match pass.mid_bp {
+          Some(mbp) if cur < mbp && mbp < target => mbp,
+          _ => target,
+        }
       };
 
-      // Locate pivot term `p`: first prefix whose group-deduped cumulative upper bound clears
-      // `theta` and satisfies `(required, min_literals)`, `(>=2 bridge)`, or `(>=1 rare literal)`.
-      let mut ub_sum = 0.0f32;
-      let mut ub_group = [0.0f32; MAX_CONCEPT_GROUPS];
-      let mut c_mask = 0u32;
-      let mut c_ungrouped = 0usize;
-      let mut l_mask = 0u32;
-      let mut l_ungrouped = 0usize;
-      let mut bridge_cnt = 0usize;
-      let mut rare_cnt = 0usize;
-      let mut pivot: Option<usize> = None;
-      for (i, c) in cursors.iter().enumerate() {
-        if let Some(g) = c.group_id {
-          let gi = g as usize;
-          if c.max_score > ub_group[gi] {
-            ub_sum += c.max_score - ub_group[gi];
-            ub_group[gi] = c.max_score;
+      let mut top: BinaryHeap<TopHeapDoc> = BinaryHeap::with_capacity(pass.target_k + 1);
+      let mut eval_order: Vec<usize> = Vec::with_capacity(cursors.len());
+
+      loop {
+        cursors.retain(|c| c.cur_doc != u32::MAX);
+        let mut active_c_mask = 0u32;
+        let mut active_c_ungrouped = 0usize;
+        let mut active_l_mask = 0u32;
+        let mut active_l_ungrouped = 0usize;
+        let mut active_bridge = 0usize;
+        let mut active_rare = 0usize;
+        for c in &cursors {
+          if c.counts_as_concept {
+            if let Some(g) = c.group_id {
+              active_c_mask |= 1u32 << g;
+            } else {
+              active_c_ungrouped += 1;
+            }
           }
-        } else {
-          ub_sum += c.max_score;
-        }
-        if c.counts_as_concept {
-          if let Some(g) = c.group_id {
-            c_mask |= 1u32 << g;
-          } else {
-            c_ungrouped += 1;
+          if c.is_literal {
+            if let Some(g) = c.group_id {
+              active_l_mask |= 1u32 << g;
+            } else {
+              active_l_ungrouped += 1;
+            }
           }
-        }
-        if c.is_literal {
-          if let Some(g) = c.group_id {
-            l_mask |= 1u32 << g;
-          } else {
-            l_ungrouped += 1;
+          if c.is_bridge {
+            active_bridge += 1;
+          }
+          if c.is_rare_literal {
+            active_rare += 1;
           }
         }
-        if c.is_bridge {
-          bridge_cnt += 1;
-        }
-        if c.is_rare_literal {
-          rare_cnt += 1;
-        }
-        let concept_cnt = c_mask.count_ones() as usize + c_ungrouped;
-        let literal_cnt = l_mask.count_ones() as usize + l_ungrouped;
-        let ok_terms = (concept_cnt >= required && literal_cnt >= min_literals)
-          || (allow_bridge_only && bridge_cnt >= 2)
-          || (allow_rare_single && rare_cnt >= 1);
-        if ok_terms && (theta == 0.0 || ub_sum + BMW_EPS >= theta) {
-          pivot = Some(i);
+        let active_concepts = active_c_mask.count_ones() as usize + active_c_ungrouped;
+        let active_literals = active_l_mask.count_ones() as usize + active_l_ungrouped;
+        let can_satisfy = (active_concepts >= pass.req_concepts && active_literals >= min_literals)
+          || (pass.allow_bridge_only && active_bridge >= 2)
+          || (pass.allow_rare_single && active_rare >= 1);
+        if !can_satisfy {
           break;
         }
-      }
-      let Some(mut p) = pivot else {
-        break;
-      };
-      let pivot_doc = cursors[p].cur_doc;
-      while p + 1 < cursors.len() && cursors[p + 1].cur_doc == pivot_doc {
-        p += 1;
-      }
+        cursors.sort_unstable_by(|a, b| a.cur_doc.cmp(&b.cur_doc).then(a.orig_idx.cmp(&b.orig_idx)));
 
-      // Exact Block-Max upper-bound pruning over `[pivot_doc ..= min_block_end]` without
-      // decoding blocks that cannot beat `theta` or satisfy the term gate.
-      if theta > 0.0 {
-        let mut bm_ungrouped = 0.0f32;
-        let mut bm_group = [0.0f32; MAX_CONCEPT_GROUPS];
-        let mut bm_c_mask = 0u32;
-        let mut bm_c_ungrouped = 0usize;
-        let mut bm_l_mask = 0u32;
-        let mut bm_l_ungrouped = 0usize;
-        let mut bm_bridge = 0usize;
-        let mut bm_rare = 0usize;
-        let mut min_block_end = u32::MAX;
-        for c in &cursors[..=p] {
-          let (bmax, bend) = c.shallow_block_bound(pivot_doc);
-          if bmax > 0.0 {
+        let at_masked = pass.mid_bp.is_some_and(|mbp| cursors.iter().any(|c| c.cur_doc == mbp));
+        let theta = if pass.bmw_prune && !at_masked && top.len() >= pass.target_k {
+          top.peek().map_or(0.0, |w| w.score)
+        } else {
+          0.0
+        };
+
+        // Locate pivot term `p`: first prefix whose group-deduped cumulative upper bound clears
+        // `theta` and satisfies `(req_concepts, min_literals)`, `(>=2 bridge)`, or `(>=1 rare literal)`.
+        let mut ub_sum = 0.0f32;
+        let mut ub_group = [0.0f32; MAX_CONCEPT_GROUPS];
+        let mut c_mask = 0u32;
+        let mut c_ungrouped = 0usize;
+        let mut l_mask = 0u32;
+        let mut l_ungrouped = 0usize;
+        let mut bridge_cnt = 0usize;
+        let mut rare_cnt = 0usize;
+        let mut pivot: Option<usize> = None;
+        for (i, c) in cursors.iter().enumerate() {
+          if let Some(g) = c.group_id {
+            let gi = g as usize;
+            if c.max_score > ub_group[gi] {
+              ub_sum += c.max_score - ub_group[gi];
+              ub_group[gi] = c.max_score;
+            }
+          } else {
+            ub_sum += c.max_score;
+          }
+          if c.counts_as_concept {
             if let Some(g) = c.group_id {
-              let gi = g as usize;
-              if bmax > bm_group[gi] {
-                bm_group[gi] = bmax;
-              }
+              c_mask |= 1u32 << g;
             } else {
-              bm_ungrouped += bmax;
-            }
-            if c.counts_as_concept {
-              if let Some(g) = c.group_id {
-                bm_c_mask |= 1u32 << g;
-              } else {
-                bm_c_ungrouped += 1;
-              }
-            }
-            if c.is_literal {
-              if let Some(g) = c.group_id {
-                bm_l_mask |= 1u32 << g;
-              } else {
-                bm_l_ungrouped += 1;
-              }
-            }
-            if c.is_bridge {
-              bm_bridge += 1;
-            }
-            if c.is_rare_literal {
-              bm_rare += 1;
+              c_ungrouped += 1;
             }
           }
-          if bend < min_block_end {
-            min_block_end = bend;
+          if c.is_literal {
+            if let Some(g) = c.group_id {
+              l_mask |= 1u32 << g;
+            } else {
+              l_ungrouped += 1;
+            }
+          }
+          if c.is_bridge {
+            bridge_cnt += 1;
+          }
+          if c.is_rare_literal {
+            rare_cnt += 1;
+          }
+          let concept_cnt = c_mask.count_ones() as usize + c_ungrouped;
+          let literal_cnt = l_mask.count_ones() as usize + l_ungrouped;
+          let ok_terms = (concept_cnt >= pass.req_concepts && literal_cnt >= min_literals)
+            || (pass.allow_bridge_only && bridge_cnt >= 2)
+            || (pass.allow_rare_single && rare_cnt >= 1);
+          if ok_terms && (theta == 0.0 || ub_sum + BMW_EPS >= theta) {
+            pivot = Some(i);
+            break;
           }
         }
-        let bm_concepts = bm_c_mask.count_ones() as usize + bm_c_ungrouped;
-        let bm_literals = bm_l_mask.count_ones() as usize + bm_l_ungrouped;
-        let bm_sum = bm_ungrouped + bm_group[..next_group as usize].iter().sum::<f32>();
-        let bm_ok = (bm_concepts >= required && bm_literals >= min_literals)
-          || (allow_bridge_only && bm_bridge >= 2)
-          || (allow_rare_single && bm_rare >= 1);
-        if !bm_ok || bm_sum + BMW_EPS < theta {
-          let mut next_doc = min_block_end.saturating_add(1);
-          if let Some(after) = cursors.get(p + 1) {
-            next_doc = next_doc.min(after.cur_doc);
+        let Some(mut p) = pivot else {
+          break;
+        };
+        let pivot_doc = cursors[p].cur_doc;
+        while p + 1 < cursors.len() && cursors[p + 1].cur_doc == pivot_doc {
+          p += 1;
+        }
+
+        // Exact Block-Max upper-bound pruning over `[pivot_doc ..= min_block_end]` without
+        // decoding blocks that cannot beat `theta` or satisfy the term gate.
+        if theta > 0.0 {
+          let mut bm_ungrouped = 0.0f32;
+          let mut bm_group = [0.0f32; MAX_CONCEPT_GROUPS];
+          let mut bm_c_mask = 0u32;
+          let mut bm_c_ungrouped = 0usize;
+          let mut bm_l_mask = 0u32;
+          let mut bm_l_ungrouped = 0usize;
+          let mut bm_bridge = 0usize;
+          let mut bm_rare = 0usize;
+          let mut min_block_end = u32::MAX;
+          for c in &cursors[..=p] {
+            let (bmax, bend) = c.shallow_block_bound(pivot_doc);
+            if bmax > 0.0 {
+              if let Some(g) = c.group_id {
+                let gi = g as usize;
+                if bmax > bm_group[gi] {
+                  bm_group[gi] = bmax;
+                }
+              } else {
+                bm_ungrouped += bmax;
+              }
+              if c.counts_as_concept {
+                if let Some(g) = c.group_id {
+                  bm_c_mask |= 1u32 << g;
+                } else {
+                  bm_c_ungrouped += 1;
+                }
+              }
+              if c.is_literal {
+                if let Some(g) = c.group_id {
+                  bm_l_mask |= 1u32 << g;
+                } else {
+                  bm_l_ungrouped += 1;
+                }
+              }
+              if c.is_bridge {
+                bm_bridge += 1;
+              }
+              if c.is_rare_literal {
+                bm_rare += 1;
+              }
+            }
+            if bend < min_block_end {
+              min_block_end = bend;
+            }
           }
-          next_doc = next_doc.max(pivot_doc.saturating_add(1));
-          // Advance the longest posting list in `0..=p` (maximum skip leverage).
+          let bm_concepts = bm_c_mask.count_ones() as usize + bm_c_ungrouped;
+          let bm_literals = bm_l_mask.count_ones() as usize + bm_l_ungrouped;
+          let bm_sum = bm_ungrouped + bm_group[..next_group as usize].iter().sum::<f32>();
+          let bm_ok = (bm_concepts >= pass.req_concepts && bm_literals >= min_literals)
+            || (pass.allow_bridge_only && bm_bridge >= 2)
+            || (pass.allow_rare_single && bm_rare >= 1);
+          if !bm_ok || bm_sum + BMW_EPS < theta {
+            let mut next_doc = min_block_end.saturating_add(1);
+            if let Some(after) = cursors.get(p + 1) {
+              next_doc = next_doc.min(after.cur_doc);
+            }
+            next_doc = next_doc.max(pivot_doc.saturating_add(1));
+            // Advance the longest posting list in `0..=p` (maximum skip leverage).
+            let mut pick = 0usize;
+            let mut best_df = 0u32;
+            for (i, c) in cursors[..=p].iter().enumerate() {
+              if c.df >= best_df {
+                best_df = c.df;
+                pick = i;
+              }
+            }
+            let target = clamp_target(cursors[pick].cur_doc, next_doc);
+            cursors[pick].advance_to(target);
+            continue;
+          }
+        }
+
+        if cursors[0].cur_doc == pivot_doc {
+          // Every cursor `0..=p` sits at `pivot_doc` (in BP space). Map back to `orig_id`
+          // only for evaluated pivot survivors (zero translation cost on skipped blocks!).
+          let dl_base = self.doc_lengths(pivot_doc);
+          let orig_id = self.bp_to_orig_id(pivot_doc);
+          let excluded = pass.exclude.is_some_and(|ex| ex.contains(&orig_id));
+          if dl_base != [0, 0, 0, 0] && !excluded && admit(orig_id) {
+            // Sort `0..=p` by canonical `orig_idx` so f32 additions run in IDENTICAL order
+            // to non-BMW / exhaustive BM25F (bit-identical scores and tie-breaking).
+            eval_order.clear();
+            eval_order.extend(0..=p);
+            eval_order.sort_unstable_by_key(|&idx| cursors[idx].orig_idx);
+
+            let mut ungrouped_score = 0.0f32;
+            let mut group_score = [0.0f32; MAX_CONCEPT_GROUPS];
+            let mut g_c_mask = 0u32;
+            let mut u_concepts = 0usize;
+            let mut g_l_mask = 0u32;
+            let mut u_literals = 0usize;
+            let mut matched_bridge = 0usize;
+            let mut matched_rare = 0usize;
+            for &idx in &eval_order {
+              let c = &cursors[idx];
+              let mut tf = c.cur_tf;
+              let mut dl = dl_base;
+              if let Some((mid, sub_tf, sub_dl)) = mask_info[c.orig_idx]
+                && orig_id == mid
+              {
+                tf[2] = tf[2].saturating_sub(sub_tf);
+                dl[2] = dl[2].saturating_sub(sub_dl);
+              }
+              if tf == [0, 0, 0, 0] {
+                continue;
+              }
+              let pseudo_tf = bm25f_pseudo_tf_with_anchor(tf, dl, self.avgdl, w_anchor);
+              if pseudo_tf <= 0.0 {
+                continue;
+              }
+              let term_s = c.idf * bm25_term(pseudo_tf);
+              if let Some(g) = c.group_id {
+                let gi = g as usize;
+                if term_s > group_score[gi] {
+                  group_score[gi] = term_s;
+                }
+              } else {
+                ungrouped_score += term_s;
+              }
+              if c.counts_as_concept {
+                if let Some(g) = c.group_id {
+                  g_c_mask |= 1u32 << g;
+                } else {
+                  u_concepts += 1;
+                }
+              }
+              if c.is_literal {
+                if let Some(g) = c.group_id {
+                  g_l_mask |= 1u32 << g;
+                } else {
+                  u_literals += 1;
+                }
+              }
+              if c.is_bridge {
+                matched_bridge += 1;
+              }
+              if c.is_rare_literal {
+                matched_rare += 1;
+              }
+            }
+            let score = ungrouped_score + group_score[..next_group as usize].iter().sum::<f32>();
+            let matched = g_c_mask.count_ones() as usize + u_concepts;
+            let matched_literals = g_l_mask.count_ones() as usize + u_literals;
+            let doc_ok = (matched >= pass.req_concepts && matched_literals >= min_literals)
+              || (pass.allow_bridge_only && matched_bridge >= 2)
+              || (pass.allow_rare_single && matched_rare >= 1);
+            if doc_ok {
+              let candidate = TopHeapDoc {
+                score,
+                id: orig_id,
+                matched_concepts: matched.min(u16::MAX as usize) as u16,
+              };
+              if top.len() < pass.target_k {
+                top.push(candidate);
+              } else if let Some(&worst) = top.peek()
+                && candidate < worst
+              {
+                top.pop();
+                top.push(candidate);
+              }
+            }
+          }
+          for c in &mut cursors[..=p] {
+            c.advance_one();
+          }
+        } else {
+          // Align a lagging cursor `< pivot_doc` to `pivot_doc` (pick longest list first).
           let mut pick = 0usize;
           let mut best_df = 0u32;
-          for (i, c) in cursors[..=p].iter().enumerate() {
-            if c.df >= best_df {
+          for (i, c) in cursors[..p].iter().enumerate() {
+            if c.cur_doc < pivot_doc && c.df >= best_df {
               best_df = c.df;
               pick = i;
             }
           }
-          let target = clamp_target(cursors[pick].cur_doc, next_doc);
+          let target = clamp_target(cursors[pick].cur_doc, pivot_doc);
           cursors[pick].advance_to(target);
-          continue;
         }
       }
+      top
+    };
 
-      if cursors[0].cur_doc == pivot_doc {
-        // Every cursor `0..=p` sits at `pivot_doc` (in BP space). Map back to `orig_id`
-        // only for evaluated pivot survivors (zero translation cost on skipped blocks!).
-        let dl_base = self.doc_lengths(pivot_doc);
-        let orig_id = self.bp_to_orig_id(pivot_doc);
-        if dl_base != [0, 0, 0, 0] && admit(orig_id) {
-          // Sort `0..=p` by canonical `orig_idx` so f32 additions run in IDENTICAL order
-          // to non-BMW / exhaustive BM25F (bit-identical scores and tie-breaking).
-          eval_order.clear();
-          eval_order.extend(0..=p);
-          eval_order.sort_unstable_by_key(|&idx| cursors[idx].orig_idx);
-
-          let mut ungrouped_score = 0.0f32;
-          let mut group_score = [0.0f32; MAX_CONCEPT_GROUPS];
-          let mut g_c_mask = 0u32;
-          let mut u_concepts = 0usize;
-          let mut g_l_mask = 0u32;
-          let mut u_literals = 0usize;
-          let mut matched_bridge = 0usize;
-          let mut matched_rare = 0usize;
-          for &idx in &eval_order {
-            let c = &cursors[idx];
-            let mut tf = c.cur_tf;
-            let mut dl = dl_base;
-            if let Some((mid, sub_tf, sub_dl)) = mask_info[c.orig_idx]
-              && orig_id == mid
-            {
-              tf[2] = tf[2].saturating_sub(sub_tf);
-              dl[2] = dl[2].saturating_sub(sub_dl);
-            }
-            if tf == [0, 0, 0, 0] {
-              continue;
-            }
-            let pseudo_tf = bm25f_pseudo_tf_with_anchor(tf, dl, self.avgdl, w_anchor);
-            if pseudo_tf <= 0.0 {
-              continue;
-            }
-            let term_s = c.idf * bm25_term(pseudo_tf);
-            if let Some(g) = c.group_id {
-              let gi = g as usize;
-              if term_s > group_score[gi] {
-                group_score[gi] = term_s;
-              }
-            } else {
-              ungrouped_score += term_s;
-            }
-            if c.counts_as_concept {
-              if let Some(g) = c.group_id {
-                g_c_mask |= 1u32 << g;
-              } else {
-                u_concepts += 1;
-              }
-            }
-            if c.is_literal {
-              if let Some(g) = c.group_id {
-                g_l_mask |= 1u32 << g;
-              } else {
-                u_literals += 1;
-              }
-            }
-            if c.is_bridge {
-              matched_bridge += 1;
-            }
-            if c.is_rare_literal {
-              matched_rare += 1;
-            }
-          }
-          let score = ungrouped_score + group_score[..next_group as usize].iter().sum::<f32>();
-          let matched = g_c_mask.count_ones() as usize + u_concepts;
-          let matched_literals = g_l_mask.count_ones() as usize + u_literals;
-          let doc_ok = (matched >= required && matched_literals >= min_literals)
-            || (allow_bridge_only && matched_bridge >= 2)
-            || (allow_rare_single && matched_rare >= 1);
-          if doc_ok {
-            let candidate = TopHeapDoc {
-              score,
-              id: orig_id,
-              matched_concepts: matched.min(u16::MAX as usize) as u16,
-            };
-            if top.len() < heap_k {
-              top.push(candidate);
-            } else if let Some(&worst) = top.peek()
-              && candidate < worst
-            {
-              top.pop();
-              top.push(candidate);
-            }
-          }
-        }
-        for c in &mut cursors[..=p] {
-          c.advance_one();
-        }
-      } else {
-        // Align a lagging cursor `< pivot_doc` to `pivot_doc` (pick longest list first).
-        let mut pick = 0usize;
-        let mut best_df = 0u32;
-        for (i, c) in cursors[..p].iter().enumerate() {
-          if c.cur_doc < pivot_doc && c.df >= best_df {
-            best_df = c.df;
-            pick = i;
-          }
-        }
-        let target = clamp_target(cursors[pick].cur_doc, pivot_doc);
-        cursors[pick].advance_to(target);
-      }
-    }
+    let primary_pass = BmwPass {
+      req_concepts: required,
+      allow_bridge_only,
+      allow_rare_single,
+      target_k: heap_k,
+      mid_bp,
+      bmw_prune,
+      exclude: None,
+    };
+    let top = run_bmw_pass(cursors, &primary_pass);
 
     let mut ranked: Vec<(u32, f32, u16)> = top
       .into_iter()
       .map(|d| (d.id, d.score, d.matched_concepts))
       .collect();
+    // Starvation-gated soft-disjunction fallback: when strict multi-concept WAND yields
+    // `< (pool / 4).max(1)` hits (even after neural bridging), run ONE secondary exact WAND
+    // pass at `req_concepts = 1` (skipping primary hits) and merge BEFORE post-WAND SDM +
+    // `coord` + `pf*kf` + centrality rescoring so all survivors are ranked uniformly.
+    if allow_soft_fallback
+      && required > 1
+      && mask_doc.is_none()
+      && had_cursors
+      && ranked.len() < (pool / 4).max(1)
+    {
+      let fallback_k = heap_k.saturating_sub(ranked.len());
+      if fallback_k > 0 {
+        let existing: HashSet<u32> = ranked.iter().map(|&(id, _, _)| id).collect();
+        let fallback_pass = BmwPass {
+          req_concepts: 1,
+          allow_bridge_only: false,
+          allow_rare_single: false,
+          target_k: fallback_k,
+          mid_bp: None,
+          bmw_prune: true,
+          exclude: Some(&existing),
+        };
+        let fallback_top = run_bmw_pass(build_cursors(), &fallback_pass);
+        ranked.extend(
+          fallback_top
+            .into_iter()
+            .map(|d| (d.id, d.score, d.matched_concepts)),
+        );
+      }
+    }
     ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
 
     // Post-WAND rescoring over top-`min(ranked.len(), 192)` BM25F survivors (< 0.15 ms):
@@ -4189,9 +4378,10 @@ impl Postings {
       } else {
         1.0f32 / bigrams.len() as f32
       };
-      // Precompute `(raw, stem)` specs for content query terms plus high-confidence mined
-      // abbreviations (`w >= 0.50`, matching `is_concept` in WAND) for closed-form Dice/F1
-      // name-identity and doc-sentence concept coverage.
+      // Precompute `(raw, stem)` specs for content query terms plus weighted expansion terms
+      // (`w >= CONCEPT_WEIGHT_FLOOR` receives full `1.0` credit; subordinate bridges `< 0.50`
+      // receive proportional credit equal to their own expansion weight `w`) for closed-form
+      // Dice/F1 name-identity and doc-sentence concept coverage.
       let q_specs: Vec<(&str, Option<String>)> = raw_content_tokens
         .iter()
         .map(|&qt| (qt, light_stem_opt(qt)))
@@ -4402,8 +4592,26 @@ fn bigram_proximity(tokens: &[String], a: &str, b: &str) -> f32 {
   best
 }
 
+/// Logarithmic ultra-rare single-term document-frequency cap (`floor(ln(N_eff))`), active
+/// only when the cap itself lies strictly below Lavrenko & Croft's 5% Zipf stop-zone
+/// (`cap * 20 <= N_eff`, matching the exact stop-zone predicate in `bm25_ranked`). On tiny
+/// corpora (`N_eff < 80`), `floor(ln(N_eff))` spans 5%–20% of all documents and is not an
+/// ultra-rare tail, so this returns `0` (disabling the `df`-cap shortcut while keeping the
+/// `idf >= rare_idf_floor` rule intact). Shared verbatim by `bm25_ranked` and
+/// `bm25_exhaustive_masked`.
+#[inline]
+fn rare_df_cap_for_corpus(eff_doc_count: u64) -> u64 {
+  let cap = ((eff_doc_count.max(1) as f64).ln().floor() as u64).max(1);
+  if cap.saturating_mul(20) <= eff_doc_count {
+    cap
+  } else {
+    0
+  }
+}
+
 /// Exhaustive BM25F parity path when `postings.bin` is missing or stale: computes the
-/// IDENTICAL 3-field Robertson BM25F ranking in parallel chunks over `kg` + `sketch`.
+/// IDENTICAL 4-field Robertson BM25F ranking and `rare_df_cap` admissibility in parallel
+/// chunks over `kg` + `sketch`.
 pub fn bm25_exhaustive(
   kg: &Kg,
   query_tokens: &[String],
@@ -4434,12 +4642,13 @@ pub fn bm25_exhaustive_masked(
   let embed_root = crate::embedding_root(kg);
   const CHUNK: usize = 4096;
   let chunk_count = node_count.div_ceil(CHUNK).max(1);
-  type ExhaustiveStats = (Vec<u64>, u64, [u64; 4], [u64; 4]);
+  type ExhaustiveStats = (Vec<u64>, u64, u64, [u64; 4], [u64; 4]);
   let partials: Vec<ExhaustiveStats> = (0..chunk_count)
     .into_par_iter()
     .map(|chunk| {
       let mut df = vec![0u64; sorted.len()];
       let mut docs = 0u64;
+      let mut rich_docs = 0u64;
       let mut f_docs = [0u64; 4];
       let mut f_sums = [0u64; 4];
       for id in (chunk * CHUNK)..((chunk + 1) * CHUNK).min(node_count) {
@@ -4456,6 +4665,7 @@ pub fn bm25_exhaustive_masked(
           continue;
         }
         docs += 1;
+        rich_docs += u64::from(lens[1] > 0 || lens[2] > 0 || lens[3] > 0);
         for f in 0..4 {
           if lens[f] > 0 {
             f_docs[f] += 1;
@@ -4468,19 +4678,21 @@ pub fn bm25_exhaustive_masked(
           }
         }
       }
-      (df, docs, f_docs, f_sums)
+      (df, docs, rich_docs, f_docs, f_sums)
     })
     .collect();
 
   let mut df = vec![0u64; sorted.len()];
   let mut doc_count = 0u64;
+  let mut rich_docs = 0u64;
   let mut f_docs = [0u64; 4];
   let mut f_sums = [0u64; 4];
-  for (chunk_df, docs, fd, fs) in &partials {
+  for (chunk_df, docs, rdocs, fd, fs) in &partials {
     for (total, part) in df.iter_mut().zip(chunk_df) {
       *total += part;
     }
     doc_count += docs;
+    rich_docs += rdocs;
     for f in 0..4 {
       f_docs[f] += fd[f];
       f_sums[f] += fs[f];
@@ -4498,6 +4710,8 @@ pub fn bm25_exhaustive_masked(
   let idf: Vec<f32> = df.iter().map(|&d| bm25_idf(doc_count, d)).collect();
   let total_lit_idf: f32 = idf.iter().copied().sum();
   let rare_idf_floor = (total_lit_idf * 0.50).max(7.5);
+  let eff_doc_count = if rich_docs == 0 { doc_count.max(1) } else { rich_docs };
+  let rare_df_cap = rare_df_cap_for_corpus(eff_doc_count);
 
   let mut ranked: Vec<(u32, f32)> = (0..node_count as u64)
     .into_par_iter()
@@ -4542,7 +4756,7 @@ pub fn bm25_exhaustive_masked(
         let pseudo_tf = bm25f_pseudo_tf(tf, dl, avgdl);
         if pseudo_tf > 0.0 {
           matched += 1;
-          if idf[slot] >= rare_idf_floor {
+          if idf[slot] >= rare_idf_floor || df[slot] <= rare_df_cap {
             matched_rare = true;
           }
           score += idf[slot] * bm25_term(pseudo_tf);
@@ -4889,9 +5103,10 @@ mod tests {
     let sketch = SketchSidecar::build(&kg, &dir, stamp).unwrap();
     build_postings(&kg, &dir, stamp, Some(&sketch)).unwrap();
     let postings = Postings::load(&dir).expect("fresh postings");
-    let cases: [&[&str]; 4] = [
+    let cases: [&[&str]; 5] = [
       &["socket"],
       &["socket", "buffer"],
+      &["socket", "pool"],
       &["network", "packet"],
       &["alloc", "pool", "zzz"],
     ];
@@ -4907,6 +5122,64 @@ mod tests {
         .install(|| bm25_exhaustive(&kg, &tokens, 16, |_| true, Some(&sketch)));
       assert_eq!(wide, narrow, "thread-count invariance for {tokens:?}");
     }
+    let _ = fs::remove_dir_all(&base);
+  }
+
+  #[test]
+  fn ranked_and_exhaustive_agree_when_rare_df_cap_active() {
+    let base = std::env::temp_dir().join(format!("vorpal-bm25-rare-parity-{}", std::process::id()));
+    let src = base.join("src");
+    let out = base.join("index");
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&src).unwrap();
+    // 100 documented functions (`N_eff >= 100 >= 80`) so `rare_df_cap = floor(ln(N_eff)) >= 4`
+    // is active (`cap * 20 <= N_eff`), exercising single-term rare-literal parity between
+    // `bm25_ranked` and `bm25_exhaustive`. Keep `rare.rs` separate from `workers.rs` so
+    // `crystal` appears only on `crystal_alloc_ring` (`df_crystal == 1`).
+    fs::write(
+      src.join("rare.rs"),
+      "/// Unique crystal allocator helper.\n\
+       pub fn crystal_alloc_ring() -> u32 { 1 }\n",
+    )
+    .unwrap();
+    let mut workers = String::new();
+    for i in 0..100usize {
+      workers.push_str(&format!(
+        "/// Generic worker batch processor {i}.\n\
+         pub fn worker_batch_{i}() -> u32 {{ {i} }}\n"
+      ));
+    }
+    fs::write(src.join("workers.rs"), workers).unwrap();
+    unsafe { std::env::set_var("VORPAL_NO_AUTOWARM", "1") };
+    crate::build_index(&src, &out).unwrap();
+    let dir = vorpal_kg::resolve_index_dir(&out);
+    let kg = Kg::load(&dir).unwrap();
+    let stamp = crate::stamp_of(&kg);
+    let sketch = SketchSidecar::build(&kg, &dir, stamp).unwrap();
+    build_postings(&kg, &dir, stamp, Some(&sketch)).unwrap();
+    let postings = Postings::load(&dir).expect("fresh postings");
+    // `"crystal"` has `df = 1 <= rare_df_cap` while `"worker"` has `df = 100 > rare_df_cap`,
+    // and no document contains both — so ONLY `rare_df_cap` admits `crystal_alloc_ring`.
+    let tokens = vec!["crystal".to_string(), "worker".to_string()];
+    let ranked = postings.bm25_ranked(&tokens, 16, |_| true).unwrap();
+    let exhaustive = bm25_exhaustive(&kg, &tokens, 16, |_| true, Some(&sketch));
+    assert_eq!(
+      ranked, exhaustive,
+      "ranked ({}) and exhaustive ({}) must agree under rare_df_cap (eff={}, df_crystal={}, df_worker={})",
+      ranked.len(),
+      exhaustive.len(),
+      postings.eff_doc_count,
+      postings.doc_freq("crystal"),
+      postings.doc_freq("worker"),
+    );
+    assert_eq!(
+      ranked.len(),
+      1,
+      "rare_df_cap must admit the single rare literal match (eff={}, df_crystal={}, df_worker={})",
+      postings.eff_doc_count,
+      postings.doc_freq("crystal"),
+      postings.doc_freq("worker"),
+    );
     let _ = fs::remove_dir_all(&base);
   }
 
@@ -5072,6 +5345,7 @@ mod tests {
         lists.entry(stem_posting_key(&st)).or_default().push((id as u32, st_tfs));
       }
     }
+    let eff_doc_count = effective_doc_count(node_count, doc_count, &lengths);
     for (st, single) in stem_raw {
       if single.is_some() {
         lists.remove(&stem_posting_key(&st));
@@ -5234,19 +5508,6 @@ mod tests {
     }
     token_meta_bytes.extend_from_slice(&(token_strings.len() as u64).to_le_bytes());
 
-    let eff_doc_count = if node_count == 0 {
-      0u64
-    } else {
-      let rich = lengths_bp
-        .iter()
-        .filter(|dl| dl[1] > 0 || dl[2] > 0 || dl[3] > 0)
-        .count() as u64;
-      if rich == 0 {
-        doc_count.max(1)
-      } else {
-        rich.clamp(1, doc_count.max(1))
-      }
-    };
     let mut first_byte_buckets = [0u32; 257];
     let mut acc = 0u32;
     for b in 0..256 {
@@ -5427,6 +5688,7 @@ mod tests {
         pair.1
       );
     }
+    assert_eq!(light_stem_opt("allocation").as_deref(), Some("allocat"));
   }
 
   #[test]
@@ -5865,13 +6127,342 @@ mod tests {
     let path = dir.join("postings.bin");
     let orig = std::fs::read(&path).unwrap();
     let mut bad_ver = orig.clone();
-    bad_ver[4..8].copy_from_slice(&9u32.to_le_bytes());
+    bad_ver[4..8].copy_from_slice(&(VERSION - 1).to_le_bytes());
     std::fs::write(&path, &bad_ver).unwrap();
-    assert!(Postings::load(&dir).is_none(), "stale v9 version must be rejected");
+    assert!(Postings::load(&dir).is_none(), "stale version must be rejected");
 
     std::fs::write(&path, &orig[..HEADER_BYTES / 2]).unwrap();
     assert!(Postings::load(&dir).is_none(), "truncated header must be rejected");
 
     let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  #[test]
+  fn rare_literal_log_df_cap_admits_single_token_match_below_half_total_idf() {
+    let dir = std::env::temp_dir().join(format!(
+      "vorpal-rare-log-df-cap-{}-{}",
+      std::process::id(),
+      std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+
+    // `N_eff = 20_000` -> `rare_df_cap = floor(ln(20_000)) = 9`.
+    // 3-token query `["memoize", "alpha", "beta"]`:
+    // - `"memoize"` has `df = 5 <= 9` (`idf ≈ 8.20`),
+    // - `"alpha"` and `"beta"` each have `df = 150` (`idf ≈ 4.89`),
+    // so `idf("memoize") ≈ 8.20 < total_lit_idf * 0.50 ≈ 8.99`, yet `df <= floor(ln(N_eff))`
+    // must still admit docs matching ONLY `"memoize"`.
+    let n = 20_000usize;
+    let lengths = vec![[2u8, 1u8, 0u8, 0u8]; n];
+    let mut lists: HashMap<String, Vec<(u32, [u8; 4])>> = HashMap::new();
+    lists.insert(
+      "memoize".into(),
+      (1..=5u32).map(|id| (id, [1, 0, 0, 0])).collect(),
+    );
+    lists.insert(
+      "alpha".into(),
+      (100..250u32).map(|id| (id, [1, 0, 0, 0])).collect(),
+    );
+    lists.insert(
+      "beta".into(),
+      (300..450u32).map(|id| (id, [1, 0, 0, 0])).collect(),
+    );
+    let groups: Vec<Vec<u32>> = vec![(0..n as u32).collect()];
+    let corpus = V5Corpus {
+      node_count: n,
+      doc_count: n as u64,
+      avgdl_f64: [2.0, 1.0, 0.0, 0.0],
+      avgdl_f32: [2.0, 1.0, 0.0, 0.0],
+      lengths: &lengths,
+      groups: &groups,
+    };
+    write_v5_postings(&dir, 77, &corpus, lists).unwrap();
+    let postings = Postings::load(&dir).expect("loads");
+
+    let idf_memoize = bm25_idf(n as u64, 5);
+    let total_lit_idf = idf_memoize + 2.0 * bm25_idf(n as u64, 150);
+    assert!(
+      idf_memoize < total_lit_idf * 0.50,
+      "test setup must satisfy idf ({idf_memoize}) < 0.50 * total_lit_idf ({})",
+      total_lit_idf * 0.50
+    );
+
+    let q = vec!["memoize".to_string(), "alpha".to_string(), "beta".to_string()];
+    let hits = postings
+      .bm25_ranked_with_bridge_scored_params_fallback(
+        &q,
+        &[],
+        &[],
+        20,
+        |_| true,
+        None,
+        None,
+        Bm25Params::default(),
+        false,
+      )
+      .expect("bm25 runs");
+    let mut ids: Vec<u64> = hits.into_iter().map(|(id, _)| id).collect();
+    ids.sort_unstable();
+    assert_eq!(
+      ids,
+      vec![1, 2, 3, 4, 5],
+      "only docs matching ultra-rare literal `memoize` (df <= floor(ln(N_eff))) should be admitted"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+  }
+
+  #[test]
+  fn starvation_gated_soft_disjunction_fallback_rescues_starved_queries_only() {
+    let dir = std::env::temp_dir().join(format!(
+      "vorpal-soft-fallback-{}-{}",
+      std::process::id(),
+      std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+
+    // `N_eff = 500` -> `rare_df_cap = floor(ln(500)) = 6`. All terms below have `df >= 11 > 6`
+    // and `idf < 4.0 < 7.5`, so none qualifies as a rare single-term literal.
+    let n = 500usize;
+    let lengths = vec![[2u8, 1u8, 0u8, 0u8]; n];
+    let mut lists: HashMap<String, Vec<(u32, [u8; 4])>> = HashMap::new();
+    // Disjoint pair (`widget` vs `sprocket`): 0 two-concept hits (starved).
+    lists.insert("widget".into(), (10..30u32).map(|id| (id, [1, 0, 0, 0])).collect());
+    lists.insert("sprocket".into(), (40..60u32).map(|id| (id, [1, 0, 0, 0])).collect());
+    // Partially starved pair (`quartz` vs `cobalt`): 1 two-concept hit (doc 200) < pool/4 = 5,
+    // plus 10 single-concept hits (`201..211` for `quartz`, `220..230` for `cobalt`).
+    let mut quartz: Vec<(u32, [u8; 4])> = vec![(200, [1, 0, 0, 0])];
+    quartz.extend((201..211u32).map(|id| (id, [1, 0, 0, 0])));
+    let mut cobalt: Vec<(u32, [u8; 4])> = vec![(200, [1, 0, 0, 0])];
+    cobalt.extend((220..230u32).map(|id| (id, [1, 0, 0, 0])));
+    lists.insert("quartz".into(), quartz);
+    lists.insert("cobalt".into(), cobalt);
+    // Well-covered pair (`widget` vs `common`): 20 two-concept hits (`10..30`) >= pool/4 = 5,
+    // plus single-concept-only docs (`30..40`) that must NOT leak in when not starved.
+    lists.insert("common".into(), (10..40u32).map(|id| (id, [1, 0, 0, 0])).collect());
+
+    let groups: Vec<Vec<u32>> = vec![(0..n as u32).collect()];
+    let corpus = V5Corpus {
+      node_count: n,
+      doc_count: n as u64,
+      avgdl_f64: [2.0, 1.0, 0.0, 0.0],
+      avgdl_f32: [2.0, 1.0, 0.0, 0.0],
+      lengths: &lengths,
+      groups: &groups,
+    };
+    write_v5_postings(&dir, 88, &corpus, lists).unwrap();
+    let postings = Postings::load(&dir).expect("loads");
+    let params = Bm25Params::default();
+    let pool = 20usize;
+
+    // 1. Completely starved (`required = 2` returns 0 hits < pool / 4):
+    let q_disjoint = vec!["widget".to_string(), "sprocket".to_string()];
+    let strict_empty = postings
+      .bm25_ranked_with_bridge_scored_params_fallback(
+        &q_disjoint,
+        &[],
+        &[],
+        pool,
+        |_| true,
+        None,
+        None,
+        params,
+        false,
+      )
+      .expect("strict runs");
+    assert!(strict_empty.is_empty(), "strict required=2 must return empty on disjoint pair");
+
+    let rescued = postings
+      .bm25_ranked_with_bridge_scored_params_fallback(
+        &q_disjoint,
+        &[],
+        &[],
+        pool,
+        |_| true,
+        None,
+        None,
+        params,
+        true,
+      )
+      .expect("fallback runs");
+    assert_eq!(rescued.len(), pool, "soft fallback must rescue up to `pool` 1-concept hits");
+    for &(id, score) in &rescued {
+      assert!(score > 0.0);
+      assert!((10..30).contains(&id) || (40..60).contains(&id), "unexpected doc {id}");
+    }
+
+    // 2. Partially starved (1 two-concept hit < pool / 4): preserves primary hit with no dupes.
+    let q_partial = vec!["quartz".to_string(), "cobalt".to_string()];
+    let partial_strict = postings
+      .bm25_ranked_with_bridge_scored_params_fallback(
+        &q_partial,
+        &[],
+        &[],
+        pool,
+        |_| true,
+        None,
+        None,
+        params,
+        false,
+      )
+      .expect("partial strict");
+    assert_eq!(partial_strict.len(), 1);
+    assert_eq!(partial_strict[0].0, 200);
+
+    let partial_fb = postings
+      .bm25_ranked_with_bridge_scored_params_fallback(
+        &q_partial,
+        &[],
+        &[],
+        pool,
+        |_| true,
+        None,
+        None,
+        params,
+        true,
+      )
+      .expect("partial fallback");
+    assert_eq!(partial_fb.len(), pool);
+    assert_eq!(partial_fb[0].0, 200, "2-concept primary hit must still outrank 1-concept fallback");
+    let unique: HashSet<u64> = partial_fb.iter().map(|&(id, _)| id).collect();
+    assert_eq!(unique.len(), partial_fb.len(), "fallback must never duplicate primary hits");
+
+    // 3. Non-starved (20 two-concept hits >= pool / 4): `allow_soft_fallback` is a strict no-op.
+    let q_full = vec!["widget".to_string(), "common".to_string()];
+    let full_strict = postings
+      .bm25_ranked_with_bridge_scored_params_fallback(
+        &q_full,
+        &[],
+        &[],
+        pool,
+        |_| true,
+        None,
+        None,
+        params,
+        false,
+      )
+      .expect("full strict");
+    let full_fb = postings
+      .bm25_ranked_with_bridge_scored_params_fallback(
+        &q_full,
+        &[],
+        &[],
+        pool,
+        |_| true,
+        None,
+        None,
+        params,
+        true,
+      )
+      .expect("full fallback");
+    assert_eq!(full_strict, full_fb, "non-starved query must be 100% unaffected");
+    assert!(
+      full_fb.iter().all(|&(id, _)| (10..30).contains(&id)),
+      "1-concept-only docs 30..40 must not enter non-starved results"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+  }
+
+  #[test]
+  fn primary_enclosing_container_for_surface_scopes_functions_to_code_modules() {
+    use vorpal_kg::{KgWriter, NodeDef};
+    let mut w = KgWriter::new();
+    let def = |w: &mut KgWriter, kind: SymbolKind, name: &str, path: &str, signature: &str| {
+      w.define(NodeDef {
+        kind,
+        name,
+        entity_path: name,
+        path,
+        signature,
+        exported: true,
+        content_hash: 1,
+        span: (0, 10),
+      })
+    };
+
+    // 1. Ruby `Function` (`changed?`) inside real code module `module Dirty`.
+    let rb_file = def(&mut w, SymbolKind::File, "dirty.rb", "activemodel/lib/active_model/dirty.rb", "");
+    let mod_dirty = def(
+      &mut w,
+      SymbolKind::Module,
+      "Dirty",
+      "activemodel/lib/active_model/dirty.rb",
+      "module Dirty",
+    );
+    let fn_changed = def(
+      &mut w,
+      SymbolKind::Function,
+      "changed?",
+      "activemodel/lib/active_model/dirty.rb",
+      "def changed?",
+    );
+    w.add_edge(rb_file, mod_dirty, EdgeType::DEFINES);
+    w.add_edge(rb_file, fn_changed, EdgeType::DEFINES);
+    w.add_edge(mod_dirty, fn_changed, EdgeType::DEFINES);
+
+    // 2. True `Method` (`checkout`) inside `class Pool`.
+    let cls_pool = def(&mut w, SymbolKind::Class, "Pool", "pool.py", "class Pool:");
+    let meth_checkout = def(&mut w, SymbolKind::Method, "checkout", "pool.py", "def checkout(self):");
+    w.add_edge(cls_pool, meth_checkout, EdgeType::HAS_METHOD);
+
+    // 3. Rust `Function` inside `mod tests` or `pub mod helpers` (excluded by `is_code_module`).
+    let mod_tests = def(&mut w, SymbolKind::Module, "tests", "crates/index/src/lib.rs", "mod tests");
+    let rust_helper = def(
+      &mut w,
+      SymbolKind::Function,
+      "build_fixture",
+      "crates/index/src/lib.rs",
+      "fn build_fixture()",
+    );
+    w.add_edge(mod_tests, rust_helper, EdgeType::DEFINES);
+    let mod_helpers = def(&mut w, SymbolKind::Module, "helpers", "crates/index/src/lib.rs", "pub mod helpers");
+    let rust_inner = def(
+      &mut w,
+      SymbolKind::Function,
+      "parse_record",
+      "crates/index/src/lib.rs",
+      "fn parse_record()",
+    );
+    w.add_edge(mod_helpers, rust_inner, EdgeType::DEFINES);
+
+    // 4. Nested `Class` (`Inner`) inside `class Outer` (non-member type declaration excluded).
+    let cls_outer = def(&mut w, SymbolKind::Class, "Outer", "nested.py", "class Outer:");
+    let cls_inner = def(&mut w, SymbolKind::Class, "Inner", "nested.py", "class Inner:");
+    w.add_edge(cls_outer, cls_inner, EdgeType::DEFINES);
+
+    let kg = w.seal();
+
+    assert_eq!(
+      primary_enclosing_container_for_surface(&kg, fn_changed, &kg.node(fn_changed).unwrap()),
+      Some("Dirty".to_string()),
+      "Ruby Function inside `module Dirty` must attach `Dirty`"
+    );
+    assert_eq!(
+      primary_enclosing_container_for_surface(&kg, meth_checkout, &kg.node(meth_checkout).unwrap()),
+      Some("Pool".to_string()),
+      "Method inside `class Pool` must attach `Pool`"
+    );
+    assert_eq!(
+      primary_enclosing_container_for_surface(&kg, rust_helper, &kg.node(rust_helper).unwrap()),
+      None,
+      "Rust Function inside `mod tests` must not attach `tests`"
+    );
+    assert_eq!(
+      primary_enclosing_container_for_surface(&kg, rust_inner, &kg.node(rust_inner).unwrap()),
+      None,
+      "Rust Function inside `pub mod helpers` must not attach `helpers`"
+    );
+    assert_eq!(
+      primary_enclosing_container_for_surface(&kg, cls_inner, &kg.node(cls_inner).unwrap()),
+      None,
+      "nested Class inside `class Outer` must not attach `Outer`"
+    );
   }
 }

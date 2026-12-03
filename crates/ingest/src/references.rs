@@ -200,6 +200,9 @@ pub(crate) enum TextAction {
   SkipDefinition,
   /// The call imports its first argument (`require 'x'`, `source ./x`, `alias Foo.Bar`).
   ImportFirstArg,
+  /// Bare mixin/inheritance call (`include M`, `extend A::B`, `prepend X, Y`): when there is no
+  /// explicit receiver, emit `RefKind::Implements` for every constant / scope-resolution arg.
+  ImplementsArgs,
 }
 
 /// Where a route construct's handler name lives.
@@ -1029,9 +1032,16 @@ const RUBY: RefSpec = RefSpec {
     receiver_field: Some("receiver"),
     ..CALL_DEFAULTS
   }],
+  implements: &[ImplSpec {
+    kind: "class",
+    target: Some(Sel::Field("superclass")),
+  }],
   text_rules: &[
     ("require", TextAction::ImportFirstArg),
     ("require_relative", TextAction::ImportFirstArg),
+    ("include", TextAction::ImplementsArgs),
+    ("extend", TextAction::ImplementsArgs),
+    ("prepend", TextAction::ImplementsArgs),
   ],
   self_receivers: &["self"],
   ..SPEC_DEFAULTS
@@ -2067,7 +2077,19 @@ pub(crate) fn walk_reference_tree<'t>(
                 }
               }
             }
-            None => {
+            Some((_, TextAction::ImplementsArgs)) if node.field("receiver").is_none() => {
+              if let Some(from) = span_cursor.enclosing(range.start) {
+                for target_name in implements_arg_names(&node) {
+                  pending.push(Pending::ImplUse {
+                    from,
+                    name: target_name,
+                    start: range.start as u32,
+                    end: range.end as u32,
+                  });
+                }
+              }
+            }
+            None | Some((_, TextAction::ImplementsArgs)) => {
               if let Some(from) = span_cursor.enclosing(range.start) {
                 let (form, qualifier, receiver) =
                   classify_call(&node, cspec, &callee, spec, entities, from);
@@ -2137,15 +2159,26 @@ fn walk_rust_token_tree<'t>(
   capture_receiver: bool,
   pending: &mut Vec<Pending<'t>>,
 ) {
-  let tokens: Vec<SgNode<'t>> = tree
-    .children()
-    .filter(|c| !c.kind().contains("comment"))
-    .collect();
-  for i in 0..tokens.len() {
+  let collect_tokens = |node: &SgNode<'t>| -> Vec<SgNode<'t>> {
+    node
+      .children()
+      .filter(|c| !c.kind().contains("comment"))
+      .collect()
+  };
+  // Explicit heap frame stack preserves exact pre-order DFS emission with zero recursion.
+  let mut stack: Vec<(Vec<SgNode<'t>>, usize)> = vec![(collect_tokens(tree), 0)];
+  while let Some((tokens, idx)) = stack.last_mut() {
+    if *idx >= tokens.len() {
+      stack.pop();
+      continue;
+    }
+    let i = *idx;
+    *idx += 1;
     let tok = &tokens[i];
     let kind = tok.kind();
     if kind.as_ref() == "token_tree" {
-      walk_rust_token_tree(tok, from, entities, capture_receiver, pending);
+      let nested = collect_tokens(tok);
+      stack.push((nested, 0));
       continue;
     }
     if kind.as_ref() != "identifier" {
@@ -2163,10 +2196,10 @@ fn walk_rust_token_tree<'t>(
     if name.is_empty() || RUST_MACRO_KEYWORDS.contains(&name.as_ref()) {
       continue;
     }
-    let prev_kind = i.checked_sub(1).map(|idx| tokens[idx].kind());
+    let prev_kind = i.checked_sub(1).map(|p| tokens[p].kind());
     let (form, qualifier, receiver, start) = match prev_kind.as_deref() {
       Some("::") => {
-        if let Some(qual_tok) = i.checked_sub(2).and_then(|idx| tokens.get(idx)) {
+        if let Some(qual_tok) = i.checked_sub(2).and_then(|p| tokens.get(p)) {
           let qtext = qual_tok.text();
           if qtext.as_ref() == "Self" {
             (
@@ -2189,7 +2222,7 @@ fn walk_rust_token_tree<'t>(
         }
       }
       Some(".") => {
-        if let Some(recv_tok) = i.checked_sub(2).and_then(|idx| tokens.get(idx)) {
+        if let Some(recv_tok) = i.checked_sub(2).and_then(|p| tokens.get(p)) {
           let rtext = recv_tok.text();
           if matches!(rtext.as_ref(), "self" | "Self") {
             (
@@ -2203,7 +2236,7 @@ fn walk_rust_token_tree<'t>(
           {
             let chained = i
               .checked_sub(3)
-              .is_some_and(|idx| matches!(tokens[idx].kind().as_ref(), "." | "::"));
+              .is_some_and(|p| matches!(tokens[p].kind().as_ref(), "." | "::"));
             if chained {
               (RefForm::Method, None, None, tok.range().start)
             } else {
@@ -3036,6 +3069,23 @@ fn first_argument<'t>(node: &SgNode<'t>) -> Option<SgNode<'t>> {
   node.field("argument")
 }
 
+/// Named constant / scope-resolution arguments of a bare mixin call (`include M`, `extend A::B`,
+/// `prepend X, Y`), returning their rightmost constant names via [`callee_name`].
+fn implements_arg_names<'t>(node: &SgNode<'t>) -> Vec<Cow<'t, str>> {
+  let Some(args) = node.field("arguments").or_else(|| {
+    node
+      .children()
+      .find(|c| matches!(c.kind().as_ref(), "argument_list" | "arguments"))
+  }) else {
+    return Vec::new();
+  };
+  args
+    .children()
+    .filter(|c| c.is_named() && matches!(c.kind().as_ref(), "constant" | "scope_resolution"))
+    .filter_map(|c| callee_name(&c))
+    .collect()
+}
+
 /// The imported name carried by a call argument: an identifier/module (navigator) or a
 /// string/path literal (delimiter-stripped, verbatim).
 fn import_arg_name<'t>(arg: &SgNode<'t>) -> Option<Cow<'t, str>> {
@@ -3117,6 +3167,7 @@ const DESCEND_KINDS: &[&str] = &[
   "member_access_expression",
   "field_access",
   "scope_resolution",
+  "superclass",
   "dot",
   "aliased_import",
   // Solidity wraps callees in a generic `expression` node.
@@ -3128,32 +3179,43 @@ const DESCEND_KINDS: &[&str] = &[
   "remote",
 ];
 
-/// The rightmost identifier of a callee/import expression — one universal navigator; unmatched
-/// kinds return `None` (no guessing).
+/// The rightmost identifier of a callee/import expression — one universal iterative navigator
+/// (zero runtime recursion); unmatched kinds return `None` (no guessing).
 fn callee_name<'t>(node: &SgNode<'t>) -> Option<Cow<'t, str>> {
-  let kind_cow = node.kind();
-  let kind = kind_cow.as_ref();
-  // Elixir module references keep their dotted form (`Foo.Bar`), unlike path-style rightmost.
-  if kind == "alias" {
-    return Some(node.text());
-  }
-  if LEAF_KINDS.contains(&kind) {
-    if let Some(last) = node.children().filter(|c| c.is_named()).last() {
-      return callee_name(&last);
+  let mut cur = node.clone();
+  loop {
+    let kind_cow = cur.kind();
+    let kind = kind_cow.as_ref();
+    // Elixir module references keep their dotted form (`Foo.Bar`), unlike path-style rightmost.
+    if kind == "alias" {
+      return Some(cur.text());
     }
-    return Some(node.text());
-  }
-  for field in NAV_FIELDS {
-    if let Some(child) = node.field(field) {
-      return callee_name(&child);
+    if LEAF_KINDS.contains(&kind) {
+      if let Some(last) = cur.children().filter(|c| c.is_named()).last() {
+        cur = last;
+        continue;
+      }
+      return Some(cur.text());
     }
-  }
-  if DESCEND_KINDS.contains(&kind) {
-    if let Some(last) = node.children().filter(|c| c.is_named()).last() {
-      return callee_name(&last);
+    let mut next_field = None;
+    for field in NAV_FIELDS {
+      if let Some(child) = cur.field(field) {
+        next_field = Some(child);
+        break;
+      }
     }
+    if let Some(child) = next_field {
+      cur = child;
+      continue;
+    }
+    if DESCEND_KINDS.contains(&kind)
+      && let Some(last) = cur.children().filter(|c| c.is_named()).last()
+    {
+      cur = last;
+      continue;
+    }
+    return None;
   }
-  None
 }
 
 /// The innermost (smallest) definition span containing `offset` — for call attribution.
@@ -3836,7 +3898,22 @@ impl Service {
             }
           }
         }
-        None => {
+        Some((_, TextAction::ImplementsArgs)) if node.field("receiver").is_none() => {
+          if let Some(from) = enclosing(def_spans, range.start) {
+            for target_name in implements_arg_names(&node) {
+              if seen.insert((from.raw(), target_name.clone(), 1)) {
+                out.push(RawRef::plain(
+                  from,
+                  target_name,
+                  RefKind::Implements,
+                  range.start as u32,
+                  range.end as u32,
+                ));
+              }
+            }
+          }
+        }
+        None | Some((_, TextAction::ImplementsArgs)) => {
           if let Some(from) = enclosing(def_spans, range.start) {
             let (form, qualifier, _receiver) =
               classify_call(&node, cspec, &callee, spec, entities, from);
@@ -4095,5 +4172,71 @@ impl Service {
     ] {
       assert!(ref_spec(SgLang::from(lang)).is_none(), "{lang:?}");
     }
+  }
+
+  #[test]
+  fn ruby_inheritance_and_mixin_implements_edges_and_receiver_call_preservation() {
+    let src = "\
+class User < ActiveRecord::Base
+  include ActiveModel::Dirty, Callbacks
+  extend ActiveSupport::Concern
+  prepend Instrumentation
+  include dynamic_mod
+
+  def work(arr, obj, mod_var)
+    arr.prepend(1)
+    obj.extend(mod_var)
+    obj.include(Callbacks)
+  end
+end
+";
+    let refs = full_refs_for(SupportLang::Ruby, src);
+
+    let mut impls: Vec<String> = refs
+      .iter()
+      .filter(|r| r.kind == RefKind::Implements)
+      .map(|r| r.name.clone())
+      .collect();
+    impls.sort();
+    assert_eq!(
+      impls,
+      vec!["Base", "Callbacks", "Concern", "Dirty", "Instrumentation"],
+      "expected exact rightmost constant names without namespace prefixes: {impls:?}"
+    );
+
+    let calls: Vec<&str> = refs
+      .iter()
+      .filter(|r| r.kind == RefKind::Call)
+      .map(|r| r.name.as_str())
+      .collect();
+    assert_eq!(
+      calls.iter().filter(|&&n| n == "prepend").count(),
+      1,
+      "only receiver call `arr.prepend(1)` should emit Call(\"prepend\"): {calls:?}"
+    );
+    assert_eq!(
+      calls.iter().filter(|&&n| n == "extend").count(),
+      1,
+      "only receiver call `obj.extend(mod_var)` should emit Call(\"extend\"): {calls:?}"
+    );
+    assert_eq!(
+      calls.iter().filter(|&&n| n == "include").count(),
+      1,
+      "only receiver call `obj.include(Callbacks)` should emit Call(\"include\"): {calls:?}"
+    );
+
+    // Pin lockstep parity between fused walk and differential test oracle.
+    let spans = vec![(0..usize::MAX, NodeId::new(0)), (0..src.len(), NodeId::new(1))];
+    let entities = vec![
+      EntityIdentity::FILE,
+      EntityIdentity::new(None, "User", vorpal_kg::SymbolKind::Class, ""),
+    ];
+    assert_fused_matches_reference(
+      SupportLang::Ruby,
+      src,
+      &spans,
+      &entities,
+      "ruby-inheritance-and-mixins",
+    );
   }
 }

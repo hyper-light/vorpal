@@ -8,31 +8,31 @@
   "tier_record": {
     "tier": "learned",
     "model_id": "learned-static",
-    "weights_hash": "f56d488c7ff756715df13a84124b560f",
+    "weights_hash": "feab8b99d8749f3e5ea4cb941229980e",
     "retrofit": "identity",
     "train_kinds": "balance",
     "bm25": true,
-    "bm25_gate": "probes=512 wins=56 losses=37 mean_on=0.7558 mean_off=0.7305"
+    "bm25_gate": "probes=512 wins=51 losses=38 mean_on=0.7441 mean_off=0.7214"
   },
   "dense_channel": "off",
   "known_index_misses": [],
   "overall": {
     "queries": 55,
-    "ndcg10": 0.826467,
-    "mrr": 0.81987,
-    "recall5": 0.881818
+    "ndcg10": 0.818751,
+    "mrr": 0.808182,
+    "recall5": 0.909091
   },
   "per_class": {
     "conjunctive": {
       "queries": 5,
-      "ndcg10": 0.707916,
+      "ndcg10": 0.73924,
       "mrr": 0.75,
-      "recall5": 0.9
+      "recall5": 1.0
     },
     "descriptive": {
       "queries": 13,
-      "ndcg10": 0.840403,
-      "mrr": 0.810256,
+      "ndcg10": 0.82026,
+      "mrr": 0.784615,
       "recall5": 0.961538
     },
     "exact": {
@@ -43,19 +43,19 @@
     },
     "paraphrase": {
       "queries": 10,
-      "ndcg10": 0.572906,
-      "mrr": 0.564286,
-      "recall5": 0.55
+      "ndcg10": 0.551481,
+      "mrr": 0.533333,
+      "recall5": 0.65
     },
     "short-keyword": {
       "queries": 12,
-      "ndcg10": 0.949182,
+      "ndcg10": 0.942773,
       "mrr": 0.958333,
       "recall5": 0.916667
     },
     "subset": {
       "queries": 7,
-      "ndcg10": 0.850613,
+      "ndcg10": 0.846614,
       "mrr": 0.809524,
       "recall5": 1.0
     }
@@ -95,7 +95,7 @@
       "class": "short-keyword",
       "query": "warm ann",
       "best_top_grade_rank": 0,
-      "ndcg10": 0.899605,
+      "ndcg10": 0.907322,
       "mrr": 1.0,
       "recall5": 0.5,
       "matched": [
@@ -105,7 +105,7 @@
           "name": "warm_ann"
         },
         {
-          "rank": 6,
+          "rank": 5,
           "grade": 2,
           "name": "ensure_ann"
         }
@@ -189,13 +189,13 @@
     {
       "class": "paraphrase",
       "query": "who called what at runtime",
-      "best_top_grade_rank": 6,
-      "ndcg10": 0.204382,
-      "mrr": 0.142857,
+      "best_top_grade_rank": 5,
+      "ndcg10": 0.218407,
+      "mrr": 0.166667,
       "recall5": 0.0,
       "matched": [
         {
-          "rank": 6,
+          "rank": 5,
           "grade": 2,
           "name": "ObservedStore"
         }
@@ -364,13 +364,13 @@
     {
       "class": "short-keyword",
       "query": "greedy beam search",
-      "best_top_grade_rank": 0,
-      "ndcg10": 1.0,
-      "mrr": 1.0,
+      "best_top_grade_rank": 1,
+      "ndcg10": 0.63093,
+      "mrr": 0.5,
       "recall5": 1.0,
       "matched": [
         {
-          "rank": 0,
+          "rank": 1,
           "grade": 3,
           "name": "greedy_search"
         }
@@ -380,7 +380,7 @@
       "class": "short-keyword",
       "query": "ed25519 sign payload",
       "best_top_grade_rank": 0,
-      "ndcg10": 0.973758,
+      "ndcg10": 0.968015,
       "mrr": 1.0,
       "recall5": 1.0,
       "matched": [
@@ -390,7 +390,7 @@
           "name": "sign_payload"
         },
         {
-          "rank": 3,
+          "rank": 4,
           "grade": 1,
           "name": "sign_bytes_hex"
         }
@@ -439,20 +439,20 @@
     {
       "class": "short-keyword",
       "query": "compute dirty region",
-      "best_top_grade_rank": 1,
-      "ndcg10": 0.70981,
-      "mrr": 0.5,
+      "best_top_grade_rank": 0,
+      "ndcg10": 1.0,
+      "mrr": 1.0,
       "recall5": 1.0,
       "matched": [
         {
           "rank": 0,
-          "grade": 1,
-          "name": "DirtyRegion"
+          "grade": 3,
+          "name": "compute_dirty"
         },
         {
           "rank": 1,
-          "grade": 3,
-          "name": "compute_dirty"
+          "grade": 1,
+          "name": "DirtyRegion"
         }
       ]
     },
@@ -519,8 +519,8 @@
     {
       "class": "subset",
       "query": "dataflow",
-      "best_top_grade_rank": 3,
-      "ndcg10": 0.521846,
+      "best_top_grade_rank": 4,
+      "ndcg10": 0.493852,
       "mrr": 0.333333,
       "recall5": 1.0,
       "matched": [
@@ -531,13 +531,13 @@
         },
         {
           "rank": 3,
-          "grade": 3,
-          "name": "DataflowStore"
+          "grade": 1,
+          "name": "DataflowRow"
         },
         {
           "rank": 4,
-          "grade": 1,
-          "name": "DataflowRow"
+          "grade": 3,
+          "name": "DataflowStore"
         }
       ]
     },
@@ -625,7 +625,7 @@
           "name": "quantize_row"
         },
         {
-          "rank": 13,
+          "rank": 23,
           "grade": 2,
           "name": "quantize_row"
         }
@@ -634,13 +634,13 @@
     {
       "class": "descriptive",
       "query": "alpha dominated neighbor pruning",
-      "best_top_grade_rank": 1,
-      "ndcg10": 0.63093,
-      "mrr": 0.5,
+      "best_top_grade_rank": 2,
+      "ndcg10": 0.5,
+      "mrr": 0.333333,
       "recall5": 1.0,
       "matched": [
         {
-          "rank": 1,
+          "rank": 2,
           "grade": 3,
           "name": "robust_prune"
         }
@@ -664,13 +664,13 @@
     {
       "class": "descriptive",
       "query": "comment block above definition",
-      "best_top_grade_rank": 1,
-      "ndcg10": 0.63093,
-      "mrr": 0.5,
+      "best_top_grade_rank": 2,
+      "ndcg10": 0.5,
+      "mrr": 0.333333,
       "recall5": 1.0,
       "matched": [
         {
-          "rank": 1,
+          "rank": 2,
           "grade": 3,
           "name": "leading_comment"
         }
@@ -820,7 +820,7 @@
       "class": "paraphrase",
       "query": "run indexer as child process",
       "best_top_grade_rank": 0,
-      "ndcg10": 0.963999,
+      "ndcg10": 0.961001,
       "mrr": 1.0,
       "recall5": 1.0,
       "matched": [
@@ -830,7 +830,7 @@
           "name": "Supervisor"
         },
         {
-          "rank": 5,
+          "rank": 6,
           "grade": 1,
           "name": "BuildOutcome"
         }
@@ -839,13 +839,13 @@
     {
       "class": "paraphrase",
       "query": "why no edge to a name",
-      "best_top_grade_rank": 0,
-      "ndcg10": 1.0,
-      "mrr": 1.0,
+      "best_top_grade_rank": 1,
+      "ndcg10": 0.63093,
+      "mrr": 0.5,
       "recall5": 1.0,
       "matched": [
         {
-          "rank": 0,
+          "rank": 1,
           "grade": 3,
           "name": "explain_absence_on"
         }
@@ -854,13 +854,13 @@
     {
       "class": "paraphrase",
       "query": "skip entity whose content hash matches",
-      "best_top_grade_rank": 5,
-      "ndcg10": 0.356207,
-      "mrr": 0.166667,
-      "recall5": 0.0,
+      "best_top_grade_rank": 2,
+      "ndcg10": 0.5,
+      "mrr": 0.333333,
+      "recall5": 1.0,
       "matched": [
         {
-          "rank": 5,
+          "rank": 2,
           "grade": 3,
           "name": "is_unchanged"
         }
@@ -922,10 +922,10 @@
     {
       "class": "conjunctive",
       "query": "bm25 ranking without posting index",
-      "best_top_grade_rank": 8,
-      "ndcg10": 0.574309,
+      "best_top_grade_rank": 2,
+      "ndcg10": 0.730929,
       "mrr": 1.0,
-      "recall5": 0.5,
+      "recall5": 1.0,
       "matched": [
         {
           "rank": 0,
@@ -933,7 +933,7 @@
           "name": "bm25_ranked"
         },
         {
-          "rank": 8,
+          "rank": 2,
           "grade": 3,
           "name": "bm25_exhaustive"
         }
@@ -973,7 +973,7 @@
           "name": "build_retro_edges"
         },
         {
-          "rank": 13,
+          "rank": 10,
           "grade": 1,
           "name": "retrofit_into"
         }

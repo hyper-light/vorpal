@@ -2290,21 +2290,9 @@ impl NodeEmbedContext<'_> {
     let rel_path = view.path.strip_prefix(self.root).unwrap_or(view.path);
     let basename = rel_path.rsplit('/').next().unwrap_or(rel_path);
     let parent_dir = meaningful_parent_dir(rel_path).unwrap_or("");
-    let container_owned: String = if matches!(
-      view.kind,
-      vorpal_kg::SymbolKind::Method
-        | vorpal_kg::SymbolKind::Constructor
-        | vorpal_kg::SymbolKind::Field
-        | vorpal_kg::SymbolKind::Property
-    ) {
-      postings::enclosing_container_names(self.kg, NodeId::new(id))
-        .into_iter()
-        .next()
-        .filter(|c| !view.name.contains(c.as_str()))
-        .unwrap_or_default()
-    } else {
-      String::new()
-    };
+    let container_owned: String =
+      postings::primary_enclosing_container_for_surface(self.kg, NodeId::new(id), &view)
+        .unwrap_or_default();
     let container = container_owned.as_str();
 
     // When `parent_dir` carries the real module identity (e.g. `json/__init__.py`,
@@ -3327,7 +3315,7 @@ fn calibrate_rerank_pool_with(
   searcher: &Searcher,
   index_dir: &Path,
   kg: &Kg,
-  stamp: u64,
+  _stamp: u64,
   sketch: Option<&sketch::SketchSidecar>,
   record: &mut dense::DenseRecord,
 ) {
@@ -3344,15 +3332,22 @@ fn calibrate_rerank_pool_with(
     return;
   }
 
-  // Deterministic pseudo-random permutation seeded by `stamp` over the FULL eligible
-  // population (both exact `ann.dense` anchors and distilled rows), avoiding in-sample
-  // leakage from probing only memorized dense anchors.
-  let mut ordered: Vec<(u64, u64)> = eligible
-    .order
-    .iter()
-    .map(|&id| (xxhash_rust::xxh3::xxh3_64_with_seed(&id.to_le_bytes(), stamp), id))
-    .collect();
-  ordered.sort_unstable();
+  let embed_root = searcher.embed_root.get_or_init(|| embedding_root(kg)).as_str();
+  // Deterministic content-stable ordering over the FULL eligible population (both exact
+  // `ann.dense` anchors and distilled rows), avoiding in-sample leakage from probing only
+  // memorized dense anchors and staying invariant across unrelated edits / `stamp` shifts.
+  let mut ordered: Vec<(u64, u64)> = {
+    use rayon::prelude::*;
+    eligible
+      .order
+      .par_iter()
+      .map_init(
+        || Vec::with_capacity(128),
+        |buf, &id| (stable_node_probe_hash(kg, embed_root, id, 0xDE95_E950, buf), id),
+      )
+      .collect()
+  };
+  ordered.sort_unstable_by(|&a, &b| cmp_content_probe_key(kg, embed_root, a, b));
 
   let mut probes: Vec<(u64, String)> = Vec::with_capacity(PROBE_CAP);
   // Construct short (4..=5 token) non-name descriptive probes from `doc_sentence`:
@@ -3604,6 +3599,16 @@ fn ensure_fusion_calib(
   }
 }
 
+/// Normal 95% two-sided critical value `z_{0.975}` for paired sign tests (shared by
+/// `calibrate_fusion_with` and `calibrate_bm25_and_fusion`).
+const SIGN_TEST_Z_95: f64 = 1.96; // PRE-EXISTING-HOIST: z_{0.975} from calibrate_fusion_with (lib.rs:3835)
+
+#[inline]
+fn sign_test_significant(wins: usize, losses: usize) -> bool {
+  let contested = (wins + losses) as f64;
+  (wins as f64 - losses as f64) > SIGN_TEST_Z_95 * contested.sqrt()
+}
+
 /// Calibrate `ann.fusion.calib` on an already-open `Searcher`:
 /// - First 128 seeded known-item probes (mixing name-subset and doc-sentence probes) collect
 ///   non-relevant background scores (`id != probe_id`) and per-query NQC statistics.
@@ -3628,15 +3633,21 @@ fn calibrate_fusion_with(
   if n_nodes < 64 {
     return;
   }
-  let mut order: Vec<(u64, u64)> = (0..n_nodes as u64)
-    .map(|id| {
-      (
-        xxhash_rust::xxh3::xxh3_64_with_seed(&id.to_le_bytes(), stamp ^ 0xF051_0C41),
-        id,
-      )
-    })
-    .collect();
-  order.sort_unstable();
+  let embed_root = searcher.embed_root.get_or_init(|| embedding_root(kg)).as_str();
+  let order = smallest_eligible_by_content_hash(
+    kg,
+    embed_root,
+    0xF051_0C41,
+    TOTAL_PROBES * 16,
+    |id| {
+      if searcher.has_primary_code() && !searcher.is_primary_code_node(id) {
+        return false;
+      }
+      kg.node(NodeId::new(id)).is_some_and(|v| {
+        v.kind != vorpal_kg::SymbolKind::Import && !is_non_code_doc_path(v.path)
+      })
+    },
+  );
 
   // Strict name-subset known-item probes (zero verbatim doc-copy shortcut):
   // Phase 1 (`0..fit_n`) fits each channel's null CDF strictly on hard retrieved non-relevant
@@ -3834,8 +3845,7 @@ fn calibrate_fusion_with(
   }
   let mean_rrf = sum_rrf / eval_probes as f64;
   let mean_fisher = sum_fisher / eval_probes as f64;
-  let contested = (wins + losses) as f64;
-  let significant = (wins as f64 - losses as f64) > 1.96 * contested.sqrt();
+  let significant = sign_test_significant(wins as usize, losses as usize);
   calib.accepted = significant && mean_fisher > mean_rrf;
   calib.probes = eval_probes;
   calib.wins = wins;
@@ -4000,13 +4010,65 @@ pub fn warm_ann_with(index_dir: &Path, options: WarmOptions) -> Result<(), Box<d
   ensure_ann(index_dir, selection, dense_encoder, dense_budget, options.text_index, None).map(|_| ())
 }
 
-fn gcd_usize(mut a: usize, mut b: usize) -> usize {
-  while b != 0 {
-    let t = a % b;
-    a = b;
-    b = t;
+/// 1-step non-hub `CALLS` target sampler for [`Searcher::calibrate_bm25_and_fusion`]: walks a
+/// content-ordered pool of primary callers (`1..=32` outgoing edges), picks one unseen primary
+/// `CALLS` target with `1 <= in_degree_referential <= hub_cutoff` by minimum content-stable hash
+/// under `caller_hash ^ 0xC411_5EED`, and invokes `on_target(tid)` (stopping early when it
+/// returns `false`).
+fn sample_bm25_called_targets(
+  kg: &Kg,
+  embed_root: &str,
+  hub_cutoff: usize,
+  ordered_primary: &[(u64, u64)],
+  is_primary: impl Fn(u64) -> bool,
+  seen_targets: &mut HashSet<u32>,
+  mut on_target: impl FnMut(u32) -> bool,
+) {
+  if kg.edge_count() == 0 {
+    return;
   }
-  a
+  let graph = kg.graph();
+  let mut hash_buf = Vec::with_capacity(128);
+  for &(caller_hash, caller_raw) in ordered_primary {
+    let caller_u32 = caller_raw as u32;
+    let out_targets = graph.out_targets(caller_u32);
+    if out_targets.is_empty() || out_targets.len() > 32 {
+      continue;
+    }
+    let out_edges = graph.out_edge_types(caller_u32);
+    let mut best_tid: Option<(u64, u32)> = None;
+    for (&tid, &raw_edge) in out_targets.iter().zip(out_edges) {
+      if vorpal_kg::EdgeType(raw_edge).base() != vorpal_kg::EdgeType::CALLS
+        || tid == caller_u32
+        || seen_targets.contains(&tid)
+        || !is_primary(tid as u64)
+      {
+        continue;
+      }
+      let in_deg = kg.in_degree_referential(NodeId::new(tid as u64));
+      if in_deg == 0 || in_deg > hub_cutoff {
+        continue;
+      }
+      let h = stable_node_probe_hash(
+        kg,
+        embed_root,
+        tid as u64,
+        caller_hash ^ 0xC411_5EED,
+        &mut hash_buf,
+      );
+      if best_tid.is_none_or(|(bh, btid)| {
+        cmp_content_probe_key(kg, embed_root, (h, tid as u64), (bh, btid as u64)).is_lt()
+      }) {
+        best_tid = Some((h, tid));
+      }
+    }
+    if let Some((_, tid)) = best_tid
+      && seen_targets.insert(tid)
+      && !on_target(tid)
+    {
+      break;
+    }
+  }
 }
 
 /// Warm-time per-corpus BM25F self-calibration (`ann.bm25.calib`, Wave 12):
@@ -4122,8 +4184,10 @@ impl Searcher {
       let Some(view) = kg.node(NodeId::new(tid as u64)) else {
         return;
       };
-      if matches!(view.kind, vorpal_kg::SymbolKind::File | vorpal_kg::SymbolKind::Import)
-        || is_non_code_doc_path(view.path)
+      if matches!(
+        view.kind,
+        vorpal_kg::SymbolKind::File | vorpal_kg::SymbolKind::Import
+      ) || is_non_code_doc_path(view.path)
         || !is_primary(tid as u64)
       {
         return;
@@ -4209,62 +4273,27 @@ impl Searcher {
     };
 
     // Balanced target sampling: 75% 1-step non-hub `CALLS` endpoint targets (natural empirical
-    // API usage / PageRank distribution) + 25% uniform primary definitions (entry points and
-    // orchestrators), zero external labels, O(1) memory, 100% deterministic from `node_stamp`.
-    let mut step = (n / 1024).max(1) | 1;
-    while gcd_usize(step, n) != 1 {
-      step += 2;
-    }
-    let start =
-      (xxhash_rust::xxh3::xxh3_64_with_seed(&(n as u64).to_le_bytes(), node_stamp ^ 0xB25F_CA1B)
-        as usize)
-        % n;
-
+    // API usage / PageRank distribution, keeping `in_deg <= hub_cutoff` so ubiquitous utilities
+    // never flood the called targets) + 25% uniform primary definitions (entry points and
+    // orchestrators), content-hash ordered so probes stay invariant to unrelated edits,
+    // `NodeId` renumbering, `node_stamp` shifts, and Rayon thread count.
     let max_scan = n.min(262_144);
+    let pool_cap = (target_per_bucket * 16).min(max_scan);
+    let ordered_primary =
+      smallest_eligible_by_content_hash(kg, embed_root, 0xB25F_CA1B, pool_cap, is_primary);
     let called_quota = (target_per_bucket * 3) / 4;
-    if kg.edge_count() > 0 {
-      let graph = kg.graph();
-      for i in 0..max_scan {
-        if doc_probes.len() >= called_quota && name_probes.len() >= called_quota {
-          break;
-        }
-        let caller_u32 = ((start.wrapping_add(i.wrapping_mul(step))) % n) as u32;
-        if !is_primary(caller_u32 as u64) {
-          continue;
-        }
-        let out_targets = graph.out_targets(caller_u32);
-        if out_targets.is_empty() || out_targets.len() > 32 {
-          continue;
-        }
-        let out_edges = graph.out_edge_types(caller_u32);
-        let mut best_tid: Option<(u64, u32)> = None;
-        for (&tid, &raw_edge) in out_targets.iter().zip(out_edges) {
-          if vorpal_kg::EdgeType(raw_edge).base() != vorpal_kg::EdgeType::CALLS
-            || tid == caller_u32
-            || seen_targets.contains(&tid)
-            || !is_primary(tid as u64)
-          {
-            continue;
-          }
-          let in_deg = kg.in_degree_referential(NodeId::new(tid as u64));
-          if in_deg == 0 || in_deg > hub_cutoff {
-            continue;
-          }
-          let h = xxhash_rust::xxh3::xxh3_64_with_seed(
-            &(((caller_u32 as u64) << 32) | tid as u64).to_le_bytes(),
-            node_stamp ^ 0xC411_5EED,
-          );
-          if best_tid.is_none_or(|(bh, _)| h < bh) {
-            best_tid = Some((h, tid));
-          }
-        }
-        if let Some((_, tid)) = best_tid
-          && seen_targets.insert(tid)
-        {
-          try_add_target(tid, &mut doc_probes, &mut name_probes);
-        }
-      }
-    }
+    sample_bm25_called_targets(
+      kg,
+      embed_root,
+      hub_cutoff,
+      &ordered_primary,
+      is_primary,
+      &mut seen_targets,
+      |tid| {
+        try_add_target(tid, &mut doc_probes, &mut name_probes);
+        doc_probes.len() < called_quota || name_probes.len() < called_quota
+      },
+    );
     // Preserve the 75% called / 25% uniform target ratio at every corpus scale.
     let doc_cap = if kg.edge_count() > 0 && !doc_probes.is_empty() {
       ((doc_probes.len() * 4) / 3).clamp(32, target_per_bucket)
@@ -4276,12 +4305,12 @@ impl Searcher {
     } else {
       target_per_bucket
     };
-    for i in 0..max_scan {
+    for &(_, tid_raw) in &ordered_primary {
       if doc_probes.len() >= doc_cap && name_probes.len() >= name_cap {
         break;
       }
-      let tid = ((start.wrapping_add(i.wrapping_mul(step))) % n) as u32;
-      if !is_primary(tid as u64) || !seen_targets.insert(tid) {
+      let tid = tid_raw as u32;
+      if !seen_targets.insert(tid) {
         continue;
       }
       let before_doc = doc_probes.len();
@@ -4425,7 +4454,7 @@ impl Searcher {
       let n = cand.len().max(1) as f64;
       let cm = cs / n;
       let bm = bs / n;
-      (cm, bm, wins, losses, cm > bm + 1e-4 && wins > losses)
+      (cm, bm, wins, losses, cm > bm && sign_test_significant(wins, losses))
     };
 
     // Pass A (1D): select optimal `w_anchor` on `fit` against null `0.00`, validate on `val`.
@@ -4491,7 +4520,14 @@ impl Searcher {
       }
       if best_lam != neutral_params.centrality_lambda {
         let rr = mrr_vec(&val, &val_base_w, best_lam);
-        let (_, _, _, _, ok) = paired_improves(&rr, &cur_val_rr);
+        let (cm, bm, w_all, l_all, ok) = paired_improves(&rr, &cur_val_rr);
+        if vorpal_kg::phase_trace_enabled() {
+          let (dm, db, dw, dl, _) = paired_improves(&rr[..val_doc_n], &cur_val_rr[..val_doc_n]);
+          let (nm, nb, nw, nl, _) = paired_improves(&rr[val_doc_n..], &cur_val_rr[val_doc_n..]);
+          vorpal_kg::phase_stamp(&format!(
+            "bm25_calib: pass_b lam={best_lam:.2} val={cm:.4}/{bm:.4}({w_all}w/{l_all}l) doc={dm:.4}/{db:.4}({dw}w/{dl}l) name={nm:.4}/{nb:.4}({nw}w/{nl}l) ok={ok}"
+          ));
+        }
         if ok {
           chosen_lam = best_lam;
           cur_val_rr = rr;
@@ -4528,7 +4564,7 @@ impl Searcher {
     // lists (`named`, `semantic`, `by_degree`, `bm25`) ONCE across all balanced `fit` and `val`
     // probes (50% symmetrically masked doc-holdout + 50% strict name-subset) and run 1D
     // coordinate search entirely in memory with strictly disjoint held-out validation.
-    let _ = (fit_doc_n, val_doc_n);
+    let _ = fit_doc_n;
     struct CachedFusionProbe {
       target_id: u64,
       query: String,
@@ -4623,7 +4659,16 @@ impl Searcher {
       }
       if best_fc != neutral_params.fusion_centrality {
         let rr = eval_fusion_rr(&fusion_val, neutral_params.semantic_weight, best_fc);
-        let (_, _, _, _, ok) = paired_improves(&rr, &val_rr_fusion_neutral);
+        let (cm, bm, w_all, l_all, ok) = paired_improves(&rr, &val_rr_fusion_neutral);
+        if vorpal_kg::phase_trace_enabled() {
+          let (dm, db, dw, dl, _) =
+            paired_improves(&rr[..val_doc_n], &val_rr_fusion_neutral[..val_doc_n]);
+          let (nm, nb, nw, nl, _) =
+            paired_improves(&rr[val_doc_n..], &val_rr_fusion_neutral[val_doc_n..]);
+          vorpal_kg::phase_stamp(&format!(
+            "bm25_calib: pass_c fc={best_fc:.3} val={cm:.4}/{bm:.4}({w_all}w/{l_all}l) doc={dm:.4}/{db:.4}({dw}w/{dl}l) name={nm:.4}/{nb:.4}({nw}w/{nl}l) ok={ok}"
+          ));
+        }
         if ok {
           chosen_fc = best_fc;
           cur_fusion_val_rr = rr;
@@ -7471,7 +7516,8 @@ fn load_ann_calibration(index_dir: &Path, stamp: u64, node_count: usize) -> Opti
 /// `primary.bits` format version — persisted 1-bit-per-node primary-definition bitset
 /// (warm-time sidecar outside generation identity; `ceil(N / 64) * 8` bytes, ~1.1 MB at 8.9M
 /// nodes, 0.05 ms load, 1 ns L1/L2 lookup, scale-free across 10²–10⁸ nodes).
-const PRIMARY_BITS_VERSION: u32 = 1;
+/// v2: includes real code `Module` definitions (`is_code_module`).
+const PRIMARY_BITS_VERSION: u32 = 2;
 const PRIMARY_BITS_MAGIC: &[u8; 4] = b"VPRM";
 const PRIMARY_BITS_FILE: &str = "primary.bits";
 
@@ -7780,13 +7826,45 @@ pub(crate) fn is_callable_macro(view: &vorpal_kg::NodeView<'_>) -> bool {
     .is_some_and(|idx| sig.as_bytes().get(idx + view.name.len()) == Some(&b'('))
 }
 
-/// Soft symbol-kind prior on non-exact conceptual queries so real callable/type definitions
-/// (`Function`, `Method`, `Struct`, `Class`, `Enum`, `Interface`, `TypeAlias`, and callable
+/// Real code-namespace/mixin `Module` definitions across languages (Ruby/OCaml/Julia
+/// `module`/`baremodule`, Elixir `defmodule`, C++/C#/TS/PHP `namespace`, TS ambient
+/// `declare module`, Perl/Java/Go `package`, Erlang `-module(`, Solidity/Dart `library`),
+/// positively gated on declaration keywords so Rust `pub mod foo` stubs (whose outline
+/// signature strips `;`), JS/TS `export { ... }` re-exports, Dockerfile `FROM`, GraphQL
+/// `schema`, `test`/`tests` blocks, and Markdown headings stay excluded.
+#[inline]
+pub(crate) fn is_code_module(view: &vorpal_kg::NodeView<'_>) -> bool {
+  if view.kind != vorpal_kg::SymbolKind::Module
+    || matches!(view.name, "test" | "tests")
+    || is_non_code_doc_path(view.path)
+  {
+    return false;
+  }
+  let sig = view.signature.trim_start();
+  sig.starts_with("module ")
+    || sig.starts_with("baremodule ")
+    || sig.starts_with("defmodule ")
+    || sig.starts_with("namespace ")
+    || sig.starts_with("inline namespace ")
+    || sig.starts_with("export namespace ")
+    || sig.starts_with("declare namespace ")
+    || sig.starts_with("export declare namespace ")
+    || sig.starts_with("declare module ")
+    || sig.starts_with("export declare module ")
+    || sig.starts_with("package ")
+    || sig.starts_with("-module(")
+    || sig.starts_with("library ")
+}
+
+/// Soft symbol-kind prior on non-exact conceptual queries so real callable/type/module
+/// definitions (`Function`, `Method`, `Struct`, `Class`, `Enum`, `Interface`, `TypeAlias`,
+/// real code `Module`s like Ruby `module`/Elixir `defmodule`/TS `namespace`, and callable
 /// function-like C API macros like `alloc_workqueue(...)`/`kzalloc(...)`) are not crowded out
-/// by `Variable`, `Field`, `Property`, `EnumMember`, numeric `#define`s, or Markdown `Module`s.
+/// by `Variable`, `Field`, `Property`, `EnumMember`, numeric `#define`s, `mod foo;` stubs,
+/// `mod tests` blocks, or Markdown `Module` headings.
 #[inline]
 fn kind_demotion_factor_view(view: &vorpal_kg::NodeView<'_>) -> f32 {
-  if is_callable_macro(view) {
+  if is_callable_macro(view) || is_code_module(view) {
     return 1.0;
   }
   kind_demotion_factor(view.kind)
@@ -9020,12 +9098,116 @@ const SCAN_STAT_SAMPLES: usize = 9;
 /// parallel scan's start-up and read steady-state throughput (32 K rows ≈ 8 MB of codes).
 const SCAN_PROBE_ROWS: u64 = 32_768;
 
+/// Content-stable 64-bit hash of node `id`'s repository-relative `(path, name, kind)` under
+/// fixed `domain_seed` — invariant to unrelated edits, `NodeId` renumbering, and `node_stamp`
+/// shifts so warm-time self-calibration probes stay reproducible across incremental rebuilds.
+#[inline]
+fn stable_node_probe_hash(
+  kg: &Kg,
+  embed_root: &str,
+  id: u64,
+  domain_seed: u64,
+  buf: &mut Vec<u8>,
+) -> u64 {
+  buf.clear();
+  if let Some(view) = kg.node(NodeId::new(id)) {
+    let rel = view.path.strip_prefix(embed_root).unwrap_or(view.path);
+    buf.extend_from_slice(rel.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(view.name.as_bytes());
+    buf.push(view.kind as u8);
+    xxhash_rust::xxh3::xxh3_64_with_seed(buf, domain_seed)
+  } else {
+    xxhash_rust::xxh3::xxh3_64_with_seed(&id.to_le_bytes(), domain_seed)
+  }
+}
+
+/// Deterministic content-first ordering for `(probe_hash, node_id)` pairs: compares the 64-bit
+/// hash first and breaks rare hash ties by `(rel_path, name, kind, id)` so ordering stays
+/// invariant across `NodeId` renumbering and Rayon thread counts.
+#[inline]
+fn cmp_content_probe_key(
+  kg: &Kg,
+  embed_root: &str,
+  a: (u64, u64),
+  b: (u64, u64),
+) -> std::cmp::Ordering {
+  a.0.cmp(&b.0).then_with(|| {
+    let key_of = |id: u64| {
+      kg.node(NodeId::new(id)).map(|v| {
+        let rel = v.path.strip_prefix(embed_root).unwrap_or(v.path);
+        (rel, v.name, v.kind as u8)
+      })
+    };
+    key_of(a.1).cmp(&key_of(b.1)).then_with(|| a.1.cmp(&b.1))
+  })
+}
+
+/// The first `keep` eligible nodes in `0..kg.node_count()`, returned as `(content_hash, id)`
+/// sorted ascending by `(content_hash, rel_path, name, kind, id)`.
+///
+/// Uses a bounded per-worker `BinaryHeap` of size `keep` (O(`keep`) memory, zero full-corpus
+/// sort, 100% deterministic across Rayon thread counts and invariant to unrelated edits or
+/// `NodeId` shifts).
+fn smallest_eligible_by_content_hash(
+  kg: &Kg,
+  embed_root: &str,
+  domain_seed: u64,
+  keep: usize,
+  eligible: impl Fn(u64) -> bool + Sync,
+) -> Vec<(u64, u64)> {
+  use rayon::prelude::*;
+  use std::collections::BinaryHeap;
+  let n = kg.node_count() as u64;
+  if keep == 0 || n == 0 {
+    return Vec::new();
+  }
+  let admits = |heap: &BinaryHeap<(u64, u64)>, key: (u64, u64)| {
+    heap.len() < keep || heap.peek().is_some_and(|top| key < *top)
+  };
+  let insert = |heap: &mut BinaryHeap<(u64, u64)>, key: (u64, u64)| {
+    if heap.len() == keep {
+      heap.pop();
+    }
+    heap.push(key);
+  };
+  let kept = (0..n)
+    .into_par_iter()
+    .fold(
+      || (BinaryHeap::<(u64, u64)>::with_capacity(keep + 1), Vec::<u8>::with_capacity(128)),
+      |(mut heap, mut buf), id| {
+        if !eligible(id) {
+          return (heap, buf);
+        }
+        let h = stable_node_probe_hash(kg, embed_root, id, domain_seed, &mut buf);
+        let key = (h, id);
+        if admits(&heap, key) {
+          insert(&mut heap, key);
+        }
+        (heap, buf)
+      },
+    )
+    .map(|(heap, _)| heap)
+    .reduce(BinaryHeap::new, |mut left, right| {
+      for key in right {
+        if admits(&left, key) {
+          insert(&mut left, key);
+        }
+      }
+      left
+    });
+  let mut out: Vec<(u64, u64)> = kept.into_vec();
+  out.sort_unstable_by(|&a, &b| cmp_content_probe_key(kg, embed_root, a, b));
+  out
+}
+
 /// The first `keep` ids in `0..n` satisfying `eligible`, in ascending
 /// `(xxh3_64(id bytes, seed = stamp), id)` order — exactly the prefix a full
 /// sort-then-filter walk yields, without materializing or sorting all `n` keys. Each
 /// parallel fold keeps its `keep` smallest eligible keys (testing eligibility only for
 /// keys that would enter); the `keep` smallest elements of a total order are unique,
 /// so the merge is split-independent and the result identical at any thread count.
+#[cfg(test)]
 fn smallest_eligible_by_hash(
   n: u64,
   stamp: u64,
@@ -9888,8 +10070,9 @@ impl Searcher {
         }
       }
       // Sort exact & case-insensitive exact matches together: non-demoted source path first,
-      // then primary definition kind (`Struct`/`Class`/`Function`/`Enum`/callable `Macro` ahead
-      // of `Method`/`Field`/`Module`), then exact-case tie-break, then score.
+      // then primary definition kind (`Struct`/`Class`/`Function`/`Enum`/PascalCase code
+      // `Module`/callable `Macro` ahead of `Method`/lowercase namespace `Module`, ahead of
+      // `Field`/stub or Markdown `Module`), then exact-case tie-break, then score.
       exact.sort_by(|a, b| {
         let key = |h: &FusedHit| {
           self.kg.node(NodeId::new(h.0)).map_or((2u8, 2u8, 1u8), |v| {
@@ -12134,7 +12317,7 @@ impl Searcher {
   ///   normal approximation — a cited bound, not a tuned threshold). A corpus
   ///   where the list demotes true answers fails both clauses; weak evidence
   ///   stays conservatively off.
-  fn bm25_self_probe_verdict(&self, stamp: u64) -> Result<(bool, String), Box<dyn Error>> {
+  fn bm25_self_probe_verdict(&self, _stamp: u64) -> Result<(bool, String), Box<dyn Error>> {
     /// Probe count: pinned by the recorded sweep at two scales (BENCHMARKS
     /// "per-corpus BM25 gate") — verdicts were identical across 64–512 on both
     /// bench corpora; the largest swept count ships (maximum evidence per verdict,
@@ -12154,12 +12337,13 @@ impl Searcher {
     const CUTOFF: usize = 10;
     use rayon::prelude::*;
     let kg = &self.kg;
+    let embed_root = self.embed_root.get_or_init(|| embedding_root(kg)).as_str();
     let probe_tokens = |id: u64| -> Option<Vec<String>> {
-      let view = kg.node(NodeId::new(id))?;
-      if view.kind == vorpal_kg::SymbolKind::Import || is_non_code_doc_path(view.path) {
+      if self.has_primary_code() && !self.is_primary_code_node(id) {
         return None;
       }
-      if self.has_primary_code() && !self.is_primary_code_node(id) {
+      let view = kg.node(NodeId::new(id))?;
+      if view.kind == vorpal_kg::SymbolKind::Import || is_non_code_doc_path(view.path) {
         return None;
       }
       let tokens = tokenize(view.name);
@@ -12169,11 +12353,11 @@ impl Searcher {
       (distinct.len() >= 3).then_some(tokens)
     };
     let probe_nodes: Vec<(u64, Vec<String>)> =
-      smallest_eligible_by_hash(kg.node_count() as u64, stamp, probe_target, |id| {
+      smallest_eligible_by_content_hash(kg, embed_root, 0xB25F_6A7E, probe_target, |id| {
         probe_tokens(id).is_some()
       })
       .into_iter()
-      .filter_map(|id| Some((id, probe_tokens(id)?)))
+      .filter_map(|(_, id)| Some((id, probe_tokens(id)?)))
       .collect();
     let filter = SearchFilter::default();
 
@@ -12227,9 +12411,16 @@ impl Searcher {
       }
       probes += 1;
     }
-    if probes == 0 {
-      // Too small to measure: the fourth list stays off, and the record says why.
-      return Ok((false, "probes=0 (no eligible nodes)".to_string()));
+    // Statistical power floor for the `p < 0.001` (`z = 3.29`) one-sided sign-test veto:
+    // even at 100% losses (`losses = probes, wins = 0`), `losses > 3.29 * sqrt(losses)`
+    // requires `probes > 3.29^2 = 10.82` (`probes >= 11`). Below that floor the regression
+    // veto has 0% statistical power (untestable corpus), so stay conservatively off.
+    const MIN_POWER_PROBES: usize = 11;
+    if probes < MIN_POWER_PROBES {
+      return Ok((
+        false,
+        format!("probes={probes} (below z=3.29 sign-test power floor {MIN_POWER_PROBES})"),
+      ));
     }
     mean_on /= probes as f64;
     mean_off /= probes as f64;
@@ -12993,7 +13184,8 @@ impl Searcher {
   // token-subset) — shared verbatim by the posting-index path and the exhaustive scan.
   // Key tuple: `(tier, path_rank, kind_rank, is_private, case_mismatch, inv_deg_bucket, name_len)` so:
   // - primary source code precedes tests/docs/vendor/generated;
-  // - Struct/Class/Function/Enum precede Field/Property/Variable/Module;
+  // - Struct/Class/Function/Enum/PascalCase code Module precede Method/lowercase namespace
+  //   Module, which precede Field/Property/Variable/stub or Markdown Module;
   // - public APIs precede `_`-prefixed internal helpers unless query starts with `_`;
   // - exact & ci-exact tie-break by kind before case (so `"postings"` puts `Postings` rank 0
   //   and `"getmembers"` puts `Lib/inspect.py::getmembers [Function]` rank 0);
@@ -13338,47 +13530,26 @@ impl Searcher {
     let run_bm25 = |extra: &[(String, f32)],
                     bridge: &[(String, f32)],
                     mask: Option<(u32, &[String])>,
-                    bm25_pool: usize|
+                    bm25_pool: usize,
+                    allow_soft_fallback: bool|
      -> (Vec<u64>, Vec<f32>) {
-      match self.postings.get() {
-        Some(postings) => match postings.bm25_ranked_with_bridge_scored_params(
+      match self.postings.get().and_then(|postings| {
+        bm25_precision_ladder(
+          postings,
           bm25_tokens,
           extra,
           bridge,
           bm25_pool,
+          prefer_primary,
           bm25_admit_primary,
+          bm25_admit_all,
           mask,
           sdm_ctx,
           bm25_params,
-        ) {
-          Some(pairs) if !prefer_primary || pairs.len() >= bm25_pool / 4 => {
-            pairs.into_iter().unzip()
-          }
-          Some(_) => match postings.bm25_ranked_with_bridge_scored_params(
-            bm25_tokens,
-            extra,
-            bridge,
-            bm25_pool,
-            bm25_admit_all,
-            mask,
-            sdm_ctx,
-            bm25_params,
-          ) {
-            Some(pairs) => pairs.into_iter().unzip(),
-            None => (Vec::new(), Vec::new()),
-          },
-          None => (
-            postings::bm25_exhaustive_masked(
-              kg,
-              bm25_tokens,
-              bm25_pool,
-              bm25_admit_all,
-              self.sketch.as_ref(),
-              mask,
-            ),
-            Vec::new(),
-          ),
-        },
+          allow_soft_fallback,
+        )
+      }) {
+        Some(pairs) => pairs.into_iter().unzip(),
         None => (
           postings::bm25_exhaustive_masked(
             kg,
@@ -13400,16 +13571,17 @@ impl Searcher {
     // `rm3_graph_prf`; running Pass 1 at `seed_pool` lets Block-Max WAND tighten `theta`
     // ~3× earlier instead of building a full top-100 heap only to discard it.
     let pass1_pool = if will_prf { 24.min(pool) } else { pool };
+    let pass1_starve_floor = (pass1_pool / 4).max(1);
     let (mut initial, mut initial_scores) =
-      run_bm25(abbrev_extra, &[], mask_bm25_doc, pass1_pool);
+      run_bm25(abbrev_extra, &[], mask_bm25_doc, pass1_pool, false);
     // Wave C1 — Vocabulary-Gap Fallback Dense-to-Sparse Neural Bridging (`ann.vocab.dense`):
-    // fires ONLY when BM25F Pass 1 actually hits a vocabulary gap (`initial.len() < pass1_pool / 4`)
+    // fires ONLY when BM25F Pass 1 actually hits a vocabulary gap (`initial.len() < pass1_starve_floor`)
     // on conceptual queries (`named.is_empty()`), guarded by the exact Fisher–Tippett–Gnedenko
     // extreme-value tail bound `√(2 ln N)` in `VocabDenseSidecar::expand_query` — rescuing OOV
     // paraphrases without polluting well-covered lexical queries or forcing extra pre-fill
     // encoder forward passes.
     let mut bridge_extra: Vec<(String, f32)> = Vec::new();
-    if initial.len() < pass1_pool / 4
+    if initial.len() < pass1_starve_floor
       && mask_bm25_doc.is_none()
       && named.is_empty()
       && !Self::vocab_bridge_disabled()
@@ -13424,12 +13596,31 @@ impl Searcher {
       if let Some(qv) = dense_query.or(bridge_qv_owned.as_deref()) {
         bridge_extra = vocab.expand_query(qv, bm25_tokens, postings);
         if !bridge_extra.is_empty() {
-          let (ids, scores) = run_bm25(abbrev_extra, &bridge_extra, None, pass1_pool);
+          let (ids, scores) = run_bm25(abbrev_extra, &bridge_extra, None, pass1_pool, false);
           if ids.len() > initial.len() {
             initial = ids;
             initial_scores = scores;
           }
         }
+      }
+    }
+    // Post-bridge starvation-gated soft-disjunction fallback: fires ONLY on warmed indexes
+    // (`self.sketch.is_some()`) when strict multi-concept BM25F (and optional `vocab_dense`
+    // bridging) STILL leaves `< pass1_starve_floor` hits on a conceptual query, rescuing
+    // single-concept lexical matches before RM3 PRF while preserving exact pre-heal <-> post-heal
+    // parity with `bm25_exhaustive_masked` on unwarmed generations (`heal_postings`).
+    let mut used_soft_fallback = false;
+    if initial.len() < pass1_starve_floor
+      && mask_bm25_doc.is_none()
+      && named.is_empty()
+      && self.postings.get().is_some()
+      && self.sketch.is_some()
+    {
+      let (ids, scores) = run_bm25(abbrev_extra, &bridge_extra, None, pass1_pool, true);
+      if ids.len() > initial.len() {
+        initial = ids;
+        initial_scores = scores;
+        used_soft_fallback = true;
       }
     }
     // Confidence-gated RM3 + 1-hop call-graph Pseudo-Relevance Feedback (Wave B1):
@@ -13450,13 +13641,25 @@ impl Searcher {
             combined_extra.push((tok, w));
           }
         }
-        let (ids, scores) = run_bm25(&combined_extra, &bridge_extra, mask_bm25_doc, pool);
+        let (ids, scores) = run_bm25(
+          &combined_extra,
+          &bridge_extra,
+          mask_bm25_doc,
+          pool,
+          used_soft_fallback,
+        );
         if !ids.is_empty() {
           initial = ids;
           initial_scores = scores;
         }
       } else if pass1_pool < pool {
-        let (ids, scores) = run_bm25(abbrev_extra, &bridge_extra, mask_bm25_doc, pool);
+        let (ids, scores) = run_bm25(
+          abbrev_extra,
+          &bridge_extra,
+          mask_bm25_doc,
+          pool,
+          used_soft_fallback,
+        );
         initial = ids;
         initial_scores = scores;
       }
@@ -14049,13 +14252,24 @@ impl Searcher {
 }
 
 /// Tie-break rank within exact / case-insensitive exact name ties: prefer primary code
-/// definitions (`Struct`/`Class`/`Trait`/`Interface`/`Function`/`Enum`, plus C99/C11
-/// callable function-like macros like `alloc_workqueue(...)`/`kzalloc(...)`) ahead of
-/// fields, variables, numeric `#define`s, or file/module wrappers.
+/// definitions (`Struct`/`Class`/`Trait`/`Interface`/`Function`/`Enum`, PascalCase code
+/// `Module`s like Ruby `module`/Elixir `defmodule`/OCaml `module`, plus C99/C11 callable
+/// function-like macros like `alloc_workqueue(...)`/`kzalloc(...)`) at rank `0`; lowercase
+/// code namespaces (`namespace parser`, `package foo`) sit at rank `1` alongside `Method`/
+/// `Constructor` so they never hijack rank `0` from PascalCase `class Parser`/`struct Foo`
+/// via `case_mismatch = 0 < 1`, while still ranking ahead of fields, variables, numeric
+/// `#define`s, `pub mod foo` stubs, or Markdown/file wrappers (`2`).
 #[inline]
 fn primary_kind_rank_view(view: &vorpal_kg::NodeView<'_>) -> u8 {
   if is_callable_macro(view) {
     return 0;
+  }
+  if is_code_module(view) {
+    return if view.name.chars().next().is_some_and(char::is_uppercase) {
+      0
+    } else {
+      1
+    };
   }
   primary_kind_rank(view.kind)
 }
@@ -14073,6 +14287,120 @@ fn primary_kind_rank(kind: vorpal_kg::SymbolKind) -> u8 {
     | SymbolKind::TypeAlias => 0,
     SymbolKind::Method | SymbolKind::Constructor | SymbolKind::Macro => 1,
     _ => 2,
+  }
+}
+
+/// 4-tier BM25F precision ladder preserving strict multi-concept matches ahead of 1-concept
+/// soft-disjunction fallback whenever `prefer_primary` is active:
+/// - `!prefer_primary`: runs `admit_all` directly with `allow_soft_fallback`.
+/// - `prefer_primary && !allow_soft_fallback`: strict primary -> if `< starve_floor`, strict all.
+/// - `prefer_primary && allow_soft_fallback`:
+///   1. strict primary; if `>= starve_floor`, return;
+///   2. strict all; if `>= starve_floor`, return (never dilute strict multi-concept hits);
+///   3. if `all_strict.len() > primary_strict.len()`, run `admit_all` with soft fallback so strict
+///      non-primary multi-concept hits are preserved while remaining slots fill with 1-concept hits
+///      ranked by `pf * kf`;
+///   4. else run `admit_primary` with soft fallback; if still `< starve_floor`, fall back to
+///      `admit_all` with soft fallback.
+#[allow(clippy::too_many_arguments)]
+fn bm25_precision_ladder(
+  postings: &postings::Postings,
+  bm25_tokens: &[String],
+  extra: &[(String, f32)],
+  bridge: &[(String, f32)],
+  bm25_pool: usize,
+  prefer_primary: bool,
+  admit_primary: impl Fn(u32) -> bool,
+  admit_all: impl Fn(u32) -> bool,
+  mask: Option<(u32, &[String])>,
+  sdm_ctx: Option<(&Kg, Option<&sketch::SketchSidecar>, bool)>,
+  bm25_params: postings::Bm25Params,
+  allow_soft_fallback: bool,
+) -> Option<Vec<(u64, f32)>> {
+  let starve_floor = (bm25_pool / 4).max(1);
+  if !prefer_primary {
+    return postings.bm25_ranked_with_bridge_scored_params_fallback(
+      bm25_tokens,
+      extra,
+      bridge,
+      bm25_pool,
+      admit_all,
+      mask,
+      sdm_ctx,
+      bm25_params,
+      allow_soft_fallback,
+    );
+  }
+  // Tier 1: strict primary.
+  let primary_strict = postings.bm25_ranked_with_bridge_scored_params_fallback(
+    bm25_tokens,
+    extra,
+    bridge,
+    bm25_pool,
+    &admit_primary,
+    mask,
+    sdm_ctx,
+    bm25_params,
+    false,
+  )?;
+  if primary_strict.len() >= starve_floor {
+    return Some(primary_strict);
+  }
+  // Tier 2: strict all (never trigger 1-concept fallback when strict multi-concept hits suffice).
+  let all_strict = postings.bm25_ranked_with_bridge_scored_params_fallback(
+    bm25_tokens,
+    extra,
+    bridge,
+    bm25_pool,
+    &admit_all,
+    mask,
+    sdm_ctx,
+    bm25_params,
+    false,
+  )?;
+  if !allow_soft_fallback || all_strict.len() >= starve_floor {
+    return Some(all_strict);
+  }
+  // Tiers 3 & 4: both strict primary and strict all are `< starve_floor`.
+  if all_strict.len() > primary_strict.len() {
+    postings.bm25_ranked_with_bridge_scored_params_fallback(
+      bm25_tokens,
+      extra,
+      bridge,
+      bm25_pool,
+      &admit_all,
+      mask,
+      sdm_ctx,
+      bm25_params,
+      true,
+    )
+  } else {
+    let primary_fb = postings.bm25_ranked_with_bridge_scored_params_fallback(
+      bm25_tokens,
+      extra,
+      bridge,
+      bm25_pool,
+      &admit_primary,
+      mask,
+      sdm_ctx,
+      bm25_params,
+      true,
+    )?;
+    if primary_fb.len() >= starve_floor {
+      Some(primary_fb)
+    } else {
+      postings.bm25_ranked_with_bridge_scored_params_fallback(
+        bm25_tokens,
+        extra,
+        bridge,
+        bm25_pool,
+        &admit_all,
+        mask,
+        sdm_ctx,
+        bm25_params,
+        true,
+      )
+    }
   }
 }
 
@@ -14484,7 +14812,9 @@ impl Searcher {
           }
           if let Some((_, id)) = owner {
             let entry = per_def.entry(id).or_insert((0, 0));
-            entry.0 |= 1u64 << t;
+            if t < 64 {
+              entry.0 |= 1u64 << t;
+            }
             entry.1 += 1;
           }
         }
@@ -17355,6 +17685,259 @@ pub fn detached_a(x: u32) -> u32 { x + 1 }
   }
 
   #[test]
+  fn code_module_kind_prior_promotes_real_modules_and_keeps_docs_and_stubs_demoted() {
+    use super::{is_code_module, kind_demotion_factor_view, primary_kind_rank_view};
+    use vorpal_kg::{NodeView, SymbolKind};
+
+    let mk = |name: &'static str, path: &'static str, signature: &'static str| NodeView {
+      kind: SymbolKind::Module,
+      name,
+      path,
+      signature,
+      content_hash: 0,
+      external_id: None,
+      exported: true,
+      span: (0, 0),
+    };
+
+    // PascalCase code modules/namespaces get full 1.0 prior and primary rank 0.
+    for view in [
+      mk(
+        "RequestForgeryProtection",
+        "actionpack/lib/action_controller/metal/request_forgery_protection.rb",
+        "module RequestForgeryProtection",
+      ),
+      mk("Phoenix.Router", "lib/phoenix/router.ex", "defmodule Phoenix.Router"),
+      mk("App\\Http", "src/Http/Kernel.php", "namespace App\\Http;"),
+      mk("MyApp.Services", "src/Services/Auth.cs", "namespace MyApp.Services;"),
+      mk("Foo::Bar", "lib/Foo/Bar.pm", "package Foo::Bar;"),
+    ] {
+      assert!(is_code_module(&view), "expected real code module for {}", view.name);
+      assert_eq!(kind_demotion_factor_view(&view), 1.0);
+      assert_eq!(primary_kind_rank_view(&view), 0);
+    }
+
+    // Lowercase C++ namespace gets full 1.0 prior (not demoted on conceptual queries)
+    // but rank 1 so it never beats PascalCase `class Parser` / `struct Foo` on exact ties.
+    let cpp_ns = mk("parser", "src/parser.hpp", "namespace parser");
+    assert!(is_code_module(&cpp_ns));
+    assert_eq!(kind_demotion_factor_view(&cpp_ns), 1.0);
+    assert_eq!(primary_kind_rank_view(&cpp_ns), 1);
+
+    // Real `rust-mod` emitted signatures (no `;` or `{`), JS/TS re-exports, Dockerfile FROM,
+    // Markdown headings, and `mod tests` stay demoted (0.55 / rank 2), never beating structs.
+    for view in [
+      mk("postings", "crates/index/src/lib.rs", "pub mod postings"),
+      mk("inner", "crates/index/src/lib.rs", "pub mod inner"),
+      mk("a", "src/index.ts", "export { a } from './foo'"),
+      mk("ubuntu:22.04", "Dockerfile", "FROM ubuntu:22.04"),
+      mk("Architecture", "docs/README.md", "## Architecture"),
+      mk("tests", "crates/index/src/lib.rs", "module tests"),
+      mk("test", "crates/index/src/lib.rs", "module test"),
+    ] {
+      assert!(!is_code_module(&view), "expected non-code/stub module for {}", view.name);
+      assert_eq!(kind_demotion_factor_view(&view), 0.55);
+      assert_eq!(primary_kind_rank_view(&view), 2);
+    }
+  }
+
+  #[test]
+  fn bm25_precision_ladder_preserves_strict_non_primary_hits_over_one_concept_fallback() {
+    use super::bm25_precision_ladder;
+    use std::collections::HashSet;
+    use std::fs;
+    use vorpal_kg::{KgWriter, NodeDef, SymbolKind};
+
+    let dir = std::env::temp_dir().join(format!(
+      "vorpal-bm25-ladder-{}-{}",
+      std::process::id(),
+      std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let mut w = KgWriter::new();
+    let def_file = |w: &mut KgWriter, path: &str| {
+      w.define(NodeDef {
+        kind: SymbolKind::File,
+        name: path,
+        entity_path: "",
+        path,
+        signature: "",
+        exported: true,
+        content_hash: 1,
+        span: (0, 100),
+      });
+    };
+    let def_sym = |w: &mut KgWriter, kind: SymbolKind, name: &str, path: &str| {
+      w.define(NodeDef {
+        kind,
+        name,
+        entity_path: name,
+        path,
+        signature: name,
+        exported: true,
+        content_hash: 1,
+        span: (0, 50),
+      })
+      .raw()
+    };
+    def_file(&mut w, "/repo/src/core.rs");
+    def_file(&mut w, "/repo/src/defs.rs");
+
+    let mut primary_ids: HashSet<u32> = HashSet::new();
+    // Background primary functions so `N_eff >= 200` (`rare_df_cap = floor(ln(N_eff)) <= 6`)
+    // and none of the test query tokens qualifies as a rare single-term literal.
+    for i in 0..120usize {
+      let id = def_sym(&mut w, SymbolKind::Function, &format!("background_op_{i}"), "/repo/src/core.rs");
+      primary_ids.insert(id as u32);
+    }
+
+    // Case 1 (`widget` + `sprocket`): 0 strict primary hits, 2 strict non-primary 2-concept hits,
+    // and 24+ 1-concept primary hits (24 for `widget` + 24 for `sprocket`).
+    let strict_np_a =
+      def_sym(&mut w, SymbolKind::Constant, "widget_sprocket_alpha", "/repo/src/defs.rs");
+    let strict_np_b =
+      def_sym(&mut w, SymbolKind::Constant, "widget_sprocket_beta", "/repo/src/defs.rs");
+    for i in 0..24usize {
+      let wid =
+        def_sym(&mut w, SymbolKind::Function, &format!("widget_helper_{i}"), "/repo/src/core.rs");
+      primary_ids.insert(wid as u32);
+      let sid = def_sym(
+        &mut w,
+        SymbolKind::Function,
+        &format!("sprocket_worker_{i}"),
+        "/repo/src/core.rs",
+      );
+      primary_ids.insert(sid as u32);
+    }
+
+    // Case 2 (`cobalt` + `quartz`): 0 strict primary hits, 6 (>= pool/4) strict non-primary
+    // 2-concept hits, and 24 1-concept primary hits.
+    let mut cobalt_quartz_np: HashSet<u64> = HashSet::new();
+    for i in 0..6usize {
+      let id = def_sym(
+        &mut w,
+        SymbolKind::Constant,
+        &format!("cobalt_quartz_flag_{i}"),
+        "/repo/src/defs.rs",
+      );
+      cobalt_quartz_np.insert(id);
+    }
+    for i in 0..24usize {
+      let cid =
+        def_sym(&mut w, SymbolKind::Function, &format!("cobalt_runner_{i}"), "/repo/src/core.rs");
+      primary_ids.insert(cid as u32);
+      let qid =
+        def_sym(&mut w, SymbolKind::Function, &format!("quartz_runner_{i}"), "/repo/src/core.rs");
+      primary_ids.insert(qid as u32);
+    }
+
+    // Case 3 (`amber` + `topaz`): 0 strict primary + 0 strict non-primary hits; 24 primary
+    // 1-concept hits + 4 non-primary 1-concept hits.
+    for i in 0..24usize {
+      let aid =
+        def_sym(&mut w, SymbolKind::Function, &format!("amber_handler_{i}"), "/repo/src/core.rs");
+      primary_ids.insert(aid as u32);
+      let tid =
+        def_sym(&mut w, SymbolKind::Function, &format!("topaz_handler_{i}"), "/repo/src/core.rs");
+      primary_ids.insert(tid as u32);
+    }
+    for i in 0..4usize {
+      def_sym(&mut w, SymbolKind::Constant, &format!("amber_const_{i}"), "/repo/src/defs.rs");
+    }
+
+    let kg = w.seal();
+    crate::postings::build_postings(&kg, &dir, 42, None).expect("build postings");
+    let postings = crate::postings::Postings::load(&dir).expect("load postings");
+    let admit_primary = |id: u32| primary_ids.contains(&id);
+    let admit_all = |_id: u32| true;
+    let sdm_ctx = Some((&kg, None, false));
+    let params = crate::postings::Bm25Params::default();
+    let pool = 24usize;
+
+    // 1. Strict 2-concept non-primary hits MUST be preserved (never erased by primary 1-concept).
+    let q1 = vec!["widget".to_string(), "sprocket".to_string()];
+    let hits1 = bm25_precision_ladder(
+      &postings,
+      &q1,
+      &[],
+      &[],
+      pool,
+      true,
+      admit_primary,
+      admit_all,
+      None,
+      sdm_ctx,
+      params,
+      true,
+    )
+    .expect("ladder runs");
+    assert_eq!(hits1.len(), pool, "remaining slots should fill with 1-concept hits");
+    let ids1: Vec<u64> = hits1.iter().map(|&(id, _)| id).collect();
+    assert!(
+      ids1.contains(&strict_np_a) && ids1.contains(&strict_np_b),
+      "both strict 2-concept non-primary hits must be preserved; got {ids1:?}"
+    );
+    assert!(
+      ids1[..2].contains(&strict_np_a) && ids1[..2].contains(&strict_np_b),
+      "strict 2-concept hits should outrank 1-concept fallback hits; top2={:?}",
+      &ids1[..2]
+    );
+
+    // 2. When strict non-primary hits already reach `starve_floor = 6`, never invoke 1-concept fallback.
+    let q2 = vec!["cobalt".to_string(), "quartz".to_string()];
+    let hits2 = bm25_precision_ladder(
+      &postings,
+      &q2,
+      &[],
+      &[],
+      pool,
+      true,
+      admit_primary,
+      admit_all,
+      None,
+      sdm_ctx,
+      params,
+      true,
+    )
+    .expect("ladder tier 2 runs");
+    let ids2: HashSet<u64> = hits2.iter().map(|&(id, _)| id).collect();
+    assert_eq!(
+      ids2, cobalt_quartz_np,
+      "tier 2 must return only the 6 strict 2-concept hits without diluting with 1-concept fallback"
+    );
+
+    // 3. When both strict primary and strict all are 0, prefer primary 1-concept hits first.
+    let q3 = vec!["amber".to_string(), "topaz".to_string()];
+    let hits3 = bm25_precision_ladder(
+      &postings,
+      &q3,
+      &[],
+      &[],
+      pool,
+      true,
+      admit_primary,
+      admit_all,
+      None,
+      sdm_ctx,
+      params,
+      true,
+    )
+    .expect("ladder tier 4 runs");
+    assert_eq!(hits3.len(), pool);
+    assert!(
+      hits3.iter().all(|&(id, _)| primary_ids.contains(&(id as u32))),
+      "tier 4 should prefer primary 1-concept hits when primary fallback clears starve_floor"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+  }
+
+  #[test]
   fn primary_bits_round_trips_and_rejects_stale_or_tampered() {
     use super::{PRIMARY_BITS_FILE, ensure_primary_bits, fs, load_primary_bits, stamp_of};
     use vorpal_kg::Kg;
@@ -17849,5 +18432,207 @@ pub fn detached_a(x: u32) -> u32 { x + 1 }
     );
 
     let _ = fs::remove_dir_all(&base);
+  }
+
+  #[test]
+  fn content_hash_probe_selection_is_edit_renumber_and_thread_invariant() {
+    use super::{smallest_eligible_by_content_hash, stable_node_probe_hash, stamp_of};
+    use vorpal_kg::{Kg, KgWriter, NodeDef, NodeId, SymbolKind};
+
+    let def_fn = |w: &mut KgWriter, path: &str, name: &str| {
+      w.define(NodeDef {
+        kind: SymbolKind::Function,
+        name,
+        entity_path: name,
+        path,
+        signature: name,
+        exported: true,
+        content_hash: 1,
+        span: (0, 32),
+      })
+    };
+
+    let mut base_specs: Vec<(String, String)> = Vec::new();
+    for i in 0..60usize {
+      let path = format!("/repo/src/mod_{}.rs", i % 3);
+      let name = format!("compute_domain_metric_{i:02}");
+      base_specs.push((path, name));
+    }
+
+    let mut wa = KgWriter::new();
+    for (p, n) in &base_specs {
+      def_fn(&mut wa, p, n);
+    }
+    let kg_a = wa.seal();
+
+    let extract_names = |kg: &Kg, rows: &[(u64, u64)]| -> Vec<(String, String)> {
+      rows
+        .iter()
+        .map(|&(_, id)| {
+          let v = kg.node(NodeId::new(id)).unwrap();
+          (
+            v.path.strip_prefix("/repo/").unwrap_or(v.path).to_string(),
+            v.name.to_string(),
+          )
+        })
+        .collect()
+    };
+
+    const SEED: u64 = 0xB25F_CA1B;
+    const KEEP: usize = 16;
+    let pick_a = smallest_eligible_by_content_hash(&kg_a, "/repo/", SEED, KEEP, |id| {
+      kg_a.node(NodeId::new(id)).is_some_and(|v| v.kind == SymbolKind::Function)
+    });
+    assert_eq!(pick_a.len(), KEEP);
+    let max_kept_hash = pick_a.last().unwrap().0;
+    let names_a = extract_names(&kg_a, &pick_a);
+
+    // Find unrelated prefix symbols whose content hashes sit strictly above `max_kept_hash`,
+    // then insert them FIRST into `kg_b` so every original symbol's `NodeId` shifts and
+    // `stamp_of(&kg_b) != stamp_of(&kg_a)`.
+    let mut wb_probe = KgWriter::new();
+    let mut extra_specs: Vec<(String, String)> = Vec::new();
+    let mut hash_buf = Vec::new();
+    for k in 0..100usize {
+      let p = format!("/repo/src/unrelated_edit_{k}.rs");
+      let n = format!("unrelated_helper_{k}");
+      let id = def_fn(&mut wb_probe, &p, &n);
+      let tmp = wb_probe.seal();
+      let h = stable_node_probe_hash(&tmp, "/repo/", id.raw(), SEED, &mut hash_buf);
+      wb_probe = KgWriter::new();
+      if h > max_kept_hash {
+        extra_specs.push((p, n));
+        if extra_specs.len() == 8 {
+          break;
+        }
+      }
+    }
+    assert_eq!(extra_specs.len(), 8);
+
+    let mut wb = KgWriter::new();
+    for (p, n) in &extra_specs {
+      def_fn(&mut wb, p, n);
+    }
+    for (p, n) in &base_specs {
+      def_fn(&mut wb, p, n);
+    }
+    let kg_b = wb.seal();
+    assert_ne!(stamp_of(&kg_a), stamp_of(&kg_b));
+    assert_ne!(kg_a.node_count(), kg_b.node_count());
+
+    let pick_b_1 = rayon::ThreadPoolBuilder::new()
+      .num_threads(1)
+      .build()
+      .unwrap()
+      .install(|| {
+        smallest_eligible_by_content_hash(&kg_b, "/repo/", SEED, KEEP, |id| {
+          kg_b.node(NodeId::new(id)).is_some_and(|v| v.kind == SymbolKind::Function)
+        })
+      });
+    let pick_b_4 = rayon::ThreadPoolBuilder::new()
+      .num_threads(4)
+      .build()
+      .unwrap()
+      .install(|| {
+        smallest_eligible_by_content_hash(&kg_b, "/repo/", SEED, KEEP, |id| {
+          kg_b.node(NodeId::new(id)).is_some_and(|v| v.kind == SymbolKind::Function)
+        })
+      });
+
+    assert_eq!(
+      pick_b_1, pick_b_4,
+      "content-hash probe selection must be identical across 1 vs 4 Rayon threads"
+    );
+    assert_eq!(
+      extract_names(&kg_b, &pick_b_1),
+      names_a,
+      "content-hash probe selection must survive unrelated edits, NodeId shifts, and stamp changes"
+    );
+  }
+
+  #[test]
+  fn sign_test_significant_rejects_coin_flips_and_accepts_p05_gains() {
+    use super::sign_test_significant;
+
+    assert!(!sign_test_significant(0, 0), "empty contested set must not be significant");
+    assert!(!sign_test_significant(51, 50), "51 vs 50 coin flip must be rejected");
+    assert!(!sign_test_significant(10, 10), "tie must be rejected");
+    assert!(!sign_test_significant(1, 10), "net loss must be rejected");
+    assert!(sign_test_significant(10, 1), "10 vs 1 (z = 9/sqrt(11) ≈ 2.71 > 1.96) must pass");
+    assert!(sign_test_significant(30, 12), "30 vs 12 (z = 18/sqrt(42) ≈ 2.78 > 1.96) must pass");
+  }
+
+  #[test]
+  fn bm25_called_target_sampling_keeps_hub_cutoff_filter() {
+    use super::{sample_bm25_called_targets, sketch, smallest_eligible_by_content_hash};
+    use std::collections::HashSet;
+    use vorpal_kg::{EdgeType, KgWriter, NodeDef, NodeId, SymbolKind};
+
+    let def_fn = |w: &mut KgWriter, path: &str, name: &str| {
+      w.define(NodeDef {
+        kind: SymbolKind::Function,
+        name,
+        entity_path: name,
+        path,
+        signature: name,
+        exported: true,
+        content_hash: 1,
+        span: (0, 32),
+      })
+    };
+
+    let mut w = KgWriter::new();
+    let hub_util = def_fn(&mut w, "/repo/mm/slab.c", "kfree");
+    let domain_api = def_fn(&mut w, "/repo/mm/slab.c", "slab_alloc_node");
+    let uncalled = def_fn(&mut w, "/repo/mm/slab.c", "standalone_entry");
+
+    // 80 primary callers all call `hub_util` (`in_deg = 80 > hub_cutoff = 64`), while 4 callers
+    // call `domain_api` (`1 <= in_deg = 4 <= hub_cutoff = 64`).
+    for i in 0..80usize {
+      let c = def_fn(&mut w, "/repo/mm/users.c", &format!("caller_site_{i:02}"));
+      w.add_edge(c, hub_util, EdgeType::CALLS);
+      if i < 4 {
+        w.add_edge(c, domain_api, EdgeType::CALLS);
+      }
+    }
+    let kg = w.seal();
+    let hub_cutoff = sketch::callee_hub_cutoff(kg.node_count());
+    assert!(kg.in_degree_referential(hub_util) > hub_cutoff);
+    assert!((1..=hub_cutoff).contains(&kg.in_degree_referential(domain_api)));
+
+    let is_primary = |id: u64| {
+      kg.node(NodeId::new(id))
+        .is_some_and(|v| v.kind == SymbolKind::Function)
+    };
+    let ordered =
+      smallest_eligible_by_content_hash(&kg, "/repo/", 0xB25F_CA1B, kg.node_count(), is_primary);
+    let mut seen_targets = HashSet::new();
+    let mut emitted = Vec::new();
+    sample_bm25_called_targets(
+      &kg,
+      "/repo/",
+      hub_cutoff,
+      &ordered,
+      is_primary,
+      &mut seen_targets,
+      |tid| {
+        emitted.push(tid);
+        true
+      },
+    );
+
+    assert!(
+      !emitted.contains(&(hub_util.raw() as u32)),
+      "ubiquitous utility (in_deg > hub_cutoff) must stay excluded: {emitted:?}"
+    );
+    assert_eq!(
+      emitted.iter().filter(|&&t| t == domain_api.raw() as u32).count(),
+      1,
+      "non-hub called API (1 <= in_deg <= hub_cutoff) must be admitted exactly once: {emitted:?}"
+    );
+    assert!(
+      !emitted.contains(&(uncalled.raw() as u32)),
+      "0-in-degree node must not be emitted by called-target pass: {emitted:?}"
+    );
   }
 }
