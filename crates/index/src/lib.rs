@@ -4073,17 +4073,27 @@ fn sample_bm25_called_targets(
 
 /// Warm-time per-corpus BM25F self-calibration (`ann.bm25.calib`, Wave 12):
 /// Tier-aware stamp for `ann.bm25.calib`: combines the KG node-segment stamp with the active
-/// semantic tier identity (`"lexical"` vs `"learned"` + learned `weights_hash`) so switching
-/// tiers on the same generation automatically recalibrates `semantic_weight` and
-/// `fusion_centrality`, while repeated warms of the same tier are instantaneous and identical.
-fn bm25_calib_stamp_parts(node_stamp: u64, tier_label: &str, weights_hash: Option<u128>) -> u64 {
-  let mut buf = Vec::with_capacity(32 + tier_label.len());
+/// semantic tier identity (`"lexical"` vs `"learned"` + learned `weights_hash` + `retrofit`
+/// label) so switching tiers or upgrading the learned retrofit geometry on the same generation
+/// automatically recalibrates `semantic_weight` and `fusion_centrality`, while `lexical`
+/// stamps stay untouched and repeated warms of the same tier are instantaneous and identical.
+fn bm25_calib_stamp_parts(
+  node_stamp: u64,
+  tier_label: &str,
+  weights_hash: Option<u128>,
+  retrofit: Option<&str>,
+) -> u64 {
+  let mut buf = Vec::with_capacity(48 + tier_label.len() + retrofit.map_or(0, str::len));
   buf.extend_from_slice(&node_stamp.to_le_bytes());
   buf.extend_from_slice(tier_label.as_bytes());
-  if tier_label != "lexical"
-    && let Some(wh) = weights_hash
-  {
-    buf.extend_from_slice(&wh.to_le_bytes());
+  if tier_label != "lexical" {
+    if let Some(wh) = weights_hash {
+      buf.extend_from_slice(&wh.to_le_bytes());
+    }
+    if let Some(retrofit_label) = retrofit {
+      buf.extend_from_slice(b":retrofit=");
+      buf.extend_from_slice(retrofit_label.as_bytes());
+    }
   }
   xxhash_rust::xxh3::xxh3_64_with_seed(&buf, 0xB25F_F051_0002)
 }
@@ -4094,12 +4104,15 @@ fn bm25_calib_stamp(
   record: Option<&PersistedTierRecord>,
 ) -> u64 {
   let tier_label = embedder.tier_label();
-  let wh = if matches!(embedder, ActiveEmbedder::Learned(_)) {
-    record.and_then(|r| r.weights_hash)
+  let (wh, retrofit) = if matches!(embedder, ActiveEmbedder::Learned(_)) {
+    (
+      record.and_then(|r| r.weights_hash),
+      record.map(|r| r.retrofit.as_str()),
+    )
   } else {
-    None
+    (None, None)
   };
-  bm25_calib_stamp_parts(node_stamp, tier_label, wh)
+  bm25_calib_stamp_parts(node_stamp, tier_label, wh, retrofit)
 }
 
 /// Warm-time per-corpus BM25F + multi-channel fusion self-calibration (`ann.bm25.calib`, v2):
@@ -4769,8 +4782,12 @@ fn ensure_bm25_calib_and_gate(index_dir: &Path, current_stamp: u64) -> Result<()
   if !stamp_ok {
     return Ok(());
   }
-  let expected_calib_stamp =
-    bm25_calib_stamp_parts(current_stamp, &record.tier, record.weights_hash);
+  let expected_calib_stamp = bm25_calib_stamp_parts(
+    current_stamp,
+    &record.tier,
+    record.weights_hash,
+    Some(record.retrofit.as_str()),
+  );
   let need_calib = postings::Bm25Calib::load(index_dir, expected_calib_stamp).is_none();
   let need_gate = record.bm25.is_none();
   if !need_calib && !need_gate {
@@ -6200,7 +6217,7 @@ enum RetrofitForm {
 impl RetrofitForm {
   fn label(self) -> &'static str {
     match self {
-      RetrofitForm::Identity => "identity",
+      RetrofitForm::Identity => "identity-unit",
       RetrofitForm::Functional => "functional",
     }
   }
@@ -6948,6 +6965,7 @@ fn build_ann(
       .as_ref()
       .is_some_and(|rows| rows.fill_refined_row(i, row))
     {
+      vorpal_ann::normalize(row);
       return;
     }
     NodeEmbedContext {
@@ -9466,7 +9484,7 @@ impl Searcher {
   ) -> Vec<u64> {
     let pool = (k * 4).max(50);
     let take = pool * 2 * if filter.has_facets_beyond_within() { 4 } else { 1 };
-    let query_vec = self.embedder.embed(query);
+    let query_vec = self.prepare_query(query).query_vec;
     let ranges = filter
       .within
       .as_ref()
@@ -9507,6 +9525,16 @@ struct PrimaryProfile {
 enum DenseQueryInput<'a> {
   Compute,
   Supplied(Option<&'a [f32]>),
+}
+
+/// Shared query tokenization, classical-IR expansion, and semantic query-vector preparation
+/// used by both `channel_lists_inner` and `live_semantic_pool` (one formula source).
+struct PreparedQuery {
+  query_tokens: Vec<String>,
+  content_tokens: Vec<String>,
+  bm25_base_extra: Vec<(String, f32)>,
+  initialism_variants: Vec<Vec<String>>,
+  query_vec: Vec<f32>,
 }
 
 type ChannelListsOut = Result<(Channels, Option<Vec<f32>>), Box<dyn Error>>;
@@ -12546,20 +12574,9 @@ impl Searcher {
     )
   }
 
-  #[allow(clippy::too_many_arguments)]
-  fn channel_lists_inner(
-    &self,
-    query: &str,
-    pool: usize,
-    filter: &SearchFilter,
-    want_bm25: bool,
-    supplied_pool: Option<Vec<u64>>,
-    dense_in: DenseQueryInput<'_>,
-    mask_bm25_doc: Option<(u32, &[String])>,
-  ) -> ChannelListsOut {
-    let kg = &self.kg;
-    let index_dir = self.generation_dir.as_path();
-    let compiled_filter = CompiledSearchFilter::compile(filter)?;
+  /// Tokenize, strip glue stopwords, run classical-IR query expansion, and embed `query`
+  /// through `self.embedder` — shared verbatim by `channel_lists_inner` and `live_semantic_pool`.
+  fn prepare_query(&self, query: &str) -> PreparedQuery {
     let query_tokens = tokenize(query);
     // Strip closed-class English grammatical glue words (`a`, `the`, `of`, `to`, `on`, `in`,
     // `with`, `from`, `into`, ...) for BM25F and weighted lexical query vectors ONLY when
@@ -12821,6 +12838,37 @@ impl Searcher {
       }
       _ => embedder.embed(query),
     };
+    PreparedQuery {
+      query_tokens,
+      content_tokens,
+      bm25_base_extra,
+      initialism_variants,
+      query_vec,
+    }
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  fn channel_lists_inner(
+    &self,
+    query: &str,
+    pool: usize,
+    filter: &SearchFilter,
+    want_bm25: bool,
+    supplied_pool: Option<Vec<u64>>,
+    dense_in: DenseQueryInput<'_>,
+    mask_bm25_doc: Option<(u32, &[String])>,
+  ) -> ChannelListsOut {
+    let kg = &self.kg;
+    let index_dir = self.generation_dir.as_path();
+    let compiled_filter = CompiledSearchFilter::compile(filter)?;
+    let embedder = &self.embedder;
+    let PreparedQuery {
+      query_tokens,
+      content_tokens,
+      bm25_base_extra,
+      initialism_variants,
+      query_vec,
+    } = self.prepare_query(query);
     // One root per HANDLE: every node vector this search computes strips the same canonical
     // tree prefix (see `embedding_root`), derived on the first query and reused by every
     // later one — the handle's generation is immutable, so the prefix is too.
@@ -12879,17 +12927,22 @@ impl Searcher {
   let prefer_primary = filter.is_empty() && !wants_non_code && primary_prof.needs_pre_filter;
   let take_exhaustive = take >= self.semantic_cutover;
   enum SemanticCandidates {
-    /// From an approximate tier (beam / overlay): the exact rerank below orders them.
+    /// From an approximate tier (beam / bounded code scan / overlay): the exact `f32` anchor
+    /// rerank below orders them — full (`usize::MAX`) sketch surfaces under `Learned` to
+    /// preserve sharp sibling precision over the unit-normalized retrofitted candidate pool,
+    /// and bounded `QUERY_SKETCH_CAP_BYTES` under `Lexical` for bit-identical lexical serving.
     Approx(Vec<u64>),
     /// From the exhaustive scan: already exactly scored, pre-filtered, and in the
     /// `(dist, id)` total order the rerank would produce — re-embedding them would
     /// re-derive byte-identical results, so the rerank is skipped.
     Exact(Vec<(u64, f32)>),
-    /// From the persisted code walk (LEARNED tier): complete over the admitted
-    /// population and ordered by the beam's own code-space distance
-    /// ([`AnnIndex::scan_codes`]) — full precision re-scores winners and bounded
-    /// pools, never n rows through the model. Distances (and the
-    /// [`POSITIVE_BOUNDARY`] trim they feed) are the same algebra at code precision.
+    /// From an unbounded / full-corpus persisted code walk (LEARNED tier, where
+    /// `pool >= kg.node_count() || scored.len() > 2048`, e.g. `report_multi` deep rung):
+    /// complete over the admitted population and ordered by the beam's own code-space
+    /// distance ([`AnnIndex::scan_codes`]) so full-corpus sweeps never re-embed `N` rows
+    /// through `ModelView`. Bounded `scan_codes` pools route to [`Self::Approx`] for exact
+    /// `f32` anchor reranking. Distances (and the [`POSITIVE_BOUNDARY`] trim they feed) are
+    /// the same algebra at code precision.
     Quantized(Vec<(u64, f32)>),
   }
   let run_semantic = || -> Result<(Vec<u64>, Vec<f32>), String> {
@@ -12987,12 +13040,16 @@ impl Searcher {
     // Under the LEARNED tier a full-population re-embed is unaffordable (the model
     // pools subwords per token — measured: calibration's scan probes alone cost 191 s
     // of a 405 s kernel warm), so exhaustive fetches walk the persisted i8 codes:
-    // the same distance the beam ranks by, complete over the admitted population,
-    // full precision returning for bounded pools and winners. `Searcher::open`
-    // guarantees a learned handle carries its ann tier, so the walk is available
-    // wherever it matters (flat tiers fall through — they exist only at sizes where
-    // the re-embed scan is cheap). The exact-only reference seam still re-embeds:
-    // it IS the full-precision truth, cost accepted.
+    // the same distance the beam ranks by, complete over the admitted population.
+    // Bounded `scan_codes` pools (`pool < kg.node_count() && scored.len() <= 2048`)
+    // route to `SemanticCandidates::Approx` for exact `f32` un-retrofitted anchor
+    // rerank, while unbounded / full-corpus sweeps (`pool >= kg.node_count() ||
+    // scored.len() > 2048`, e.g. `report_multi` deep rung) stay on
+    // `SemanticCandidates::Quantized` so full-corpus sweeps never re-embed `N` rows
+    // through `ModelView`. `Searcher::open` guarantees a learned handle carries its
+    // ann tier, so the walk is available wherever it matters (flat tiers fall through
+    // — they exist only at sizes where the re-embed scan is cheap). The exact-only
+    // reference seam still re-embeds: it IS the full-precision truth, cost accepted.
     let use_csls = matches!(&self.embedder, ActiveEmbedder::Learned(_)) && Self::csls_enabled();
     let sem_admit = |id: u64| {
       if !filter.is_empty() {
@@ -13013,7 +13070,11 @@ impl Searcher {
       }
       _ => None,
     };
+    const MAX_BOUNDED_SCAN_RERANK: usize = 2048;
     match quantized {
+      Some(scored) if pool < kg.node_count() && scored.len() <= MAX_BOUNDED_SCAN_RERANK => {
+        SemanticCandidates::Approx(scored.into_iter().map(|(id, _)| id).collect())
+      }
       Some(scored) => SemanticCandidates::Quantized(scored),
       None => {
         let mut ids = semantic_row_ids(kg);
@@ -13104,6 +13165,11 @@ impl Searcher {
       SemanticCandidates::Approx(ids) => {
         use rayon::prelude::*;
         const QUERY_SKETCH_CAP_BYTES: usize = 200;
+        let sketch_cap = if matches!(embedder, ActiveEmbedder::Learned(_)) {
+          usize::MAX
+        } else {
+          QUERY_SKETCH_CAP_BYTES
+        };
         let ann_ref = self.ann.as_ref();
         let dim = embedder.dim();
         let admitted: Vec<u64> = ids
@@ -13118,7 +13184,7 @@ impl Searcher {
             row,
             embed_root,
             self.sketch.as_ref(),
-            QUERY_SKETCH_CAP_BYTES,
+            sketch_cap,
             masked_id == Some(id),
           );
           let d2 = vorpal_ann::l2_sq(row, &query_vec);
@@ -18362,13 +18428,17 @@ pub fn detached_a(x: u32) -> u32 { x + 1 }
   fn bm25_calib_stamp_isolation_and_strict_word_start_body_channel() {
     use super::{Searcher, bm25_calib_stamp_parts, fs, trigrams};
     use vorpal_kg::NodeId;
-    // 1. Tier & weights-hash isolation for `ann.bm25.calib` stamps.
-    let s_lex = bm25_calib_stamp_parts(777, "lexical", None);
-    let s_lrn_a = bm25_calib_stamp_parts(777, "learned", Some(0xAA));
-    let s_lrn_b = bm25_calib_stamp_parts(777, "learned", Some(0xBB));
-    let s_lex_gen2 = bm25_calib_stamp_parts(778, "lexical", None);
-    assert_eq!(s_lex, bm25_calib_stamp_parts(777, "lexical", None));
+    // 1. Tier, weights-hash, and non-lexical retrofit isolation for `ann.bm25.calib` stamps.
+    let s_lex = bm25_calib_stamp_parts(777, "lexical", None, None);
+    let s_lex_ret = bm25_calib_stamp_parts(777, "lexical", None, Some("identity-unit"));
+    let s_lrn_a = bm25_calib_stamp_parts(777, "learned", Some(0xAA), Some("identity-unit"));
+    let s_lrn_a_old = bm25_calib_stamp_parts(777, "learned", Some(0xAA), Some("identity"));
+    let s_lrn_b = bm25_calib_stamp_parts(777, "learned", Some(0xBB), Some("identity-unit"));
+    let s_lex_gen2 = bm25_calib_stamp_parts(778, "lexical", None, None);
+    assert_eq!(s_lex, bm25_calib_stamp_parts(777, "lexical", None, None));
+    assert_eq!(s_lex, s_lex_ret, "lexical calibration stamps must ignore retrofit label");
     assert_ne!(s_lex, s_lrn_a, "lexical and learned tiers must not share calibration stamps");
+    assert_ne!(s_lrn_a, s_lrn_a_old, "distinct learned retrofit forms must recalibrate");
     assert_ne!(s_lrn_a, s_lrn_b, "distinct learned weights hashes must not share stamps");
     assert_ne!(s_lex, s_lex_gen2, "distinct generation stamps must not share stamps");
 
@@ -18634,5 +18704,520 @@ pub fn detached_a(x: u32) -> u32 { x + 1 }
       !emitted.contains(&(uncalled.raw() as u32)),
       "0-in-degree node must not be emitted by called-target pass: {emitted:?}"
     );
+  }
+
+  #[test]
+  fn build_ann_unit_normalizes_retrofitted_rows() {
+    use std::collections::HashMap;
+    use std::fs;
+    use vorpal_kg::Kg;
+
+    let base = std::env::temp_dir().join(format!("vorpal-retrofit-unit-norm-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let src = base.join("src");
+    let idx = base.join("idx");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(
+      src.join("graph.rs"),
+      r#"
+pub fn node_a() { node_b(); node_c(); }
+pub fn node_b() { node_c(); node_d(); }
+pub fn node_c() { node_d(); node_e(); }
+pub fn node_d() { node_e(); node_f(); }
+pub fn node_e() { node_f(); node_a(); }
+pub fn node_f() { node_a(); node_b(); }
+"#,
+    )
+    .unwrap();
+    unsafe { std::env::set_var("VORPAL_NO_AUTOWARM", "1") };
+    crate::build_index(&src, &idx).unwrap();
+    let kg = Kg::load(&vorpal_kg::resolve_index_dir(&idx)).unwrap();
+
+    let embedder = super::ActiveEmbedder::Lexical(vorpal_ann::LexicalEmbedder::default());
+    let dim = embedder.dim();
+    let sem_ids = super::semantic_row_ids(&kg);
+    let zero_q = vec![0.0f32; dim];
+    // Strictly sub-unit anchors (||v||^2 = 0.125) with shared positive coordinate 0 so
+    // retrofit relation weights stay strictly positive and every active row contracts below 1.0.
+    let embed = |id: u64, row: &mut [f32]| {
+      row.fill(0.0);
+      row[0] = 0.25;
+      row[((id as usize) % (dim - 1)) + 1] = 0.25;
+    };
+
+    for (tag, handoff) in [("f32", super::RefinedHandoff::F32), ("q8", super::RefinedHandoff::Q8)] {
+      let ann_out = base.join(format!("ann-out-{tag}"));
+      fs::create_dir_all(&ann_out).unwrap();
+      let mut retro = super::retrofit_active_rows_with_handoff(
+        &kg,
+        &ann_out.join("retrofit.scratch"),
+        dim,
+        embed,
+        Some(handoff),
+        None,
+      )
+      .unwrap();
+      assert!(
+        retro.refined.is_some(),
+        "{tag}: retrofit must produce refined active rows (non-vacuous test)"
+      );
+      let active_rows: Vec<usize> = retro
+        .active_of
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &slot)| (slot != u32::MAX).then_some(i))
+        .collect();
+      assert!(
+        active_rows.len() >= 4,
+        "{tag}: expected >= 4 active retrofitted rows, got {}",
+        active_rows.len()
+      );
+      let mut raw = vec![0.0f32; dim];
+      assert!(retro.fill_refined_row(active_rows[1], &mut raw));
+      let pre_norm_sq = vorpal_ann::l2_sq(&raw, &zero_q);
+      assert!(
+        pre_norm_sq > 0.01 && pre_norm_sq < 0.5,
+        "{tag}: refined row before build_ann normalization must be strictly sub-unit, got {pre_norm_sq}"
+      );
+
+      // Inject one explicit zero-vector active row on the F32 path so we also verify
+      // `vorpal_ann::normalize` keeps zero active rows finite at 0.0 (zero NaNs).
+      let zeroed_id = if handoff == super::RefinedHandoff::F32 {
+        let row_idx = active_rows[0];
+        let slot = retro.active_of[row_idx] as usize;
+        if let Some(super::RefinedBacking::F32 { region, .. }) = retro.refined.as_mut() {
+          let floats = bytemuck::try_cast_slice_mut::<u8, f32>(region.as_mut_bytes()).unwrap();
+          floats[slot * dim..(slot + 1) * dim].fill(0.0);
+        }
+        assert!(retro.fill_refined_row(row_idx, &mut raw));
+        assert!(raw.iter().all(|&v| v == 0.0));
+        Some(sem_ids[row_idx])
+      } else {
+        None
+      };
+
+      super::build_ann(
+        &kg,
+        &ann_out,
+        super::stamp_of(&kg),
+        &embedder,
+        Some(retro),
+        None,
+      )
+      .unwrap();
+
+      let ann = vorpal_ann::AnnIndex::load(&ann_out.join("ann.bin")).unwrap();
+      let dists = ann.search(&zero_q, ann.len());
+      assert!(!dists.is_empty());
+      let by_id: HashMap<u64, f32> = dists.iter().copied().collect();
+      for &row_idx in &active_rows {
+        let id = sem_ids[row_idx];
+        let d2 = *by_id.get(&id).expect("active row must be stored in ann.bin");
+        assert!(d2.is_finite(), "{tag}: row {id} distance must be finite, got {d2}");
+        if zeroed_id == Some(id) {
+          assert_eq!(d2, 0.0, "{tag}: zero-vector active row {id} must remain exact zero");
+        } else {
+          assert!(
+            (d2 - 1.0).abs() < 1e-4,
+            "{tag}: active retrofitted row {id} must have unit L2 norm (l2_sq to 0 == 1.0), got {d2}"
+          );
+        }
+      }
+      let unit_rows = dists.iter().filter(|&&(_, d2)| (d2 - 1.0).abs() < 1e-4).count();
+      let non_zero_rows = dists.iter().filter(|&&(_, d2)| d2 > 1e-6).count();
+      assert!(non_zero_rows >= active_rows.len() - usize::from(zeroed_id.is_some()));
+      assert_eq!(
+        unit_rows, non_zero_rows,
+        "{tag}: every non-zero stored row in ann.bin must have unit L2 norm, got {dists:?}"
+      );
+    }
+    let _ = fs::remove_dir_all(&base);
+  }
+
+  #[test]
+  fn learned_approx_rerank_uses_untruncated_anchor_and_prepare_query_parity() {
+    use std::collections::HashMap;
+    use std::fs;
+
+    let base = std::env::temp_dir().join(format!("vorpal-learned-anchor-rerank-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let src = base.join("src");
+    let out = base.join("index");
+    let lex_out = base.join("index-lexical");
+    fs::create_dir_all(&src).unwrap();
+    let families = ["socket", "parser", "mutex", "inode", "folio", "cipher"];
+    let roles = ["send", "recv", "open", "close", "poll", "flush", "init", "drop", "scan", "seal"];
+    for (index, family) in families.iter().enumerate() {
+      let mut content = format!("pub struct Vx{}State {{ pub count: u32 }}\n", family);
+      for (r_idx, role) in roles.iter().enumerate() {
+        let next_role = roles[(r_idx + 1) % roles.len()];
+        content.push_str(&format!(
+          "pub fn vx_{family}_{role}(vx_u{family}{role}: u32, vx_w{family}{role}: u32) -> u32 {{ vx_{family}_{next_role}(vx_u{family}{role}, vx_w{family}{role}) }}\n"
+        ));
+      }
+      fs::write(src.join(format!("f{index}.rs")), content).unwrap();
+    }
+    // Add 8 single-token long-named helpers plus one definition whose behavioral `raw_tail`
+    // exceeds 512 B with <= 12 tokens before byte 500 so distinguishing learned-vocab tokens
+    // ("cipher", "folio", "mutex", "inode") land past byte 256 AND inside the 16-token tail
+    // budget — guaranteeing reverting `usize::MAX` -> `200` on `Learned` (or changing `200`
+    // on `Lexical`) fails here.
+    let helper_tags = ["aaaa", "bbbb", "cccc", "dddd", "eeee", "ffff", "gggg", "hhhh"];
+    let mut longtail_src = String::new();
+    for (h, tag) in helper_tags.iter().enumerate() {
+      longtail_src.push_str(&format!(
+        "pub fn vxsubsystemdispatchpipelineauxiliarystagetransportdescriptor{tag}(x: u32) -> u32 {{ x + {h} }}\n"
+      ));
+    }
+    longtail_src.push_str(
+      "/// Dispatches socket transport work.\n\
+       pub fn vx_socket_longtail(input: u32) -> u32 {\n\
+         let mut acc = input;\n\
+         acc += vxsubsystemdispatchpipelineauxiliarystagetransportdescriptoraaaa(acc);\n\
+         acc += vxsubsystemdispatchpipelineauxiliarystagetransportdescriptorbbbb(acc);\n\
+         acc += vxsubsystemdispatchpipelineauxiliarystagetransportdescriptorcccc(acc);\n\
+         acc += vxsubsystemdispatchpipelineauxiliarystagetransportdescriptordddd(acc);\n\
+         acc += vxsubsystemdispatchpipelineauxiliarystagetransportdescriptoreeee(acc);\n\
+         acc += vxsubsystemdispatchpipelineauxiliarystagetransportdescriptorffff(acc);\n\
+         acc += vxsubsystemdispatchpipelineauxiliarystagetransportdescriptorgggg(acc);\n\
+         acc += vxsubsystemdispatchpipelineauxiliarystagetransportdescriptorhhhh(acc);\n\
+         let _t1 = \"cipher\";\n\
+         let _t2 = \"folio\";\n\
+         let _t3 = \"mutex\";\n\
+         let _t4 = \"inode\";\n\
+         acc\n\
+       }\n",
+    );
+    fs::write(src.join("longtail.rs"), longtail_src).unwrap();
+
+    unsafe { std::env::set_var("VORPAL_NO_AUTOWARM", "1") };
+    crate::build_index(&src, &out).unwrap();
+    crate::write_tier_selection(&out, crate::SemanticTier::Learned).unwrap();
+    crate::warm_ann(&out).unwrap();
+
+    let mut searcher = crate::Searcher::open(&out).unwrap();
+    assert!(matches!(searcher.embedder, super::ActiveEmbedder::Learned(_)));
+    assert_eq!(
+      super::persisted_tier_record(&out).unwrap().retrofit,
+      "identity-unit",
+      "learned tier must record bumped identity-unit retrofit label for upgrade freshness"
+    );
+
+    let longtail_id = (0..searcher.kg.node_count() as u64)
+      .find(|&id| {
+        searcher
+          .kg
+          .node(vorpal_kg::NodeId::new(id))
+          .is_some_and(|v| v.name == "vx_socket_longtail")
+      })
+      .expect("vx_socket_longtail node must exist");
+    let sk = searcher.sketch.as_ref().expect("sketch sidecar must load");
+    let lt_doc = sk.doc_sentence(longtail_id).trim();
+    let lt_full = sk.sketch(longtail_id).trim();
+    let lt_raw_tail = lt_full.strip_prefix(lt_doc).unwrap_or(lt_full).trim();
+    assert!(
+      lt_raw_tail.len() > 512,
+      "fixture must produce raw_tail > 512 B (got {} B): {lt_raw_tail:?}",
+      lt_raw_tail.len()
+    );
+    let cipher_off = lt_raw_tail
+      .find("cipher")
+      .expect("distinguishing token 'cipher' must appear in raw_tail");
+    assert!(
+      cipher_off > 256,
+      "distinguishing token 'cipher' must appear past byte 256 (got offset {cipher_off})"
+    );
+
+    // 1. `prepare_query` strips glue stopwords identically for live and persisted paths.
+    let pq_glue = searcher.prepare_query("the socket that recv");
+    let pq_clean = searcher.prepare_query("socket recv");
+    assert_eq!(
+      pq_glue.query_vec.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+      pq_clean.query_vec.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+      "prepare_query must strip glue stopwords identically for live and persisted search"
+    );
+
+    // 2. Normal bounded Learned `Approx` rerank (`take_exhaustive == false`) uses untruncated
+    //    `usize::MAX` anchor surfaces, NOT the 200 B cap.
+    let query = "socket cipher folio";
+    let filter = crate::SearchFilter::default();
+    let pool = 16usize;
+    assert!(
+      searcher.semantic_cutover > pool * 2,
+      "bounded Approx test requires semantic_cutover ({}) > pool*2 ({})",
+      searcher.semantic_cutover,
+      pool * 2
+    );
+    let (channels, _) = searcher
+      .channel_lists_inner(query, pool, &filter, false, None, super::DenseQueryInput::Supplied(None), None)
+      .unwrap();
+    assert!(!channels.semantic.is_empty());
+
+    let pq = searcher.prepare_query(query);
+    let embed_root = super::embedding_root(&searcher.kg);
+    let mut row_full = vec![0.0f32; searcher.embedder.dim()];
+    let mut row_cap200 = vec![0.0f32; searcher.embedder.dim()];
+    super::embed_node_with_sketch_cap(
+      &searcher.kg,
+      &searcher.embedder,
+      longtail_id,
+      &mut row_full,
+      &embed_root,
+      searcher.sketch.as_ref(),
+      usize::MAX,
+      false,
+    );
+    super::embed_node_with_sketch_cap(
+      &searcher.kg,
+      &searcher.embedder,
+      longtail_id,
+      &mut row_cap200,
+      &embed_root,
+      searcher.sketch.as_ref(),
+      200,
+      false,
+    );
+    let lt_d2_full = vorpal_ann::l2_sq(&row_full, &pq.query_vec);
+    let lt_d2_cap200 = vorpal_ann::l2_sq(&row_cap200, &pq.query_vec);
+    assert!(
+      (lt_d2_full - lt_d2_cap200).abs() > 1e-4,
+      "cap=200 ({lt_d2_cap200}) and cap=usize::MAX ({lt_d2_full}) must differ measurably on vx_socket_longtail"
+    );
+    let lt_pos = channels
+      .semantic
+      .iter()
+      .position(|&id| id == longtail_id)
+      .expect("vx_socket_longtail must appear in bounded semantic pool");
+    let lt_got = channels.semantic_dist2[lt_pos];
+    assert!(
+      (lt_got - lt_d2_full).abs() < 1e-5,
+      "Learned Approx rerank must use untruncated usize::MAX surface (got {lt_got}, full={lt_d2_full}, cap200={lt_d2_cap200})"
+    );
+    for (&id, &got_dist) in channels.semantic.iter().zip(&channels.semantic_dist2) {
+      super::embed_node_with_sketch_cap(
+        &searcher.kg,
+        &searcher.embedder,
+        id,
+        &mut row_full,
+        &embed_root,
+        searcher.sketch.as_ref(),
+        usize::MAX,
+        false,
+      );
+      let expected_d2 = vorpal_ann::l2_sq(&row_full, &pq.query_vec);
+      assert!(
+        (got_dist - expected_d2).abs() < 1e-5,
+        "id={id}: semantic_dist2={got_dist} must equal exact anchor d2={expected_d2}"
+      );
+    }
+
+    let kind_filter = crate::SearchFilter {
+      kind: Some("struct".to_string()),
+      ..Default::default()
+    };
+    let hits = searcher.records("socket recv", 10, &kind_filter).unwrap();
+    assert!(!hits.is_empty());
+    assert!(hits.iter().all(|h| h.node.kind == "Struct"));
+
+    // 3. Direct `live_semantic_pool` parity + Lexical `QUERY_SKETCH_CAP_BYTES = 200` bit-identity.
+    crate::build_index(&src, &lex_out).unwrap();
+    crate::warm_ann(&lex_out).unwrap();
+    let lex_searcher = crate::Searcher::open(&lex_out).unwrap();
+    assert!(matches!(lex_searcher.embedder, super::ActiveEmbedder::Lexical(_)));
+    let lex_dim = lex_searcher.embedder.dim();
+    let lex_root = super::embedding_root(&lex_searcher.kg);
+    let lex_longtail_id = (0..lex_searcher.kg.node_count() as u64)
+      .find(|&id| {
+        lex_searcher
+          .kg
+          .node(vorpal_kg::NodeId::new(id))
+          .is_some_and(|v| v.name == "vx_socket_longtail")
+      })
+      .unwrap();
+    assert!(lex_searcher.semantic_cutover > pool * 2);
+    let (lex_ch, _) = lex_searcher
+      .channel_lists_inner(query, pool, &filter, false, None, super::DenseQueryInput::Supplied(None), None)
+      .unwrap();
+    let lex_pq = lex_searcher.prepare_query(query);
+    let mut lex_full = vec![0.0f32; lex_dim];
+    let mut lex_cap200 = vec![0.0f32; lex_dim];
+    super::embed_node_with_sketch_cap(
+      &lex_searcher.kg,
+      &lex_searcher.embedder,
+      lex_longtail_id,
+      &mut lex_full,
+      &lex_root,
+      lex_searcher.sketch.as_ref(),
+      usize::MAX,
+      false,
+    );
+    super::embed_node_with_sketch_cap(
+      &lex_searcher.kg,
+      &lex_searcher.embedder,
+      lex_longtail_id,
+      &mut lex_cap200,
+      &lex_root,
+      lex_searcher.sketch.as_ref(),
+      200,
+      false,
+    );
+    let lex_d2_full = vorpal_ann::l2_sq(&lex_full, &lex_pq.query_vec);
+    let lex_d2_cap200 = vorpal_ann::l2_sq(&lex_cap200, &lex_pq.query_vec);
+    assert!(
+      (lex_d2_full - lex_d2_cap200).abs() > 1e-4,
+      "Lexical cap=200 ({lex_d2_cap200}) and cap=usize::MAX ({lex_d2_full}) must differ on vx_socket_longtail"
+    );
+    let lex_pos = lex_ch
+      .semantic
+      .iter()
+      .position(|&id| id == lex_longtail_id)
+      .expect("vx_socket_longtail must appear in Lexical bounded semantic pool");
+    assert!(
+      (lex_ch.semantic_dist2[lex_pos] - lex_d2_cap200).abs() < 1e-5,
+      "Lexical Approx rerank must keep QUERY_SKETCH_CAP_BYTES=200 (got {}, cap200={}, full={})",
+      lex_ch.semantic_dist2[lex_pos],
+      lex_d2_cap200,
+      lex_d2_full
+    );
+
+    // Build a quantized Vamana `ann.bin` over the Lexical generation so `LiveAnnTier::adopt`
+    // succeeds and we directly exercise `Searcher::live_semantic_pool` stopword parity.
+    let lex_gen = vorpal_kg::resolve_index_dir(&lex_out);
+    let lex_rows: Vec<(u64, Vec<f32>)> = super::semantic_row_ids(&lex_searcher.kg)
+      .into_iter()
+      .map(|id| {
+        let mut v = vec![0.0f32; lex_dim];
+        super::embed_node_with_sketch(
+          &lex_searcher.kg,
+          &lex_searcher.embedder,
+          id,
+          &mut v,
+          &lex_root,
+          lex_searcher.sketch.as_ref(),
+        );
+        (id, v)
+      })
+      .collect();
+    let lex_vamana = vorpal_ann::AnnIndex::build(lex_dim, lex_rows, Some(vorpal_ann::AnnConfig::Vamana))
+      .with_base_stamp(super::stamp_of(&lex_searcher.kg));
+    lex_vamana.save(&lex_gen.join("ann.bin")).unwrap();
+    let live_tier = super::live_ann::LiveAnnTier::adopt(&lex_gen, &lex_searcher.kg)
+      .expect("quantized Vamana lexical tier must adopt cleanly");
+    assert_ne!(
+      lex_searcher.embedder.embed("the socket that recv"),
+      lex_searcher.embedder.embed("socket recv"),
+      "raw embedder.embed must differ on glue stopwords (non-vacuous live_semantic_pool check)"
+    );
+    let live_glue = lex_searcher.live_semantic_pool(&live_tier, "the socket that recv", 10, &filter);
+    let live_clean = lex_searcher.live_semantic_pool(&live_tier, "socket recv", 10, &filter);
+    assert!(!live_clean.is_empty());
+    assert_eq!(
+      live_glue, live_clean,
+      "live_semantic_pool must match prepare_query stopword stripping identically"
+    );
+
+    // 4. Verify `take_exhaustive` bounded (`pool < node_count`) vs full-corpus (`pool >= node_count`)
+    //    handling on a quantized Learned Vamana tier: negate stored Vamana rows so code-space
+    //    distances differ sharply from exact `f32` anchor `l2_sq`.
+    let lrn_dim = searcher.embedder.dim();
+    let negated_rows: Vec<(u64, Vec<f32>)> = super::semantic_row_ids(&searcher.kg)
+      .into_iter()
+      .map(|id| {
+        let mut v = vec![0.0f32; lrn_dim];
+        super::embed_node_with_sketch_cap(
+          &searcher.kg,
+          &searcher.embedder,
+          id,
+          &mut v,
+          &embed_root,
+          searcher.sketch.as_ref(),
+          usize::MAX,
+          false,
+        );
+        for x in &mut v {
+          *x = -*x;
+        }
+        (id, v)
+      })
+      .collect();
+    let negated_vamana = vorpal_ann::AnnIndex::build(lrn_dim, negated_rows, Some(vorpal_ann::AnnConfig::Vamana))
+      .with_base_stamp(searcher.stamp);
+    let expected_quant: HashMap<u64, f32> = negated_vamana
+      .scan_codes(&pq.query_vec, searcher.kg.node_count() * 2, |_| true)
+      .expect("Vamana tier must support scan_codes")
+      .into_iter()
+      .collect();
+    searcher.ann = Some(negated_vamana);
+    searcher.semantic_cutover = 1; // force `take_exhaustive == true`
+
+    // 4a. Bounded `take_exhaustive` (`pool < node_count` and `scored.len() <= 2048`) ->
+    //     routes to `SemanticCandidates::Approx` and re-embeds exact `f32` anchor distances.
+    let (bounded_ex, _) = searcher
+      .channel_lists_inner(query, 8, &filter, false, None, super::DenseQueryInput::Supplied(None), None)
+      .unwrap();
+    assert!(!bounded_ex.semantic.is_empty());
+    for (&id, &got_dist) in bounded_ex.semantic.iter().zip(&bounded_ex.semantic_dist2) {
+      super::embed_node_with_sketch_cap(
+        &searcher.kg,
+        &searcher.embedder,
+        id,
+        &mut row_full,
+        &embed_root,
+        searcher.sketch.as_ref(),
+        usize::MAX,
+        false,
+      );
+      let exact_d2 = vorpal_ann::l2_sq(&row_full, &pq.query_vec);
+      assert!(
+        (got_dist - exact_d2).abs() < 1e-5,
+        "bounded take_exhaustive id={id} must route to Approx exact anchor rerank (got {got_dist}, exact={exact_d2})"
+      );
+    }
+
+    // 4b. Unbounded / full-corpus `take_exhaustive` (`pool >= node_count`, e.g. `report_multi`
+    //     deep rung) -> stays on `SemanticCandidates::Quantized`, returning code-space distances
+    //     without re-embedding `N` rows through `ModelView`.
+    let (full_ex, _) = searcher
+      .channel_lists_inner(
+        query,
+        searcher.kg.node_count(),
+        &filter,
+        false,
+        None,
+        super::DenseQueryInput::Supplied(None),
+        None,
+      )
+      .unwrap();
+    assert!(!full_ex.semantic.is_empty());
+    let mut saw_quant_diff_from_anchor = false;
+    for (&id, &got_dist) in full_ex.semantic.iter().zip(&full_ex.semantic_dist2) {
+      let quant_d2 = *expected_quant
+        .get(&id)
+        .expect("full-corpus quantized hit must come from scan_codes");
+      assert!(
+        (got_dist - quant_d2).abs() < 1e-6,
+        "full-corpus take_exhaustive id={id} must stay on Quantized code distance (got {got_dist}, scan_codes={quant_d2})"
+      );
+      super::embed_node_with_sketch_cap(
+        &searcher.kg,
+        &searcher.embedder,
+        id,
+        &mut row_full,
+        &embed_root,
+        searcher.sketch.as_ref(),
+        usize::MAX,
+        false,
+      );
+      let exact_d2 = vorpal_ann::l2_sq(&row_full, &pq.query_vec);
+      if (got_dist - exact_d2).abs() > 0.05 {
+        saw_quant_diff_from_anchor = true;
+      }
+    }
+    assert!(
+      saw_quant_diff_from_anchor,
+      "negated Vamana fixture must distinguish Quantized code-space distance from re-embedded anchor distance"
+    );
+
+    let _ = fs::remove_dir_all(&base);
   }
 }

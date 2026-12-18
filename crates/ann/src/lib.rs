@@ -50,11 +50,11 @@ pub fn l2_sq(a: &[f32], b: &[f32]) -> f32 {
   kernels::l2_sq(a, b)
 }
 
-/// L2-normalize in place (no-op for the zero vector). Same fixed-tree kernel
-/// discipline — embedding bytes are part of persisted tiers.
-pub(crate) fn normalize(v: &mut [f32]) {
+/// L2-normalize in place (no-op for the zero vector or non-finite overflow). Same fixed-tree
+/// kernel discipline — embedding bytes are part of persisted tiers.
+pub fn normalize(v: &mut [f32]) {
   let norm = kernels::sum_sq(v).sqrt();
-  if norm > 0.0 {
+  if norm > 0.0 && norm.is_finite() {
     for x in v.iter_mut() {
       *x /= norm;
     }
@@ -90,5 +90,38 @@ impl Rng {
 pub(crate) fn trace(label: &str) {
   if std::env::var_os("VORPAL_PHASE_TRACE").is_some() {
     eprintln!("[ann] {label}");
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::normalize;
+
+  #[test]
+  fn normalize_handles_zero_normal_overflow_and_infinite_inputs() {
+    let mut zero = [0.0f32; 4];
+    normalize(&mut zero);
+    assert_eq!(zero, [0.0; 4]);
+
+    let mut normal = [3.0f32, 4.0, 0.0, 0.0];
+    normalize(&mut normal);
+    assert!((normal[0] - 0.6).abs() < 1e-6);
+    assert!((normal[1] - 0.8).abs() < 1e-6);
+    assert_eq!(normal[2], 0.0);
+    assert_eq!(normal[3], 0.0);
+
+    let mut overflow = [f32::MAX, f32::MAX, 1.0, 0.0];
+    let overflow_before = overflow;
+    normalize(&mut overflow);
+    assert_eq!(overflow, overflow_before);
+    assert!(overflow.iter().all(|x| !x.is_nan()));
+
+    let mut infinite = [f32::INFINITY, 1.0, -2.0, 0.0];
+    normalize(&mut infinite);
+    assert!(infinite[0].is_infinite() && infinite[0].is_sign_positive());
+    assert_eq!(infinite[1], 1.0);
+    assert_eq!(infinite[2], -2.0);
+    assert_eq!(infinite[3], 0.0);
+    assert!(infinite.iter().all(|x| !x.is_nan()));
   }
 }
