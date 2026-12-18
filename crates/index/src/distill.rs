@@ -84,7 +84,7 @@ type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 pub(crate) const DISTILL_FILE: &str = "ann.distill";
 pub(crate) const DISTILL_RECORD_FILE: &str = "ann.distill.json";
 const MAGIC: &[u8; 4] = b"VDSL";
-pub(crate) const VERSION: u32 = 6;
+pub(crate) const VERSION: u32 = 7;
 /// Fixed header: magic(4) + version(4) + stamp(8) + base_coverage(8) + n(8) + dim(4) + pad(4).
 const HEADER_BYTES: usize = 40;
 /// Neural vocabulary bridge sidecar (`ann.vocab.dense`, Wave C1): persists the quantized
@@ -364,10 +364,11 @@ fn for_each_definition_field_token(
   if crate::is_non_code_doc_path(view.path) {
     return;
   }
-  for_each_token(view.name, tok_buf, |tok| emit(0, tok));
+  let name = crate::node_display_name(view.kind, view.name, embed_root);
+  for_each_token(name, tok_buf, |tok| emit(0, tok));
   for_each_token(view.signature, tok_buf, |tok| emit(1, tok));
-  let rel = view.path.strip_prefix(embed_root).unwrap_or(view.path);
-  let basename = rel.rsplit('/').next().unwrap_or(rel);
+  let rel = crate::rel_path(view.path, embed_root);
+  let basename = rel.rsplit(['/', '\\']).next().unwrap_or(rel);
   if let Some(dir) = crate::meaningful_parent_dir(rel) {
     for_each_token(dir, tok_buf, |tok| emit(1, tok));
   }
@@ -377,7 +378,7 @@ fn for_each_definition_field_token(
     for_each_token(parent, tok_buf, |tok| emit(1, tok));
   }
   if let Some(table) = abbrev {
-    for_each_token(view.name, tok_buf, |tok| {
+    for_each_token(name, tok_buf, |tok| {
       if let Some(phrase) = table.expand_identifier_token(tok) {
         for word in phrase {
           emit(1, word.as_str());

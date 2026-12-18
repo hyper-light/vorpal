@@ -1866,7 +1866,7 @@ mod commit_text_tests {
     let foreign_owner = git_shim(
       &scratch.0,
       "git-foreign-owner",
-      "GIT_TEST_ASSUME_DIFFERENT_OWNER=1 exec git \"$@\"",
+      "unset GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT; GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TEST_ASSUME_DIFFERENT_OWNER=1 exec git \"$@\"",
     );
     let refused = Command::new(&foreign_owner)
       .arg("-C")
@@ -1977,7 +1977,13 @@ mod commit_text_tests {
     }
 
     // 2. Unreadable (chmod 000) .git directory at repo root while src is repo/src
-    {
+    //    (skip under uid 0 / root containers where DAC_OVERRIDE bypasses mode 000)
+    let is_root = Command::new("id")
+      .arg("-u")
+      .output()
+      .ok()
+      .is_some_and(|out| out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "0");
+    if !is_root {
       let repo = scratch.0.join("chmod0");
       let sub = repo.join("src");
       std::fs::create_dir_all(&sub).unwrap();

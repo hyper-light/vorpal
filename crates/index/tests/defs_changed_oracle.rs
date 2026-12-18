@@ -141,7 +141,7 @@ fn defs_changed_session_equals_scratch_for_the_closure() {
     &interner,
     &prior_kg,
     &prior_map,
-    &vorpal_ingest::Resolver::new(),
+    &vorpal_ingest::Resolver::with_root(&tree_root),
     &fetch,
     &[(edited, &fresh_kg)],
     &dirty,

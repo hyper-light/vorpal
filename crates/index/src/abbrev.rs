@@ -20,7 +20,7 @@
 //!    definition names, plus git commit subjects against modified definitions.
 //!
 //! Layout (`abbrev.bin`, little-endian, deterministic, atomic tmp+rename, `xxh3_128` trailer):
-//!   `[VABR][version u32 = 4][stamp u64][entry_count u32][bridge_count u32]`
+//!   `[VABR][version u32 = 5][stamp u64][entry_count u32][bridge_count u32]`
 //!   `entry_count × { count u32, abbr_len u16, abbr bytes, phrase_words u8, (w_len u16, w bytes)... }`
 //!   `bridge_count × { weight_q1000 u16, prose_len u16, prose bytes, ident_len u16, ident bytes }`
 //!   `[xxh3_128 trailer: 16 bytes]`
@@ -38,7 +38,7 @@ use vorpal_kg::{Kg, NodeId, NodeView, SymbolKind};
 use crate::sketch::{FastMap, FastSet, SketchSidecar, for_each_token};
 
 const MAGIC: &[u8; 4] = b"VABR";
-pub(crate) const VERSION: u32 = 4;
+pub(crate) const VERSION: u32 = 5;
 const FILE_NAME: &str = "abbrev.bin";
 const HEADER_BYTES: usize = 24;
 const TRAILER_BYTES: usize = 16;
@@ -623,8 +623,9 @@ impl AbbrevTable {
     // Pass 2: mine parenthetical Schwartz-Hearst definitions (from `sketch` + project `.rst`
     // docs), parallel identifier ↔ multi-word doc-phrase alignments, AND PMI-gated single-word
     // prefix abbreviations (`dict ↔ dictionary`, `alloc ↔ allocate`, `str ↔ string`).
+    let embed_root = crate::embedding_root(kg);
     let mut candidates = sketch.map_or_else(Candidates::default, |sk| mine_candidates(kg, sk, &stats, ranges));
-    for (abbr, phrase, all_caps) in rst_parenthetical_defs(&crate::embedding_root(kg)) {
+    for (abbr, phrase, all_caps) in rst_parenthetical_defs(&embed_root) {
       if let Some(key) = Tok::pack(&abbr) {
         let entry = candidates.paren.entry((key, phrase)).or_insert((0, false));
         entry.0 = entry.0.saturating_add(1);
@@ -647,7 +648,7 @@ impl AbbrevTable {
             &owned_pairs
           }
         };
-        mine_bridges(kg, sk, stats.documented_nodes, pairs, ranges)
+        mine_bridges(kg, sk, &embed_root, stats.documented_nodes, pairs, ranges)
       }
       _ => Vec::new(),
     };
@@ -1272,7 +1273,12 @@ fn is_bridge_ident(t: &str) -> bool {
 
 /// The prose a primary, non-demoted definition contributes to PMI bridging: its doc sentence
 /// when that has ≥ 10 words, else its behaviour sketch; `None` when there is none.
-fn bridge_text<'s>(sk: &'s SketchSidecar, id: u64, view: &NodeView<'_>) -> Option<&'s str> {
+fn bridge_text<'s>(
+  sk: &'s SketchSidecar,
+  id: u64,
+  view: &NodeView<'_>,
+  embed_root: &str,
+) -> Option<&'s str> {
   let is_primary = matches!(
     view.kind,
     SymbolKind::Function
@@ -1283,7 +1289,7 @@ fn bridge_text<'s>(sk: &'s SketchSidecar, id: u64, view: &NodeView<'_>) -> Optio
       | SymbolKind::Enum
       | SymbolKind::Interface
   ) || crate::is_callable_macro(view);
-  if !is_primary || crate::is_demoted_code_path(view.path) {
+  if !is_primary || crate::is_demoted_code_path(crate::rel_path(view.path, embed_root)) {
     return None;
   }
   let doc = sk.doc_sentence(id);
@@ -1391,6 +1397,7 @@ fn merge_co_counts(mut earlier: CoCounts, mut later: CoCounts) -> CoCounts {
 fn mine_bridges(
   kg: &Kg,
   sk: &SketchSidecar,
+  embed_root: &str,
   documented_nodes: u64,
   commit_pairs: &[(String, String)],
   ranges: NodeRanges,
@@ -1406,7 +1413,7 @@ fn mine_bridges(
       let Some(view) = kg.node(NodeId::new(id)) else {
         return;
       };
-      let Some(text) = bridge_text(sk, id, &view) else {
+      let Some(text) = bridge_text(sk, id, &view, embed_root) else {
         return;
       };
       acc.nodes += 1;
@@ -1447,7 +1454,7 @@ fn mine_bridges(
       let Some(view) = kg.node(NodeId::new(id)) else {
         return;
       };
-      let Some(text) = bridge_text(sk, id, &view) else {
+      let Some(text) = bridge_text(sk, id, &view, embed_root) else {
         return;
       };
       s.idents.clear();
@@ -1480,7 +1487,7 @@ fn mine_bridges(
           }
         }
       });
-      let file_h = xxhash_rust::xxh3::xxh3_64(view.path.as_bytes());
+      let file_h = xxhash_rust::xxh3::xxh3_64(crate::rel_path(view.path, embed_root).as_bytes());
       for &p in &s.prose {
         for &i in &s.idents {
           co.entry((p, i))
@@ -2104,7 +2111,7 @@ mod tests {
             | SymbolKind::Enum
             | SymbolKind::Interface
         ) || crate::is_callable_macro(&view);
-        if !is_primary || crate::is_demoted_code_path(view.path) {
+        if !is_primary || crate::is_demoted_code_path(crate::rel_path(view.path, &root)) {
           continue;
         }
         let doc = sk.doc_sentence(id);
@@ -2155,7 +2162,7 @@ mod tests {
             | SymbolKind::Enum
             | SymbolKind::Interface
         ) || crate::is_callable_macro(&view);
-        if !is_primary || crate::is_demoted_code_path(view.path) {
+        if !is_primary || crate::is_demoted_code_path(crate::rel_path(view.path, &root)) {
           continue;
         }
         let doc = sk.doc_sentence(id);
@@ -2201,7 +2208,7 @@ mod tests {
             }
           }
         }
-        let file_h = xxhash_rust::xxh3::xxh3_64(view.path.as_bytes());
+        let file_h = xxhash_rust::xxh3::xxh3_64(crate::rel_path(view.path, &root).as_bytes());
         for p in &p_list {
           for id_tok in &i_list {
             let entry = co_counts

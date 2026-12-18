@@ -73,6 +73,12 @@ impl MappedStore {
     self.mmap.advise(memmap2::Advice::WillNeed)
   }
 
+  /// Stage the whole mapping into RAM ahead of a scan (`MADV_WILLNEED` is Unix-only; no-op elsewhere).
+  #[cfg(not(unix))]
+  pub fn advise_willneed(&self) -> io::Result<()> {
+    Ok(())
+  }
+
   /// Drop the mapping's resident pages behind a streaming cursor (`MADV_DONTNEED`).
   #[cfg(unix)]
   pub fn advise_dontneed(&self) -> io::Result<()> {
@@ -83,6 +89,12 @@ impl MappedStore {
         .mmap
         .unchecked_advise(memmap2::UncheckedAdvice::DontNeed)
     }
+  }
+
+  /// Drop the mapping's resident pages behind a streaming cursor (`MADV_DONTNEED` is Unix-only; no-op elsewhere).
+  #[cfg(not(unix))]
+  pub fn advise_dontneed(&self) -> io::Result<()> {
+    Ok(())
   }
 }
 
@@ -322,11 +334,8 @@ mod tests {
     )
     .unwrap();
     assert_eq!(store.as_bytes(), b"vorpal segment payload");
-    #[cfg(unix)]
-    {
-      store.advise_willneed().unwrap();
-      store.advise_dontneed().unwrap();
-    }
+    store.advise_willneed().unwrap();
+    store.advise_dontneed().unwrap();
     let _ = std::fs::remove_file(&path);
   }
 

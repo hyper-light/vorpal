@@ -547,6 +547,7 @@ pub fn dead_records_page(
     || filter.path_prefix.is_some()
     || filter.path_suffix.is_some()
     || active_scope.is_some();
+  let embed_root = filter.exclude_tests.then(|| crate::embedding_root(kg));
   let node_count = kg.node_count() as u64;
   let kind_tags = kg.kind_tag_lookup();
   let candidates: Vec<u64> = (0..node_count)
@@ -575,7 +576,10 @@ pub fn dead_records_page(
       if filter.exported_only && !view.exported {
         return false;
       }
-      if filter.exclude_tests && crate::path_class(view.path) == crate::PathClass::Test {
+      if filter.exclude_tests
+        && crate::path_class(crate::rel_path(view.path, embed_root.as_deref().unwrap_or("")))
+          == crate::PathClass::Test
+      {
         return false;
       }
       if let Some(scope) = active_scope {

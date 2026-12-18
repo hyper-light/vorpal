@@ -233,9 +233,12 @@ const PINNED_BASELINES: &[(Class, usize, u32)] = &[
   // 2026-12-03 (H12b-v3): postings v10 + sketch v9 + starvation-gated soft-disjunction
   // BM25F precision ladder + code-module containers lifted Paraphrase from (0, 8) to (2, 23)
   // (2/3 recall@5!) and SparseName from (2, 41) to (2, 50).
+  // 2026-12-18 (checkout-path invariance): postings v11 + sketch v10 + abbrev v5 stripped
+  // `embed_root` from `File.name` and all path classifiers, eliminating temp-dir `avgdl[0]`
+  // inflation and lifting Conjunctive from (2, 75) to (2, 100) identically across OS paths.
   (Class::Paraphrase, 2, 23),
   (Class::SparseName, 2, 50),
-  (Class::Conjunctive, 2, 75),
+  (Class::Conjunctive, 2, 100),
 ];
 
 /// Score one ranking (names in rank order) against the labels: (all-relevant-in-top-k,

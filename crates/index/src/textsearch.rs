@@ -166,11 +166,15 @@ pub fn text_search(
     }
     _ => None,
   };
+  let embed_root = q.exclude_tests.then(|| crate::embedding_root(kg));
   let scan_run = |run: &crate::annfiles::FileRun, check_verdict: bool, buf: &mut Vec<u8>| -> Option<Outcome> {
       if !lang_ok(&run.path) {
         return None;
       }
-      if q.exclude_tests && crate::path_class(&run.path) == crate::PathClass::Test {
+      if q.exclude_tests
+        && crate::path_class(crate::rel_path(&run.path, embed_root.as_deref().unwrap_or("")))
+          == crate::PathClass::Test
+      {
         return None;
       }
       if let Some(prefix) = q.prefix
@@ -323,7 +327,9 @@ pub fn text_search(
           .iter()
           .filter(|run| {
             lang_ok(&run.path)
-              && (!q.exclude_tests || crate::path_class(&run.path) != crate::PathClass::Test)
+              && (!q.exclude_tests
+                || crate::path_class(crate::rel_path(&run.path, embed_root.as_deref().unwrap_or("")))
+                  != crate::PathClass::Test)
               && q.prefix.is_none_or(|p| crate::path_matches_prefix_segment(&run.path, p))
               && q.within.is_none_or(|scope| scope.admits(&run.path))
           })
@@ -422,6 +428,7 @@ fn symbol_scoped(
     show_ids: false,
   };
   let nodes = crate::resolve_target(kg, &target).map_err(|err| err.to_string())?;
+  let embed_root = q.exclude_tests.then(|| crate::embedding_root(kg));
   // (path, start, end, name, kind) per definition, grouped by path in id order.
   let mut spans: Vec<(String, u32, u32, String, String)> = Vec::new();
   for id in nodes {
@@ -429,7 +436,10 @@ fn symbol_scoped(
     if view.kind == vorpal_kg::SymbolKind::File || view.span.1 <= view.span.0 {
       continue;
     }
-    if q.exclude_tests && crate::path_class(view.path) == crate::PathClass::Test {
+    if q.exclude_tests
+      && crate::path_class(crate::rel_path(view.path, embed_root.as_deref().unwrap_or("")))
+        == crate::PathClass::Test
+    {
       continue;
     }
     if q

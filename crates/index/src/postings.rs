@@ -19,8 +19,8 @@
 //!      `W(B) = |B|·max(B) - Σ(B)` by ≥ 50% (zero arbitrary score cutoffs, zero recursion),
 //!      preserving **100% bit-identical** BM25F ranking vs exhaustive!
 //!
-//! Layout (`postings.bin` v10, little-endian, deterministic, atomic tmp+rename):
-//!   `[VPST][version u32 = 10][stamp u64][node_count u64][doc_count u64]`
+//! Layout (`postings.bin` v11, little-endian, deterministic, atomic tmp+rename):
+//!   `[VPST][version u32 = 11][stamp u64][node_count u64][doc_count u64]`
 //!   `[avgdl_0 f64][avgdl_1 f64][avgdl_2 f64][token_count u64]`
 //!   `doc_lengths_bp: node_count × [u8; 4]` (lengths indexed by `bp_id`)
 //!   `bp_run_count: u64`, `bp_runs: bp_run_count × { orig_start u32, len u32 }` (RLE bijection `bp_id → orig_node_id`)
@@ -42,7 +42,7 @@ use vorpal_kg::{EdgeType, Kg, NodeId, SymbolKind};
 use crate::sketch::{FastMap, FastSet, SketchSidecar, for_each_token, is_test_path};
 
 const MAGIC: &[u8; 4] = b"VPST";
-const VERSION: u32 = 10;
+pub(crate) const VERSION: u32 = 11;
 /// Leading control byte prefixing index-time canonical English stems in `postings.bin`
 /// (`"\x01allocat"`, `"\x01interrupt"`, `"\x01pag"`, `"\x01request"`). Guarantees zero
 /// collision with raw identifier/prose tokens (`candidates()`, `doc_freq()`, holdout probes).
@@ -51,7 +51,7 @@ const STEM_PREFIX: char = '\x01';
 const MAX_CONCEPT_GROUPS: usize = 16;
 const HEADER_BYTES: usize = 104;
 /// Byte width of one little-endian serialized token directory record (`str_off: u64`, `df: u32`,
-/// `max_tf_score: f32`, `block_start: u32`, `block_count: u32`) in `postings.bin` v10.
+/// `max_tf_score: f32`, `block_start: u32`, `block_count: u32`) in `postings.bin` v11.
 const TOKEN_META_BYTES: usize = 24;
 /// Byte width of one little-endian serialized [`BlockMeta`] record in `postings.bin`.
 const BLOCK_META_BYTES: usize = 20;
@@ -113,11 +113,11 @@ const MAX_CALLER_ANCHOR_TOKENS: usize = 6;
 /// Maximum incoming non-test callers inspected when computing consensus caller anchor text.
 const MAX_CALLER_ANCHOR_SCAN: usize = 64;
 
-/// Warm-time per-corpus BM25F + fusion self-calibration sidecar (`ann.bm25.calib`, v2):
+/// Warm-time per-corpus BM25F + fusion self-calibration sidecar (`ann.bm25.calib`, v3):
 /// learns `(w_anchor, centrality_lambda)` for BM25F and `(semantic_weight, fusion_centrality)`
 /// for multi-channel RRF fusion strictly from corpus-intrinsic zero-leakage probes (masked
 /// doc-holdout + name-subset) with independent held-out validation gates.
-pub(crate) const BM25_CALIB_VERSION: u32 = 2;
+pub(crate) const BM25_CALIB_VERSION: u32 = 3;
 const BM25_CALIB_MAGIC: &[u8; 4] = b"VBM2";
 pub(crate) const BM25_CALIB_FILE: &str = "ann.bm25.calib";
 const BM25_CALIB_BYTES: usize = 60;
@@ -1228,7 +1228,8 @@ fn for_each_node_field_token<'kg>(
   let mut lens = [0usize; 4];
 
   if matches!(kind, SymbolKind::File | SymbolKind::Import) {
-    let name = kg.node_name(node)?;
+    let raw_name = kg.node_name(node)?;
+    let name = crate::node_display_name(kind, raw_name, embed_root);
     let path = kg.node_path(node)?;
     for_each_token(name, &mut scratch.tok_buf, |tok| {
       lens[0] += 1;
@@ -1246,12 +1247,13 @@ fn for_each_node_field_token<'kg>(
       emit(0, tok);
     });
     let sk = sketch.map(|s| s.sketch(id)).unwrap_or("");
-    let anchor = consensus_caller_tokens_weighted(kg, id, &view, &scratch.name_toks, hub_cutoff);
+    let anchor =
+      consensus_caller_tokens_weighted(kg, id, &view, &scratch.name_toks, hub_cutoff, embed_root);
     if sk.is_empty() && anchor.is_empty() {
       return Some((view.path, [lens[0].min(u8::MAX as usize) as u8, 0, 0, 0]));
     }
-    let rel_path = view.path.strip_prefix(embed_root).unwrap_or(view.path);
-    let basename = rel_path.rsplit('/').next().unwrap_or(rel_path);
+    let rel_path = crate::rel_path(view.path, embed_root);
+    let basename = rel_path.rsplit(['/', '\\']).next().unwrap_or(rel_path);
     for_each_token(basename, &mut scratch.tok_buf, |tok| {
       lens[1] += 1;
       emit(1, tok);
@@ -1323,7 +1325,7 @@ fn for_each_node_field_token<'kg>(
           let out_deg = kg.out_degree(src);
           if out_deg <= MAX_TEST_CALLER_OUT_DEGREE
             && let Some(cpath) = kg.node_path(src)
-            && is_test_path(cpath)
+            && is_test_path(crate::rel_path(cpath, embed_root))
             && let Some(ckind) = kg.node_kind(src)
             && !matches!(ckind, SymbolKind::File | SymbolKind::Import)
             && let Some(cname) = kg.node_name(src)
@@ -1354,8 +1356,8 @@ fn for_each_node_field_token<'kg>(
       }
     }
   }
-  let rel_path = view.path.strip_prefix(embed_root).unwrap_or(view.path);
-  let basename = rel_path.rsplit('/').next().unwrap_or(rel_path);
+  let rel_path = crate::rel_path(view.path, embed_root);
+  let basename = rel_path.rsplit(['/', '\\']).next().unwrap_or(rel_path);
   for_each_token(basename, &mut scratch.tok_buf, |tok| {
     lens[1] += 1;
     emit(1, tok);
@@ -1403,7 +1405,9 @@ fn for_each_node_field_token<'kg>(
 
   // Field 3: support-weighted consensus incoming-caller anchor text (Brin & Page 1998;
   // Craswell et al. 2001).
-  for (tok, tf) in consensus_caller_tokens_weighted(kg, id, &view, &scratch.name_toks, hub_cutoff) {
+  for (tok, tf) in
+    consensus_caller_tokens_weighted(kg, id, &view, &scratch.name_toks, hub_cutoff, embed_root)
+  {
     for _ in 0..tf {
       lens[3] += 1;
       emit(3, &tok);
@@ -1440,11 +1444,13 @@ pub(crate) fn consensus_caller_tokens_weighted(
   view: &vorpal_kg::NodeView<'_>,
   name_toks: &[String],
   hub_cutoff: usize,
+  embed_root: &str,
 ) -> Vec<(String, u8)> {
   if kg.edge_count() == 0 || crate::kind_demotion_factor_view(view) < 0.85 {
     return Vec::new();
   }
-  let direct = consensus_caller_tokens_for_node(kg, id, name_toks, hub_cutoff, EdgeType::CALLS);
+  let direct =
+    consensus_caller_tokens_for_node(kg, id, name_toks, hub_cutoff, EdgeType::CALLS, embed_root);
   if !direct.is_empty() {
     return direct;
   }
@@ -1468,8 +1474,14 @@ pub(crate) fn consensus_caller_tokens_weighted(
         }
       }
       if let Some((_, sib_id)) = best_sib {
-        let sib_toks =
-          consensus_caller_tokens_for_node(kg, sib_id, name_toks, hub_cutoff, EdgeType::CALLS);
+        let sib_toks = consensus_caller_tokens_for_node(
+          kg,
+          sib_id,
+          name_toks,
+          hub_cutoff,
+          EdgeType::CALLS,
+          embed_root,
+        );
         if !sib_toks.is_empty() {
           return sib_toks;
         }
@@ -1477,7 +1489,14 @@ pub(crate) fn consensus_caller_tokens_weighted(
     }
   }
   if view.kind == SymbolKind::Function {
-    return consensus_caller_tokens_for_node(kg, id, name_toks, hub_cutoff, EdgeType::REFERENCES);
+    return consensus_caller_tokens_for_node(
+      kg,
+      id,
+      name_toks,
+      hub_cutoff,
+      EdgeType::REFERENCES,
+      embed_root,
+    );
   }
   Vec::new()
 }
@@ -1488,6 +1507,7 @@ fn consensus_caller_tokens_for_node(
   name_toks: &[String],
   hub_cutoff: usize,
   edge_kind: EdgeType,
+  embed_root: &str,
 ) -> Vec<(String, u8)> {
   let graph = kg.graph();
   let node_u32 = id as u32;
@@ -1529,10 +1549,11 @@ fn consensus_caller_tokens_for_node(
     let Some(cv) = kg.node(caller) else {
       continue;
     };
+    let crel = crate::rel_path(cv.path, embed_root);
     if matches!(cv.kind, SymbolKind::File | SymbolKind::Import)
       || cv.name.is_empty()
-      || is_test_path(cv.path)
-      || crate::is_demoted_code_path(cv.path)
+      || is_test_path(crel)
+      || crate::is_demoted_code_path(crel)
     {
       continue;
     }
@@ -1541,7 +1562,7 @@ fn consensus_caller_tokens_for_node(
     if is_tight {
       tight_callers += 1;
     }
-    let file_h = xxhash_rust::xxh3::xxh3_64(cv.path.as_bytes());
+    let file_h = xxhash_rust::xxh3::xxh3_64(crel.as_bytes());
     seen_toks.clear();
     for tok in tokenize(cv.name) {
       if tok.len() < 3
@@ -1604,8 +1625,9 @@ pub(crate) fn consensus_caller_tokens(
   view: &vorpal_kg::NodeView<'_>,
   name_toks: &[String],
   hub_cutoff: usize,
+  embed_root: &str,
 ) -> Vec<String> {
-  consensus_caller_tokens_weighted(kg, id, view, name_toks, hub_cutoff)
+  consensus_caller_tokens_weighted(kg, id, view, name_toks, hub_cutoff, embed_root)
     .into_iter()
     .map(|(tok, _)| tok)
     .collect()
@@ -1945,7 +1967,7 @@ impl BlockMeta {
   }
 }
 
-/// Build and atomically persist the v10 BP + SIMD-BP16 + VBMW 4-field posting index for `kg`
+/// Build and atomically persist the v11 BP + SIMD-BP16 + VBMW 4-field posting index for `kg`
 /// into `dir`, stamped with `base_stamp` using streaming sharded parallel passes (100%
 /// byte-identical across thread counts).
 pub fn build_postings(
@@ -2729,7 +2751,7 @@ fn write_postings_from_shards(
   Ok(())
 }
 
-/// The corpus-level statistics a hand-built v10 postings fixture carries beside its lists.
+/// The corpus-level statistics a hand-built v11 postings fixture carries beside its lists.
 #[cfg(test)]
 struct V5Corpus<'a> {
   node_count: usize,
@@ -3106,7 +3128,7 @@ impl<'a> BmwCursor<'a> {
   }
 }
 
-/// A loaded v10 zero-copy mmap BP + adaptive SIMD-BP16 + VBMW BM25F posting index.
+/// A loaded v11 zero-copy mmap BP + adaptive SIMD-BP16 + VBMW BM25F posting index.
 /// `lengths`, `bp_starts`, `orig_starts`, `token_meta`, `token_strings`, `blocks`, and
 /// `payload` ALL stay zero-copy inside `store` — O(1) open (`~0.03 ms`, zero per-token
 /// heap allocations, eliminating ~50–80 MiB permanent RSS and ~25 ms warm / ~250 ms cold
@@ -3128,7 +3150,7 @@ pub struct Postings {
   /// Participating docs (nodes with ≥1 token in any field) — BM25F's N.
   doc_count: u64,
   /// Exact corpus definition count (nodes with non-empty context/sketch/anchor fields),
-  /// persisted in the v10 header so open never touches cold `lengths_bp` pages.
+  /// persisted in the v11 header so open never touches cold `lengths_bp` pages.
   eff_doc_count: u64,
   /// Mean non-empty field lengths `[avgdl_0, avgdl_1, avgdl_2, avgdl_3]`, cast once from f64.
   avgdl: [f32; 4],
@@ -3239,7 +3261,7 @@ impl Postings {
     None
   }
 
-  /// Zero-copy O(1) mmap load of `dir`'s posting index if present, v10, and structurally sound.
+  /// Zero-copy O(1) mmap load of `dir`'s posting index if present, v11, and structurally sound.
   /// `None` is always safe: callers fall back to exhaustive scans.
   pub fn load(dir: &Path) -> Option<Postings> {
     let path = dir.join("postings.bin");
@@ -3453,6 +3475,12 @@ impl Postings {
   /// Total participating documents (BM25F's `N`).
   pub fn doc_count(&self) -> u64 {
     self.doc_count
+  }
+
+  /// Mean non-empty field lengths `[avgdl_0, avgdl_1, avgdl_2, avgdl_3]`.
+  #[cfg(test)]
+  pub(crate) fn avgdl(&self) -> [f32; 4] {
+    self.avgdl
   }
 
   /// Document frequency of `token` in the posting index (0 if absent).
@@ -4402,7 +4430,8 @@ impl Postings {
           out.push((id, score, 0, 0.0, 0.0));
           continue;
         };
-        let name_toks = tokenize(view.name);
+        let embed_root = self.embed_root.as_str();
+        let name_toks = tokenize(crate::node_display_name(view.kind, view.name, embed_root));
         let is_masked = mask_doc.is_some_and(|(mid, _)| mid == id);
         let doc_toks = if is_masked {
           Vec::new()
@@ -4487,9 +4516,9 @@ impl Postings {
             score *= 1.0 + 0.18 * (hits * inv_n);
           }
         }
-        let pf = crate::path_demotion_factor(wants_tests, view.path);
+        let pf = crate::path_demotion_factor(wants_tests, crate::rel_path(view.path, embed_root));
         let base_kf = crate::kind_demotion_factor_view(&view);
-        let kf = if crate::is_shadowed_header_stub(kg, &view) {
+        let kf = if crate::is_shadowed_header_stub(kg, &view, embed_root) {
           base_kf * 0.78
         } else {
           base_kf
@@ -4497,7 +4526,7 @@ impl Postings {
         let pfkf = pf * kf;
         score *= pfkf;
         let (deg, centrality) = if has_edges {
-          crate::effective_centrality(kg, id_u64, &view)
+          crate::effective_centrality(kg, id_u64, &view, embed_root)
         } else {
           (0, 0.0f32)
         };
@@ -5208,7 +5237,7 @@ mod tests {
     for id in 0..node_count as u64 {
       let node = NodeId::new(id);
       let Some(view) = kg.node(node) else { continue };
-      let f0 = tokenize(view.name);
+      let f0 = tokenize(crate::node_display_name(view.kind, view.name, embed_root.as_str()));
       let expand_anchor = |weighted: Vec<(String, u8)>| -> Vec<String> {
         let mut out = Vec::new();
         for (tok, tf) in weighted {
@@ -5222,12 +5251,19 @@ mod tests {
         (Vec::new(), Vec::new(), Vec::new())
       } else if view.kind == SymbolKind::Macro {
         let sk = sketch.map(|s| s.sketch(id)).unwrap_or("");
-        let f3 = expand_anchor(consensus_caller_tokens_weighted(kg, id, &view, &f0, hub_cutoff));
+        let f3 = expand_anchor(consensus_caller_tokens_weighted(
+          kg,
+          id,
+          &view,
+          &f0,
+          hub_cutoff,
+          embed_root.as_str(),
+        ));
         if sk.is_empty() && f3.is_empty() {
           (Vec::new(), Vec::new(), Vec::new())
         } else {
-          let rel = view.path.strip_prefix(embed_root.as_str()).unwrap_or(view.path);
-          let mut f1 = tokenize(rel.rsplit('/').next().unwrap_or(rel));
+          let rel = crate::rel_path(view.path, embed_root.as_str());
+          let mut f1 = tokenize(rel.rsplit(['/', '\\']).next().unwrap_or(rel));
           if let Some(dir) = crate::meaningful_parent_dir(rel) {
             f1.extend(tokenize(dir));
           }
@@ -5240,8 +5276,8 @@ mod tests {
         for c in enclosing_container_names(kg, node) {
           f1.extend(tokenize(&c));
         }
-        let rel = view.path.strip_prefix(embed_root.as_str()).unwrap_or(view.path);
-        f1.extend(tokenize(rel.rsplit('/').next().unwrap_or(rel)));
+        let rel = crate::rel_path(view.path, embed_root.as_str());
+        f1.extend(tokenize(rel.rsplit(['/', '\\']).next().unwrap_or(rel)));
         if let Some(dir) = crate::meaningful_parent_dir(rel) {
           f1.extend(tokenize(dir));
         }
@@ -5266,7 +5302,7 @@ mod tests {
           if matches!(cv.kind, SymbolKind::File | SymbolKind::Import) || cv.name.is_empty() {
             continue;
           }
-          if is_test_path(cv.path) {
+          if is_test_path(crate::rel_path(cv.path, embed_root.as_str())) {
             callers.push((out_deg, caller.raw(), cv.name.to_string()));
           }
         }
@@ -5283,7 +5319,14 @@ mod tests {
         for cname in emitted {
           f2.extend(tokenize(&cname));
         }
-        let f3 = expand_anchor(consensus_caller_tokens_weighted(kg, id, &view, &f0, hub_cutoff));
+        let f3 = expand_anchor(consensus_caller_tokens_weighted(
+          kg,
+          id,
+          &view,
+          &f0,
+          hub_cutoff,
+          embed_root.as_str(),
+        ));
         (f1, f2, f3)
       };
       let lens = [
@@ -6026,7 +6069,8 @@ mod tests {
 
     // 4 calling files -> support tf = 3 (`1 + (files>=2) + (files>=4)`).
     let tv = kg.node(target).unwrap();
-    let helper_toks = consensus_caller_tokens_weighted(&kg, target.raw(), &tv, &tokenize(tv.name), 100);
+    let helper_toks =
+      consensus_caller_tokens_weighted(&kg, target.raw(), &tv, &tokenize(tv.name), 100, "");
     assert_eq!(
       helper_toks.iter().find(|(t, _)| t == "reclaim").map(|&(_, tf)| tf),
       Some(3),
@@ -6036,7 +6080,8 @@ mod tests {
     // Exported sibling `arch_fence` in `arch/fence.c` with 0 direct CALLS inherits from its
     // 2-file-called header sibling (`tf = 2`).
     let sv = kg.node(sibling_impl).unwrap();
-    let sib_toks = consensus_caller_tokens_weighted(&kg, sibling_impl.raw(), &sv, &tokenize(sv.name), 100);
+    let sib_toks =
+      consensus_caller_tokens_weighted(&kg, sibling_impl.raw(), &sv, &tokenize(sv.name), 100, "");
     assert_eq!(
       sib_toks.iter().find(|(t, _)| t == "barrier").map(|&(_, tf)| tf),
       Some(2),
@@ -6045,7 +6090,8 @@ mod tests {
 
     // Indirect-dispatch Function (`call_deg == 0`) recovers incoming REFERENCES registrant tokens.
     let rv = kg.node(reaper).unwrap();
-    let reaper_toks = consensus_caller_tokens_weighted(&kg, reaper.raw(), &rv, &tokenize(rv.name), 100);
+    let reaper_toks =
+      consensus_caller_tokens_weighted(&kg, reaper.raw(), &rv, &tokenize(rv.name), 100, "");
     assert_eq!(
       reaper_toks.iter().find(|(t, _)| t == "daemon").map(|&(_, tf)| tf),
       Some(3),
@@ -6054,7 +6100,8 @@ mod tests {
 
     // Struct with incoming REFERENCES must NOT inherit foreign reference tokens.
     let stv = kg.node(state).unwrap();
-    let state_toks = consensus_caller_tokens_weighted(&kg, state.raw(), &stv, &tokenize(stv.name), 100);
+    let state_toks =
+      consensus_caller_tokens_weighted(&kg, state.raw(), &stv, &tokenize(stv.name), 100, "");
     assert!(
       state_toks.is_empty(),
       "Struct must NOT inherit REFERENCES tokens: {state_toks:?}"

@@ -14,7 +14,7 @@
 //!    quoted string literals inside the definition's bounded source span (first 4 KiB).
 //!
 //! Layout (`sketch.bin`, little-endian, deterministic, atomic tmp+rename):
-//!   `[VSKT][version u32 = 9][stamp u64][node_count u64]`
+//!   `[VSKT][version u32 = 10][stamp u64][node_count u64]`
 //!   `doc_offsets: (node_count + 1) × u32`
 //!   `sketch_offsets: (node_count + 1) × u32`
 //!   `doc_blob: u8 × doc_offsets[node_count]`
@@ -117,7 +117,7 @@ pub(crate) fn for_each_token(text: &str, _scratch: &mut String, emit: impl FnMut
 }
 
 const MAGIC: &[u8; 4] = b"VSKT";
-pub(crate) const VERSION: u32 = 9;
+pub(crate) const VERSION: u32 = 10;
 const FILE_NAME: &str = "sketch.bin";
 const HEADER_BYTES: usize = 24;
 
@@ -178,7 +178,7 @@ fn ends_with_ascii_ci(haystack: &str, suffix: &str) -> bool {
 /// Whether `path` looks like a test file across common repository layouts (zero allocation).
 pub(crate) fn is_test_path(path: &str) -> bool {
   let mut last = path;
-  for seg in path.split('/') {
+  for seg in path.split(['/', '\\']) {
     last = seg;
     if seg.eq_ignore_ascii_case("test")
       || seg.eq_ignore_ascii_case("tests")
@@ -2272,6 +2272,7 @@ fn caller_anchor_tokens(
   kind: SymbolKind,
   self_name: &str,
   hub_cutoff: usize,
+  embed_root: &str,
 ) -> Vec<String> {
   let is_code_mod =
     kind == SymbolKind::Module && kg.node(id).is_some_and(|v| crate::is_code_module(&v));
@@ -2324,7 +2325,7 @@ fn caller_anchor_tokens(
             && !matches!(view.kind, SymbolKind::File | SymbolKind::Import)
             && !view.name.is_empty()
             && view.name != self_name
-            && !crate::is_demoted_code_path(view.path)
+            && !crate::is_demoted_code_path(crate::rel_path(view.path, embed_root))
             && bounded_in_degree(ref_in_deg, caller) <= hub_cutoff
           {
             sampled_total += 1;
@@ -2443,6 +2444,7 @@ fn non_hub_type_refs(
   self_name: &str,
   signature: &str,
   hub_cutoff: usize,
+  embed_root: &str,
 ) -> Vec<String> {
   let graph = kg.graph();
   let node_u32 = id.raw() as u32;
@@ -2475,7 +2477,7 @@ fn non_hub_type_refs(
       || view.name == self_name
       || (prio == 1 && !signature.is_empty() && signature.contains(view.name))
       || matches!(view.kind, SymbolKind::File | SymbolKind::Import)
-      || crate::is_demoted_code_path(view.path)
+      || crate::is_demoted_code_path(crate::rel_path(view.path, embed_root))
     {
       continue;
     }
@@ -2879,7 +2881,7 @@ struct ExternalDocs {
 
 impl ExternalDocs {
   fn lookup(&self, rel_path: &str, sym: &str) -> Option<&str> {
-    let basename = rel_path.rsplit('/').next().unwrap_or(rel_path);
+    let basename = rel_path.rsplit(['/', '\\']).next().unwrap_or(rel_path);
     let stem = basename
       .rsplit_once('.')
       .map_or(basename, |(s, _)| s)
@@ -3021,7 +3023,7 @@ fn collect_external_docs(
         || run.path.ends_with(".hpp")
         || run.path.ends_with(".c")
     })
-    .filter(|run| !crate::is_demoted_code_path(&run.path))
+    .filter(|run| !crate::is_demoted_code_path(crate::rel_path(&run.path, &root)))
     .map_init(
       || Vec::<u8>::with_capacity(16 * 1024),
       |buf, run| {
@@ -3286,7 +3288,7 @@ impl SketchSidecar {
           if crate::is_non_code_doc_path(&run.path) {
             return (String::new(), 0, rows);
           }
-          let rel_path = run.path.strip_prefix(embed_root.as_str()).unwrap_or(&run.path);
+          let rel_path = crate::rel_path(&run.path, embed_root.as_str());
           let file_too_big = pack
             .as_deref()
             .and_then(|p| p.get(&run.path))
@@ -3298,7 +3300,7 @@ impl SketchSidecar {
               Ok(crate::IndexedReadVerdict::Verified) | Ok(crate::IndexedReadVerdict::Unverified)
             );
           let bytes: Option<&[u8]> = has_bytes.then_some(buf.as_slice());
-          let path_is_test = is_test_path(&run.path);
+          let path_is_test = is_test_path(rel_path);
           let is_ruby_file = run.path.ends_with(".rb");
           let ruby_method_docs = if is_ruby_file {
             bytes
@@ -3441,8 +3443,15 @@ impl SketchSidecar {
             let own_words = doc.split_whitespace().count();
             let rich_doc = own_words >= 8;
             let mut callees = non_hub_callees(kg, &ref_in_deg, node, hub_cutoff);
-            let mut callers =
-              caller_anchor_tokens(kg, &ref_in_deg, node, kind, self_name, hub_cutoff);
+            let mut callers = caller_anchor_tokens(
+              kg,
+              &ref_in_deg,
+              node,
+              kind,
+              self_name,
+              hub_cutoff,
+              embed_root.as_str(),
+            );
             if rich_doc {
               // Preserve crisp Field-2 BM25F length normalization on well-documented APIs
               // (`d_lookup`, `skb_clone`, `PyObject_Str`, `folio_mark_dirty`) while still
@@ -3474,7 +3483,15 @@ impl SketchSidecar {
                   | SymbolKind::Struct
                   | SymbolKind::Class
               ) {
-              non_hub_type_refs(kg, &ref_in_deg, node, self_name, sig_str, hub_cutoff)
+              non_hub_type_refs(
+                kg,
+                &ref_in_deg,
+                node,
+                self_name,
+                sig_str,
+                hub_cutoff,
+                embed_root.as_str(),
+              )
             } else {
               Vec::new()
             };
@@ -3740,7 +3757,7 @@ impl SketchSidecar {
         ) || crate::is_callable_macro(&view);
         if !is_callable
           || crate::is_non_code_doc_path(view.path)
-          || is_test_path(view.path)
+          || is_test_path(crate::rel_path(view.path, embed_root.as_str()))
           || view.name.starts_with('_')
         {
           return None;
@@ -4877,17 +4894,41 @@ end
     let kg = w.seal();
     let hub_cutoff = callee_hub_cutoff(kg.node_count());
     let ref_in_deg = bounded_referential_in_degrees(&kg, hub_cutoff);
-    let anchors = caller_anchor_tokens(&kg, &ref_in_deg, select_bad, SymbolKind::Function, "select_bad_process", hub_cutoff);
+    let anchors = caller_anchor_tokens(
+      &kg,
+      &ref_in_deg,
+      select_bad,
+      SymbolKind::Function,
+      "select_bad_process",
+      hub_cutoff,
+      "",
+    );
     assert!(
       anchors.iter().any(|t| t == "memory"),
       "sole caller with out_degree > 32 must attach anchor tokens via min_weight=1: {anchors:?}"
     );
-    let tri_anchors = caller_anchor_tokens(&kg, &ref_in_deg, tri_target, SymbolKind::Function, "shrink_zone", hub_cutoff);
+    let tri_anchors = caller_anchor_tokens(
+      &kg,
+      &ref_in_deg,
+      tri_target,
+      SymbolKind::Function,
+      "shrink_zone",
+      hub_cutoff,
+      "",
+    );
     assert!(
       tri_anchors.iter().any(|t| t == "reclaim") && !tri_anchors.iter().any(|t| t == "alpha"),
       "sampled_total == 3 && specific_callers == 0 must require min_weight=2 consensus: {tri_anchors:?}"
     );
-    let mod_anchors = caller_anchor_tokens(&kg, &ref_in_deg, code_mod, SymbolKind::Module, "Cookies", hub_cutoff);
+    let mod_anchors = caller_anchor_tokens(
+      &kg,
+      &ref_in_deg,
+      code_mod,
+      SymbolKind::Module,
+      "Cookies",
+      hub_cutoff,
+      "",
+    );
     assert!(
       mod_anchors.iter().any(|t| t == "dispatch"),
       "is_code_module must resolve caller anchors via OF_TYPE edges: {mod_anchors:?}"

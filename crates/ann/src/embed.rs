@@ -22,7 +22,10 @@ pub trait Embedder {
 // v4 (2026-11-30): standalone slash-compound tokenization (`I/O`→`io`, `R/W`→`rw`) and
 // balanced quarter-dyadic field weights (`name 2.0`, `doc 1.5`, `container 1.0`,
 // `parent/basename/tail 0.75`, `signature 0.50`).
-pub const LEXICAL_EMBED_VERSION: u32 = 4;
+// v5 (2026-12-18): checkout-path-invariant caller anchor filtering (`rel_path`) and
+// cross-platform Windows backslash path splitting so persisted `ann.bin` vectors rebuild
+// cleanly across upgrades from v0.12.0.
+pub const LEXICAL_EMBED_VERSION: u32 = 5;
 
 /// The complete provenance of an embedding model — the public configuration contract
 /// (IMPROVEMENTS #9): everything a consumer needs to decide whether two vector sets are

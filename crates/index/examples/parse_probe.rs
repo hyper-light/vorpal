@@ -3,7 +3,10 @@
 //! tooling for profiling sessions — not part of any product surface.
 use vorpal_ingest::SupportLang;
 
-#[cfg(feature = "jemalloc")]
+#[cfg(all(
+  feature = "jemalloc",
+  not(any(target_env = "msvc", all(target_env = "musl", target_arch = "aarch64")))
+))]
 #[global_allocator]
 static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 

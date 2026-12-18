@@ -12,7 +12,7 @@
     "retrofit": "none",
     "train_kinds": "balance",
     "bm25": true,
-    "bm25_gate": "probes=512 wins=52 losses=54 mean_on=0.5247 mean_off=0.5246"
+    "bm25_gate": "probes=512 wins=51 losses=54 mean_on=0.5247 mean_off=0.5264"
   },
   "dense_channel": "off",
   "known_index_misses": [],
@@ -845,7 +845,7 @@
           "name": "list_ass_slice"
         },
         {
-          "rank": 10,
+          "rank": 11,
           "grade": 2,
           "name": "list_ass_slice_lock_held"
         }

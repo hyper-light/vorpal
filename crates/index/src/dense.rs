@@ -67,7 +67,7 @@ pub(crate) const SIDECAR_FILE: &str = "ann.dense";
 pub(crate) const RECORD_FILE: &str = "ann.dense.json";
 pub(crate) const GRAPH_FILE: &str = "ann.dense.graph";
 const MAGIC: &[u8; 4] = b"VDNS";
-pub(crate) const VERSION: u32 = 3;
+pub(crate) const VERSION: u32 = 4;
 /// Fixed header: magic 4 + version 4 + stamp 8 + n 8 + dim 4 + pad 4.
 const HEADER_BYTES: usize = 32;
 /// Sequences per forward batch cap (module doc: short-surface saturation point).
@@ -1230,8 +1230,9 @@ fn signature_contains_ident(sig: &str, name: &str) -> bool {
 /// identity for files like `json/__init__.py`, `asyncio/tasks.py`, `rcu/tree.c`, and
 /// `crates/index/src/lib.rs` while staying 100% invariant to checkout location.
 pub(crate) fn surface_of(view: &vorpal_kg::NodeView<'_>, embed_root: &str) -> String {
-  let rel = view.path.strip_prefix(embed_root).unwrap_or(view.path);
-  let basename = rel.rsplit('/').next().unwrap_or(rel);
+  let rel = crate::rel_path(view.path, embed_root);
+  let name = crate::node_display_name(view.kind, view.name, embed_root);
+  let basename = rel.rsplit(['/', '\\']).next().unwrap_or(rel);
   let path_label = match crate::meaningful_parent_dir(rel) {
     Some(dir)
       if !dir.is_empty()
@@ -1246,11 +1247,11 @@ pub(crate) fn surface_of(view: &vorpal_kg::NodeView<'_>, embed_root: &str) -> St
   };
   let sig = view.signature.trim();
   if sig.is_empty() {
-    format!("{} {path_label}", view.name)
-  } else if signature_contains_ident(sig, view.name) {
+    format!("{name} {path_label}")
+  } else if signature_contains_ident(sig, name) {
     format!("{sig} {path_label}")
   } else {
-    format!("{} {sig} {path_label}", view.name)
+    format!("{name} {sig} {path_label}")
   }
 }
 
@@ -1310,7 +1311,7 @@ pub(crate) fn coverage_order(
     if let Some(view) = kg.node(node)
       && (view.kind == SymbolKind::Function || crate::is_callable_macro(&view))
     {
-      let rel_path = view.path.strip_prefix(root.as_str()).unwrap_or(view.path);
+      let rel_path = crate::rel_path(view.path, root.as_str());
       if (view.exported || crate::is_c_header_path(rel_path))
         && !crate::is_demoted_code_path(rel_path)
       {
@@ -1334,7 +1335,7 @@ pub(crate) fn coverage_order(
     let Some(view) = kg.node(node) else {
       continue;
     };
-    let rel_path = view.path.strip_prefix(root.as_str()).unwrap_or(view.path);
+    let rel_path = crate::rel_path(view.path, root.as_str());
     let is_noise = crate::is_demoted_code_path(rel_path);
     let degree = if !is_noise
       && (view.exported || crate::is_c_header_path(rel_path))
@@ -1386,7 +1387,7 @@ pub(crate) fn coverage_order(
         degree
       };
       let mut prio = if base_prio > 0 {
-        let xmod = crate::effective_cross_module_centrality(kg, id, &view);
+        let xmod = crate::effective_cross_module_centrality(kg, id, &view, &root);
         ((base_prio as f64) * (1.0 + xmod as f64)).round() as usize
       } else {
         0

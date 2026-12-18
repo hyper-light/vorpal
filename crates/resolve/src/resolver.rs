@@ -302,13 +302,27 @@ impl std::ops::AddAssign for ResolveStats {
   }
 }
 
-/// The reference resolver. Stateless today; a home for future config (per-language visibility).
-#[derive(Debug, Default, Clone, Copy)]
-pub struct Resolver;
+/// The reference resolver. Optional `tree_root` strips the canonical checkout-root prefix
+/// before path-segment demotion and module-stem matching so resolution is 100% invariant to
+/// ancestor directories outside the indexed tree.
+#[derive(Debug, Default, Clone)]
+pub struct Resolver {
+  tree_root: Option<String>,
+}
 
 impl Resolver {
   pub fn new() -> Self {
-    Self
+    Self { tree_root: None }
+  }
+
+  /// Create a resolver scoped to `root` so ancestor directories outside the indexed tree
+  /// never influence path demotion or root-level carrier module-stem matching.
+  pub fn with_root(root: impl Into<String>) -> Self {
+    let r = root.into();
+    let trimmed = r.trim_end_matches(['/', '\\']);
+    Self {
+      tree_root: (!trimmed.is_empty()).then(|| trimmed.to_string()),
+    }
   }
 
   /// Resolve one reference against the table (§3.3):
@@ -435,12 +449,13 @@ impl Resolver {
       };
     }
 
+    let tree_root = self.tree_root.as_deref();
     if let Some(qualifier) = reference.qualifier {
       refined.clear();
       refined.extend(
         candidates
           .iter()
-          .filter(|s| qualifier_matches(interner, s, qualifier, reference.form))
+          .filter(|s| qualifier_matches(interner, s, qualifier, reference.form, tree_root))
           .copied(),
       );
       if !refined.is_empty() {
@@ -456,6 +471,7 @@ impl Resolver {
           true,
           true,
           reach,
+          tree_root,
           local,
           visible,
         );
@@ -570,6 +586,7 @@ impl Resolver {
       guess_on_tie,
       false,
       reach,
+      tree_root,
       local,
       visible,
     )
@@ -645,7 +662,7 @@ struct ResolveScratch<'i> {
 /// fixture, or documentation subtree — used solely for deterministic tie-breaking when
 /// multiple definitions are equally visible (never laundering ambiguity into certainty).
 fn is_demoted_target_path(path: &str) -> bool {
-  let mut parts = path.split('/').peekable();
+  let mut parts = path.split(['/', '\\']).peekable();
   while let Some(seg) = parts.next() {
     if parts.peek().is_none() {
       let lower_starts = seg.len() >= 5
@@ -700,8 +717,8 @@ fn shared_dir_components(a: &str, b: &str) -> usize {
   if da.is_empty() || db.is_empty() {
     return 0;
   }
-  da.split('/')
-    .zip(db.split('/'))
+  da.split(['/', '\\'])
+    .zip(db.split(['/', '\\']))
     .take_while(|(x, y)| x == y)
     .count()
 }
@@ -713,8 +730,32 @@ fn is_c_impl_path(path: &str) -> bool {
 }
 
 fn file_stem(path: &str) -> &str {
-  let file = path.rsplit('/').next().unwrap_or(path);
+  let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
   file.rsplit_once('.').map_or(file, |(s, _)| s)
+}
+
+#[inline]
+fn strip_tree_root<'a>(path: &'a str, tree_root: Option<&str>) -> &'a str {
+  let Some(root) = tree_root else {
+    return path;
+  };
+  let Some(rest) = path.strip_prefix(root) else {
+    return path;
+  };
+  if rest.is_empty() {
+    let trimmed = path.trim_end_matches(['/', '\\']);
+    return trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+  }
+  if let Some(after_sep) = rest.strip_prefix(['/', '\\']) {
+    if after_sep.is_empty() {
+      let trimmed = path.trim_end_matches(['/', '\\']);
+      trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed)
+    } else {
+      after_sep
+    }
+  } else {
+    path
+  }
 }
 
 /// Shared tail of resolution: local-first, then cross-file visibility, then pick.
@@ -729,6 +770,7 @@ fn finish<'i>(
   guess_on_tie: bool,
   via_qualifier: bool,
   reach: Option<&IncludeReach<'i>>,
+  tree_root: Option<&str>,
   local: &mut Vec<Symbol<'i>>,
   visible: &mut Vec<Symbol<'i>>,
 ) -> Resolution {
@@ -751,6 +793,7 @@ fn finish<'i>(
       guess_on_tie,
       via_qualifier,
       reach,
+      tree_root,
     );
   }
 
@@ -763,7 +806,7 @@ fn finish<'i>(
   //   sibling `.c` files' `static`s stay masked).
   let private_possible = from_path_text.ends_with(".rs") || from_path_text.ends_with(".java");
   let c_family = is_c_family_path(from_path_text);
-  let from_demoted = is_demoted_target_path(from_path_text);
+  let from_demoted = is_demoted_target_path(strip_tree_root(from_path_text, tree_root));
   visible.clear();
   visible.extend(
     set
@@ -804,7 +847,8 @@ fn finish<'i>(
     let has_exported_fn = visible.iter().any(|s| {
       s.exported
         && s.kind == SymbolKind::Function
-        && (from_demoted || !is_demoted_target_path(interner.text_of(s.path)))
+        && (from_demoted
+          || !is_demoted_target_path(strip_tree_root(interner.text_of(s.path), tree_root)))
     });
     if has_exported_fn && visible.iter().any(|s| !s.exported) {
       visible.retain(|s| s.exported);
@@ -828,6 +872,7 @@ fn finish<'i>(
     guess_on_tie,
     via_qualifier,
     reach,
+    tree_root,
   )
 }
 
@@ -870,12 +915,16 @@ fn qualifier_matches<'i>(
   symbol: &Symbol<'i>,
   q: NameId<'i>,
   form: RefForm,
+  tree_root: Option<&str>,
 ) -> bool {
   match symbol.owner {
     Some(owner) => owner == q,
     None => {
       form == RefForm::Static
-        && module_stem_matches(interner.text_of(symbol.path), interner.text_of(q))
+        && module_stem_matches(
+          strip_tree_root(interner.text_of(symbol.path), tree_root),
+          interner.text_of(q),
+        )
     }
   }
 }
@@ -883,13 +932,15 @@ fn qualifier_matches<'i>(
 /// Whether `path` is the file of module `q`: its stem is `q`, or it is a directory-carrier file
 /// (`mod.rs` / `lib.rs` / `main.rs` / `index.*` / `__init__.py`) inside a directory named `q`.
 fn module_stem_matches(path: &str, q: &str) -> bool {
-  let file = path.rsplit('/').next().unwrap_or(path);
+  let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
   let stem = file.rsplit_once('.').map(|(s, _)| s).unwrap_or(file);
   if stem == q {
     return true;
   }
-  matches!(stem, "mod" | "lib" | "main" | "index" | "__init__")
-    && parent_dir(path).rsplit('/').next() == Some(q)
+  let parent = parent_dir(path);
+  !parent.is_empty()
+    && matches!(stem, "mod" | "lib" | "main" | "index" | "__init__")
+    && parent.rsplit(['/', '\\']).next() == Some(q)
 }
 
 /// Language-structural visibility for non-exported definitions — only where the language's
@@ -910,14 +961,14 @@ fn privately_visible(def_path: &str, from_path: &str) -> bool {
     if !from_path.ends_with(".rs") {
       return false;
     }
-    let subtree_root = match stem_path.rsplit('/').next().unwrap_or(stem_path) {
+    let subtree_root = match stem_path.rsplit(['/', '\\']).next().unwrap_or(stem_path) {
       "mod" | "lib" | "main" => parent_dir(def_path),
       _ => stem_path,
     };
     return !subtree_root.is_empty()
       && from_path
         .strip_prefix(subtree_root)
-        .is_some_and(|rest| rest.starts_with('/'));
+        .is_some_and(|rest| rest.starts_with(['/', '\\']));
   }
   if def_path.ends_with(".java") && from_path.ends_with(".java") {
     return parent_dir(def_path) == parent_dir(from_path);
@@ -1007,7 +1058,7 @@ pub fn include_edges<'i>(
 }
 
 fn parent_dir(path: &str) -> &str {
-  path.rfind('/').map(|i| &path[..i]).unwrap_or("")
+  path.rfind(['/', '\\']).map(|i| &path[..i]).unwrap_or("")
 }
 
 /// Join a relative segment path onto a directory, resolving `.` and `..` textually, into
@@ -1075,6 +1126,7 @@ fn pick<'i>(
   guess_on_tie: bool,
   via_qualifier: bool,
   reach: Option<&IncludeReach<'i>>,
+  tree_root: Option<&str>,
 ) -> Resolution {
   if set.len() == 1 {
     // The reason names the branch that bound the target: qualifier corroboration when it
@@ -1111,7 +1163,8 @@ fn pick<'i>(
     // 4. Primary callable kind (`Function`/`Method`/`Constructor` ahead of debug `Macro`);
     // 5. Canonical run-order index (`idx`).
     let from_path_text = interner.text_of(reference.from_path);
-    let from_demoted = is_demoted_target_path(from_path_text);
+    let from_rel = strip_tree_root(from_path_text, tree_root);
+    let from_demoted = is_demoted_target_path(from_rel);
     let c_family = is_c_family_path(from_path_text);
     let is_call = reference.kind == RefKind::Call;
     let target = set
@@ -1119,8 +1172,9 @@ fn pick<'i>(
       .enumerate()
       .min_by_key(|&(idx, s)| {
         let cand_path = interner.text_of(s.path);
-        let demoted_penalty = u8::from(!from_demoted && is_demoted_target_path(cand_path));
-        let neg_shared = usize::MAX - shared_dir_components(from_path_text, cand_path);
+        let cand_rel = strip_tree_root(cand_path, tree_root);
+        let demoted_penalty = u8::from(!from_demoted && is_demoted_target_path(cand_rel));
+        let neg_shared = usize::MAX - shared_dir_components(from_rel, cand_rel);
         let include_miss = if c_family
           && let Some(r) = reach
         {
@@ -2276,6 +2330,127 @@ mod tests {
     assert_eq!(
       rs_mod_fn.target, None,
       "cross-file bare call to Rust Module-owned Function (`mod tests`) must stay blocked"
+    );
+  }
+
+  #[test]
+  fn resolver_with_root_is_invariant_to_demoted_ancestor_directories() {
+    let root = "/tmp/test/tools/checkout";
+    let mut table = SymbolTable::new();
+    // Put the test/demoted candidate FIRST in run order so without demotion it would win.
+    table.insert(
+      itn(),
+      "dispatch",
+      Symbol {
+        id: NodeId::new(10),
+        kind: SymbolKind::Function,
+        path: itn().intern(&format!("{root}/tests/dispatch.c")),
+        exported: true,
+        owner: None,
+      },
+    );
+    table.insert(
+      itn(),
+      "dispatch",
+      Symbol {
+        id: NodeId::new(20),
+        kind: SymbolKind::Function,
+        path: itn().intern(&format!("{root}/core/dispatch.c")),
+        exported: true,
+        owner: None,
+      },
+    );
+    table.insert(
+      itn(),
+      "root_helper",
+      Symbol {
+        id: NodeId::new(30),
+        kind: SymbolKind::Function,
+        path: itn().intern(&format!("{root}/__init__.py")),
+        exported: true,
+        owner: None,
+      },
+    );
+    table.finalize();
+
+    let resolver = Resolver::with_root(root);
+    let from = format!("{root}/net/caller.c");
+    let res = resolver.resolve(itn(), &table, &call("dispatch", &from), None);
+    assert_eq!(
+      res.target,
+      Some(NodeId::new(20)),
+      "ancestor `test`/`tools` directories must not mark primary callers or targets as demoted"
+    );
+
+    let root_static = call("root_helper", &format!("{root}/app.py"))
+      .with_qualifier(itn(), Some("checkout".into()))
+      .with_form(RefForm::Static);
+    let root_res = resolver.resolve(itn(), &table, &root_static, None);
+    assert_eq!(
+      root_res.target, None,
+      "root-level __init__.py must not module-match the external checkout directory basename"
+    );
+
+    // Windows backslash paths + single-file `path == root` basename preservation.
+    let win_root = r"C:\Users\runner\test\tools\checkout";
+    let mut win_table = SymbolTable::new();
+    win_table.insert(
+      itn(),
+      "dispatch",
+      Symbol {
+        id: NodeId::new(11),
+        kind: SymbolKind::Function,
+        path: itn().intern(&format!(r"{win_root}\tests\dispatch.c")),
+        exported: true,
+        owner: None,
+      },
+    );
+    win_table.insert(
+      itn(),
+      "dispatch",
+      Symbol {
+        id: NodeId::new(21),
+        kind: SymbolKind::Function,
+        path: itn().intern(&format!(r"{win_root}\core\dispatch.c")),
+        exported: true,
+        owner: None,
+      },
+    );
+    win_table.insert(
+      itn(),
+      "root_helper",
+      Symbol {
+        id: NodeId::new(31),
+        kind: SymbolKind::Function,
+        path: itn().intern(&format!(r"{win_root}\__init__.py")),
+        exported: true,
+        owner: None,
+      },
+    );
+    win_table.finalize();
+    let win_resolver = Resolver::with_root(win_root);
+    let win_from = format!(r"{win_root}\net\caller.c");
+    assert_eq!(
+      win_resolver.resolve(itn(), &win_table, &call("dispatch", &win_from), None).target,
+      Some(NodeId::new(21)),
+      "Windows backslash paths under ancestor test\\tools must not demote primary targets"
+    );
+    let win_root_static = call("root_helper", &format!(r"{win_root}\app.py"))
+      .with_qualifier(itn(), Some("checkout".into()))
+      .with_form(RefForm::Static);
+    assert_eq!(
+      win_resolver.resolve(itn(), &win_table, &win_root_static, None).target,
+      None,
+      "Windows root-level __init__.py must not module-match external checkout basename"
+    );
+    assert_eq!(
+      strip_tree_root(r"C:\repo\only.rs", Some(r"C:\repo\only.rs")),
+      "only.rs",
+      "single-file path == root must preserve basename instead of returning empty string"
+    );
+    assert_eq!(
+      strip_tree_root("/repo/only.rs", Some("/repo/only.rs")),
+      "only.rs"
     );
   }
 }

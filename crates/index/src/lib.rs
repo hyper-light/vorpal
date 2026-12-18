@@ -1227,7 +1227,7 @@ fn build_index_inner(
       &interner,
       writer,
       spilled_refs,
-      &Resolver::new(),
+      &Resolver::with_root(&tree_root),
       Some(arg_spill),
       pairing,
     );
@@ -2188,7 +2188,7 @@ pub(crate) fn embedding_root(kg: &Kg) -> String {
           common -= 1;
         }
         prefix.truncate(common);
-        if !prefix.contains('/') {
+        if !prefix.contains(['/', '\\']) {
           prefix.clear();
           return false;
         }
@@ -2229,11 +2229,57 @@ pub(crate) fn embedding_root(kg: &Kg) -> String {
     }
   }
   let mut root = root.unwrap_or_default();
-  match root.rfind('/') {
+  match root.rfind(['/', '\\']) {
     Some(at) => root.truncate(at + 1),
     None => root.clear(),
   }
   root
+}
+
+/// Strip the canonical `embed_root` prefix from a stored node path so path classifiers
+/// (`is_test_path`, `is_demoted_code_path`, `path_class`, `path_demotion_factor`) and
+/// tree-relative tokenizers stay 100% invariant to checkout directory location.
+/// When `path == embed_root` (single-file root), returns the file basename instead of `""`.
+#[inline]
+pub(crate) fn rel_path<'a>(path: &'a str, embed_root: &str) -> &'a str {
+  if embed_root.is_empty() {
+    return path;
+  }
+  let Some(rest) = path.strip_prefix(embed_root) else {
+    return path;
+  };
+  if rest.is_empty() {
+    let trimmed = path.trim_end_matches(['/', '\\']);
+    return trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+  }
+  if embed_root.ends_with(['/', '\\']) {
+    rest
+  } else if let Some(after_sep) = rest.strip_prefix(['/', '\\']) {
+    if after_sep.is_empty() {
+      let trimmed = path.trim_end_matches(['/', '\\']);
+      trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed)
+    } else {
+      after_sep
+    }
+  } else {
+    path
+  }
+}
+
+/// Indexable/matchable name for a node: strips `embed_root` iff `kind == SymbolKind::File`
+/// (File nodes store their canonical absolute path as `name`), leaving all other symbol
+/// kinds untouched so checkout-root directory segments never leak into tokenizers or matchers.
+#[inline]
+pub(crate) fn node_display_name<'a>(
+  kind: vorpal_kg::SymbolKind,
+  name: &'a str,
+  embed_root: &str,
+) -> &'a str {
+  if kind == vorpal_kg::SymbolKind::File {
+    rel_path(name, embed_root)
+  } else {
+    name
+  }
 }
 
 /// Extract the meaningful module/subsystem parent directory from a tree-relative path
@@ -2242,7 +2288,7 @@ pub(crate) fn embedding_root(kg: &Kg) -> String {
 /// (`src`, `include`, `internal`, `pkg`) and NEVER walks past the tree-relative root so
 /// embeddings stay 100% invariant to checkout directory location.
 pub(crate) fn meaningful_parent_dir(rel_path: &str) -> Option<&str> {
-  let mut parts = rel_path.rsplit('/');
+  let mut parts = rel_path.rsplit(['/', '\\']);
   let _basename = parts.next()?;
   let parent = parts.next().filter(|s| !s.is_empty())?;
   let is_generic = parent.eq_ignore_ascii_case("src")
@@ -2286,9 +2332,9 @@ impl NodeEmbedContext<'_> {
     };
     // File nodes are NAMED by their stored (canonical, absolute) path — strip the tree
     // root so only tree-relative tokens reach the vector (see `embedding_root`).
-    let name = view.name.strip_prefix(self.root).unwrap_or(view.name);
-    let rel_path = view.path.strip_prefix(self.root).unwrap_or(view.path);
-    let basename = rel_path.rsplit('/').next().unwrap_or(rel_path);
+    let name = node_display_name(view.kind, view.name, self.root);
+    let rel_path = rel_path(view.path, self.root);
+    let basename = rel_path.rsplit(['/', '\\']).next().unwrap_or(rel_path);
     let parent_dir = meaningful_parent_dir(rel_path).unwrap_or("");
     let container_owned: String =
       postings::primary_enclosing_container_for_surface(self.kg, NodeId::new(id), &view)
@@ -2334,7 +2380,7 @@ impl NodeEmbedContext<'_> {
     let anchor_toks: Vec<String> = if self.kg.edge_count() > 0 && !self.mask_doc_only {
       let name_toks = vorpal_ann::tokenize(name);
       let hub_cutoff = sketch::callee_hub_cutoff(self.kg.node_count());
-      postings::consensus_caller_tokens(self.kg, id, &view, &name_toks, hub_cutoff)
+      postings::consensus_caller_tokens(self.kg, id, &view, &name_toks, hub_cutoff, self.root)
     } else {
       Vec::new()
     };
@@ -2452,12 +2498,18 @@ fn embed_node_with_sketch_cap(
 /// exact token overlap, immune to the hashed-bucket collisions that make vector-space
 /// sign tests meaningless as match criteria (measured: universal tokens like `fn`/`u32`
 /// collide nonsense phrases into near-global "positive" dot products).
-fn node_lexical_support_bits(kg: &Kg, id: u64, phrase_token_sets: &[Vec<String>]) -> u64 {
+fn node_lexical_support_bits(
+  kg: &Kg,
+  id: u64,
+  embed_root: &str,
+  phrase_token_sets: &[Vec<String>],
+) -> u64 {
   let Some(view) = kg.node(NodeId::new(id)) else {
     return 0;
   };
-  let basename = view.path.rsplit('/').next().unwrap_or(view.path);
-  let mut row_tokens = tokenize(view.name);
+  let rel = rel_path(view.path, embed_root);
+  let basename = rel.rsplit(['/', '\\']).next().unwrap_or(rel);
+  let mut row_tokens = tokenize(node_display_name(view.kind, view.name, embed_root));
   row_tokens.extend(tokenize(view.signature));
   row_tokens.extend(tokenize(basename));
   let mut bits = 0u64;
@@ -3366,7 +3418,9 @@ fn calibrate_rerank_pool_with(
         continue;
       };
       let name_toks: std::collections::HashSet<String> =
-        vorpal_ann::tokenize(view.name).into_iter().collect();
+        vorpal_ann::tokenize(node_display_name(view.kind, view.name, embed_root))
+          .into_iter()
+          .collect();
       let filtered: Vec<String> = vorpal_ann::tokenize(doc)
         .into_iter()
         .filter(|t| t.len() >= 3 && !name_toks.contains(t))
@@ -3401,7 +3455,7 @@ fn calibrate_rerank_pool_with(
       let Some(view) = kg.node(NodeId::new(id)) else {
         continue;
       };
-      let toks = vorpal_ann::tokenize(view.name);
+      let toks = vorpal_ann::tokenize(node_display_name(view.kind, view.name, embed_root));
       if toks.len() < 3 {
         continue;
       }
@@ -3668,7 +3722,7 @@ fn calibrate_fusion_with(
     if searcher.has_primary_code() && !searcher.is_primary_code_node(id) {
       continue;
     }
-    let toks = tokenize(view.name);
+    let toks = tokenize(node_display_name(view.kind, view.name, embed_root));
     let mut distinct = toks.clone();
     distinct.sort_unstable();
     distinct.dedup();
@@ -4083,8 +4137,9 @@ fn bm25_calib_stamp_parts(
   weights_hash: Option<u128>,
   retrofit: Option<&str>,
 ) -> u64 {
-  let mut buf = Vec::with_capacity(48 + tier_label.len() + retrofit.map_or(0, str::len));
+  let mut buf = Vec::with_capacity(52 + tier_label.len() + retrofit.map_or(0, str::len));
   buf.extend_from_slice(&node_stamp.to_le_bytes());
+  buf.extend_from_slice(&postings::VERSION.to_le_bytes());
   buf.extend_from_slice(tier_label.as_bytes());
   if tier_label != "lexical" {
     if let Some(wh) = weights_hash {
@@ -4115,7 +4170,7 @@ fn bm25_calib_stamp(
   bm25_calib_stamp_parts(node_stamp, tier_label, wh, retrofit)
 }
 
-/// Warm-time per-corpus BM25F + multi-channel fusion self-calibration (`ann.bm25.calib`, v2):
+/// Warm-time per-corpus BM25F + multi-channel fusion self-calibration (`ann.bm25.calib`, v3):
 ///
 /// - Pass A: Field-3 incoming-caller anchor weight `w_anchor ∈ [0.0, 1.5]` (null `0.00`),
 /// - Pass B: Craswell-SIGIR-2005 BM25F centrality `centrality_lambda ∈ [0.50, 1.25]` (null `1.00`),
@@ -4167,7 +4222,7 @@ impl Searcher {
         if kind_demotion_factor_view(&v) < 0.85 {
           return false;
         }
-        let rel = v.path.strip_prefix(embed_root).unwrap_or(v.path);
+        let rel = rel_path(v.path, embed_root);
         !is_demoted_code_path(rel)
       })
     };
@@ -5261,7 +5316,7 @@ fn train_learned_model(
     if let Some(view) = kg.node(NodeId::new(id))
       && view.kind != vorpal_kg::SymbolKind::Import
     {
-      let rel = view.path.strip_prefix(src_root.as_str()).unwrap_or(view.path);
+      let rel = rel_path(view.path, src_root.as_str());
       if !is_demoted_code_path(rel) {
         primary_non_demoted += 1;
         if kind_demotion_factor_view(&view) >= 0.85 {
@@ -5278,7 +5333,7 @@ fn train_learned_model(
       return false;
     }
     if skip_demoted_train {
-      let rel = path.strip_prefix(src_root.as_str()).unwrap_or(path);
+      let rel = rel_path(path, src_root.as_str());
       !is_demoted_code_path(rel)
     } else {
       true
@@ -5393,9 +5448,9 @@ fn train_learned_model(
         let Some(view) = kg.node(node) else {
           return;
         };
-        let rel_path = view.path.strip_prefix(src_root.as_str()).unwrap_or(view.path);
-        let basename = rel_path.rsplit('/').next().unwrap_or(rel_path);
-        for_each_token(view.name, |t| doc.push(t));
+        let rel_path = rel_path(view.path, src_root.as_str());
+        let basename = rel_path.rsplit(['/', '\\']).next().unwrap_or(rel_path);
+        for_each_token(node_display_name(view.kind, view.name, src_root.as_str()), |t| doc.push(t));
         for container in postings::enclosing_container_names(kg, node) {
           for_each_token(&container, |t| doc.push(t));
         }
@@ -5466,7 +5521,7 @@ fn train_learned_model(
         };
         let sk = sidecar.sketch(id);
         let doc_sent = sidecar.doc_sentence(id);
-        let mut name_toks = tokenize(view.name);
+        let mut name_toks = tokenize(node_display_name(view.kind, view.name, src_root.as_str()));
         name_toks.retain(|t| t.len() >= 2);
         name_toks.sort_unstable();
         name_toks.dedup();
@@ -5512,7 +5567,8 @@ fn train_learned_model(
         // Incoming-caller anchor text ↔ symbol name pairs: bridges callers' domain vocabulary
         // directly to callee identifiers inside PPMI-SVD (`page_fault ↔ mm_fault`,
         // `release_lock ↔ gil`, `insertion_resize ↔ dictresize`, `token_idf ↔ bm25_idf`).
-        let anchor_toks = postings::consensus_caller_tokens(kg, id, &view, &name_toks, hub_cutoff);
+        let anchor_toks =
+          postings::consensus_caller_tokens(kg, id, &view, &name_toks, hub_cutoff, src_root.as_str());
         for nt in &name_toks {
           if nt.len() < 3 {
             continue;
@@ -7559,7 +7615,7 @@ fn ensure_primary_bits(kg: &Kg, index_dir: &Path, stamp: u64) -> Result<(), Box<
         if let Some(v) = kg.node(NodeId::new(raw as u64))
           && kind_demotion_factor_view(&v) >= 0.85
         {
-          let rel = v.path.strip_prefix(root.as_str()).unwrap_or(v.path);
+          let rel = rel_path(v.path, root.as_str());
           if !is_demoted_code_path(rel) {
             word |= 1u64 << (raw - base);
           }
@@ -7665,7 +7721,7 @@ fn rerank_mode() -> RerankMode {
 /// (`view.name.eq_ignore_ascii_case(query)`), or rank 0 when it is a tier-1 exact
 /// token-set match (same token multiset as `query`). Pure descriptive / paraphrase
 /// queries return `0` so the neural reranker can promote the true answer to rank 1.
-fn rerank_pin_prefix(kg: &Kg, query: &str, fused: &[FusedHit]) -> usize {
+fn rerank_pin_prefix(kg: &Kg, query: &str, fused: &[FusedHit], embed_root: &str) -> usize {
   let trimmed = query.trim();
   if trimmed.is_empty() || fused.is_empty() {
     return 0;
@@ -7674,7 +7730,7 @@ fn rerank_pin_prefix(kg: &Kg, query: &str, fused: &[FusedHit]) -> usize {
   for hit in fused {
     if kg
       .node(NodeId::new(hit.0))
-      .is_some_and(|v| v.name.eq_ignore_ascii_case(trimmed))
+      .is_some_and(|v| node_display_name(v.kind, v.name, embed_root).eq_ignore_ascii_case(trimmed))
     {
       exact_prefix += 1;
     } else {
@@ -7692,11 +7748,12 @@ fn rerank_pin_prefix(kg: &Kg, query: &str, fused: &[FusedHit]) -> usize {
   if !q_toks.is_empty()
     && let Some(view) = kg.node(NodeId::new(fused[0].0))
   {
-    let name_toks = vorpal_ann::tokenize(view.name);
+    let disp = node_display_name(view.kind, view.name, embed_root);
+    let name_toks = vorpal_ann::tokenize(disp);
     if q_toks.len() == 1
       && primary_kind_rank_view(&view) == 0
-      && !is_shadowed_header_stub(kg, &view)
-      && (trimmed.starts_with('_') || !view.name.starts_with('_'))
+      && !is_shadowed_header_stub(kg, &view, embed_root)
+      && (trimmed.starts_with('_') || !disp.starts_with('_'))
       && name_toks.first() == q_toks.first()
     {
       return 1;
@@ -7740,7 +7797,7 @@ pub(crate) fn is_demoted_code_path(path: &str) -> bool {
   if is_non_code_doc_path(path) || sketch::is_test_path(path) {
     return true;
   }
-  let mut parts = path.split('/').peekable();
+  let mut parts = path.split(['/', '\\']).peekable();
   while let Some(seg) = parts.next() {
     let is_last = parts.peek().is_none();
     if is_last {
@@ -7912,12 +7969,16 @@ fn kind_demotion_factor(kind: vorpal_kg::SymbolKind) -> f32 {
 /// and file-private `static` helpers (`!view.exported`) when the query neither starts with `_`
 /// nor exact-matches the symbol.
 #[inline]
-pub(crate) fn public_api_factor(query: &str, view: &vorpal_kg::NodeView<'_>) -> f32 {
+pub(crate) fn public_api_factor(
+  query: &str,
+  view: &vorpal_kg::NodeView<'_>,
+  display_name: &str,
+) -> f32 {
   let q = query.trim();
-  if q.starts_with('_') || view.name.eq_ignore_ascii_case(q) {
+  if q.starts_with('_') || display_name.eq_ignore_ascii_case(q) {
     return 1.0;
   }
-  if view.name.starts_with('_') {
+  if display_name.starts_with('_') {
     0.86
   } else if !view.exported
     && !is_c_header_path(view.path)
@@ -7939,12 +8000,12 @@ pub(crate) fn public_api_factor(query: &str, view: &vorpal_kg::NodeView<'_>) -> 
 
 /// Additive z-score equivalent of [`public_api_factor`] for neural Stage-6 reranking.
 #[inline]
-fn public_api_penalty(query: &str, view: &vorpal_kg::NodeView<'_>) -> f64 {
+fn public_api_penalty(query: &str, view: &vorpal_kg::NodeView<'_>, display_name: &str) -> f64 {
   let q = query.trim();
-  if q.starts_with('_') || view.name.eq_ignore_ascii_case(q) {
+  if q.starts_with('_') || display_name.eq_ignore_ascii_case(q) {
     return 0.0;
   }
-  if view.name.starts_with('_') {
+  if display_name.starts_with('_') {
     0.20
   } else if !view.exported
     && !is_c_header_path(view.path)
@@ -7984,7 +8045,11 @@ fn is_exact_token_set_match(name: &str, query_tokens: &[String]) -> bool {
 /// inline APIs with no `.c` counterpart (`kzalloc`, `kmap_local_page`, `copy_from_user`)
 /// return `false` and stay 100% unpenalized.
 #[inline]
-pub(crate) fn is_shadowed_header_stub(kg: &Kg, view: &vorpal_kg::NodeView<'_>) -> bool {
+pub(crate) fn is_shadowed_header_stub(
+  kg: &Kg,
+  view: &vorpal_kg::NodeView<'_>,
+  embed_root: &str,
+) -> bool {
   if view.kind != vorpal_kg::SymbolKind::Function
     || !is_c_header_path(view.path)
     || view.name.is_empty()
@@ -7997,10 +8062,11 @@ pub(crate) fn is_shadowed_header_stub(kg: &Kg, view: &vorpal_kg::NodeView<'_>) -
   }
   siblings.iter().any(|&sib| {
     kg.node(sib).is_some_and(|sv| {
+      let srel = rel_path(sv.path, embed_root);
       sv.kind == vorpal_kg::SymbolKind::Function
-        && !is_c_header_path(sv.path)
-        && !is_demoted_code_path(sv.path)
-        && !is_non_code_doc_path(sv.path)
+        && !is_c_header_path(srel)
+        && !is_demoted_code_path(srel)
+        && !is_non_code_doc_path(srel)
     })
   })
 }
@@ -8049,7 +8115,7 @@ pub(crate) fn effective_in_degree(kg: &Kg, id: u64, view: &vorpal_kg::NodeView<'
 /// Sampled cross-directory / cross-file caller diversity in `[0.0, 1.0]` (`< 0.5 µs`, zero
 /// heap allocation, 100% repo-independent graph topology): distinguishes subsystem-wide core
 /// APIs called from many distinct directories from file-local or single-directory helpers.
-pub(crate) fn cross_module_centrality(kg: &Kg, id: u64, self_path: &str) -> f32 {
+pub(crate) fn cross_module_centrality(kg: &Kg, id: u64, self_path: &str, embed_root: &str) -> f32 {
   const MAX_SAMPLES: usize = 16;
   let graph = kg.graph();
   let in_targets = graph.in_targets(id as u32);
@@ -8060,7 +8126,8 @@ pub(crate) fn cross_module_centrality(kg: &Kg, id: u64, self_path: &str) -> f32 
   fn dir_of(p: &str) -> &str {
     p.rsplit_once(['/', '\\']).map_or("", |(d, _)| d)
   }
-  let self_dir = dir_of(self_path);
+  let self_rel = rel_path(self_path, embed_root);
+  let self_dir = dir_of(self_rel);
   let mut seen_dirs = [0u64; MAX_SAMPLES];
   let mut n_dirs = 0usize;
   let mut seen_files = [0u64; MAX_SAMPLES];
@@ -8076,21 +8143,23 @@ pub(crate) fn cross_module_centrality(kg: &Kg, id: u64, self_path: &str) -> f32 
       let caller = NodeId::new(in_targets[pos] as u64);
       if let Some(cpath) = kg.node_path(caller)
         && cpath != self_path
-        && !is_demoted_code_path(cpath)
       {
-        sampled += 1;
-        let cdir = dir_of(cpath);
-        if cdir != self_dir {
-          let dh = xxhash_rust::xxh3::xxh3_64(cdir.as_bytes());
-          if !seen_dirs[..n_dirs].contains(&dh) && n_dirs < MAX_SAMPLES {
-            seen_dirs[n_dirs] = dh;
-            n_dirs += 1;
-          }
-        } else {
-          let fh = xxhash_rust::xxh3::xxh3_64(cpath.as_bytes());
-          if !seen_files[..n_files].contains(&fh) && n_files < MAX_SAMPLES {
-            seen_files[n_files] = fh;
-            n_files += 1;
+        let crel = rel_path(cpath, embed_root);
+        if !is_demoted_code_path(crel) {
+          sampled += 1;
+          let cdir = dir_of(crel);
+          if cdir != self_dir {
+            let dh = xxhash_rust::xxh3::xxh3_64(cdir.as_bytes());
+            if !seen_dirs[..n_dirs].contains(&dh) && n_dirs < MAX_SAMPLES {
+              seen_dirs[n_dirs] = dh;
+              n_dirs += 1;
+            }
+          } else {
+            let fh = xxhash_rust::xxh3::xxh3_64(crel.as_bytes());
+            if !seen_files[..n_files].contains(&fh) && n_files < MAX_SAMPLES {
+              seen_files[n_files] = fh;
+              n_files += 1;
+            }
           }
         }
       }
@@ -8115,9 +8184,10 @@ pub(crate) fn effective_cross_module_centrality(
   kg: &Kg,
   id: u64,
   view: &vorpal_kg::NodeView<'_>,
+  embed_root: &str,
 ) -> f32 {
   let raw_deg = kg.in_degree_referential(NodeId::new(id));
-  let mut best = cross_module_centrality(kg, id, view.path);
+  let mut best = cross_module_centrality(kg, id, view.path, embed_root);
   let is_api_kind =
     view.kind == vorpal_kg::SymbolKind::Function || is_callable_macro(view);
   let is_public = view.exported || is_c_header_path(view.path);
@@ -8133,7 +8203,7 @@ pub(crate) fn effective_cross_module_centrality(
       if let Some(sv) = kg.node(sib)
         && (sv.kind == vorpal_kg::SymbolKind::Function || is_callable_macro(&sv))
       {
-        best = best.max(cross_module_centrality(kg, sib.raw(), sv.path));
+        best = best.max(cross_module_centrality(kg, sib.raw(), sv.path, embed_root));
       }
     }
   }
@@ -8148,26 +8218,27 @@ pub(crate) fn effective_centrality(
   kg: &Kg,
   id: u64,
   view: &vorpal_kg::NodeView<'_>,
+  embed_root: &str,
 ) -> (usize, f32) {
   let deg = effective_in_degree(kg, id, view);
   if deg == 0 {
     return (0, 0.0);
   }
   let auth = call_graph_authority(deg, kg.node_count()) as f32;
-  let xmod = effective_cross_module_centrality(kg, id, view);
+  let xmod = effective_cross_module_centrality(kg, id, view, embed_root);
   (deg, 0.5 * (auth + xmod))
 }
 
 /// Whether `view.name` has all tokens of query `q_toks` (`|Q| >= 1`).
 #[inline]
-fn is_name_superset(kg: &Kg, id: u64, q_toks: &[String]) -> bool {
+fn is_name_superset(kg: &Kg, id: u64, embed_root: &str, q_toks: &[String]) -> bool {
   if q_toks.is_empty() {
     return false;
   }
   let Some(view) = kg.node(NodeId::new(id)) else {
     return false;
   };
-  let name_toks = vorpal_ann::tokenize(view.name);
+  let name_toks = vorpal_ann::tokenize(node_display_name(view.kind, view.name, embed_root));
   q_toks.iter().all(|qt| {
     name_toks.iter().any(|nt| nt == qt)
       || name_toks.windows(2).any(|w| {
@@ -8182,7 +8253,12 @@ fn is_name_superset(kg: &Kg, id: u64, q_toks: &[String]) -> bool {
 /// Scans past up to 3 leading non-superset distractors (e.g. dense/BM25 intruders)
 /// so a few slot-0..2 distractors cannot collapse `superset_end` to `0` and disable
 /// identifier-subset protection on queries like `"rb insert"` or `"iget"`.
-fn rerank_name_superset_prefix(kg: &Kg, query: &str, fused: &[FusedHit]) -> usize {
+fn rerank_name_superset_prefix(
+  kg: &Kg,
+  query: &str,
+  fused: &[FusedHit],
+  embed_root: &str,
+) -> usize {
   let q_toks = vorpal_ann::tokenize(query);
   if q_toks.is_empty() || fused.is_empty() {
     return 0;
@@ -8190,7 +8266,7 @@ fn rerank_name_superset_prefix(kg: &Kg, query: &str, fused: &[FusedHit]) -> usiz
   let mut prefix = 0usize;
   let mut seen_any = false;
   for (idx, hit) in fused.iter().enumerate() {
-    if is_name_superset(kg, hit.0, &q_toks) {
+    if is_name_superset(kg, hit.0, embed_root, &q_toks) {
       seen_any = true;
       prefix = idx + 1;
     } else if seen_any || idx >= 3 {
@@ -8206,6 +8282,7 @@ fn rerank_name_superset_prefix(kg: &Kg, query: &str, fused: &[FusedHit]) -> usiz
 /// degree `deg * (1.0 + xmod)` (matching `NameRankKey`), breaking single-token subset queries
 /// (`q_toks.len() == 1`) in favor of leading-token prefix matches (`iget_locked` ahead of
 /// `ext4_iget` / `btrfs_iget`), and pins only on a clean factor-of-2 dominance (`score0 >= 2 * score1`).
+#[allow(clippy::too_many_arguments)]
 fn subset_hub_pin_pos(
   kg: &Kg,
   query: &str,
@@ -8214,6 +8291,7 @@ fn subset_hub_pin_pos(
   first: usize,
   superset_end: usize,
   wants_non_code: bool,
+  embed_root: &str,
 ) -> Option<usize> {
   if superset_end <= first || q_toks.is_empty() {
     return None;
@@ -8223,21 +8301,23 @@ fn subset_hub_pin_pos(
   let mut sup_degs: Vec<(bool, f64, usize, usize)> = (first..superset_end)
     .filter_map(|p| {
       let id = fused[p].0;
-      if !is_name_superset(kg, id, q_toks) {
+      if !is_name_superset(kg, id, embed_root, q_toks) {
         return None;
       }
       let v = kg.node(NodeId::new(id))?;
+      let disp = node_display_name(v.kind, v.name, embed_root);
+      let rel = rel_path(v.path, embed_root);
       if primary_kind_rank_view(&v) != 0
-        || is_shadowed_header_stub(kg, &v)
-        || (!query_wants_private && v.name.starts_with('_'))
-        || (!wants_non_code && (is_demoted_code_path(v.path) || is_non_code_doc_path(v.path)))
+        || is_shadowed_header_stub(kg, &v, embed_root)
+        || (!query_wants_private && disp.starts_with('_'))
+        || (!wants_non_code && (is_demoted_code_path(rel) || is_non_code_doc_path(rel)))
       {
         return None;
       }
       let deg = effective_in_degree(kg, id, &v);
-      let xmod = effective_cross_module_centrality(kg, id, &v) as f64;
+      let xmod = effective_cross_module_centrality(kg, id, &v, embed_root) as f64;
       let score = deg as f64 * (1.0 + xmod);
-      let is_prefix = single_tok && vorpal_ann::tokenize(v.name).first() == q_toks.first();
+      let is_prefix = single_tok && vorpal_ann::tokenize(disp).first() == q_toks.first();
       Some((is_prefix, score, deg, p))
     })
     .collect();
@@ -8794,10 +8874,11 @@ struct CompiledSearchFilter<'f> {
   exported_only: bool,
   exclude_tests: bool,
   within: Option<&'f PathScope>,
+  embed_root: &'f str,
 }
 
 impl<'f> CompiledSearchFilter<'f> {
-  fn compile(filter: &'f SearchFilter) -> Result<Self, Box<dyn Error>> {
+  fn compile(filter: &'f SearchFilter, embed_root: &'f str) -> Result<Self, Box<dyn Error>> {
     let kind = match filter.kind.as_deref() {
       Some(text) => Some(
         vorpal_kg::SymbolKind::parse(text)
@@ -8838,6 +8919,7 @@ impl<'f> CompiledSearchFilter<'f> {
       exported_only: filter.exported_only,
       exclude_tests: filter.exclude_tests,
       within: filter.within.as_ref().filter(|scope| !scope.is_empty()),
+      embed_root,
     })
   }
 
@@ -8851,7 +8933,8 @@ impl<'f> CompiledSearchFilter<'f> {
       }
     }
     if let Some(scope) = self.within {
-      if !scope.admits_node(view.path, view.kind, view.exported) {
+      if !scope.admits_node_with_fallback_root(view.path, view.kind, view.exported, self.embed_root)
+      {
         return false;
       }
     }
@@ -8868,7 +8951,7 @@ impl<'f> CompiledSearchFilter<'f> {
     if self.exported_only && !view.exported {
       return false;
     }
-    if self.exclude_tests && path_class(view.path) == PathClass::Test {
+    if self.exclude_tests && path_class(rel_path(view.path, self.embed_root)) == PathClass::Test {
       return false;
     }
     if let Some(lang) = &self.lang {
@@ -9129,10 +9212,11 @@ fn stable_node_probe_hash(
 ) -> u64 {
   buf.clear();
   if let Some(view) = kg.node(NodeId::new(id)) {
-    let rel = view.path.strip_prefix(embed_root).unwrap_or(view.path);
+    let rel = rel_path(view.path, embed_root);
+    let disp = node_display_name(view.kind, view.name, embed_root);
     buf.extend_from_slice(rel.as_bytes());
     buf.push(0);
-    buf.extend_from_slice(view.name.as_bytes());
+    buf.extend_from_slice(disp.as_bytes());
     buf.push(view.kind as u8);
     xxhash_rust::xxh3::xxh3_64_with_seed(buf, domain_seed)
   } else {
@@ -9153,8 +9237,9 @@ fn cmp_content_probe_key(
   a.0.cmp(&b.0).then_with(|| {
     let key_of = |id: u64| {
       kg.node(NodeId::new(id)).map(|v| {
-        let rel = v.path.strip_prefix(embed_root).unwrap_or(v.path);
-        (rel, v.name, v.kind as u8)
+        let rel = rel_path(v.path, embed_root);
+        let disp = node_display_name(v.kind, v.name, embed_root);
+        (rel, disp, v.kind as u8)
       })
     };
     key_of(a.1).cmp(&key_of(b.1)).then_with(|| a.1.cmp(&b.1))
@@ -9711,7 +9796,7 @@ impl Searcher {
       None => EncoderCache::default(),
     };
     vorpal_kg::phase_stamp("searcher open: done");
-    // Pre-populate `embed_root` from `postings.bin` v10 in O(1) (0 page faults on `nodes/`)
+    // Pre-populate `embed_root` from `postings.bin` v11 in O(1) (0 page faults on `nodes/`)
     // whenever postings loaded cleanly and carried a non-empty root (or empty graph).
     let embed_root = match postings.get() {
       Some(p) if !p.embed_root().is_empty() || kg.node_count() == 0 => {
@@ -9946,12 +10031,13 @@ impl Searcher {
     };
     let law = dense_fusion();
     let wants_tests = query_mentions_test_or_tools(query);
+    let embed_root = self.embed_root.get_or_init(|| embedding_root(&self.kg)).as_str();
     // `named` is sorted `(tier, ...)`, so any exact or case-insensitive exact match sits at slot 0.
     let has_exact = lists.first().and_then(|named| named.first()).is_some_and(|&id| {
       self
         .kg
         .node(NodeId::new(id))
-        .is_some_and(|v| v.name.eq_ignore_ascii_case(query))
+        .is_some_and(|v| node_display_name(v.kind, v.name, embed_root).eq_ignore_ascii_case(query))
     });
     let no_named = lists.first().is_none_or(Vec::is_empty);
     let has_bm25 = lists.get(3).is_some_and(|l| !l.is_empty());
@@ -10030,23 +10116,25 @@ impl Searcher {
       let mut any_adjusted = false;
       for hit in &mut ranked {
         if let Some(view) = self.kg.node(NodeId::new(hit.0)) {
-          let is_exact = view.name.eq_ignore_ascii_case(query);
-          let pf = path_demotion_factor(wants_tests, view.path);
+          let disp = node_display_name(view.kind, view.name, embed_root);
+          let rel = rel_path(view.path, embed_root);
+          let is_exact = disp.eq_ignore_ascii_case(query);
+          let pf = path_demotion_factor(wants_tests, rel);
           let kf = if is_exact {
             1.0
           } else {
             let base_kf = kind_demotion_factor_view(&view);
-            if is_shadowed_header_stub(&self.kg, &view) {
+            if is_shadowed_header_stub(&self.kg, &view, embed_root) {
               base_kf * 0.78
             } else {
               base_kf
             }
           };
-          let pubf = public_api_factor(query, &view);
+          let pubf = public_api_factor(query, &view, disp);
           let af = if is_exact || !has_edges {
             1.0f32
           } else {
-            let (deg, centrality) = effective_centrality(&self.kg, hit.0, &view);
+            let (deg, centrality) = effective_centrality(&self.kg, hit.0, &view, embed_root);
             if deg == 0 {
               0.94f32
             } else {
@@ -10056,9 +10144,9 @@ impl Searcher {
           let exact_tok_boost = if !is_exact
             && pf >= 0.99
             && kf >= 0.99
-            && !view.name.starts_with('_')
+            && !disp.starts_with('_')
             && (query_tokens.len() >= 3 || view.exported)
-            && is_exact_token_set_match(view.name, &query_tokens)
+            && is_exact_token_set_match(disp, &query_tokens)
           {
             1.18f32
           } else {
@@ -10090,7 +10178,7 @@ impl Searcher {
         if self
           .kg
           .node(NodeId::new(hit.0))
-          .is_some_and(|v| v.name.eq_ignore_ascii_case(query))
+          .is_some_and(|v| node_display_name(v.kind, v.name, embed_root).eq_ignore_ascii_case(query))
         {
           exact.push(hit);
         } else {
@@ -10104,17 +10192,18 @@ impl Searcher {
       exact.sort_by(|a, b| {
         let key = |h: &FusedHit| {
           self.kg.node(NodeId::new(h.0)).map_or((2u8, 2u8, 1u8), |v| {
+            let rel = rel_path(v.path, embed_root);
             let p_tier = if wants_tests {
               0u8
-            } else if is_non_code_doc_path(v.path) {
+            } else if is_non_code_doc_path(rel) {
               2u8
-            } else if is_demoted_code_path(v.path) {
+            } else if is_demoted_code_path(rel) {
               1u8
             } else {
               0u8
             };
             let k_rank = primary_kind_rank_view(&v);
-            let case_mismatch = u8::from(v.name != query);
+            let case_mismatch = u8::from(node_display_name(v.kind, v.name, embed_root) != query);
             (p_tier, k_rank, case_mismatch)
           })
         };
@@ -10162,11 +10251,12 @@ impl Searcher {
     k: usize,
   ) -> Vec<FusedHit> {
     let wants_tests = query_mentions_test_or_tools(query);
+    let embed_root = self.embed_root.get_or_init(|| embedding_root(&self.kg)).as_str();
     let has_exact = lists.first().and_then(|named| named.first()).is_some_and(|&id| {
       self
         .kg
         .node(NodeId::new(id))
-        .is_some_and(|v| v.name.eq_ignore_ascii_case(query))
+        .is_some_and(|v| node_display_name(v.kind, v.name, embed_root).eq_ignore_ascii_case(query))
     });
     let covered = self.dense.as_ref().map_or(0, dense::DenseSidecar::len);
     let dense_fraction = if lists.len() > DENSE_LIST && covered > 0 && self.dense_eligible > 0 {
@@ -10189,23 +10279,25 @@ impl Searcher {
       let mut any_adjusted = false;
       for hit in &mut ranked {
         if let Some(view) = self.kg.node(NodeId::new(hit.0)) {
-          let is_exact = view.name.eq_ignore_ascii_case(query);
-          let pf = path_demotion_factor(wants_tests, view.path);
+          let disp = node_display_name(view.kind, view.name, embed_root);
+          let rel = rel_path(view.path, embed_root);
+          let is_exact = disp.eq_ignore_ascii_case(query);
+          let pf = path_demotion_factor(wants_tests, rel);
           let kf = if is_exact {
             1.0
           } else {
             let base_kf = kind_demotion_factor_view(&view);
-            if is_shadowed_header_stub(&self.kg, &view) {
+            if is_shadowed_header_stub(&self.kg, &view, embed_root) {
               base_kf * 0.78
             } else {
               base_kf
             }
           };
-          let pubf = public_api_factor(query, &view);
+          let pubf = public_api_factor(query, &view, disp);
           let af = if is_exact || !has_edges {
             1.0f32
           } else {
-            let (deg, centrality) = effective_centrality(&self.kg, hit.0, &view);
+            let (deg, centrality) = effective_centrality(&self.kg, hit.0, &view, embed_root);
             if deg == 0 {
               0.94f32
             } else {
@@ -10215,9 +10307,9 @@ impl Searcher {
           let exact_tok_boost = if !is_exact
             && pf >= 0.99
             && kf >= 0.99
-            && !view.name.starts_with('_')
+            && !disp.starts_with('_')
             && (query_tokens.len() >= 3 || view.exported)
-            && is_exact_token_set_match(view.name, &query_tokens)
+            && is_exact_token_set_match(disp, &query_tokens)
           {
             1.18f32
           } else {
@@ -10245,7 +10337,7 @@ impl Searcher {
         if self
           .kg
           .node(NodeId::new(hit.0))
-          .is_some_and(|v| v.name.eq_ignore_ascii_case(query))
+          .is_some_and(|v| node_display_name(v.kind, v.name, embed_root).eq_ignore_ascii_case(query))
         {
           exact.push(hit);
         } else {
@@ -10255,17 +10347,18 @@ impl Searcher {
       exact.sort_by(|a, b| {
         let key = |h: &FusedHit| {
           self.kg.node(NodeId::new(h.0)).map_or((2u8, 2u8, 1u8), |v| {
+            let rel = rel_path(v.path, embed_root);
             let p_tier = if wants_tests {
               0u8
-            } else if is_non_code_doc_path(v.path) {
+            } else if is_non_code_doc_path(rel) {
               2u8
-            } else if is_demoted_code_path(v.path) {
+            } else if is_demoted_code_path(rel) {
               1u8
             } else {
               0u8
             };
             let k_rank = primary_kind_rank_view(&v);
-            let case_mismatch = u8::from(v.name != query);
+            let case_mismatch = u8::from(node_display_name(v.kind, v.name, embed_root) != query);
             (p_tier, k_rank, case_mismatch)
           })
         };
@@ -10300,6 +10393,7 @@ impl Searcher {
       return;
     }
     let hub_cutoff = sketch::callee_hub_cutoff(self.kg.node_count());
+    let embed_root = self.embed_root.get_or_init(|| embedding_root(&self.kg)).as_str();
     let mut pos_of: HashMap<u64, usize> = HashMap::with_capacity(ranked.len());
     for (idx, hit) in ranked.iter().enumerate() {
       pos_of.insert(hit.0, idx);
@@ -10329,7 +10423,7 @@ impl Searcher {
       let Some(seed_view) = self.kg.node(NodeId::new(seed_id)) else {
         continue;
       };
-      if !wants_tests && is_demoted_code_path(seed_view.path) {
+      if !wants_tests && is_demoted_code_path(rel_path(seed_view.path, embed_root)) {
         continue;
       }
       if self.kg.in_degree_referential(NodeId::new(seed_id)) > hub_cutoff {
@@ -10370,7 +10464,7 @@ impl Searcher {
             nv.kind,
             vorpal_kg::SymbolKind::File | vorpal_kg::SymbolKind::Import
           )
-          && (wants_tests || !is_demoted_code_path(nv.path))
+          && (wants_tests || !is_demoted_code_path(rel_path(nv.path, embed_root)))
         {
           seen_nb.push(nb_pos);
           support[nb_pos] += seed_w;
@@ -10433,7 +10527,8 @@ impl Searcher {
     if full.len() <= 1 {
       return full;
     }
-    let exact_prefix = rerank_pin_prefix(&self.kg, query, &full);
+    let embed_root = self.embed_root.get_or_init(|| embedding_root(&self.kg)).as_str();
+    let exact_prefix = rerank_pin_prefix(&self.kg, query, &full, embed_root);
     if exact_prefix >= k {
       return full.into_iter().take(k).collect();
     }
@@ -10529,7 +10624,7 @@ impl Searcher {
           if kind_demotion_factor_view(&v) < 0.85 {
             return false;
           }
-          let rel = v.path.strip_prefix(root.as_str()).unwrap_or(v.path);
+          let rel = rel_path(v.path, root.as_str());
           !is_demoted_code_path(rel)
         })
       };
@@ -10543,7 +10638,7 @@ impl Searcher {
       while idx < n && sampled < SAMPLE_CAP {
         sampled += 1;
         if let Some(v) = self.kg.node(NodeId::new(idx as u64)) {
-          let rel = v.path.strip_prefix(root.as_str()).unwrap_or(v.path);
+          let rel = rel_path(v.path, root.as_str());
           if !is_demoted_code_path(rel) {
             primary_path_sampled += 1;
             if kind_demotion_factor_view(&v) >= 0.85 {
@@ -10658,7 +10753,7 @@ impl Searcher {
       if kind_demotion_factor_view(&v) < 0.85 {
         return false;
       }
-      let rel = v.path.strip_prefix(root.as_str()).unwrap_or(v.path);
+      let rel = rel_path(v.path, root.as_str());
       !is_demoted_code_path(rel)
     })
   }
@@ -11009,11 +11104,12 @@ impl Searcher {
             .any(|table| table.get(id as usize).copied().unwrap_or(0.0) > 0.0)
         })
         .collect();
+      let embed_root = self.embed_root.get_or_init(|| embedding_root(&self.kg)).as_str();
       let support_bits: Vec<(u64, u64)> = {
         use rayon::prelude::*;
         candidate_ids
           .par_iter()
-          .map(|&id| (id, node_lexical_support_bits(&self.kg, id, &phrase_tokens)))
+          .map(|&id| (id, node_lexical_support_bits(&self.kg, id, embed_root, &phrase_tokens)))
           .collect()
       };
       let mut mask: Vec<u64> = vec![0; node_count];
@@ -11181,13 +11277,14 @@ impl Searcher {
     let Some(reranker) = &self.reranker else {
       return ranked;
     };
-    let first = rerank_pin_prefix(&self.kg, query, &ranked).min(ranked.len());
+    let embed_root: &str = self.embed_root.get_or_init(|| embedding_root(&self.kg));
+    let first = rerank_pin_prefix(&self.kg, query, &ranked, embed_root).min(ranked.len());
     let window_end = (first + k_out.min(STAGE3_CAP)).min(ranked.len());
     if window_end <= first + 1 {
       return ranked;
     }
     let superset_end = if first == 0 {
-      rerank_name_superset_prefix(&self.kg, query, &ranked[..window_end])
+      rerank_name_superset_prefix(&self.kg, query, &ranked[..window_end], embed_root)
     } else {
       0
     };
@@ -11198,7 +11295,6 @@ impl Searcher {
         .map_or(0, |h| self.kg.in_degree_referential(NodeId::new(h.0)));
       deg0 >= 4 && deg0 >= deg1.max(1).saturating_mul(2)
     };
-    let embed_root: &str = self.embed_root.get_or_init(|| embedding_root(&self.kg));
     let surfaces: Vec<String> = ranked[first..window_end]
       .iter()
       .map(|hit| {
@@ -11297,12 +11393,13 @@ impl Searcher {
     }
     let gemm_path = encoder.query_gemm_path();
     let prefixed = format!("{}{query}", vorpal_ann::encoder::QUERY_PREFIX);
+    let embed_root: &str = self.embed_root.get_or_init(|| embedding_root(&self.kg));
     // Prefix pin: under ZScore/MaxSim/Blend, pin ONLY leading exact/tier-1 name matches so
     // exact identifier queries stay protected while descriptive/paraphrase queries can
     // lift the true answer to rank 1.
     let first = match mode {
       RerankMode::ZScore | RerankMode::MaxSim | RerankMode::Muvera | RerankMode::Blend => {
-        rerank_pin_prefix(&self.kg, query, &fused).min(fused.len())
+        rerank_pin_prefix(&self.kg, query, &fused, embed_root).min(fused.len())
       }
       RerankMode::Reorder | RerankMode::BlendPinned | RerankMode::Off => 1,
     };
@@ -11484,7 +11581,7 @@ impl Searcher {
       }
     };
     let superset_end = {
-      let rel = rerank_name_superset_prefix(&self.kg, query, &fused[first..]);
+      let rel = rerank_name_superset_prefix(&self.kg, query, &fused[first..], embed_root);
       if rel > 0 { first + rel } else { 0 }
     };
     let mut distill_fallback: HashMap<u64, f64> = HashMap::new();
@@ -11526,7 +11623,7 @@ impl Searcher {
               self
                 .kg
                 .node(NodeId::new(id))
-                .map_or(0.0, |v| effective_centrality(&self.kg, id, &v).1 as f64)
+                .map_or(0.0, |v| effective_centrality(&self.kg, id, &v, embed_root).1 as f64)
             } else {
               0.0
             };
@@ -11576,7 +11673,7 @@ impl Searcher {
     if first == 0
       && mode == RerankMode::ZScore
       && !Self::gar_disabled()
-      && let Ok(compiled_filter) = CompiledSearchFilter::compile(filter)
+      && let Ok(compiled_filter) = CompiledSearchFilter::compile(filter, embed_root)
     {
       const GAR_SEEDS: usize = 5;
       const GAR_CAP: usize = 8;
@@ -11913,6 +12010,7 @@ impl Searcher {
             first,
             superset_end,
             wants_non_code,
+            embed_root,
           );
           let rrf_tail: Vec<f64> = fused.iter().skip(first).map(|h| h.1 as f64).collect();
           let rrf_exact_mask: Vec<bool> = tail_ids
@@ -11937,7 +12035,7 @@ impl Searcher {
               let (deg, centrality) = self
                 .kg
                 .node(NodeId::new(id))
-                .map_or((0, 0.0f32), |v| effective_centrality(&self.kg, id, &v));
+                .map_or((0, 0.0f32), |v| effective_centrality(&self.kg, id, &v, embed_root));
               if deg == 0 {
                 -0.10
               } else {
@@ -11948,24 +12046,26 @@ impl Searcher {
             };
             let noise_pen = self.kg.node(NodeId::new(id)).map_or(0.0, |v| {
               let mut pen = 0.0f64;
+              let rel = rel_path(v.path, embed_root);
               if !wants_non_code {
-                if is_non_code_doc_path(v.path) {
+                if is_non_code_doc_path(rel) {
                   pen += 1.6;
-                } else if is_demoted_code_path(v.path) {
+                } else if is_demoted_code_path(rel) {
                   pen += 0.75;
                 }
               }
-              if !v.name.eq_ignore_ascii_case(query) {
+              let disp = node_display_name(v.kind, v.name, embed_root);
+              if !disp.eq_ignore_ascii_case(query) {
                 match kind_demotion_factor_view(&v) {
                   k if k <= 0.6 => pen += 0.55,
                   k if k <= 0.78 => pen += 0.30,
                   _ => {}
                 }
-                if is_shadowed_header_stub(&self.kg, &v) {
+                if is_shadowed_header_stub(&self.kg, &v, embed_root) {
                   pen += 0.30;
                 }
               }
-              pen += public_api_penalty(query, &v);
+              pen += public_api_penalty(query, &v, disp);
               pen
             });
             let wr = if in_superset {
@@ -12226,18 +12326,21 @@ impl Searcher {
           first,
           superset_end,
           wants_non_code,
+          embed_root,
         );
         let mut combined: Vec<(bool, bool, f64, u64, usize)> = keyed
           .iter()
           .enumerate()
           .map(|(idx, &(_, _, pos))| {
             let id = fused[pos].0;
-            let in_superset = pos >= first && pos < superset_end && is_name_superset(&self.kg, id, &q_toks);
+            let in_superset = pos >= first
+              && pos < superset_end
+              && is_name_superset(&self.kg, id, embed_root, &q_toks);
             let auth_bonus = if has_edges {
               let (deg, centrality) = self
                 .kg
                 .node(NodeId::new(id))
-                .map_or((0, 0.0f32), |v| effective_centrality(&self.kg, id, &v));
+                .map_or((0, 0.0f32), |v| effective_centrality(&self.kg, id, &v, embed_root));
               if deg == 0 {
                 -0.10
               } else {
@@ -12248,24 +12351,26 @@ impl Searcher {
             };
             let noise_penalty = self.kg.node(NodeId::new(id)).map_or(0.0, |v| {
               let mut pen = 0.0f64;
+              let rel = rel_path(v.path, embed_root);
               if !wants_non_code {
-                if is_non_code_doc_path(v.path) {
+                if is_non_code_doc_path(rel) {
                   pen += 1.6;
-                } else if is_demoted_code_path(v.path) {
+                } else if is_demoted_code_path(rel) {
                   pen += 0.75;
                 }
               }
-              if !v.name.eq_ignore_ascii_case(query) {
+              let disp = node_display_name(v.kind, v.name, embed_root);
+              if !disp.eq_ignore_ascii_case(query) {
                 match kind_demotion_factor_view(&v) {
                   k if k <= 0.6 => pen += 0.55,
                   k if k <= 0.78 => pen += 0.30,
                   _ => {}
                 }
-                if is_shadowed_header_stub(&self.kg, &v) {
+                if is_shadowed_header_stub(&self.kg, &v, embed_root) {
                   pen += 0.30;
                 }
               }
-              pen += public_api_penalty(query, &v);
+              pen += public_api_penalty(query, &v, disp);
               pen
             });
             let score = if in_superset {
@@ -12322,12 +12427,12 @@ impl Searcher {
   /// self-probes, the fused ranking with and without the fourth list PAIRED from one
   /// channel computation. Every choice below is derived or precedented, none tuned:
   ///
-  /// * Probe nodes — seeded by the node-segment stamp (content-derived), taken in
-  ///   `xxh3_64(id bytes, seed=stamp)` ascending order, so the set is deterministic
-  ///   and stable under unrelated edits; eligible = non-Import nodes whose names
-  ///   carry ≥ 3 distinct tokens, because a STRICT token subset then lands each
-  ///   probe in the token-subset name regime where the channels genuinely disagree
-  ///   (a full-name probe is decided by the byte-exact tier and carries no signal —
+  /// * Probe nodes — selected via tree-relative content-hash order
+  ///   (`smallest_eligible_by_content_hash`, fixed seed `0xB25F_6A7E`), so the set is
+  ///   deterministic, checkout-path-invariant, and stable under unrelated edits; eligible =
+  ///   non-Import nodes whose names carry ≥ 3 distinct tokens, because a STRICT token subset
+  ///   then lands each probe in the token-subset name regime where the channels genuinely
+  ///   disagree (a full-name probe is decided by the byte-exact tier and carries no signal —
   ///   the tier ladder itself, not a tuning).
   /// * Probe queries — 2 or 3 leading name tokens (alternating): a strict token
   ///   subset of the probed name, landing each probe in the token-subset regime
@@ -12374,7 +12479,7 @@ impl Searcher {
       if view.kind == vorpal_kg::SymbolKind::Import || is_non_code_doc_path(view.path) {
         return None;
       }
-      let tokens = tokenize(view.name);
+      let tokens = tokenize(node_display_name(view.kind, view.name, embed_root));
       let mut distinct = tokens.clone();
       distinct.sort_unstable();
       distinct.dedup();
@@ -12860,7 +12965,13 @@ impl Searcher {
   ) -> ChannelListsOut {
     let kg = &self.kg;
     let index_dir = self.generation_dir.as_path();
-    let compiled_filter = CompiledSearchFilter::compile(filter)?;
+    // One root per HANDLE: every node vector this search computes strips the same canonical
+    // tree prefix (see `embedding_root`), derived on the first query and reused by every
+    // later one — the handle's generation is immutable, so the prefix is too.
+    vorpal_kg::phase_stamp("search: embed_root start");
+    let embed_root: &str = self.embed_root.get_or_init(|| embedding_root(kg));
+    vorpal_kg::phase_stamp("search: embed_root done");
+    let compiled_filter = CompiledSearchFilter::compile(filter, embed_root)?;
     let embedder = &self.embedder;
     let PreparedQuery {
       query_tokens,
@@ -12869,12 +12980,6 @@ impl Searcher {
       initialism_variants,
       query_vec,
     } = self.prepare_query(query);
-    // One root per HANDLE: every node vector this search computes strips the same canonical
-    // tree prefix (see `embedding_root`), derived on the first query and reused by every
-    // later one — the handle's generation is immutable, so the prefix is too.
-    vorpal_kg::phase_stamp("search: embed_root start");
-    let embed_root: &str = self.embed_root.get_or_init(|| embedding_root(kg));
-    vorpal_kg::phase_stamp("search: embed_root done");
 
   // Semantic candidate pool, by tier — a search NEVER waits on an ANN build:
   // 1. **Base-fresh**: the persisted tier matches this KG generation → beam search.
@@ -13232,7 +13337,7 @@ impl Searcher {
       if sigma > 1e-6 && sigma.is_finite() {
         for (key, _, id) in &mut scored {
           if let Some(v) = kg.node(NodeId::new(*id)) {
-            let (_, cent) = effective_centrality(kg, *id, &v);
+            let (_, cent) = effective_centrality(kg, *id, &v, embed_root);
             *key -= 0.5 * sigma * cent;
           }
         }
@@ -13261,25 +13366,27 @@ impl Searcher {
   type NameRankKey = (u8, u8, u8, u8, u8, u8, u8, usize);
   let query_wants_private = query.trim().starts_with('_');
   let make_key = |id: u64, view: &vorpal_kg::NodeView<'_>, tier: u8, name_tokens: &[String]| -> NameRankKey {
+    let disp = node_display_name(view.kind, view.name, embed_root);
+    let rel = rel_path(view.path, embed_root);
     let p_rank = if wants_non_code {
       0u8
-    } else if is_non_code_doc_path(view.path) {
+    } else if is_non_code_doc_path(rel) {
       2u8
-    } else if is_demoted_code_path(view.path) {
+    } else if is_demoted_code_path(rel) {
       1u8
     } else {
       0u8
     };
-    let k_rank = primary_kind_rank_view(view) + u8::from(is_shadowed_header_stub(kg, view));
-    let is_private = u8::from(tier >= 2 && !query_wants_private && view.name.starts_with('_'));
+    let k_rank = primary_kind_rank_view(view) + u8::from(is_shadowed_header_stub(kg, view, embed_root));
+    let is_private = u8::from(tier >= 2 && !query_wants_private && disp.starts_with('_'));
     let case_mismatch = if tier <= 1 {
-      u8::from(view.name != query)
+      u8::from(disp != query)
     } else {
       0u8
     };
     let deg = effective_in_degree(kg, id, view) as f32;
     let eff_deg = if tier >= 2 && deg > 0.0 {
-      deg * (1.0 + effective_cross_module_centrality(kg, id, view))
+      deg * (1.0 + effective_cross_module_centrality(kg, id, view, embed_root))
     } else {
       deg
     };
@@ -13302,7 +13409,7 @@ impl Searcher {
       case_mismatch,
       inv_deg,
       non_prefix,
-      view.name.len(),
+      disp.len(),
     )
   };
   let classify = |i: u64| -> Option<(u64, NameRankKey)> {
@@ -13310,10 +13417,11 @@ impl Searcher {
       return None;
     }
     let view = kg.node(NodeId::new(i))?;
-    let name_tokens = tokenize(view.name);
-    let tier = if view.name == query {
+    let disp = node_display_name(view.kind, view.name, embed_root);
+    let name_tokens = tokenize(disp);
+    let tier = if disp == query {
       0
-    } else if view.name.eq_ignore_ascii_case(query) {
+    } else if disp.eq_ignore_ascii_case(query) {
       1
     } else if !query_tokens.is_empty()
       && (name_tokens == query_tokens
@@ -13409,7 +13517,7 @@ impl Searcher {
           let Some(view) = kg.node(NodeId::new(id)) else {
             continue;
           };
-          let name_tokens = tokenize(view.name);
+          let name_tokens = tokenize(node_display_name(view.kind, view.name, embed_root));
           if pair.iter().all(|t| name_tokens.contains(t)) {
             named.push((id, make_key(id, &view, 3, &name_tokens)));
           }
@@ -13462,7 +13570,7 @@ impl Searcher {
           let Some(view) = kg.node(NodeId::new(id)) else {
             continue;
           };
-          let name_tokens = tokenize(view.name);
+          let name_tokens = tokenize(node_display_name(view.kind, view.name, embed_root));
           if name_tokens.len() == variant.len() && variant.iter().all(|t| name_tokens.contains(t)) {
             named.push((id, make_key(id, &view, 4, &name_tokens)));
           }
@@ -13498,7 +13606,7 @@ impl Searcher {
   by_degree.sort_by_key(|&id| {
     let is_stub = kg
       .node(NodeId::new(id))
-      .is_some_and(|v| is_shadowed_header_stub(kg, &v));
+      .is_some_and(|v| is_shadowed_header_stub(kg, &v, embed_root));
     (
       // Real implementations precede shadowed `#ifndef` header stubs, then referential
       // degree (sharing API popularity across conditional-compilation exported siblings).
@@ -13551,7 +13659,7 @@ impl Searcher {
             .map(|(id, cos)| {
               let cent = kg
                 .node(NodeId::new(id))
-                .map_or(0.0f64, |v| effective_centrality(kg, id, &v).1 as f64);
+                .map_or(0.0f64, |v| effective_centrality(kg, id, &v, embed_root).1 as f64);
               let key = cos as f64 + 0.5 * sigma * cent;
               (key, id, cos)
             })
@@ -13966,10 +14074,11 @@ impl Searcher {
         let Some(spath) = kg.node_path(NodeId::new(sid)) else {
           continue;
         };
-        if !wants_non_code && is_demoted_code_path(spath) {
+        let srel = rel_path(spath, embed_root);
+        if !wants_non_code && is_demoted_code_path(srel) {
           continue;
         }
-        let fhash = xxhash_rust::xxh3::xxh3_64(spath.as_bytes());
+        let fhash = xxhash_rust::xxh3::xxh3_64(srel.as_bytes());
         let out_t = graph.out_targets(sid as u32);
         let out_ty = graph.out_edge_types(sid as u32);
         let out_lim = out_t.len().min(48);
@@ -14004,16 +14113,16 @@ impl Searcher {
         let Some(nv) = kg.node(NodeId::new(nb_id)) else {
           continue;
         };
-        if (!wants_non_code && is_demoted_code_path(nv.path))
+        if (!wants_non_code && is_demoted_code_path(rel_path(nv.path, embed_root)))
           || primary_kind_rank_view(&nv) != 0
         {
           continue;
         }
-        let (deg, centrality) = effective_centrality(kg, nb_id, &nv);
+        let (deg, centrality) = effective_centrality(kg, nb_id, &nv, embed_root);
         if deg == 0 || deg > hub_cutoff {
           continue;
         }
-        let mut cand_toks = vorpal_ann::tokenize(nv.name);
+        let mut cand_toks = vorpal_ann::tokenize(node_display_name(nv.kind, nv.name, embed_root));
         if mask_bm25_doc.is_none_or(|(mid, _)| nb_id != mid as u64)
           && let Some(sk) = self.sketch.as_ref()
         {
@@ -14127,10 +14236,11 @@ impl Searcher {
     const TOP_TERMS: usize = 4;
     const RM3_LAMBDA: f32 = 0.36;
     let qset: HashSet<&str> = query_tokens.iter().map(String::as_str).collect();
+    let embed_root = self.embed_root.get_or_init(|| embedding_root(&self.kg)).as_str();
     let mut seeds: Vec<u64> = Vec::with_capacity(FEEDBACK_DOCS);
     let is_good_seed = |id: u64| -> bool {
       self.kg.node(NodeId::new(id)).is_some_and(|v| {
-        !is_demoted_code_path(v.path)
+        !is_demoted_code_path(rel_path(v.path, embed_root))
           && !matches!(v.kind, vorpal_kg::SymbolKind::File | vorpal_kg::SymbolKind::Import)
       })
     };
@@ -14252,7 +14362,7 @@ impl Searcher {
         }
         if let Some(tv) = self.kg.node(target)
           && !matches!(tv.kind, vorpal_kg::SymbolKind::File | vorpal_kg::SymbolKind::Import)
-          && !is_demoted_code_path(tv.path)
+          && !is_demoted_code_path(rel_path(tv.path, embed_root))
         {
           for tok in tokenize(tv.name) {
             add_tok(tok, 0.7);
@@ -14278,7 +14388,7 @@ impl Searcher {
         }
         if let Some(cv) = self.kg.node(caller)
           && !matches!(cv.kind, vorpal_kg::SymbolKind::File | vorpal_kg::SymbolKind::Import)
-          && !is_demoted_code_path(cv.path)
+          && !is_demoted_code_path(rel_path(cv.path, embed_root))
         {
           for tok in tokenize(cv.name) {
             add_tok(tok, 0.6);
@@ -14767,6 +14877,7 @@ impl Searcher {
     // to 256 files × 24 symbols = < 0.15 ms even at Linux-kernel scale), capped at 32 reads.
     const DEGREE_SAMPLE_RUNS: usize = 256;
     const DEGREE_SAMPLE_SYMS: u64 = 24;
+    let embed_root = self.embed_root.get_or_init(|| embedding_root(&self.kg)).as_str();
     let mut ordered_runs: Vec<(u8, std::cmp::Reverse<usize>, u64, u64, u32)> =
       Vec::with_capacity(set.admitted().len().min(DEGREE_SAMPLE_RUNS * 2));
     let mut non_demoted_sampled = 0usize;
@@ -14787,10 +14898,12 @@ impl Searcher {
         let run = &runs[run_i as usize];
         (run.start, run.len, run.path.as_str())
       };
-      if is_non_code_doc_path(path) || within.is_some_and(|scope| !scope.admits(path)) {
+      if is_non_code_doc_path(path)
+        || within.is_some_and(|scope| !scope.admits_with_fallback_root(path, embed_root))
+      {
         continue;
       }
-      let prio = u8::from(is_demoted_code_path(path));
+      let prio = u8::from(is_demoted_code_path(rel_path(path, embed_root)));
       let max_deg = if prio == 0 && non_demoted_sampled < DEGREE_SAMPLE_RUNS {
         non_demoted_sampled += 1;
         let step = ((run_len as u64) / DEGREE_SAMPLE_SYMS).max(1);
@@ -14899,7 +15012,7 @@ impl Searcher {
       let demoted = self
         .kg
         .node_path(NodeId::new(id))
-        .is_some_and(is_demoted_code_path);
+        .is_some_and(|p| is_demoted_code_path(rel_path(p, embed_root)));
       let deg = self
         .kg
         .node(NodeId::new(id))
@@ -15326,7 +15439,7 @@ pub mod bench {
     let token_sets = vec![super::tokenize(phrase)];
     let lexical = rows
       .iter()
-      .filter(|&&id| super::node_lexical_support_bits(&kg, id, &token_sets) != 0)
+      .filter(|&&id| super::node_lexical_support_bits(&kg, id, &embed_root, &token_sets) != 0)
       .count();
     Ok((positive, lexical, rows.len()))
   }
@@ -18074,6 +18187,7 @@ pub fn detached_a(x: u32) -> u32 { x + 1 }
     crate::build_index(&base, &idx).unwrap();
     let gen_dir = vorpal_kg::resolve_index_dir(&idx);
     let kg = Kg::load(&gen_dir).unwrap();
+    let root = super::embedding_root(&kg);
 
     let mut saw_header_stub = false;
     let mut saw_c_impl = false;
@@ -18083,10 +18197,10 @@ pub fn detached_a(x: u32) -> u32 { x + 1 }
         continue;
       }
       if v.path.ends_with("mm.h") {
-        assert!(is_shadowed_header_stub(&kg, &v), "mm.h fallback must be shadowed");
+        assert!(is_shadowed_header_stub(&kg, &v, &root), "mm.h fallback must be shadowed");
         saw_header_stub = true;
       } else if v.path.ends_with("memory.c") {
-        assert!(!is_shadowed_header_stub(&kg, &v), "memory.c impl must NOT be shadowed");
+        assert!(!is_shadowed_header_stub(&kg, &v, &root), "memory.c impl must NOT be shadowed");
         saw_c_impl = true;
       }
     }
@@ -18099,7 +18213,7 @@ pub fn detached_a(x: u32) -> u32 { x + 1 }
       .expect("header_only_alloc");
     let iv = kg.node(inline_only).unwrap();
     assert!(
-      !is_shadowed_header_stub(&kg, &iv),
+      !is_shadowed_header_stub(&kg, &iv, &root),
       "header-only inline API with no .c counterpart must stay unpenalized"
     );
 
@@ -18195,9 +18309,9 @@ pub fn detached_a(x: u32) -> u32 { x + 1 }
     });
     let kg = w.seal();
     let q = vorpal_ann::tokenize("richcompare");
-    assert!(is_name_superset(&kg, camel.raw(), &q));
-    assert!(is_name_superset(&kg, snake.raw(), &q));
-    assert!(!is_name_superset(&kg, other.raw(), &q));
+    assert!(is_name_superset(&kg, camel.raw(), "", &q));
+    assert!(is_name_superset(&kg, snake.raw(), "", &q));
+    assert!(!is_name_superset(&kg, other.raw(), "", &q));
   }
 
   #[test]
@@ -18942,6 +19056,7 @@ pub fn node_f() { node_a(); node_b(); }
     let query = "socket cipher folio";
     let filter = crate::SearchFilter::default();
     let pool = 16usize;
+    searcher.semantic_cutover = searcher.kg.node_count();
     assert!(
       searcher.semantic_cutover > pool * 2,
       "bounded Approx test requires semantic_cutover ({}) > pool*2 ({})",
@@ -19022,7 +19137,7 @@ pub fn node_f() { node_a(); node_b(); }
     // 3. Direct `live_semantic_pool` parity + Lexical `QUERY_SKETCH_CAP_BYTES = 200` bit-identity.
     crate::build_index(&src, &lex_out).unwrap();
     crate::warm_ann(&lex_out).unwrap();
-    let lex_searcher = crate::Searcher::open(&lex_out).unwrap();
+    let mut lex_searcher = crate::Searcher::open(&lex_out).unwrap();
     assert!(matches!(lex_searcher.embedder, super::ActiveEmbedder::Lexical(_)));
     let lex_dim = lex_searcher.embedder.dim();
     let lex_root = super::embedding_root(&lex_searcher.kg);
@@ -19034,6 +19149,7 @@ pub fn node_f() { node_a(); node_b(); }
           .is_some_and(|v| v.name == "vx_socket_longtail")
       })
       .unwrap();
+    lex_searcher.semantic_cutover = lex_searcher.kg.node_count();
     assert!(lex_searcher.semantic_cutover > pool * 2);
     let (lex_ch, _) = lex_searcher
       .channel_lists_inner(query, pool, &filter, false, None, super::DenseQueryInput::Supplied(None), None)
@@ -19219,5 +19335,410 @@ pub fn node_f() { node_a(); node_b(); }
     );
 
     let _ = fs::remove_dir_all(&base);
+  }
+
+  #[test]
+  fn checkout_path_invariance_across_demoted_ancestor_directories() {
+    use super::{fs, node_display_name, rel_path};
+    use vorpal_kg::NodeId;
+
+    unsafe { std::env::set_var("VORPAL_NO_AUTOWARM", "1") };
+    let base = std::env::temp_dir().join(format!(
+      "vorpal-checkout-invariance-{}",
+      std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    let src_a = base.join("a").join("repo");
+    let src_b = base
+      .join("test")
+      .join("tools")
+      .join("ci-v012-check-root")
+      .join("repo");
+    let idx_a = base.join("idx_a");
+    let idx_b = base.join("idx_b");
+
+    let write_fixture = |root: &std::path::Path| {
+      fs::create_dir_all(root.join("src")).unwrap();
+      fs::create_dir_all(root.join("net")).unwrap();
+      fs::create_dir_all(root.join("storage")).unwrap();
+      fs::create_dir_all(root.join("tests")).unwrap();
+      fs::write(
+        root.join("src/core.rs"),
+        r#"
+/// Virtual memory area (VMA) split handler for active address ranges.
+pub fn vma_split_range(start: usize, end: usize) -> usize {
+  let mid = (start + end) / 2;
+  mid
+}
+
+/// Virtual memory area (VMA) merge handler for adjacent address ranges.
+pub fn vma_merge_range(left: usize, right: usize) -> usize {
+  left + right
+}
+
+/// Assign a new contiguous slice into a dynamic sequence buffer.
+pub fn list_slice_assign(len: usize, delta: usize) -> usize {
+  len.saturating_add(delta)
+}
+
+/// Drain pending packets from the lockless ring buffer queue.
+pub fn ring_buffer_drain(count: usize) -> usize {
+  count
+}
+"#,
+      )
+      .unwrap();
+      fs::write(
+        root.join("net/dispatch.rs"),
+        r#"
+/// Dispatch incoming socket traffic into the virtual memory range allocator.
+pub fn dispatch_socket_frame(n: usize) -> usize {
+  let a = vma_split_range(0, n);
+  let b = list_slice_assign(a, 4);
+  ring_buffer_drain(b)
+}
+
+/// Reclaim idle socket buffers across active queue rings.
+pub fn reclaim_socket_ring(n: usize) -> usize {
+  ring_buffer_drain(n) + vma_merge_range(n, 1)
+}
+"#,
+      )
+      .unwrap();
+      fs::write(
+        root.join("storage/pager.rs"),
+        r#"
+/// Page fault recovery routine splitting mapped virtual memory areas.
+pub fn pager_fault_recover(addr: usize) -> usize {
+  let part = vma_split_range(addr, addr + 4096);
+  vma_merge_range(part, 64)
+}
+
+/// Flush dirty page slices back to sequential backing storage.
+pub fn pager_flush_slice(len: usize) -> usize {
+  list_slice_assign(len, 16) + ring_buffer_drain(len)
+}
+"#,
+      )
+      .unwrap();
+      fs::write(
+        root.join("tests/test_dispatch.rs"),
+        r#"
+/// Regression test for slice assignment and VMA splitting behavior.
+pub fn test_vma_split_and_slice() -> usize {
+  let x = vma_split_range(0, 128);
+  list_slice_assign(x, 8)
+}
+
+/// Duplicate helper inside tests/ that must stay demoted relative to src/core.rs.
+pub fn list_slice_assign(len: usize, delta: usize) -> usize {
+  len + delta + 1
+}
+"#,
+      )
+      .unwrap();
+      fs::write(
+        root.join("__init__.py"),
+        "def pkg_init_helper(x):\n    \"\"\"Initialize package state.\"\"\"\n    return x + 1\n",
+      )
+      .unwrap();
+      fs::write(
+        root.join("app.py"),
+        "def run_app(v):\n    return repo.pkg_init_helper(v)\n",
+      )
+      .unwrap();
+    };
+
+    write_fixture(&src_a);
+    write_fixture(&src_b);
+
+    crate::build_index(&src_a, &idx_a).unwrap();
+    crate::warm_ann(&idx_a).unwrap();
+    crate::build_index(&src_b, &idx_b).unwrap();
+    crate::warm_ann(&idx_b).unwrap();
+
+    let mut sa = crate::Searcher::open(&idx_a).unwrap();
+    let mut sb = crate::Searcher::open(&idx_b).unwrap();
+    // Pin wall-clock `semantic_cutover` identically so timing noise never toggles Exact vs Approx.
+    sa.semantic_cutover = sa.kg.node_count();
+    sb.semantic_cutover = sb.kg.node_count();
+
+    let root_a = super::embedding_root(&sa.kg);
+    let root_b = super::embedding_root(&sb.kg);
+    assert_ne!(root_a, root_b);
+    assert!(root_b.replace('\\', "/").contains("/test/tools/ci-v012-check-root/"));
+
+    // 1. Identical NodeIds, kinds, tree-relative names/paths, and resolved call-graph degrees.
+    assert_eq!(sa.kg.node_count(), sb.kg.node_count());
+    assert_eq!(sa.kg.edge_count(), sb.kg.edge_count());
+    for id in 0..sa.kg.node_count() as u64 {
+      let nid = NodeId::new(id);
+      let va = sa.kg.node(nid).unwrap();
+      let vb = sb.kg.node(nid).unwrap();
+      assert_eq!(va.kind, vb.kind, "NodeId {id} kind diverged");
+      assert_eq!(
+        node_display_name(va.kind, va.name, &root_a),
+        node_display_name(vb.kind, vb.name, &root_b),
+        "NodeId {id} display name diverged"
+      );
+      assert_eq!(
+        rel_path(va.path, &root_a),
+        rel_path(vb.path, &root_b),
+        "NodeId {id} relative path diverged"
+      );
+      assert_eq!(
+        sa.kg.in_degree(nid),
+        sb.kg.in_degree(nid),
+        "NodeId {id} in_degree diverged"
+      );
+      assert_eq!(
+        sa.kg.out_degree(nid),
+        sb.kg.out_degree(nid),
+        "NodeId {id} out_degree diverged"
+      );
+    }
+
+    // 2. Identical postings: avgdl (bit-exact), zero checkout-path token df, identical bm25_ranked.
+    let pa = sa.postings.get().expect("postings A loaded");
+    let pb = sb.postings.get().expect("postings B loaded");
+    assert_eq!(pa.doc_count(), pb.doc_count());
+    assert_eq!(
+      pa.avgdl().map(f32::to_bits),
+      pb.avgdl().map(f32::to_bits),
+      "postings.avgdl must be bit-identical across checkout paths: {:?} vs {:?}",
+      pa.avgdl(),
+      pb.avgdl()
+    );
+    for poison in ["tools", "check", "root", "v012", "ci"] {
+      assert_eq!(pa.doc_freq(poison), 0, "checkout token `{poison}` leaked into index A");
+      assert_eq!(pb.doc_freq(poison), 0, "checkout token `{poison}` leaked into index B");
+    }
+    for tok in ["vma", "split", "slice", "assign", "ring", "buffer", "dispatch", "test"] {
+      assert_eq!(
+        pa.doc_freq(tok),
+        pb.doc_freq(tok),
+        "doc_freq({tok:?}) diverged across checkout paths"
+      );
+    }
+    for q in [
+      &["list", "slice", "assign"][..],
+      &["virtual", "memory", "area", "split"][..],
+      &["ring", "buffer", "drain"][..],
+      &["tools", "check", "root"][..],
+    ] {
+      let qv: Vec<String> = q.iter().map(|s| (*s).to_string()).collect();
+      assert_eq!(
+        pa.bm25_ranked(&qv, 10, |_| true),
+        pb.bm25_ranked(&qv, 10, |_| true),
+        "bm25_ranked({qv:?}) diverged"
+      );
+    }
+
+    // 3. Identical sketch sidecar.
+    let ska = sa.sketch.as_ref().expect("sketch A loaded");
+    let skb = sb.sketch.as_ref().expect("sketch B loaded");
+    for id in 0..sa.kg.node_count() as u64 {
+      assert_eq!(ska.doc_sentence(id), skb.doc_sentence(id), "doc_sentence({id}) diverged");
+      assert_eq!(ska.sketch(id), skb.sketch(id), "sketch({id}) diverged");
+    }
+
+    // 4. Identical abbrev sidecar.
+    let aba = sa.abbrev.as_ref().expect("abbrev A loaded");
+    let abb = sb.abbrev.as_ref().expect("abbrev B loaded");
+    assert_eq!(aba.entries().len(), abb.entries().len());
+    for (ea, eb) in aba.entries().iter().zip(abb.entries().iter()) {
+      assert_eq!((&ea.abbr, &ea.phrase, ea.count), (&eb.abbr, &eb.phrase, eb.count));
+    }
+    let exp_q = vec!["virtual".to_string(), "memory".to_string(), "area".to_string()];
+    assert_eq!(aba.expand_query(&exp_q), abb.expand_query(&exp_q));
+    assert_eq!(aba.expand_pmi(&exp_q), abb.expand_pmi(&exp_q));
+
+    // 5. Identical bm25_calib sidecar + active_bm25_params.
+    assert_eq!(sa.active_bm25_params(), sb.active_bm25_params());
+    let ca = sa.bm25_calib.as_ref();
+    let cb = sb.bm25_calib.as_ref();
+    assert_eq!(ca.is_some(), cb.is_some());
+    if let (Some(ca), Some(cb)) = (ca, cb) {
+      assert_eq!(ca.w_anchor.to_bits(), cb.w_anchor.to_bits());
+      assert_eq!(ca.centrality_lambda.to_bits(), cb.centrality_lambda.to_bits());
+      assert_eq!(ca.semantic_weight.to_bits(), cb.semantic_weight.to_bits());
+      assert_eq!(ca.fusion_centrality.to_bits(), cb.fusion_centrality.to_bits());
+      assert_eq!(ca.fit_probes, cb.fit_probes);
+      assert_eq!(ca.val_probes, cb.val_probes);
+      assert_eq!(ca.val_mrr.to_bits(), cb.val_mrr.to_bits());
+      assert_eq!(ca.neutral_mrr.to_bits(), cb.neutral_mrr.to_bits());
+      assert_eq!(ca.accepted, cb.accepted);
+      assert_eq!(ca.fusion_accepted, cb.fusion_accepted);
+    }
+
+    // 6. Identical Searcher::run top-k ids, ranks, and exact scores across default, --no-tests,
+    //    and PathScope(class=source) filters.
+    let default_filter = crate::SearchFilter::default();
+    let no_tests_filter = crate::SearchFilter {
+      exclude_tests: true,
+      ..Default::default()
+    };
+    let scope_a = crate::PathScope::from_spec(
+      &crate::ScopeSpec {
+        classes: vec!["source".to_string()],
+        ..Default::default()
+      },
+      Some(&src_a),
+      None,
+    )
+    .unwrap();
+    let scope_b = crate::PathScope::from_spec(
+      &crate::ScopeSpec {
+        classes: vec!["source".to_string()],
+        ..Default::default()
+      },
+      Some(&src_b),
+      None,
+    )
+    .unwrap();
+    let source_filter_a = crate::SearchFilter {
+      within: Some(scope_a),
+      ..Default::default()
+    };
+    let source_filter_b = crate::SearchFilter {
+      within: Some(scope_b),
+      ..Default::default()
+    };
+    // Detached scope (`root = None`) with `classes = ["source"]` must STILL stay checkout-path
+    // invariant via `CompiledSearchFilter`'s `embed_root` fallback.
+    let detached_scope = crate::PathScope::from_spec(
+      &crate::ScopeSpec {
+        classes: vec!["source".to_string()],
+        ..Default::default()
+      },
+      None,
+      None,
+    )
+    .unwrap();
+    let detached_source_filter = crate::SearchFilter {
+      within: Some(detached_scope),
+      ..Default::default()
+    };
+
+    for query in [
+      "vma_split_range",
+      "list slice assign",
+      "virtual memory area split",
+      "drain pending packets ring buffer",
+      "tools check root",
+      "test tools check root",
+    ] {
+      let ha = sa.run(query, 10, &default_filter).unwrap();
+      let hb = sb.run(query, 10, &default_filter).unwrap();
+      assert_eq!(
+        ha.iter().map(|(id, s, r)| (*id, s.to_bits(), r.clone())).collect::<Vec<_>>(),
+        hb.iter().map(|(id, s, r)| (*id, s.to_bits(), r.clone())).collect::<Vec<_>>(),
+        "Searcher::run({query:?}) diverged across checkout paths"
+      );
+
+      let nta = sa.run(query, 10, &no_tests_filter).unwrap();
+      let ntb = sb.run(query, 10, &no_tests_filter).unwrap();
+      assert_eq!(
+        nta.iter().map(|(id, s, r)| (*id, s.to_bits(), r.clone())).collect::<Vec<_>>(),
+        ntb.iter().map(|(id, s, r)| (*id, s.to_bits(), r.clone())).collect::<Vec<_>>(),
+        "Searcher::run({query:?}, exclude_tests=true) diverged across checkout paths"
+      );
+
+      let sfa = sa.run(query, 10, &source_filter_a).unwrap();
+      let sfb = sb.run(query, 10, &source_filter_b).unwrap();
+      assert_eq!(
+        sfa.iter().map(|(id, s, r)| (*id, s.to_bits(), r.clone())).collect::<Vec<_>>(),
+        sfb.iter().map(|(id, s, r)| (*id, s.to_bits(), r.clone())).collect::<Vec<_>>(),
+        "Searcher::run({query:?}, class=source) diverged across checkout paths"
+      );
+
+      let dfa = sa.run(query, 10, &detached_source_filter).unwrap();
+      let dfb = sb.run(query, 10, &detached_source_filter).unwrap();
+      assert_eq!(
+        dfa.iter().map(|(id, s, r)| (*id, s.to_bits(), r.clone())).collect::<Vec<_>>(),
+        dfb.iter().map(|(id, s, r)| (*id, s.to_bits(), r.clone())).collect::<Vec<_>>(),
+        "Searcher::run({query:?}, detached class=source) diverged across checkout paths"
+      );
+    }
+    // Non-vacuous check: `--no-tests` and detached `class=source` still return
+    // `src/core.rs::list_slice_assign` even under `/test/tools/ci-v012-check-root/repo`!
+    let nt_hits = sb.run("list_slice_assign", 10, &no_tests_filter).unwrap();
+    assert!(
+      !nt_hits.is_empty(),
+      "primary src/ symbols must NOT be excluded by --no-tests under ancestor `test/` dir"
+    );
+    let top_rel = rel_path(sb.kg.node(NodeId::new(nt_hits[0].0)).unwrap().path, &root_b);
+    assert_eq!(top_rel.replace('\\', "/"), "src/core.rs");
+    let detached_hits = sb.run("list_slice_assign", 10, &detached_source_filter).unwrap();
+    assert!(!detached_hits.is_empty());
+    let detached_rel = rel_path(
+      sb.kg.node(NodeId::new(detached_hits[0].0)).unwrap().path,
+      &root_b,
+    );
+    assert_eq!(detached_rel.replace('\\', "/"), "src/core.rs");
+
+    let _ = fs::remove_dir_all(&base);
+  }
+
+  #[test]
+  fn windows_backslash_paths_and_single_file_root_invariance() {
+    use super::{
+      embedding_root, is_demoted_code_path, meaningful_parent_dir, node_display_name, rel_path,
+      sketch,
+    };
+    use vorpal_kg::{KgWriter, NodeDef, SymbolKind};
+
+    let win_core = r"C:\Users\runner\test\tools\repo\src\core.rs";
+    let win_test = r"C:\Users\runner\test\tools\repo\tests\test_dispatch.rs";
+    let win_nested = r"C:\Users\runner\test\tools\repo\crates\index\src\lib.rs";
+    let mut w = KgWriter::new();
+    for path in [win_core, win_test, win_nested] {
+      w.define(NodeDef {
+        kind: SymbolKind::File,
+        name: path,
+        entity_path: path,
+        path,
+        signature: "",
+        exported: true,
+        content_hash: 1,
+        span: (0, 1),
+      });
+    }
+    let kg = w.seal();
+    let root = embedding_root(&kg);
+    assert_eq!(root, r"C:\Users\runner\test\tools\repo\");
+
+    let rel_core = rel_path(win_core, &root);
+    let rel_test = rel_path(win_test, &root);
+    let rel_nested = rel_path(win_nested, &root);
+    assert_eq!(rel_core, r"src\core.rs");
+    assert_eq!(rel_test, r"tests\test_dispatch.rs");
+    assert_eq!(rel_nested, r"crates\index\src\lib.rs");
+
+    assert!(!sketch::is_test_path(rel_core));
+    assert!(!is_demoted_code_path(rel_core));
+    assert!(sketch::is_test_path(rel_test));
+    assert!(is_demoted_code_path(rel_test));
+    assert_eq!(meaningful_parent_dir(rel_nested), Some("index"));
+    assert_eq!(meaningful_parent_dir(rel_core), None);
+    assert_eq!(
+      node_display_name(SymbolKind::File, win_core, &root),
+      r"src\core.rs"
+    );
+    assert_eq!(
+      node_display_name(SymbolKind::Function, "vma_split", &root),
+      "vma_split"
+    );
+
+    // Single-file `path == root` must return basename, never empty string.
+    assert_eq!(rel_path("/tmp/repo/only.rs", "/tmp/repo/only.rs"), "only.rs");
+    assert_eq!(
+      rel_path(r"C:\Users\runner\repo\only.rs", r"C:\Users\runner\repo\only.rs"),
+      "only.rs"
+    );
+    assert_eq!(
+      node_display_name(SymbolKind::File, r"C:\repo\only.rs", r"C:\repo\only.rs"),
+      "only.rs"
+    );
   }
 }

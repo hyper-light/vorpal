@@ -183,6 +183,8 @@ pub struct LiveOverlay {
   /// The watched source root — the co-change pass consults its git history per link (the
   /// HEAD-keyed cache makes that a file read between commits).
   src: PathBuf,
+  /// Canonicalized `src` string for root-invariant reference resolution.
+  tree_root: String,
   /// The index ROOT (not the generation): where `cochange.cache` lives.
   index_dir: PathBuf,
 }
@@ -313,6 +315,7 @@ impl LiveOverlay {
       manifest,
       products,
       src: src.to_path_buf(),
+      tree_root: overlay_root,
       index_dir: index_dir.to_path_buf(),
     })
   }
@@ -533,7 +536,7 @@ impl LiveOverlay {
     let pre_edges = self.cochange_pre_edges();
     let (kg, _stats) = self
       .index
-      .link_for_serving(&self.interner, &Resolver::new(), &pre_edges)
+      .link_for_serving(&self.interner, &Resolver::with_root(&self.tree_root), &pre_edges)
       .map_err(|err| format!("overlay: link failed: {err}"))?;
     // The canonical seal embeds the in-memory name index (built in parallel with the
     // segment), so the served graph is lookup-ready as returned.
@@ -558,7 +561,7 @@ impl LiveOverlay {
     let pre_edges = self.cochange_pre_edges();
     let (kg, _stats, evidence, flows, sigs, reach_graph) = self
       .index
-      .link(&self.interner, &Resolver::new(), &pre_edges)
+      .link(&self.interner, &Resolver::with_root(&self.tree_root), &pre_edges)
       .map_err(|err| format!("overlay: link failed: {err}"))?;
     vorpal_kg::phase_stamp("overlay: link done");
     let mut new_products = Vec::new();

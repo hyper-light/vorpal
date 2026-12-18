@@ -39,8 +39,9 @@ use crate::learned::pool::{Abtt, SentenceComponents, UsifWeighting};
 /// rows, precomputed at train). v3: the zero-copy layout — aligned numeric sections,
 /// offset/permutation tables, term blobs. v4: eigenbasis-rotated rows with canonical
 /// post-uSIF coordinate ordering and compact `sentence_mode` header field (mode 0 =
-/// full sentence vectors, mode 1 = `u32` canonical coordinate indices).
-pub const LEARNED_MODEL_VERSION: u32 = 5;
+/// full sentence vectors, mode 1 = `u32` canonical coordinate indices). v6: checkout-path-
+/// invariant File names, caller anchors, and Windows path splitting in training corpus.
+pub const LEARNED_MODEL_VERSION: u32 = 6;
 
 const MAGIC: &[u8; 4] = b"VMD1";
 

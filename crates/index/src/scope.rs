@@ -174,6 +174,10 @@ pub struct PathScope {
   /// Absolute paths changed since `changed_since`, sorted for binary search.
   #[serde(skip)]
   changed: Option<Vec<String>>,
+  /// Optional canonical source-root prefix so `path_class` evaluates tree-relative paths
+  /// and never misclassifies repos checked out under ancestor `test/`/`vendor/` directories.
+  #[serde(skip)]
+  root_prefix: Option<String>,
   /// Optional immutable ceiling scope intersected with this scope (`self.intersect(other)`).
   /// Evaluated iteratively (zero recursion) in `admits` / `admits_node`.
   #[serde(skip)]
@@ -419,6 +423,7 @@ impl PathScope {
       except_kind_set,
       lang_set,
       changed,
+      root_prefix: root.as_ref().map(|r| r.to_string_lossy().into_owned()),
       ceiling: None,
     })
   }
@@ -490,6 +495,9 @@ impl PathScope {
         copy
       } else {
         let mut b = Self::from_spec(&s.spec(), root, Some(anchor))?;
+        if b.root_prefix.is_none() {
+          b.root_prefix = s.root_prefix.clone();
+        }
         b.changed = s.changed.clone();
         b.changed_files = s.changed_files;
         b
@@ -548,7 +556,7 @@ impl PathScope {
   }
 
   /// Single-layer path admission (prefixes, excludes, globs, classes, langs, changed_since).
-  fn admits_layer(&self, path: &str) -> bool {
+  fn admits_layer(&self, path: &str, fallback_root: &str) -> bool {
     if self.excludes.iter().any(|prefix| under(path, prefix)) {
       return false;
     }
@@ -563,7 +571,8 @@ impl PathScope {
       }
     }
     if !self.class_set.is_empty() || !self.exclude_class_set.is_empty() {
-      let cls = crate::path_class(path);
+      let root = self.root_prefix.as_deref().unwrap_or(fallback_root);
+      let cls = crate::path_class(crate::rel_path(path, root));
       if !self.class_set.is_empty() && !self.class_set.contains(&cls) {
         return false;
       }
@@ -590,6 +599,19 @@ impl PathScope {
   /// Row admission for a node: all intersected layers' path facets plus kind and visibility.
   /// Strictly iterative (zero runtime recursion).
   pub fn admits_node(&self, path: &str, kind: vorpal_kg::SymbolKind, exported: bool) -> bool {
+    self.admits_node_with_fallback_root(path, kind, exported, "")
+  }
+
+  /// [`PathScope::admits_node`] with a caller-supplied fallback tree root (`embed_root`) used
+  /// for path-class classification when a scope layer was constructed without a source root
+  /// (detached index). Strictly iterative (zero runtime recursion).
+  pub fn admits_node_with_fallback_root(
+    &self,
+    path: &str,
+    kind: vorpal_kg::SymbolKind,
+    exported: bool,
+    fallback_root: &str,
+  ) -> bool {
     let mut cur = Some(self);
     while let Some(s) = cur {
       if !s.kind_set.is_empty() && !s.kind_set.contains(&kind) {
@@ -601,7 +623,7 @@ impl PathScope {
       if s.exported.is_some_and(|want| want != exported) {
         return false;
       }
-      if !s.admits_layer(path) {
+      if !s.admits_layer(path, fallback_root) {
         return false;
       }
       cur = s.ceiling.as_deref();
@@ -667,9 +689,16 @@ impl PathScope {
   /// File-level admission across this scope and every intersected ceiling layer.
   /// Strictly iterative (zero runtime recursion).
   pub fn admits(&self, path: &str) -> bool {
+    self.admits_with_fallback_root(path, "")
+  }
+
+  /// [`PathScope::admits`] with a caller-supplied fallback tree root (`embed_root`) used for
+  /// path-class classification when a scope layer was constructed without a source root
+  /// (detached index). Strictly iterative (zero runtime recursion).
+  pub fn admits_with_fallback_root(&self, path: &str, fallback_root: &str) -> bool {
     let mut cur = Some(self);
     while let Some(s) = cur {
-      if !s.admits_layer(path) {
+      if !s.admits_layer(path, fallback_root) {
         return false;
       }
       cur = s.ceiling.as_deref();

@@ -59,8 +59,12 @@ fn main() {
       continue;
     }
     let fresh = std::fs::metadata(&entry.path).ok().map(|m| {
-      use std::os::unix::fs::MetadataExt;
-      (m.size(), m.mtime() as u64 * 1_000_000_000 + m.mtime_nsec() as u64)
+      let mtime_ns = m
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos() as u64);
+      (m.len(), mtime_ns)
     });
     if fresh != Some((entry.size, entry.mtime_ns)) {
       stamp_fresh += 1;

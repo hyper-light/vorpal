@@ -222,7 +222,10 @@ pub fn carry_families(
 /// is left is the real page bill).
 pub fn phase_stamp(label: &str) {
   if phase_trace_enabled() {
-    #[cfg(feature = "alloc-stats")]
+    #[cfg(all(
+      feature = "alloc-stats",
+      not(any(target_env = "msvc", all(target_env = "musl", target_arch = "aarch64")))
+    ))]
     let stats = {
       use tikv_jemalloc_ctl::{epoch, stats, thread};
       epoch::advance().ok();
@@ -240,7 +243,10 @@ pub fn phase_stamp(label: &str) {
         churn / 1048576
       )
     };
-    #[cfg(not(feature = "alloc-stats"))]
+    #[cfg(not(all(
+      feature = "alloc-stats",
+      not(any(target_env = "msvc", all(target_env = "musl", target_arch = "aarch64")))
+    )))]
     let stats = "";
     #[cfg(feature = "alloc-ledger")]
     let ledger = {
