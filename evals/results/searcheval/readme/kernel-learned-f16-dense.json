@@ -8,11 +8,11 @@
   "tier_record": {
     "tier": "learned",
     "model_id": "learned-static",
-    "weights_hash": "9f216d23296f9ad842c0f5f86ff357d0",
-    "retrofit": "identity",
+    "weights_hash": "b11fcfe5d31e684ace3f007d4e97fb01",
+    "retrofit": "identity-unit",
     "train_kinds": "balance",
     "bm25": true,
-    "bm25_gate": "probes=512 wins=102 losses=65 mean_on=0.4847 mean_off=0.4318"
+    "bm25_gate": "probes=512 wins=106 losses=59 mean_on=0.4858 mean_off=0.4277"
   },
   "dense_channel": null,
   "known_index_misses": [
@@ -20,8 +20,8 @@
   ],
   "overall": {
     "queries": 57,
-    "ndcg10": 0.734944,
-    "mrr": 0.762949,
+    "ndcg10": 0.734862,
+    "mrr": 0.762542,
     "recall5": 0.695906
   },
   "per_class": {
@@ -34,7 +34,7 @@
     "descriptive": {
       "queries": 14,
       "ndcg10": 0.656516,
-      "mrr": 0.689286,
+      "mrr": 0.687629,
       "recall5": 0.607143
     },
     "exact": {
@@ -45,7 +45,7 @@
     },
     "paraphrase": {
       "queries": 10,
-      "ndcg10": 0.483301,
+      "ndcg10": 0.482834,
       "mrr": 0.507143,
       "recall5": 0.45
     },
@@ -87,7 +87,7 @@
           "name": "sock_alloc_send_skb"
         },
         {
-          "rank": 18,
+          "rank": 19,
           "grade": 1,
           "name": "socket_alloc"
         }
@@ -610,13 +610,13 @@
     {
       "class": "descriptive",
       "query": "copy buffer out of userland",
-      "best_top_grade_rank": 14,
+      "best_top_grade_rank": 22,
       "ndcg10": 0.0,
-      "mrr": 0.066667,
+      "mrr": 0.043478,
       "recall5": 0.0,
       "matched": [
         {
-          "rank": 14,
+          "rank": 22,
           "grade": 3,
           "name": "copy_from_user"
         }
@@ -868,12 +868,12 @@
       "class": "paraphrase",
       "query": "pick victim task when memory exhausted",
       "best_top_grade_rank": null,
-      "ndcg10": 0.045852,
+      "ndcg10": 0.041186,
       "mrr": 0.0,
       "recall5": 0.0,
       "matched": [
         {
-          "rank": 3,
+          "rank": 4,
           "grade": 1,
           "name": "oom_kill_process"
         }

@@ -8,19 +8,19 @@
   "tier_record": {
     "tier": "learned",
     "model_id": "learned-static",
-    "weights_hash": "f6a9322d9e57acfae3b7bfd52758e396",
-    "retrofit": "identity",
+    "weights_hash": "7b700f92a2bd6161cf851b2bcee93c86",
+    "retrofit": "identity-unit",
     "train_kinds": "balance",
     "bm25": true,
-    "bm25_gate": "probes=512 wins=75 losses=57 mean_on=0.5240 mean_off=0.4991"
+    "bm25_gate": "probes=512 wins=74 losses=57 mean_on=0.5249 mean_off=0.5057"
   },
   "dense_channel": "off",
   "known_index_misses": [],
   "overall": {
     "queries": 56,
-    "ndcg10": 0.71167,
-    "mrr": 0.695692,
-    "recall5": 0.741071
+    "ndcg10": 0.716985,
+    "mrr": 0.703281,
+    "recall5": 0.723214
   },
   "per_class": {
     "conjunctive": {
@@ -31,9 +31,9 @@
     },
     "descriptive": {
       "queries": 14,
-      "ndcg10": 0.574031,
-      "mrr": 0.526531,
-      "recall5": 0.642857
+      "ndcg10": 0.595294,
+      "mrr": 0.556888,
+      "recall5": 0.571429
     },
     "exact": {
       "queries": 8,
@@ -84,13 +84,13 @@
     {
       "class": "descriptive",
       "query": "bytecode evaluation loop",
-      "best_top_grade_rank": 4,
-      "ndcg10": 0.386853,
-      "mrr": 0.2,
-      "recall5": 1.0,
+      "best_top_grade_rank": 7,
+      "ndcg10": 0.315465,
+      "mrr": 0.125,
+      "recall5": 0.0,
       "matched": [
         {
-          "rank": 4,
+          "rank": 7,
           "grade": 3,
           "name": "_PyEval_EvalFrameDefault"
         }
@@ -594,13 +594,13 @@
     {
       "class": "descriptive",
       "query": "call str on a value",
-      "best_top_grade_rank": 1,
-      "ndcg10": 0.63093,
-      "mrr": 0.5,
+      "best_top_grade_rank": 0,
+      "ndcg10": 1.0,
+      "mrr": 1.0,
       "recall5": 1.0,
       "matched": [
         {
-          "rank": 1,
+          "rank": 0,
           "grade": 3,
           "name": "PyObject_Str"
         }

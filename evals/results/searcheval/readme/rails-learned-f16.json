@@ -8,18 +8,18 @@
   "tier_record": {
     "tier": "learned",
     "model_id": "learned-static",
-    "weights_hash": "988ae4b392fb5c8fa008ca1689ed83ba",
-    "retrofit": "identity",
+    "weights_hash": "9fbb0a009b81f9ecec76066444d80fb7",
+    "retrofit": "identity-unit",
     "train_kinds": "balance",
     "bm25": true,
-    "bm25_gate": "probes=512 wins=49 losses=48 mean_on=0.6826 mean_off=0.6728"
+    "bm25_gate": "probes=512 wins=48 losses=50 mean_on=0.6826 mean_off=0.6748"
   },
   "dense_channel": "off",
   "known_index_misses": [],
   "overall": {
     "queries": 56,
-    "ndcg10": 0.720542,
-    "mrr": 0.713627,
+    "ndcg10": 0.719568,
+    "mrr": 0.713382,
     "recall5": 0.803571
   },
   "per_class": {
@@ -31,7 +31,7 @@
     },
     "descriptive": {
       "queries": 13,
-      "ndcg10": 0.77664,
+      "ndcg10": 0.772443,
       "mrr": 0.75,
       "recall5": 0.884615
     },
@@ -44,13 +44,13 @@
     "paraphrase": {
       "queries": 10,
       "ndcg10": 0.367373,
-      "mrr": 0.359091,
+      "mrr": 0.358924,
       "recall5": 0.35
     },
     "short-keyword": {
       "queries": 13,
       "ndcg10": 0.745939,
-      "mrr": 0.760684,
+      "mrr": 0.759755,
       "recall5": 0.807692
     },
     "subset": {
@@ -195,7 +195,7 @@
           "name": "expand_cache_key"
         },
         {
-          "rank": 20,
+          "rank": 21,
           "grade": 1,
           "name": "cache_fragment_name"
         }
@@ -534,25 +534,20 @@
     {
       "class": "short-keyword",
       "query": "connection pool checkout",
-      "best_top_grade_rank": 24,
+      "best_top_grade_rank": null,
       "ndcg10": 0.0,
-      "mrr": 0.055556,
+      "mrr": 0.043478,
       "recall5": 0.0,
       "matched": [
         {
           "rank": 17,
-          "grade": 2,
-          "name": "with_connection"
-        },
-        {
-          "rank": 19,
           "grade": 1,
           "name": "ConnectionPool"
         },
         {
-          "rank": 24,
-          "grade": 3,
-          "name": "lease_connection"
+          "rank": 22,
+          "grade": 2,
+          "name": "with_connection"
         }
       ]
     },
@@ -824,8 +819,8 @@
     {
       "class": "descriptive",
       "query": "push background job onto queue for later execution",
-      "best_top_grade_rank": 2,
-      "ndcg10": 0.606423,
+      "best_top_grade_rank": 3,
+      "ndcg10": 0.551854,
       "mrr": 0.5,
       "recall5": 1.0,
       "matched": [
@@ -835,7 +830,7 @@
           "name": "enqueue"
         },
         {
-          "rank": 2,
+          "rank": 3,
           "grade": 3,
           "name": "perform_later"
         }
@@ -1012,13 +1007,13 @@
     {
       "class": "paraphrase",
       "query": "invoke deferred callback when a framework module initializes",
-      "best_top_grade_rank": 23,
+      "best_top_grade_rank": 24,
       "ndcg10": 0.0,
-      "mrr": 0.041667,
+      "mrr": 0.04,
       "recall5": 0.0,
       "matched": [
         {
-          "rank": 23,
+          "rank": 24,
           "grade": 3,
           "name": "on_load"
         }

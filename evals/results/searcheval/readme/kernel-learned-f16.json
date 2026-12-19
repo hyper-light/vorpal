@@ -8,11 +8,11 @@
   "tier_record": {
     "tier": "learned",
     "model_id": "learned-static",
-    "weights_hash": "9f216d23296f9ad842c0f5f86ff357d0",
-    "retrofit": "identity",
+    "weights_hash": "b11fcfe5d31e684ace3f007d4e97fb01",
+    "retrofit": "identity-unit",
     "train_kinds": "balance",
     "bm25": true,
-    "bm25_gate": "probes=512 wins=102 losses=65 mean_on=0.4847 mean_off=0.4318"
+    "bm25_gate": "probes=512 wins=106 losses=59 mean_on=0.4858 mean_off=0.4277"
   },
   "dense_channel": "off",
   "known_index_misses": [
@@ -168,12 +168,12 @@
         {
           "rank": 0,
           "grade": 3,
-          "name": "request_irq"
+          "name": "request_threaded_irq"
         },
         {
           "rank": 1,
           "grade": 3,
-          "name": "request_threaded_irq"
+          "name": "request_irq"
         }
       ]
     },

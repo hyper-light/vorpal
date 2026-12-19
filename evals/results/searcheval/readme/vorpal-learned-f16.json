@@ -8,24 +8,24 @@
   "tier_record": {
     "tier": "learned",
     "model_id": "learned-static",
-    "weights_hash": "feab8b99d8749f3e5ea4cb941229980e",
-    "retrofit": "identity",
+    "weights_hash": "9a10b14ecebab74101d249fe618b80e3",
+    "retrofit": "identity-unit",
     "train_kinds": "balance",
     "bm25": true,
-    "bm25_gate": "probes=512 wins=51 losses=38 mean_on=0.7441 mean_off=0.7214"
+    "bm25_gate": "probes=512 wins=59 losses=28 mean_on=0.7569 mean_off=0.7288"
   },
   "dense_channel": "off",
   "known_index_misses": [],
   "overall": {
     "queries": 55,
-    "ndcg10": 0.818751,
-    "mrr": 0.808182,
+    "ndcg10": 0.816128,
+    "mrr": 0.807749,
     "recall5": 0.909091
   },
   "per_class": {
     "conjunctive": {
       "queries": 5,
-      "ndcg10": 0.73924,
+      "ndcg10": 0.721427,
       "mrr": 0.75,
       "recall5": 1.0
     },
@@ -43,13 +43,13 @@
     },
     "paraphrase": {
       "queries": 10,
-      "ndcg10": 0.551481,
-      "mrr": 0.533333,
+      "ndcg10": 0.550079,
+      "mrr": 0.530952,
       "recall5": 0.65
     },
     "short-keyword": {
       "queries": 12,
-      "ndcg10": 0.942773,
+      "ndcg10": 0.939342,
       "mrr": 0.958333,
       "recall5": 0.916667
     },
@@ -189,13 +189,13 @@
     {
       "class": "paraphrase",
       "query": "who called what at runtime",
-      "best_top_grade_rank": 5,
-      "ndcg10": 0.218407,
-      "mrr": 0.166667,
+      "best_top_grade_rank": 6,
+      "ndcg10": 0.204382,
+      "mrr": 0.142857,
       "recall5": 0.0,
       "matched": [
         {
-          "rank": 5,
+          "rank": 6,
           "grade": 2,
           "name": "ObservedStore"
         }
@@ -345,7 +345,7 @@
       "class": "short-keyword",
       "query": "louvain local move",
       "best_top_grade_rank": 0,
-      "ndcg10": 0.961001,
+      "ndcg10": 0.963999,
       "mrr": 1.0,
       "recall5": 1.0,
       "matched": [
@@ -355,7 +355,7 @@
           "name": "local_moving"
         },
         {
-          "rank": 6,
+          "rank": 5,
           "grade": 1,
           "name": "gain"
         }
@@ -400,7 +400,7 @@
       "class": "short-keyword",
       "query": "wordpiece tokenizer from json",
       "best_top_grade_rank": 0,
-      "ndcg10": 1.0,
+      "ndcg10": 0.955831,
       "mrr": 1.0,
       "recall5": 1.0,
       "matched": [
@@ -410,7 +410,7 @@
           "name": "from_tokenizer_json"
         },
         {
-          "rank": 1,
+          "rank": 2,
           "grade": 2,
           "name": "WordPiece"
         }
@@ -622,11 +622,6 @@
         {
           "rank": 0,
           "grade": 3,
-          "name": "quantize_row"
-        },
-        {
-          "rank": 23,
-          "grade": 2,
           "name": "quantize_row"
         }
       ]
@@ -922,8 +917,8 @@
     {
       "class": "conjunctive",
       "query": "bm25 ranking without posting index",
-      "best_top_grade_rank": 2,
-      "ndcg10": 0.730929,
+      "best_top_grade_rank": 4,
+      "ndcg10": 0.641865,
       "mrr": 1.0,
       "recall5": 1.0,
       "matched": [
@@ -933,7 +928,7 @@
           "name": "bm25_ranked"
         },
         {
-          "rank": 2,
+          "rank": 4,
           "grade": 3,
           "name": "bm25_exhaustive"
         }

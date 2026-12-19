@@ -8,18 +8,18 @@
   "tier_record": {
     "tier": "learned",
     "model_id": "learned-static",
-    "weights_hash": "988ae4b392fb5c8fa008ca1689ed83ba",
-    "retrofit": "identity",
+    "weights_hash": "9fbb0a009b81f9ecec76066444d80fb7",
+    "retrofit": "identity-unit",
     "train_kinds": "balance",
     "bm25": true,
-    "bm25_gate": "probes=512 wins=49 losses=48 mean_on=0.6826 mean_off=0.6728"
+    "bm25_gate": "probes=512 wins=48 losses=50 mean_on=0.6826 mean_off=0.6748"
   },
   "dense_channel": null,
   "known_index_misses": [],
   "overall": {
     "queries": 56,
-    "ndcg10": 0.766227,
-    "mrr": 0.765972,
+    "ndcg10": 0.764386,
+    "mrr": 0.766015,
     "recall5": 0.806548
   },
   "per_class": {
@@ -31,7 +31,7 @@
     },
     "descriptive": {
       "queries": 13,
-      "ndcg10": 0.908035,
+      "ndcg10": 0.900108,
       "mrr": 0.910256,
       "recall5": 0.923077
     },
@@ -50,7 +50,7 @@
     "short-keyword": {
       "queries": 13,
       "ndcg10": 0.779318,
-      "mrr": 0.798535,
+      "mrr": 0.798718,
       "recall5": 0.782051
     },
     "subset": {
@@ -195,7 +195,7 @@
           "name": "expand_cache_key"
         },
         {
-          "rank": 22,
+          "rank": 24,
           "grade": 1,
           "name": "cache_fragment_name"
         }
@@ -546,11 +546,11 @@
       "query": "connection pool checkout",
       "best_top_grade_rank": null,
       "ndcg10": 0.0,
-      "mrr": 0.047619,
+      "mrr": 0.05,
       "recall5": 0.0,
       "matched": [
         {
-          "rank": 20,
+          "rank": 19,
           "grade": 2,
           "name": "with_connection"
         }
@@ -824,8 +824,8 @@
     {
       "class": "descriptive",
       "query": "push background job onto queue for later execution",
-      "best_top_grade_rank": 1,
-      "ndcg10": 0.833991,
+      "best_top_grade_rank": 2,
+      "ndcg10": 0.730929,
       "mrr": 1.0,
       "recall5": 1.0,
       "matched": [
@@ -835,7 +835,7 @@
           "name": "enqueue"
         },
         {
-          "rank": 1,
+          "rank": 2,
           "grade": 3,
           "name": "perform_later"
         }

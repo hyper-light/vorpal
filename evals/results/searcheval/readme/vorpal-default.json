@@ -12,15 +12,15 @@
     "retrofit": "none",
     "train_kinds": "balance",
     "bm25": true,
-    "bm25_gate": "probes=512 wins=62 losses=41 mean_on=0.7440 mean_off=0.7065"
+    "bm25_gate": "probes=512 wins=66 losses=35 mean_on=0.7576 mean_off=0.7112"
   },
   "dense_channel": "off",
   "known_index_misses": [],
   "overall": {
     "queries": 55,
-    "ndcg10": 0.775811,
-    "mrr": 0.758038,
-    "recall5": 0.836364
+    "ndcg10": 0.775235,
+    "mrr": 0.756017,
+    "recall5": 0.854545
   },
   "per_class": {
     "conjunctive": {
@@ -43,9 +43,9 @@
     },
     "paraphrase": {
       "queries": 10,
-      "ndcg10": 0.402142,
-      "mrr": 0.352543,
-      "recall5": 0.45
+      "ndcg10": 0.398974,
+      "mrr": 0.341429,
+      "recall5": 0.55
     },
     "short-keyword": {
       "queries": 12,
@@ -189,13 +189,13 @@
     {
       "class": "paraphrase",
       "query": "who called what at runtime",
-      "best_top_grade_rank": 10,
+      "best_top_grade_rank": 13,
       "ndcg10": 0.0,
-      "mrr": 0.090909,
+      "mrr": 0.071429,
       "recall5": 0.0,
       "matched": [
         {
-          "rank": 10,
+          "rank": 13,
           "grade": 2,
           "name": "ObservedStore"
         }
@@ -779,13 +779,13 @@
     {
       "class": "paraphrase",
       "query": "definition text presented to encoder",
-      "best_top_grade_rank": 1,
-      "ndcg10": 0.496639,
-      "mrr": 0.5,
+      "best_top_grade_rank": 2,
+      "ndcg10": 0.393577,
+      "mrr": 0.333333,
       "recall5": 0.5,
       "matched": [
         {
-          "rank": 1,
+          "rank": 2,
           "grade": 3,
           "name": "SurfaceRecipe"
         }
@@ -829,13 +829,13 @@
     {
       "class": "paraphrase",
       "query": "why no edge to a name",
-      "best_top_grade_rank": 7,
-      "ndcg10": 0.315465,
-      "mrr": 0.125,
-      "recall5": 0.0,
+      "best_top_grade_rank": 4,
+      "ndcg10": 0.386853,
+      "mrr": 0.2,
+      "recall5": 1.0,
       "matched": [
         {
-          "rank": 7,
+          "rank": 4,
           "grade": 3,
           "name": "explain_absence_on"
         }

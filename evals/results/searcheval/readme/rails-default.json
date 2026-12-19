@@ -12,14 +12,14 @@
     "retrofit": "none",
     "train_kinds": "balance",
     "bm25": true,
-    "bm25_gate": "probes=512 wins=42 losses=40 mean_on=0.6797 mean_off=0.6783"
+    "bm25_gate": "probes=512 wins=42 losses=40 mean_on=0.6805 mean_off=0.6783"
   },
   "dense_channel": "off",
   "known_index_misses": [],
   "overall": {
     "queries": 56,
-    "ndcg10": 0.706977,
-    "mrr": 0.703604,
+    "ndcg10": 0.707259,
+    "mrr": 0.703997,
     "recall5": 0.782738
   },
   "per_class": {
@@ -31,8 +31,8 @@
     },
     "descriptive": {
       "queries": 13,
-      "ndcg10": 0.723349,
-      "mrr": 0.669872,
+      "ndcg10": 0.724192,
+      "mrr": 0.671245,
       "recall5": 0.846154
     },
     "exact": {
@@ -43,14 +43,14 @@
     },
     "paraphrase": {
       "queries": 10,
-      "ndcg10": 0.361149,
+      "ndcg10": 0.361636,
       "mrr": 0.323333,
       "recall5": 0.45
     },
     "short-keyword": {
       "queries": 13,
       "ndcg10": 0.751187,
-      "mrr": 0.785396,
+      "mrr": 0.785714,
       "recall5": 0.794872
     },
     "subset": {
@@ -536,7 +536,7 @@
       "query": "connection pool checkout",
       "best_top_grade_rank": null,
       "ndcg10": 0.032049,
-      "mrr": 0.043478,
+      "mrr": 0.047619,
       "recall5": 0.0,
       "matched": [
         {
@@ -545,7 +545,7 @@
           "name": "ConnectionPool"
         },
         {
-          "rank": 22,
+          "rank": 20,
           "grade": 2,
           "name": "with_connection"
         }
@@ -839,13 +839,13 @@
     {
       "class": "descriptive",
       "query": "register callback invoked before sending mail",
-      "best_top_grade_rank": 7,
-      "ndcg10": 0.193426,
-      "mrr": 0.125,
+      "best_top_grade_rank": 6,
+      "ndcg10": 0.204382,
+      "mrr": 0.142857,
       "recall5": 0.0,
       "matched": [
         {
-          "rank": 7,
+          "rank": 6,
           "grade": 3,
           "name": "register_interceptors"
         },
@@ -914,7 +914,7 @@
       "class": "paraphrase",
       "query": "test whether a value is nil false empty or whitespace",
       "best_top_grade_rank": 0,
-      "ndcg10": 0.888708,
+      "ndcg10": 0.893577,
       "mrr": 1.0,
       "recall5": 0.5,
       "matched": [
@@ -924,7 +924,7 @@
           "name": "blank?"
         },
         {
-          "rank": 8,
+          "rank": 7,
           "grade": 2,
           "name": "present?"
         }

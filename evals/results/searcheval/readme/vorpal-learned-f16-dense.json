@@ -8,25 +8,25 @@
   "tier_record": {
     "tier": "learned",
     "model_id": "learned-static",
-    "weights_hash": "feab8b99d8749f3e5ea4cb941229980e",
-    "retrofit": "identity",
+    "weights_hash": "9a10b14ecebab74101d249fe618b80e3",
+    "retrofit": "identity-unit",
     "train_kinds": "balance",
     "bm25": true,
-    "bm25_gate": "probes=512 wins=51 losses=38 mean_on=0.7441 mean_off=0.7214"
+    "bm25_gate": "probes=512 wins=59 losses=28 mean_on=0.7569 mean_off=0.7288"
   },
   "dense_channel": null,
   "known_index_misses": [],
   "overall": {
     "queries": 55,
-    "ndcg10": 0.813749,
-    "mrr": 0.801212,
-    "recall5": 0.909091
+    "ndcg10": 0.815364,
+    "mrr": 0.803203,
+    "recall5": 0.9
   },
   "per_class": {
     "conjunctive": {
       "queries": 5,
-      "ndcg10": 0.783203,
-      "mrr": 0.85,
+      "ndcg10": 0.797068,
+      "mrr": 0.866667,
       "recall5": 0.9
     },
     "descriptive": {
@@ -43,13 +43,13 @@
     },
     "paraphrase": {
       "queries": 10,
-      "ndcg10": 0.572934,
-      "mrr": 0.545,
-      "recall5": 0.75
+      "ndcg10": 0.575653,
+      "mrr": 0.547619,
+      "recall5": 0.7
     },
     "short-keyword": {
       "queries": 12,
-      "ndcg10": 0.928113,
+      "ndcg10": 0.92747,
       "mrr": 0.944444,
       "recall5": 0.916667
     },
@@ -95,7 +95,7 @@
       "class": "short-keyword",
       "query": "warm ann",
       "best_top_grade_rank": 0,
-      "ndcg10": 0.907322,
+      "ndcg10": 0.899605,
       "mrr": 1.0,
       "recall5": 0.5,
       "matched": [
@@ -105,7 +105,7 @@
           "name": "warm_ann"
         },
         {
-          "rank": 5,
+          "rank": 6,
           "grade": 2,
           "name": "ensure_ann"
         }
@@ -204,13 +204,13 @@
     {
       "class": "conjunctive",
       "query": "louvain community size cap",
-      "best_top_grade_rank": 3,
-      "ndcg10": 0.430677,
-      "mrr": 0.25,
+      "best_top_grade_rank": 2,
+      "ndcg10": 0.5,
+      "mrr": 0.333333,
       "recall5": 1.0,
       "matched": [
         {
-          "rank": 3,
+          "rank": 2,
           "grade": 3,
           "name": "cut"
         }
@@ -844,13 +844,13 @@
     {
       "class": "paraphrase",
       "query": "skip entity whose content hash matches",
-      "best_top_grade_rank": 3,
-      "ndcg10": 0.430677,
-      "mrr": 0.25,
+      "best_top_grade_rank": 2,
+      "ndcg10": 0.5,
+      "mrr": 0.333333,
       "recall5": 1.0,
       "matched": [
         {
-          "rank": 3,
+          "rank": 2,
           "grade": 3,
           "name": "is_unchanged"
         }
@@ -868,13 +868,13 @@
     {
       "class": "paraphrase",
       "query": "serialize a reference to fixed width bytes",
-      "best_top_grade_rank": 4,
-      "ndcg10": 0.304513,
-      "mrr": 0.2,
-      "recall5": 0.5,
+      "best_top_grade_rank": 6,
+      "ndcg10": 0.262385,
+      "mrr": 0.142857,
+      "recall5": 0.0,
       "matched": [
         {
-          "rank": 4,
+          "rank": 6,
           "grade": 3,
           "name": "encode_record"
         }

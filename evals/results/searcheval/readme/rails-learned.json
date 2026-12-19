@@ -8,18 +8,18 @@
   "tier_record": {
     "tier": "learned",
     "model_id": "learned-static",
-    "weights_hash": "988ae4b392fb5c8fa008ca1689ed83ba",
-    "retrofit": "identity",
+    "weights_hash": "9fbb0a009b81f9ecec76066444d80fb7",
+    "retrofit": "identity-unit",
     "train_kinds": "balance",
     "bm25": true,
-    "bm25_gate": "probes=512 wins=49 losses=48 mean_on=0.6826 mean_off=0.6728"
+    "bm25_gate": "probes=512 wins=48 losses=50 mean_on=0.6826 mean_off=0.6748"
   },
   "dense_channel": "off",
   "known_index_misses": [],
   "overall": {
     "queries": 56,
-    "ndcg10": 0.72216,
-    "mrr": 0.728097,
+    "ndcg10": 0.723325,
+    "mrr": 0.727881,
     "recall5": 0.782738
   },
   "per_class": {
@@ -31,7 +31,7 @@
     },
     "descriptive": {
       "queries": 13,
-      "ndcg10": 0.787924,
+      "ndcg10": 0.790578,
       "mrr": 0.782051,
       "recall5": 0.846154
     },
@@ -49,8 +49,8 @@
     },
     "short-keyword": {
       "queries": 13,
-      "ndcg10": 0.716789,
-      "mrr": 0.724786,
+      "ndcg10": 0.719156,
+      "mrr": 0.723857,
       "recall5": 0.794872
     },
     "subset": {
@@ -539,25 +539,20 @@
     {
       "class": "short-keyword",
       "query": "connection pool checkout",
-      "best_top_grade_rank": 18,
-      "ndcg10": 0.0,
-      "mrr": 0.055556,
+      "best_top_grade_rank": null,
+      "ndcg10": 0.030775,
+      "mrr": 0.043478,
       "recall5": 0.0,
       "matched": [
         {
-          "rank": 11,
+          "rank": 9,
           "grade": 1,
           "name": "ConnectionPool"
         },
         {
-          "rank": 17,
+          "rank": 22,
           "grade": 2,
           "name": "with_connection"
-        },
-        {
-          "rank": 18,
-          "grade": 3,
-          "name": "lease_connection"
         }
       ]
     },
@@ -829,8 +824,8 @@
     {
       "class": "descriptive",
       "query": "push background job onto queue for later execution",
-      "best_top_grade_rank": 4,
-      "ndcg10": 0.517358,
+      "best_top_grade_rank": 3,
+      "ndcg10": 0.551854,
       "mrr": 0.5,
       "recall5": 1.0,
       "matched": [
@@ -840,7 +835,7 @@
           "name": "enqueue"
         },
         {
-          "rank": 4,
+          "rank": 3,
           "grade": 3,
           "name": "perform_later"
         }

@@ -14,15 +14,17 @@ Rankings are deterministic, so a file changes only when the code, the labels, or
 does.
 
 - `readme/<corpus>-<tier>.json`: the README's "Is search any good?" table, refreshed on
-  2026-12-03 on `main` (31-grammar static data-table exclusion, Ruby/multi-language outline &
-  mixin inheritance, `sketch.bin` v8 body-identifier + file-header inheritance, logarithmic
-  `rare_df_cap`, and starvation-gated soft-disjunction fallback): four files per corpus
-  (`default`, `learned`, `learned-f16` scored with `VORPAL_DENSE_CHANNEL=off`, and
-  `learned-f16-dense` with the warm-filled dense channel enabled). `semantic-f16` and
-  `semantic-f32` pack into the same zero-copy mmap Int8 weight cache
-  (`model.vorpal.q8.<isa>.bin`) and rank identically, so separate `*-learned-f32.json`
+  2026-12-18 on **v0.12.1** (`fc361f6` — 31-grammar static data-table exclusion,
+  Ruby/multi-language outline & mixin inheritance, `sketch.bin` v10 body-identifier +
+  file-header inheritance, `postings.bin` v11 with logarithmic `rare_df_cap` +
+  starvation-gated soft-disjunction fallback, unit-normalized retrofitted learned rows
+  `identity-unit` + untruncated learned rerank + unified live query prep, and checkout-path
+  invariance): four files per corpus (`default`, `learned`, `learned-f16` scored with
+  `VORPAL_DENSE_CHANNEL=off`, and `learned-f16-dense` with the warm-filled dense channel
+  enabled). `semantic-f16` and `semantic-f32` pack into the same zero-copy mmap Int8 weight
+  cache (`model.vorpal.q8.<isa>.bin`) and rank identically, so separate `*-learned-f32.json`
   duplicates are not kept. Corpora: Linux at `1590cf032971`, CPython at `b86a41cbf631`,
-  Rails at `72fd525d9c01`, and this repository on `main`.
+  Rails at `72fd525d9c01`, and this repository at `fc361f6`.
 - `ci-cpython-default.json`: the CI gate's expected result (`evals/searcheval_ci.sh`), CPython
   at `b86a41cbf63` from a shallow clone on the default tier. CI fails when an overall metric
   falls below it; a change that moves the numbers re-measures it with
@@ -40,7 +42,11 @@ table reports (`pooled`). Machine paths are sanitized (`~` for the home director
 are not committed (tens of MB); `--regrade` re-derives the grades and shell fields from
 them.
 
-- `2026-11-28/`: current README table (**v0.11.0**, `25cb957`), 240 interleaved runs on
+- `2026-12-18/`: current README table (**v0.12.0**, `fc1fe41`), 240 interleaved runs on
+  Claude Code 2.1.352 (Opus 5.5 + Sonnet 5.5, 5 runs/cell). Carries `summary.json` (exact
+  48-cell + 12-pool summary schema) and sanitized `runs.log` (all 240 individual run lines
+  and summary tables; raw per-turn `results.json` was not retained after disk reclaim).
+- `2026-11-28/`: previous README table (**v0.11.0**, `25cb957`), 240 interleaved runs on
   Claude Code 2.1.332 (Opus 5.5 + Sonnet 5.5, 5 runs/cell).
-- `2026-11-26/`: previous README table (v0.10.2, `4ec6804`), 240 runs on Claude Code
+- `2026-11-26/`: earlier README table (v0.10.2, `4ec6804`), 240 runs on Claude Code
   2.1.332.

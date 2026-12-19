@@ -12,7 +12,7 @@
     "retrofit": "none",
     "train_kinds": "balance",
     "bm25": true,
-    "bm25_gate": "probes=512 wins=81 losses=70 mean_on=0.4903 mean_off=0.4623"
+    "bm25_gate": "probes=512 wins=81 losses=70 mean_on=0.4904 mean_off=0.4623"
   },
   "dense_channel": "off",
   "known_index_misses": [

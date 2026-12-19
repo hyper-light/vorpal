@@ -147,9 +147,9 @@ every line; `code_search` runs an ast-grep pattern over the tree in tens of mill
 because a trigram index says which files can match. Every answer is the complete set at the
 grade its rows state, so none of them needs a grep to confirm it. What that saves against
 grep and read is measured under [How does it compare?](#how-does-it-compare): on the kernel
-a callers question is 0.15 ms and three records against 0.8 s of rescanning 75,954 files and
-13 lines to sift, and the callers question that takes Claude Code five turns with grep
-takes three.
+a callers question is 0.12 ms and three records against 0.96 s of rescanning 75,954 files and
+13 lines to sift, and the callers question that takes Claude Code three to six turns with grep
+takes three over MCP or two via the CLI.
 
 Tools that return records page with cursors and take `format: "lean" | "toon" | "ids"`;
 `graph` callers and callees rows carry the call-site line, so "who calls X" and "what does X
@@ -257,12 +257,12 @@ you how much more there is:
 { "name": "vfs_read", "direction": "out" }
 ```
 ```json
-{ "total": 4, "frontier": 3, "maxDepth": 1,
+{ "total": 7, "frontier": 8, "maxDepth": 1,
   "records": [ { "name": "rw_verify_area", "path": "fs/read_write.c", "depth": 1 },
                { "name": "new_sync_read", "path": "fs/read_write.c", "depth": 1 }, ... ] }
 ```
 
-`vfs_read` calls four functions directly, and three more sit one hop further out. Raise
+`vfs_read` calls seven functions directly, and eight more sit one hop further out. Raise
 `max_depth` to go further, or set it to 0 for the whole call tree.
 
 `@dir` limits the answer to the directory a function lives in, which is a quick way to
@@ -310,14 +310,14 @@ wandered.
 
 Filtering also cuts work on graph, text, and structural queries, because they only visit
 the filtered part of the tree (hybrid search over-fetches to fill `k` inside the scope).
-Kernel index, one warm daemon, medians of 20 calls (v0.11.0):
+Kernel index, one warm daemon, medians of 20 calls (**v0.12.0**, `fc1fe41`, 2026-12-18):
 
 | Query | Whole tree | Within `fs` | Within `fs/ext4` |
 |---|---:|---:|---:|
-| `graph callers kmalloc`, page of 100 | 54 ms, 22 KB | 13 ms | **3.7 ms**, 4.9 KB |
-| `search "read file into user buffer"`, k = 8 | 12 ms | 20 ms | 21 ms |
-| `text_search kmalloc\(` | 25 ms, 1,000-line cap | 5.0 ms, 490 lines | **1.5 ms**, 15 lines |
-| `code_search kmalloc($A, $B)`, k = 10 | 33 ms | 13 ms | **10.8 ms** |
+| `graph callers kmalloc`, page of 100 | 46.8 ms, 22.5 KB | 10.0 ms | **3.0 ms**, 5.0 KB |
+| `search "read file into user buffer"`, k = 8 | 3.4 ms | 3.3 ms | **2.2 ms** |
+| `text_search kmalloc\(` | 23.9 ms, 3,390 matches | 4.4 ms, 490 matches | **1.3 ms**, 15 matches |
+| `code_search kmalloc($A, $B)`, k = 10 | 29.6 ms | 13.0 ms | **10.1 ms** |
 
 The full list of filter options is in [docs/mcp.md](docs/mcp.md#scope-rings-and-radius).
 
@@ -353,27 +353,27 @@ Every command with examples: **[docs/getting-started.md](docs/getting-started.md
 ## Performance
 
 Numbers below are release builds on an Apple M5 Max (18 cores, 128 GB, macOS 26.4.1,
-rustc 1.98.0). The filtering table, search-quality table, daemon query-latency / memory /
-disk table, `vorpal scan` vs `ripgrep` table, per-call MCP vs `rg + read` table, and the
-240-run agent cost table were re-measured 2026-11-28 with **v0.11.0** (`25cb957`); raw
-search-quality and agent-E2E results are in `evals/results/`. The save rows, the
-large-file walk-splice table, the structural and text search table, and the tgrep
-query/save rows are from v0.10.0 on 2026-09-14 and 15. The quiet-gate cold-index rows for
-the kernel, CPython, and this repo, the edit lanes, and the cold-build rows of the tool
-comparisons are from v0.9.0 on 2026-09-07 (a v0.11.0 cold-index re-check under shared
-machine load is in `docs/wip/BENCHMARKS.md`); the other fifteen index rows are from v0.8.4
-on 2026-09-05 and 06. Every dataset is pinned by commit. One quiet-gate cold-index number
-per corpus appears throughout: the one in the indexing table.
+rustc 1.98.0). The 16-cell search-quality table (`evals/results/searcheval/readme/`) was
+re-measured 2026-12-18 with **v0.12.1** (`fc361f6`). The daemon query-latency / memory /
+disk table, one-shot CLI times, filtering table, 15-repo `index17` table, kernel edit
+lanes, daemon save latency, large-file walk-splice table, structural search table,
+`vorpal scan` vs `ripgrep` table, per-call MCP vs `rg + read` table, and the 240-run
+Opus 5.5 + Sonnet 5.5 agent cost table (`evals/results/agent-e2e/2026-12-18/`) were
+measured 2026-12-18 with **v0.12.0** (`fc1fe41`; `v0.12.1` is patch-identical in runtime
+hot paths, adding Windows MSVC stubs, Ubuntu git-config test isolation, and checkout-path
+invariance). The tgrep 102-query text-search row and tgrep / `codebase-memory-mcp`
+comparison tables are from their pinned dates (`2026-09-07` / `2026-09-14`, noted inline).
+Every dataset is pinned by commit.
 
 Times are wall-clock for the whole CLI invocation, process start included. Cold times are
-the best of three runs. Every run waited for a quiet machine: two consecutive one-second
-`top` samples at least 88 % idle, with nothing above half a core except `WindowServer`
-and `fseventsd`. `fseventsd` runs at a full core while an index build streams file
-events, so its load is recorded beside each result. The 2026-09-14 rows were taken with
-the gate at 84 % idle and Docker's virtual machine counted as a third baseline daemon: two
-Kubernetes-in-Docker clusters another project keeps up hold it at about a core and a half
-at rest, so 88 % never came. Those are round-trip rows a resting virtual machine does not
-move; the sample each row was taken under is in the driver's output.
+the best of three runs. Historical baseline runs (`v0.8.4` / `v0.9.0`) waited for an 88 %
+CPU-idle quiet gate; the 2026-12-18 **v0.12.0** multi-core suites (`index17`, kernel edit
+lanes, daemon save latency, `vorpal scan`, `if ($C) return $X;`) ran on a shared machine
+(`load1` 7.5–27.2, `not_quiet: true`), so their wall times are conservative upper bounds
+against an idle host (historical quiet-gate figures are cited beside them and in
+`docs/wip/BENCHMARKS.md`), while file/node counts, peak RSS, disk footprints, warm
+single-threaded latency, and interleaved agent E2E accuracy/turns/tokens/cost are
+unaffected.
 
 Indexing always builds the full graph: calls, imports, types, data flow, near-clone
 pairs, request-to-route links, co-change history. Each number covers the whole product,
@@ -385,102 +385,110 @@ not a symbol table. Method and history: `docs/wip/BENCHMARKS.md`.
 vorpal index <source-tree> --out <index-dir>
 ```
 
-| Linux kernel @ `1590cf032971` (75,954 files parsed of 94,843 tracked, ~30 M LOC) | |
+| Linux kernel @ `1590cf032971` (75,954 files parsed of 94,843 tracked, ~30 M LOC) | v0.12.0 (`fc1fe41`)* |
 |---|---|
-| Cold index → **8,891,771 nodes** | **8.1 s** |
-| Edit a function body, re-index | **0.4 s** |
-| Edit a comment only | 0.2 s |
-| Add a function | 0.9 s |
-| `touch` one file (content unchanged) | 0.2 s |
-| Nothing changed | **0.13 s** |
+| Cold index → **8,894,236 nodes** (`3.0–3.1 GB` RSS, `5.04 GB` disk) | **13.9 s** (`14.7 s` best-of-3 under load; `8.1 s` / `6.1 GB` v0.9.0 quiet) |
+| Edit a function body, re-index | **0.53 s** (`1.47 s` phase-traced; `0.4 s` v0.9.0 quiet) |
+| Edit a comment only | **0.55 s** (`1.52 s` phase-traced; `0.2 s` v0.9.0 quiet) |
+| Add a function | **1.17 s** (`6.40 s` phase-traced; `0.9 s` v0.9.0 quiet) |
+| `touch` one file (content unchanged) | **0.42 s** (`0.2 s` v0.9.0 quiet) |
+| Nothing changed | **0.15 s** (`0.13 s` v0.9.0 quiet) |
 
-The edit rows are medians of three saves to `fs/read_write.c`. A body edit or a comment
-change replays only that file against the carried graph. Adding a definition takes the
-defs-changed compose: the changed file is re-resolved against the carried include graph
-and the definitions it affects are patched in place, and the result is checked to equal a
-from-scratch build of the same tree. Same-day control on the cold row, interleaved
-under the same gate: the installed 0.8.0 binary 8.6 s. A run earlier the same day read
-10.6 s for both while a git process held 40 % of a core; the slow day is the machine, not
-the code, and both runs are in `docs/wip/BENCHMARKS.md`.
+The edit rows are medians of three saves to `fs/read_write.c` on a scratch copy of the
+kernel (`evals/edit_classes.py`; untraced restore timings beside phase-traced `wall_s`
+under shared host load). A body edit or a comment change replays only that file against
+the carried graph. Adding a definition takes the defs-changed compose: the changed file is
+re-resolved against the carried include graph and the definitions it affects are patched
+in place, and the result is checked to equal a from-scratch build of the same tree.
 
-Fifteen other repositories, shallow-cloned at the pinned commit. "Files parsed" counts
-files a grammar handled, not everything tracked; the kernel row uses the same rule.
+Fifteen other repositories, shallow-cloned at their pinned commits and profiled on
+**v0.12.0** (`fc1fe41`, best of 3 cold / median of 3 unchanged, under shared host load\*).
+"Files parsed" counts files a grammar handled, not everything tracked; the kernel row uses
+the same rule.
 
-| Repo | Language | Files parsed | Nodes | Cold | Unchanged |
-|---|---|---:|---:|---:|---:|
-| llvm/llvm-project `d37814473` | C++ | 86,124 | 1,444,028 | 7.3 s | 0.34 s |
-| ziglang/zig `738d2be9` | Zig | 17,025 | 1,085,567 | 5.6 s | 0.04 s |
-| JetBrains/kotlin `9f27f51dd` | Kotlin | 75,448 | 795,719 | 2.5 s | 0.43 s |
-| kubernetes/kubernetes `bce953e8` | Go | 26,641 | 692,828 | 1.9 s | 0.09 s |
-| dotnet/roslyn `4cac4334` | C# | 19,522 | 490,284 | 1.9 s | 0.08 s |
-| rust-lang/rust `5db7f4be8` | Rust | 41,607 | 464,064 | 2.5 s | 0.09 s |
-| WordPress/WordPress `c195362` | PHP | 4,195 | 286,824 | 1.7 s | 0.02 s |
-| apache/spark `06539777` | Scala | 11,512 | 253,753 | 1.5 s | 0.06 s |
-| apache/kafka `6e4c555` | Java | 7,246 | 209,131 | 0.7 s | 0.04 s |
-| vercel/next.js `483f8420` | TS/JS | 27,216 | 204,754 | 0.9 s | 0.25 s |
-| ghc/ghc `44d7788f` | Haskell | 15,837 | 178,259 | 0.6 s | 0.05 s |
-| python/cpython `b86a41cbf63` | Python/C | 3,841 | 162,945 | 0.9 s | 0.02 s |
-| rails/rails `4130768` | Ruby | 3,952 | 49,635 | 0.3 s | 0.03 s |
-| neovim/neovim `d423675` | C/Lua | 1,476 | 40,507 | 0.2 s | 0.01 s |
-| vuejs/core `d63616c` | Vue/TS | 626 | 11,191 | 0.1 s | 0.01 s |
+| Repo | Language | Files parsed | Nodes | Cold (v0.12.0\*) | Unchanged | Peak RSS | Cold disk |
+|---|---|---:|---:|---:|---:|---:|---:|
+| llvm/llvm-project `d37814473` | C++ | 86,124 | 1,495,352 | 12.86 s | 0.40 s | 1.88 GB | 1.43 GB |
+| ziglang/zig `738d2be9` | Zig | 17,025 | 1,092,205 | 8.52 s | 0.04 s | 2.16 GB | 0.57 GB |
+| JetBrains/kotlin `9f27f51dd` | Kotlin | 75,448 | 801,099 | 8.54 s | 0.47 s | 1.07 GB | 0.68 GB |
+| kubernetes/kubernetes `bce953e8` | Go | 26,641 | 692,828 | 2.36 s | 0.11 s | 0.94 GB | 0.50 GB |
+| dotnet/roslyn `4cac4334` | C# | 19,522 | 491,078 | 2.23 s | 0.10 s | 1.28 GB | 0.34 GB |
+| rust-lang/rust `5db7f4be8` | Rust | 41,607 | 464,193 | 2.94 s | 0.10 s | 1.63 GB | 0.35 GB |
+| WordPress/WordPress `c195362` | PHP | 4,195 | 286,824 | 1.80 s | 0.02 s | 2.12 GB | 0.15 GB |
+| apache/spark `06539777` | Scala | 11,512 | 254,937 | 1.95 s | 0.08 s | 0.83 GB | 0.24 GB |
+| apache/kafka `6e4c555`¹ | Java | 7,246 | 209,131 | 0.7 s | 0.04 s | — | — |
+| vercel/next.js `483f8420` | TS/JS | 27,216 | 204,803 | 1.17 s | 0.28 s | 0.56 GB | 0.13 GB |
+| ghc/ghc `44d7788f` | Haskell | 15,837 | 178,486 | 1.29 s | 0.05 s | 0.62 GB | 0.11 GB |
+| python/cpython `b86a41cbf63` | Python/C | 3,841 | 163,712 | 1.00 s | 0.02 s | 0.76 GB | 0.16 GB |
+| rails/rails `4130768` | Ruby | 3,952 | 66,972 | 0.38 s | 0.03 s | 0.49 GB | 0.07 GB |
+| neovim/neovim `d423675`¹ | C/Lua | 1,476 | 40,507 | 0.2 s | 0.01 s | — | — |
+| vuejs/core `d63616c` | Vue/TS | 626 | 11,220 | 0.14 s | 0.01 s | 0.14 GB | 0.01 GB |
 
-This repository: 1,917 files parsed of 2,889 tracked → 80,611 nodes, 6.9 s cold¹, 0.02 s
-unchanged (at `25cb957` in v0.11.0: 1,956 files parsed → 82,755 nodes, 0.02 s unchanged;
-8.5 s cold under shared load). The vendored tree-sitter runtime and 49 grammars are
-included in that count.
+This repository (`fc1fe41`, **v0.12.0**): **1,968** files parsed of 2,959 tracked →
+**85,733 nodes**, **0.76 s** cold best-of-3 (`0.84 s` single-run, **0.74–0.75 GB** peak RSS,
+**0.08 GB** cold generation), **0.02 s** unchanged — over **10× faster and 15× lower peak
+RSS** than v0.11.0 (`8.5 s`, `12.0 GB` RSS, `0.86 GB` disk) because 31-grammar static
+data-table exclusion (`data_tables.rs`) skips giant generated tree-sitter parse tables
+across the 49 vendored grammars.
 
-Disk: the kernel index is a 4.8 GB generation of 236 files, most of it a parsed-product
-cache that makes the sub-second edits above possible; the search tiers a daemon warms on
-top of it add 3.4 GB default / 4.3 GB learned / 5.0 GB with the neural encoder and dense
-sidecars (table below). The previous generation is kept until the next commit, then swept.
-Indexer peak RSS on the kernel: 6.0 GB (v0.11.0; 6.1 GB in v0.9.0); a batch build keeps
-freed pages until it exits, which costs about 0.3 GB of that and saves 1.7 M page faults.
+Disk & memory: the kernel cold generation is **5.04 GB**, most of it a parsed-product
+cache that makes the sub-second edits above possible; warming the search tiers on top
+brings the full index to **8.85 GB** default / **9.60 GB** learned / **10.50 GB** with the
+neural encoder and dense sidecars (table below). The previous generation is kept until the
+next commit, then swept. Indexer peak RSS on the kernel dropped in half from `6.0 GB`
+(v0.11.0) to **3.0–3.1 GB** (v0.12.0).
 
-¹ One 33 MB generated `parser.c` sets the floor; everything else parses in parallel
-underneath it. To re-run a pinned row, fetch by the full SHA
-(`git fetch --depth 1 origin <sha>`); GitHub refuses abbreviated ones.
+\* Shared host load (`load1` 7.5–27.2, `not_quiet: true`) during the 2026-12-18 `v0.12.0`
+multi-core sweep; quiet-gate v0.8.4 reference times (e.g., `llvm-project 7.3 s`, `zig
+5.6 s`, `kotlin 2.5 s`, `kubernetes 1.9 s`) are in `docs/wip/BENCHMARKS.md`.
+¹ `apache/kafka 6e4c555` and `neovim/neovim d423675` returned HTTP 422 from GitHub on
+2026-12-18 re-clone, so their v0.8.4 pinned rows are kept unchanged. To re-run a pinned
+row, fetch by full SHA (`git fetch --depth 1 origin <sha>`); GitHub refuses abbreviated
+SHAs.
 
 ### Does it stay current while I edit?
 
 Yes. `vorpal mcp` watches the tree and re-indexes changed files as you save. Changes
 apply incrementally, including to the semantic-search tier, so a save never re-parses the
-tree. Round trips measured from the client side on a warm kernel daemon; the save rows
-are medians of seven saves to `fs/read_write.c` on a scratch copy of the kernel, polled
-every 20 ms until the daemon's answer showed the edit (range 1.3–2.7 s; each save commits
-a new generation):
+tree. Round trips measured from the client side on a warm kernel daemon (**v0.12.0**,
+`fc1fe41`, 2026-12-18); the save rows are medians of seven saves to `fs/read_write.c` on a
+scratch copy of the kernel, polled every 20 ms until the daemon's answer showed the edit
+(each save commits a new generation):
 
 | Operation | Time |
 |---|---|
-| Graph query (`graph`, `node`, …) | **0.34 ms** (0.15 ms `callers vfs_read`) |
-| Hybrid search (default tier, BM25 gated on; per-tier table below) | **4.7 ms** |
+| Graph query (`graph`, `node`, …) | **0.22 ms** (`0.12 ms` `callers vfs_read`) |
+| Hybrid search (default tier, BM25 gated on; per-tier table below) | **5.5 ms** |
 | Server start → answering queries on an existing index | immediate |
-| First search after start (ranking tier warm-up, once) | 0.31 s |
-| Save a file → answers include the change (v0.10.0) | **1.3 s** (a new function) · 2.2 s (a body edit) |
+| First search after start (ranking tier warm-up, once) | **19.4 ms** (`postings.bin` v10 mmap, down from `0.31 s`) |
+| Save a file → answers include the change (`v0.12.0`, shared load) | **1.5 s** steady / 1.68 s all-7 (new function) · **2.55 s** steady / 2.89 s all-7 (body edit) *(v0.10.0 quiet: 1.3 s / 2.2 s)* |
 
 After a save commits, the daemon rebuilds the committed generation's name index in the
 background (about 4 s on the kernel). A name search in that window takes the exact scan
 over every name instead, 150 ms on the kernel, and ranks the same.
 
-Repositories with multi-megabyte source files get one more optimization in a long-lived
-process (the MCP daemon, a watch loop, an SDK server calling `indexBuild` per save):
-files over 1 MiB keep their parse state, so a save re-parses only the changed region and
-re-walks only the edited definition. The result is checked byte-for-byte against a full
-re-extraction on every row below.
+Repositories with multi-megabyte source files get two compounding optimizations in a
+long-lived process (the MCP daemon, a watch loop, an SDK server calling `indexBuild` per
+save): 31-grammar static data-table exclusion skips giant generated parse tables up front,
+and files over 1 MiB keep their parse state so a save re-parses only the changed region
+and re-walks only the edited definition. Measured on **v0.12.0** (`fc1fe41`, 2026-12-18,
+8 rounds; every round checked byte-for-byte against a full re-extraction):
 
-| Edited file (per save) | Fresh | Incremental parse | + walk splice |
+| Edited file (per save) | Fresh | Tree cache only (rounds 2–8) | + walk splice (rounds 2–8) |
 |---|---:|---:|---:|
-| 54 MB generated C (`tree-sitter-julia` parser), edit between definitions | 4.5 s | 2.1 s | **0.7 s** |
-| 54 MB generated C, edit *inside* its single 43 MB parse-table definition | 4.5 s | 2.1 s | **1.9 s** |
-| 17 MB generated C (`tree-sitter-cpp` parser), edit near the top | 1.4 s | 0.66 s | **0.21 s** |
-| 17 MB generated C, edit in the middle | 1.4 s | 0.66 s | **0.50 s** |
-| 1.4 MB hand-written C (CPython `Parser/parser.c`) | 112 ms | 41 ms | **17 ms** |
+| 54 MB generated C (`tree-sitter-julia` parser) | 266–304 ms | 223–267 ms (prime 307 ms) | **232–254 ms** (prime 298 ms) |
+| 17 MB generated C (`tree-sitter-cpp` parser) | 85–93 ms | 74–85 ms (prime 102 ms) | **67–77 ms** (prime 104 ms) |
+| 1.4 MB hand-written C (CPython `Parser/parser.c`) | 109–118 ms | 32–34 ms (prime 131 ms) | **7–8 ms** (prime 128 ms) |
 
-The granularity is the enclosing definition: an edit inside one giant definition
-re-walks that definition. Walk splicing currently ships for C; if any splice check fails,
-the file falls back to a full walk. One-shot CLI builds are unaffected because nothing
-is retained unless a file is parsed again. `VORPAL_TREE_CACHE=0` disables retention,
-`VORPAL_WALK_REUSE=0` disables only the splice; `_MIN` and `_BUDGET` set the 1 MiB floor
-and the 256 MiB budget.
+Static data-table exclusion alone brought the 54 MB `julia` parser from `4.5 s` fresh
+(v0.10.0) down to **`0.27–0.30 s`**, and the 17 MB `cpp` parser from `1.4 s` down to
+**`0.09 s`**; on hand-written C (`Parser/parser.c`), walk splicing cuts saves from
+`112 ms` fresh to **`7–8 ms`**. The granularity is the enclosing definition: an edit
+inside one giant definition re-walks that definition. Walk splicing currently ships for C;
+if any splice check fails, the file falls back to a full walk. One-shot CLI builds are
+unaffected because nothing is retained unless a file is parsed again. `VORPAL_TREE_CACHE=0`
+disables retention, `VORPAL_WALK_REUSE=0` disables only the splice; `_MIN` and `_BUDGET`
+set the 1 MiB floor and the 256 MiB budget.
 
 ### How fast is structural search?
 
@@ -493,17 +501,18 @@ file whole. A test compares the two on fixtures, and every kernel row below was 
 the same way. `text_search` is grep over the same index; each line comes back with the
 symbol it sits in.
 
-Linux kernel, one daemon, median of 3 calls:
+Linux kernel (and CPython for the Python row), one warm daemon, median of 3 calls
+(**v0.12.0**, `fc1fe41`, 2026-12-18):
 
-| Query | Before the text index | Now |
+| Query | Before the text index | Now (v0.12.0) |
 |---|---:|---:|
-| `code_search kmalloc($A, $B)`: 2,715 calls, each with its function | 4.3 s | **31 ms** |
-| `code_search kfree($A)`: 40,499 calls | — | **92 ms** |
-| `structural_search kmalloc($A, $B)` | 4.1 s, stopped at 100 | **30 ms**, all 2,715 |
-| `code_search $R = schedule_timeout($A)` | 4.4 s | **10 ms** |
-| `code_search os.path.join($A, $B)` in Python, second call | — | **2 ms** |
-| `code_search if ($C) return $X;`: 381,811 matches, first call then a repeat | — | 3.3 s, then **0.4 s** |
-| `text_search`, tgrep's 102-query suite, per query | — | **13 ms** (tgrep 21 ms, ripgrep about 1 s) |
+| `code_search kmalloc($A, $B)`: 2,715 calls, each with its function | 4.3 s | **28.6 ms** warm (154 ms med incl. cold page-in) |
+| `code_search kfree($A)`: 40,499 calls | — | **97.8 ms** |
+| `structural_search kmalloc($A, $B)` | 4.1 s, stopped at 100 | **29.0 ms**, all 2,715 |
+| `code_search $R = schedule_timeout($A)` (72 matches) | 4.4 s | **9.6 ms** |
+| `code_search os.path.join($A, $B)` in Python (1,799 matches), repeat | — | **5.2 ms** (first call 247 ms) |
+| `code_search if ($C) return $X;`: 381,811 matches, first call then repeat | — | 5.4 s, then **0.69 s** *(shared load; 3.3 s / 0.4 s v0.10.0 quiet)* |
+| `text_search`, tgrep's 102-query suite, per query (v0.10.0) | — | **13 ms** (tgrep 21 ms, ripgrep about 1 s) |
 
 Call patterns whose arguments are all metavariables, such as `f($A, $B)`, `f()`, or
 `f($$$)`, need no parse at all. The index records every call with its argument count, so
@@ -550,111 +559,123 @@ skips it unless `VORPAL_TEXT_INDEX=1` is set. Two optional tiers sit on top:
 Graded retrieval on four corpora with the bundled labelled query sets (`xtask/labels/`:
 57 / 56 / 56 / 55 queries across six classes from exact name to paraphrase; every grade cites
 a source line in the `.evidence.md` files; NDCG@10 / MRR / recall@5; `cargo xtask
-searcheval`). Every cell is a fresh build of its tier on 2026-12-03 on `main` (31-grammar
-static data-table exclusion in `data_tables.rs`, Ruby/multi-language outline & mixin
-inheritance extraction, `sketch.bin` v8 body-identifier extraction + file-header
-inheritance, `postings.bin` v10 with logarithmic `rare_df_cap` + starvation-gated
-soft-disjunction fallback, and 10-minute warm dense budget), warmed with the text tier; the
-`+ encoder (pre-fill)` column scores with `VORPAL_DENSE_CHANNEL=off` (query-time reranker +
-vocabulary-gap bridge only), and `+ encoder (dense filled)` enables the warm-filled dense
-channel. Per-query results are in `evals/results/searcheval/readme/`.
+searcheval`). Every cell is a fresh build of its tier on 2026-12-18 with **v0.12.1**
+(`fc361f6` — 31-grammar static data-table exclusion in `data_tables.rs`, Ruby/multi-language
+outline & mixin inheritance extraction, `sketch.bin` v10 body-identifier extraction +
+file-header inheritance, `postings.bin` v11 with checkout-path invariance, logarithmic
+`rare_df_cap`, and starvation-gated soft-disjunction fallback, unit-normalized retrofitted
+learned rows `identity-unit` + untruncated learned rerank + unified live query prep, and
+10-minute warm dense budget), warmed
+with the text tier; the `+ encoder (pre-fill)` column scores with `VORPAL_DENSE_CHANNEL=off`
+(query-time reranker + vocabulary-gap bridge only), and `+ encoder (dense filled)` enables the
+warm-filled dense channel. Per-query results are in `evals/results/searcheval/readme/`.
 
 | Corpus (queries) | Default | + learned tier | + encoder (pre-fill) | + encoder (dense filled) |
 |---|---:|---:|---:|---:|
-| Linux kernel, 8.9 M defs (57) | 0.705 / 0.727 / 0.713¹ | 0.706 / 0.730 / 0.678¹ | 0.720 / 0.758 / 0.702¹ | **0.735 / 0.763 / 0.696**² |
-| CPython, 163 K defs (56) | 0.672 / 0.662 / 0.714¹ | 0.712 / 0.696 / 0.741¹ | **0.759 / 0.763 / 0.795**¹ | 0.747 / 0.760 / 0.821 |
-| Rails, 70 K defs (56) | 0.707 / 0.704 / 0.783¹ | 0.722 / 0.728 / 0.783¹ | 0.721 / 0.714 / 0.804¹ | **0.766 / 0.766 / 0.807** |
-| This repo, 86 K defs (55) | 0.776 / 0.758 / 0.836¹ | 0.778 / 0.764 / 0.836¹ | **0.819 / 0.808 / 0.909**¹ | 0.814 / 0.801 / 0.909 |
+| Linux kernel, 8.9 M defs (57) | 0.705 / 0.727 / 0.713¹ | 0.713 / 0.742 / 0.678¹ | 0.720 / 0.758 / 0.702¹ | **0.735 / 0.763 / 0.696**² |
+| CPython, 164 K defs (56) | 0.672 / 0.662 / 0.714¹ | 0.717 / 0.703 / 0.723¹ | **0.758 / 0.761 / 0.777**¹ | 0.747 / 0.760 / 0.821 |
+| Rails, 64 K defs (56) | 0.707 / 0.704 / 0.783¹ | 0.723 / 0.728 / 0.783¹ | 0.720 / 0.713 / 0.804¹ | **0.764 / 0.766 / 0.807** |
+| This repo, 86 K defs (55) | 0.775 / 0.756 / 0.855¹ | 0.781 / 0.767 / 0.873¹ | **0.816 / 0.808 / 0.909**¹ | 0.815 / 0.803 / 0.900 |
 
-Across the 16-cell matrix (mean **`0.741 / 0.744 / 0.783`**, **`+0.021 / +0.014 / +0.029`**
-over 2026-12-01), `+ learned tier` beats `Default` on every corpus:
+Across the 16-cell matrix (mean **`0.742 / 0.745 / 0.784`**), `+ learned tier` beats
+`Default` on every corpus (`+0.007` kernel, `+0.045` CPython, `+0.016` Rails, `+0.006`
+this repo):
 
 - **Linux kernel (8.9 M defs):** default reaches **`0.705 / 0.727 / 0.713`** (exact `1.000`,
-  conjunctive `0.949`, subset `0.957`), learned reaches **`0.706 / 0.730 / 0.678`**
-  (conjunctive `0.992`), encoder pre-fill reaches **`0.720 / 0.758 / 0.702`**, and the
-  10-minute warm-capped dense channel climbs to **`0.735 / 0.763 / 0.696`** (`+0.277`
-  NDCG@10 and `+0.293` MRR over v0.11.0; descriptive `0.657`, paraphrase `0.483`).
-- **CPython (163 K defs):** default reaches **`0.672 / 0.662 / 0.714`** (`+0.012` NDCG@10 /
-  `+0.035` Recall@5 over 2026-12-01), learned climbs to **`0.712 / 0.696 / 0.741`** (`+0.021`
-  NDCG@10), encoder pre-fill reaches **`0.759 / 0.763 / 0.795`**, and dense-filled reaches
-  **`0.747 / 0.760 / 0.821`** (conjunctive `0.909`, descriptive `0.708`).
-- **Rails (70 K defs, `72fd525d9c01`):** Ruby class/module inheritance (`<`, `include`,
+  conjunctive `0.949`, subset `0.957`), learned climbs to **`0.713 / 0.742 / 0.678`**
+  (`+0.007` NDCG@10 / `+0.016` MRR over default; conjunctive `0.992`), encoder pre-fill
+  reaches **`0.720 / 0.758 / 0.702`**, and the 10-minute warm-capped dense channel reaches
+  **`0.735 / 0.763 / 0.696`** (`+0.277` NDCG@10 and `+0.293` MRR over v0.11.0; descriptive
+  `0.657`, paraphrase `0.483`).
+- **CPython (164 K defs):** default reaches **`0.672 / 0.662 / 0.714`**, learned climbs
+  **`+0.045`** NDCG@10 to **`0.717 / 0.703 / 0.723`** (`+0.041` MRR; descriptive `0.595`,
+  conjunctive `0.849`), encoder pre-fill reaches **`0.758 / 0.761 / 0.777`**, and
+  dense-filled reaches **`0.747 / 0.760 / 0.821`** (conjunctive `0.909`, descriptive `0.708`,
+  Recall@5 `0.821`).
+- **Rails (`72fd525d9c01`, 64 K defs):** Ruby class/module inheritance (`<`, `include`,
   `extend`, `prepend`) + body sketches lift default to **`0.707 / 0.704 / 0.783`**, learned
-  to **`0.722 / 0.728 / 0.783`**, encoder pre-fill to **`0.721 / 0.714 / 0.804`**, and
-  dense-filled to **`0.766 / 0.766 / 0.807`** (exact `1.000`, descriptive `0.908`,
-  paraphrase `0.380`).
-- **This repo (86 K defs):** default reaches **`0.776 / 0.758 / 0.836`**, learned reaches
-  **`0.778 / 0.764 / 0.836`**, encoder pre-fill reaches **`0.819 / 0.808 / 0.909`**, and
-  dense-filled reaches **`0.814 / 0.801 / 0.909`** (paraphrase `0.573` dense / `0.551`
-  pre-fill, Recall@5 `0.909`).
+  to **`0.723 / 0.728 / 0.783`** (`+0.016` NDCG@10 / `+0.024` MRR), encoder pre-fill to
+  **`0.720 / 0.713 / 0.804`**, and dense-filled to **`0.764 / 0.766 / 0.807`** (exact
+  `1.000`, descriptive `0.900`, paraphrase `0.380`).
+- **This repo (`fc361f6`, 86 K defs):** default reaches **`0.775 / 0.756 / 0.855`**, learned
+  climbs to **`0.781 / 0.767 / 0.873`** (`+0.018` Recall@5), encoder pre-fill reaches
+  **`0.816 / 0.808 / 0.909`**, and dense-filled reaches **`0.815 / 0.803 / 0.900`**
+  (paraphrase `0.576` dense / `0.550` pre-fill).
 
 Honest limits:
 
-- **Paraphrase queries without inline prose.** Paraphrase retrieval now reaches `0.573` on
-  this repo (`0.551` pre-fill), `0.483` on the kernel, `0.409` on Rails (learned), and
+- **Paraphrase queries without inline prose.** Paraphrase retrieval now reaches `0.576` on
+  this repo (`0.550` pre-fill), `0.483` on the kernel, `0.409` on Rails (learned), and
   `0.314` on CPython (`0.251` dense), but CPython's hardest paraphrases target C
   implementations whose explanations live in separate RST docs rather than inline comments.
 - **Dense vs. pre-fill on doc-rich repos.** On CPython and this repo, pre-fill reranking
-  edges out dense-filled on NDCG@10 (`0.759` vs `0.747` on CPython, `0.819` vs `0.814` on
+  edges out dense-filled on NDCG@10 (`0.758` vs `0.747` on CPython, `0.816` vs `0.815` on
   this repo) while dense-filled wins decisively on Linux (`0.735` vs `0.720`) and Rails
-  (`0.766` vs `0.721`) and matches or beats Recall@5 everywhere; `vorpal tune` measures each
-  tier on your own queries and enables only what wins, and `<index>/dense.channel = off` opts
-  out of the dense channel per index.
+  (`0.764` vs `0.720`) and lifts CPython Recall@5 from `0.777` to `0.821`; `vorpal tune`
+  measures each tier on your own queries and enables only what wins, and
+  `<index>/dense.channel = off` opts out of the dense channel per index.
 
 ¹ Each tier runs a per-corpus BM25 self-probe (512 paired probes) and BM25F + fusion
-self-calibration (`ann.bm25.calib` v2) at warm time. On 2026-12-03 the gate enabled BM25 on
-every cell: kernel default (`81` wins / `70` losses) and learned (`102 / 65`), CPython
-default (`51 / 53`) and learned (`75 / 57`), Rails default (`42 / 40`) and learned
-(`49 / 48`), and this repo default (`62 / 41`) and learned (`51 / 38`).
+self-calibration (`ann.bm25.calib` v3) at warm time. On 2026-12-18 (**v0.12.1**) the gate
+enabled BM25 on every cell: kernel default (`81` wins / `70` losses) and learned
+(`106 / 59`), CPython default (`51 / 54`) and learned (`74 / 57`), Rails default
+(`42 / 40`) and learned (`48 / 50`), and this repo default (`66 / 35`) and learned
+(`59 / 28`).
 
-² Dense fill ran to completion within the 10-minute warm cap on this repo (`87 s` total
-warm), Rails (`100 s`), and CPython (`320 s`), and to the 10-minute cap
-(`--dense-budget-timeout 10m`, `848 s` total warm) on the kernel (`ann.dense` + `ann.distill`
-student vectors + Starling 2-bit RaBitQ+ `ann.dense.graph`).
+² Dense fill ran to completion within the 10-minute warm cap on this repo (`93 s` dense
+warm, `7,118 / 7,118` eligible defs), Rails (`112 s`, `10,640 / 10,640`), and CPython
+(`334 s`, `29,833 / 29,833`), and to the 10-minute cap (`--dense-budget-timeout 10m`,
+`706 s` total dense warm, `58,609 / 721,552` eligible defs = `8.1 %`) on the kernel
+(`ann.dense` + `ann.distill` student vectors + Starling 2-bit RaBitQ+ `ann.dense.graph`).
 
 ### How fast are queries, and what do they cost in memory?
 
-One-shot CLI (`vorpal search`, process start plus index mmap, page cache warm, 2026-12-03):
-kernel **29.5 ms** (`0.030 s`), CPython **17.9 ms** (`0.018 s`), this repo **10.8 ms**
-(`0.011 s`). Cold indexing on 2026-12-03: Linux kernel **13.4–14.0 s** at **3.0–3.1 GB**
-Peak RSS, CPython **1.26–1.61 s** at **0.73–0.75 GB**, Rails **0.40–0.63 s** at **0.49 GB**,
-this repo **0.80–0.90 s** at **0.67–0.73 GB** (down from `10.3–11.4 s` / `5.0 GB` via static
-data-table exclusion). The daemon keeps the index warm and pre-warms `Searcher` + encoder
-caches on MCP `initialize`. Measured on 2026-12-03 over 30 stdio round trips per tool from a
-client process, with the server's resident memory sampled after every call:
+One-shot CLI (`vorpal search -k 10`, process start plus index mmap, page cache warm,
+**v0.12.0** `fc1fe41`, 2026-12-18): kernel **28.7 ms**, CPython **12.2 ms**, this repo
+**8.8 ms**. Cold indexing (`/usr/bin/time -l`, warm FS cache): Linux kernel **13.94 s** at
+**3.14 GB** Peak RSS (learned `14.81 s` / `2.95 GB`), CPython **1.00 s** at **0.76 GB**
+(learned `0.89 s` / `0.75 GB`), Rails **0.43 s** at **0.49 GB**, this repo **0.84 s** at
+**0.74 GB** (learned `0.76 s` / `0.74 GB` — down from `10.3–11.4 s` / `5.0 GB` before
+static data-table exclusion). The daemon keeps the index warm and pre-warms `Searcher` +
+encoder caches on MCP `initialize`. Measured on 2026-12-18 (**v0.12.0**) over 30 stdio
+round trips per tool from a client process, with the server's resident memory sampled after
+every call:
 
 | Index · tier | Search median | Search p95 | First search | Graph query | Peak RSS |
 |---|---:|---:|---:|---:|---:|
-| Kernel · default | 8.2 ms | 216.1 ms | 629.7 ms | 0.18 ms | 0.97 GB |
-| Kernel · learned | 7.8 ms | 36.5 ms | 100.9 ms | 0.19 ms | 0.62 GB |
-| Kernel · learned + encoder | 10.8 ms³ | 275.6 ms (37.9 warm) | 170.6 ms cold / 74.8 ms warm⁴ | 0.24 ms | 1.07 GB (0.99 warm) |
-| CPython · default | 1.5 ms | 4.6 ms | 9.8 ms | 0.28 ms | 132 MB |
-| CPython · learned | 1.5 ms | 3.9 ms | 9.2 ms | 0.24 ms | 104 MB |
-| CPython · learned + encoder | 2.2 ms³ | 52.6 ms (11.1 warm) | 141.0 ms cold / 22.6 ms warm | 0.19 ms | 344 MB (281 warm) |
-| This repo · default | 1.3 ms | 1.8 ms | 7.3 ms | 0.20 ms | 82 MB |
-| This repo · learned | 1.8 ms | 8.6 ms | 10.0 ms | 0.24 ms | 80 MB |
-| This repo · learned + encoder | 2.5 ms³ | 53.5 ms (12.1 warm) | 53.9 ms cold / 23.2 ms warm | 0.27 ms | 265 MB (233 warm) |
+| Kernel · default | 5.5 ms | 33.3 ms | 19.4 ms | 0.22 ms | 1.00 GB |
+| Kernel · learned | 5.5 ms | 35.7 ms | 21.9 ms | 0.22 ms | 0.61 GB |
+| Kernel · learned + encoder | 10.0 ms³ (10.2 warm) | 155.1 ms (35.6 warm) | 208.3 ms cold / 48.3 ms warm⁴ | 0.22 ms | 1.07 GB (0.98 warm) |
+| CPython · default | 1.3 ms | 3.8 ms | 23.9 ms | 0.27 ms | 132 MB |
+| CPython · learned | 1.5 ms | 3.6 ms | 7.7 ms | 0.29 ms | 101 MB |
+| CPython · learned + encoder | 2.9 ms³ (2.6 warm) | 56.5 ms (14.1 warm) | 163.8 ms cold / 32.1 ms warm | 0.34 ms (0.25 warm) | 343 MB (276 warm) |
+| This repo · default | 1.3 ms | 1.6 ms | 13.0 ms | 0.21 ms | 82 MB |
+| This repo · learned | 1.5 ms | 3.9 ms | 6.2 ms | 0.28 ms | 79 MB |
+| This repo · learned + encoder | 2.4 ms³ (1.9 warm) | 75.7 ms (11.0 warm) | 163.5 ms cold / 26.8 ms warm | 0.36 ms (0.25 warm) | 262 MB (226 warm) |
 
 ³ Encoder medians cycle through a small query set, so repeat queries hit the session
-embedding cache (`2.2–10.8 ms` warm daemon median). The cold first-search and p95 values show
-the uncached CPU cost of encoding a brand-new query and reranking candidates (`53.9–170.6 ms`
-cold, `22.6–74.8 ms` once `ann.rerank.cache` / `ann.exit.cache` warm); `postings.bin` v10
-zero-copy mmap keeps Linux daemon Peak RSS near or under `1.0 GB` (`0.97 GB` default,
-`0.62 GB` learned, `1.07 GB` cold / `0.99 GB` warm encoder). Graph queries never touch the
-encoder. Both `semantic-f16` and `semantic-f32` quantize once into the same zero-copy mmap
-Int8 weight cache (`model.vorpal.q8.<isa>.bin`, ~122 MiB), so they have the same runtime
-memory and latency. Encoder rows include the warm-time dense fill (complete on CPython, Rails,
-and this repo; 10-minute cap on the kernel).
+embedding cache (`1.9–10.2 ms` warm daemon median). The cold first-search and p95 values
+show the uncached CPU cost of encoding a brand-new query and reranking candidates
+(`163.5–208.3 ms` cold, `26.8–48.3 ms` once `ann.rerank.cache` / `ann.exit.cache` warm);
+`postings.bin` v10 zero-copy mmap keeps Linux daemon Peak RSS near or under `1.0 GB`
+(`1.00 GB` default, `0.61 GB` learned, `1.07 GB` cold / `0.98 GB` warm encoder). Graph
+queries never touch the encoder. Both `semantic-f16` and `semantic-f32` quantize once into
+the same zero-copy mmap Int8 weight cache (`model.vorpal.q8.<isa>.bin`, ~122 MiB), so they
+have the same runtime memory and latency. Encoder rows include the warm-time dense fill
+(complete on CPython, Rails, and this repo; 10-minute cap on the kernel).
 
-⁴ Weights and index already in the page cache. The first process after a reboot pays a
-one-time page-in, about 4.8 s on the kernel (measured for v0.7.1).
+⁴ Weights and index already in the page cache (cold-page-in first-pass figures are in
+`docs/wip/BENCHMARKS.md`). The first process after a reboot pays a one-time page-in, about
+4.8 s on the kernel (measured for v0.7.1).
 
 Index on disk (one committed generation with its parsed-product cache and the warmed
-search tiers, 2026-12-03): kernel **8.85 GB** default / **9.57 GB** learned / **10.46 GB**
-with encoder and dense sidecars (`ann.distill`, Starling 2-bit RaBitQ+ `ann.dense.graph`,
-`ann.dense`, `ann.vocab.dense`, `ann.exit.bin`); CPython **267 / 388 / 467 MB**; this repo
-**132 / 185 / 207 MB** (down from `923 / 974 / 995 MB`). Encoder weights: 274 MB (`f16`) or
-547 MB (`f32`) plus the ~122 MiB Int8 mmap cache, stored once under `~/.vorpal/models`.
+search tiers, **v0.12.0**, 2026-12-18): kernel **8.85 GB** default / **9.60 GB** learned /
+**10.50 GB** with encoder and dense sidecars (`10.49 GB` clean; `ann.distill`, Starling
+2-bit RaBitQ+ `ann.dense.graph`, `ann.dense`, `ann.vocab.dense`, `ann.exit.bin`); CPython
+**267 / 389 / 471 MB** (`467 MB` clean); Rails **181 / 230 / 264 MB** (`259 MB` clean);
+this repo **132 / 185 / 206 MB** (`205 MB` clean, down from `923 / 974 / 995 MB`). Encoder
+weights: 274 MB (`f16`) or 547 MB (`f32`) plus the ~122 MiB Int8 mmap cache, stored once
+under `~/.vorpal/models`.
 
 ### How does it compare?
 
@@ -665,79 +686,79 @@ vorpal scan --rule rule.yml ~/linux     # kind: call_expression + regex: kmalloc
 rg 'kmalloc\(' -t c ~/linux             # comparison
 ```
 
-| Tool | Time | What you get |
+| Tool | Time (v0.12.0, shared load) | What you get |
 |---|---|---|
-| `vorpal scan` | 1.8 s (3.1 s the first time) | 6,819 `call_expression` nodes whose text matches `kmalloc` |
-| `ripgrep` | 0.8 s | 3,387 text lines containing `kmalloc(` |
+| `vorpal scan` | 2.5 s (4.5 s first run; `1.8 s / 3.1 s` v0.11.0 quiet) | 6,819 `call_expression` nodes whose text matches `kmalloc` |
+| `ripgrep` | 1.0 s (`0.97 s` best; `0.8 s` v0.11.0 quiet) | 3,387 text lines containing `kmalloc(` |
 
 The rule matches any call expression containing the pattern, so it also returns
 `kmalloc_array(...)`, `devm_kmalloc(...)`, and every outer call that wraps one; an earlier
 version of this row reported 42.6k matches from a broader rule. AST-matching 63,775 files
-costs about twice a text grep once the parsed products are banked, four times on the
-first run, which parses everything (measured 2026-11-28, v0.11.0).
+costs about 2.5× a text grep once the parsed products are banked, ~4.5× on the first run
+which parses everything (measured 2026-12-18, **v0.12.0** under `load1 = 15.3–16.3`).
 
 **Against an agent's built-in tools.** An agent already has grep and read, so we
-measured vorpal against them, on this repo and on the Linux kernel, with the **v0.11.0**
-(`25cb957`) binary on 2026-11-28. Each row asks one question of a warm vorpal daemon (one
+measured vorpal against them, on this repo and on the Linux kernel, with the **v0.12.0**
+(`fc1fe41`) binary on 2026-12-18. Each row asks one question of a warm vorpal daemon (one
 MCP call, median of five after a first call) and of the ripgrep-plus-read pipeline behind
 Claude Code's Grep and Read tools. Wall time is the tool's own work. The last column is
 what the model then has to read.
 
 | Question | vorpal | rg + read | Output the model reads |
 |---|---:|---:|---|
-| This repo: callers of `tool_result` | 0.11 ms | 18 ms | 2 records with call sites vs 4 text lines |
-| This repo: callees of `tool_result` | 0.34 ms | no equivalent | 9 records with call sites |
-| This repo: what `run_install` reaches | 0.11 ms, 1 call | 8.5 ms, `rg -A 75` | 4 records vs 76 lines (3 KB) |
-| This repo: source of `render_toml` | 0.10 ms | 47 ms, 2 commands | verified body vs 58 lines |
-| Kernel: callers of `schedule_timeout_interruptible` (page of 100) | 3.4 ms | 864 ms | 100 of 140 resolved records (23 KB) vs 164 lines (13 KB) |
-| Kernel: callers of `vfs_read` | 0.15 ms | 798 ms | 3 records with call sites vs 13 lines |
-| Kernel: callees of `vfs_read` | 0.14 ms | 803 ms, then the body | 4 records with call sites vs 41 lines |
-| Kernel: find `schedule_timeout` | 0.07 ms | 812 ms | 1 record vs 1 line |
-| Kernel: source of `vfs_read` | 0.11 ms | 861 ms, then a read | verified body vs 42 lines |
-| Kernel: what `vfs_read` reaches, depth 2 | 0.15 ms | no equivalent | 3 records |
+| This repo: callers of `tool_result` | 0.12 ms | 15.4 ms | 2 records (619 B) with call sites vs 4 text lines (408 B) |
+| This repo: callees of `tool_result` | 0.23 ms | no equivalent | 9 records (2.2 KB) with call sites |
+| This repo: what `run_install` reaches | 0.04 ms, 1 call | 6.5 ms, `rg -A 75` | 5 records (1.2 KB) vs 76 lines (3.0 KB) |
+| This repo: source of `render_toml` | 0.06 ms | 43.5 ms, 2 commands | verified body (2.3 KB) vs 58 lines (1.7 KB) |
+| This repo: search `'stdio pump reader thread'` | 1.32 ms | 16.6 ms | 5 ranked records (1.2 KB) vs 2 lines (244 B) |
+| Kernel: callers of `schedule_timeout_interruptible` (page of 100) | 3.81 ms | 979 ms | 100 resolved records (22.8 KB) vs 164 lines (13.5 KB) |
+| Kernel: callers of `vfs_read` | 0.12 ms | 957 ms | 3 records (823 B) with call sites vs 13 lines (1.2 KB) |
+| Kernel: callees of `vfs_read` | 0.29 ms | 985 ms, then the body | 7 records (1.6 KB) with call sites vs 41 lines (1.8 KB) |
+| Kernel: find `schedule_timeout` | 0.04 ms | 990 ms | 1 record (379 B) vs 1 line (89 B) |
+| Kernel: source of `vfs_read` | 0.36 ms | 1,025 ms, then a read | verified body (1.3 KB) vs 42 lines (1.1 KB) |
+| Kernel: what `vfs_read` reaches, depth 2 | 0.22 ms | no equivalent | 3 exact records (832 B) |
 
 On a small repo both are far under a model turn; the difference is round trips. On the
-kernel, every grep rescans 75,954 files (0.8 to 0.9 s) while the graph answers in
-microseconds to milliseconds. Grep's lines also include definitions, comments, and macros
-the model has to sift; the graph returns resolved call edges with their grades.
+kernel, every grep rescans 75,954 files (~1 s) while the graph answers in microseconds to
+milliseconds. Grep's lines also include definitions, comments, and macros the model has to
+sift; the graph returns resolved call edges with their grades.
 
 A name with several definitions comes back as a list of candidates, not a merged answer.
 `kmalloc` has six in the kernel tree, and its macro form resolves no call edges at all,
 so an earlier version of this table that counted those six as callers was wrong.
 
 The first call in a fresh daemon pays a cold open plus the tree revalidation sweep:
-111 ms on this repo, 0.23 s on the kernel with the tree's metadata cached, 2.8 s once
-when it was not (v0.8.3). A kernel tree that changed since its generation pays a rebuild on that
-first call instead (9.4 s measured with v0.8.2).
+103 ms on this repo, 524 ms on the kernel (v0.12.0; 226 ms cached / 2.8 s cold metadata
+on earlier quiet runs). A kernel tree that changed since its generation pays a rebuild on
+that first call instead (9.4 s measured with v0.8.2).
 
 Claude Code hands the model a tool's `structuredContent` as compact JSON and drops the
-text block (checked in the 2.1.261 transcripts and again in 2.1.332's), so `format` shapes what the model reads
-through the structured half. For the three callers of `vfs_read` that is 819 B by default
-(lean: name, kind, path, grade, the call site with its line, and the scope and radius
-fields) and 405 B with `format: ids`; each page puts its common directory in one `base` field. `toon` only
-rewrites the text half, which this client never shows.
+text block (checked in the 2.1.261, 2.1.332, and 2.1.352 transcripts), so `format` shapes
+what the model reads through the structured half. For the three callers of `vfs_read` that
+is 823 B by default (lean: name, kind, path, grade, the call site with its line, and the
+scope and radius fields) and 405 B with `format: ids`; each page puts its common directory
+in one `base` field. `toon` only rewrites the text half, which this client never shows.
 
-**What that costs end to end.** We asked Claude Code 2.1.332 eight questions three ways,
-on Opus 5.5 and Sonnet 5.5 at `--effort high`, five times each: 240 runs on 2026-11-28 with
-**v0.11.0** (`25cb957`). Four questions are graph-shaped: who calls `tool_result`, what
-`run_install` reaches, who calls `vfs_read`, and what `vfs_read` calls. Four are
-text-shaped, where grep is the natural tool: which non-test files read
-`VORPAL_NO_AUTOWARM`, which function produces an error message, which function prints
-`Kernel panic - not syncing`, and which ext4 files use `__GFP_NOFAIL`. Half are on this
-repo at `25cb957`, half on the kernel. The arms:
+**What that costs end to end.** We asked Claude Code 2.1.352 eight questions three ways,
+on Opus 5.5 (`claude-opus-5-5`) and Sonnet 5.5 (`claude-sonnet-5-5`) at `--effort high`,
+five times each: 240 runs on 2026-12-18 with **v0.12.0** (`fc1fe41`). Four questions are
+graph-shaped: who calls `tool_result`, what `run_install` reaches, who calls `vfs_read`,
+and what `vfs_read` calls. Four are text-shaped, where grep is the natural tool: which
+non-test files read `VORPAL_NO_AUTOWARM`, which function produces an error message, which
+function prints `Kernel panic - not syncing`, and which ext4 files use `__GFP_NOFAIL`.
+Half are on this repo at `fc1fe41`, half on the kernel at `1590cf032971`. The arms:
 
 - grep + read: Grep, Glob, and Read. Claude Code also runs read-only shell commands
-  without asking, and the model used `rg`, `grep`, `sed`, and `awk` that way in 16 of 80
-  runs (Opus 13, Sonnet 3).
+  without asking, and the model used `rg`, `grep`, `sed`, and `awk` that way in 21 of 80
+  runs (Opus 16, Sonnet 5; 6 denied shell calls).
 - vorpal MCP tools, as Claude Code ships them. Schemas are deferred, so the first use of
-  each tool costs a `ToolSearch` turn.
+  each tool costs a `ToolSearch` turn (0 denied calls, 0 foreign shell runs).
 - vorpal MCP or CLI, whichever the model picks. The server's instructions carry the exact
   command for its index, and the shell tool is never deferred; allow the executable by the
   path the server prints, for example `Bash(/path/to/vorpal:*)`. The shell's other
   read-only commands (grep, rg, sed, awk, cat, head, …) are denied in this arm, or it would
-  measure grep. That refused 59 of the model's shell calls over 80 runs (Opus 20, Sonnet
-  39); in 2 of 80 runs (`sonnet`, ext4 `__GFP_NOFAIL`), `vorpal run` was piped through
-  `cut | sort -u` to deduplicate filenames.
+  measure grep. That refused only 2 shell calls over 80 runs (Opus 2, Sonnet 0 — down from
+  59 in v0.11.0), with **0** foreign shell pipes.
 
 Each answer is graded against a key written from the source: the functions or files a
 correct answer must name. Each run is isolated from the machine's Claude Code
@@ -745,62 +766,70 @@ configuration (`--setting-sources ""`, `--strict-mcp-config`). Without that, eve
 grep's included, carried the runner's personal settings and this repo's nine vorpal
 skills: 7.7 K more tokens a turn. The table pools each shape's four questions: correct runs
 over all runs, then the median and range over the warm runs. Tokens count everything the
-model processed, cache reads included; cost is what the API billed. Raw rows and the
-per-question table: `evals/results/agent-e2e/2026-11-28/`.
+model processed, cache reads included; cost is what the API billed. Summary and sanitized
+240-run log: `evals/results/agent-e2e/2026-12-18/`.
 
 | Model | Questions | Tools | Correct | Turns | Tokens | Cost | Wall |
 |---|---|---|---:|---:|---:|---:|---:|
-| Opus 5.5 | graph | grep + read | 20/20 | 3 (2–6) | 72 K | $0.037 ($0.014–0.150) | 8.2 s |
-|  |  | vorpal MCP | 13/20 | 3 (3–5) | 56 K | $0.024 ($0.016–0.107) | 6.1 s |
-|  |  | vorpal MCP or CLI | 14/20 | 2 (2–4) | 41 K | $0.020 ($0.012–0.096) | 6.5 s |
-|  | text | grep + read | 20/20 | 3 (2–5) | 67 K | $0.035 ($0.011–0.117) | 6.3 s |
-|  |  | vorpal MCP | 20/20 | 3 (3–3) | 52 K | $0.028 ($0.014–0.122) | 6.1 s |
-|  |  | vorpal MCP or CLI | 20/20 | 4 (3–6) | 77 K | $0.056 ($0.026–0.124) | 8.0 s |
-| Sonnet 5.5 | graph | grep + read | 15/20 | 3 (2–6) | 63 K | $0.043 ($0.010–0.070) | 9.9 s |
-|  |  | vorpal MCP | 10/20 | 3 (3–3) | 51 K | $0.010 ($0.008–0.051) | 7.8 s |
-|  |  | vorpal MCP or CLI | 10/20 | 2 (2–3) | 36 K | $0.008 ($0.006–0.047) | 7.3 s |
-|  | text | grep + read | 20/20 | 3.5 (2–5) | 70 K | $0.014 ($0.006–0.057) | 8.7 s |
-|  |  | vorpal MCP | 20/20 | 3 (3–3) | 52 K | $0.010 ($0.006–0.060) | 8.1 s |
-|  |  | vorpal MCP or CLI | 18/20 | 6 (4–10) | 128 K | $0.039 ($0.016–0.100) | 16.8 s |
+| Opus 5.5 | graph | grep + read | 20/20 | 3 (3–9) | 72 K | $0.065 ($0.020–0.189) | 7.2 s |
+|  |  | vorpal MCP | **20/20** | 3 (3–5) | **52 K** | **$0.023** ($0.014–0.123) | **6.0 s** |
+|  |  | vorpal MCP or CLI | **20/20** | **2** (2–4) | **38 K** | **$0.015** ($0.012–0.121) | **5.3 s** |
+|  | text | grep + read | 20/20 | 3 (2–6) | 70 K | $0.041 ($0.011–0.150) | 7.1 s |
+|  |  | vorpal MCP | **20/20** | 4 (3–4) | **63 K** | **$0.029** ($0.017–0.135) | **6.2 s** |
+|  |  | vorpal MCP or CLI | **20/20** | 3 (2–4) | **52 K** | **$0.031** ($0.011–0.124) | **6.2 s** |
+| Sonnet 5.5 | graph | grep + read | 17/20 | 3 (2–6) | 68 K | $0.025 ($0.011–0.070) | 5.9 s |
+|  |  | vorpal MCP | **20/20** | 3 (3–3) | **52 K** | **$0.010** ($0.008–0.060) | **5.7 s** |
+|  |  | vorpal MCP or CLI | **20/20** | **2** (2–2) | **38 K** | **$0.007** ($0.006–0.054) | **4.7 s** |
+|  | text | grep + read | 20/20 | 4 (2–7) | 75 K | $0.017 ($0.006–0.074) | 5.7 s |
+|  |  | vorpal MCP | **20/20** | 4 (3–4) | **63 K** | **$0.011** ($0.008–0.067) | 5.7 s |
+|  |  | vorpal MCP or CLI | **20/20** | **2.5** (2–3) | **47 K** | **$0.009** ($0.005–0.062) | **4.4 s** |
 
 All 240 runs — both Opus and Sonnet — interleaved the three arms run by run at even
-machine load (median 1-minute load average 17 to 22 across every arm), so wall times are
+machine load (median 1-minute load average 8.9 to 9.1 across every arm), so wall times are
 directly comparable. Turns, tokens, and cost do not depend on load. Each turn re-reads the
 whole context, about 15 K tokens here, so the turn count sets the token column.
 
 What the runs show:
 
-- **Graph completeness cuts both ways.** Two graph questions have answers partly outside
-  the call graph: `run_install` reaches `claude_desktop_config` through a call inside a
-  struct literal, and `vfs_read` calls three inline helpers (`fsnotify_access`,
-  `add_rchar`, `inc_syscr`) that the resolver does not record as edges. No vorpal run
-  opened `run_install`'s body (0/20); on `vfs_read` callees, Opus passed 4/5 via CLI (by
-  calling `vorpal graph snippet`) and 3/5 via MCP (1 via `snippet`, 2 by recalling the
-  inline helpers from memory while flagging the missing edges), while Sonnet trusted the
-  graph alone (0/10). Conversely, on kernel `callers` of `vfs_read`, **Sonnet with grep +
-  read missed all 5/5 runs**: Grep found the three call-site lines, and Sonnet answered
-  without opening the files (omitting the enclosing function names in 2 runs and guessing
-  `read_code` wrong from memory in 3), whereas vorpal returned all three resolved enclosing
-  callers in one lookup (5/5 on both MCP and CLI).
-- **On callers questions, vorpal is right every time at a fraction of grep's cost and
-  wall time:** Opus on the kernel pays $0.013 (CLI) and $0.023 (MCP) in 4.8–5.0 s against
-  $0.080 and 10.5 s for grep; Sonnet on this repo pays $0.006–0.009 against $0.036 for
-  grep, and on the kernel $0.006–0.008 (5/5) against $0.051 (0/5).
-- **On the text questions, vorpal MCP is 20/20 and cheaper and faster than grep + read on
-  both models** ($0.028 / 6.1 s vs $0.035 / 6.3 s on Opus; $0.010 / 8.1 s vs $0.014 / 8.7 s
-  on Sonnet, always 3 turns). The MCP-or-CLI arm costs most on both ($0.056 Opus, $0.039
-  Sonnet, plus 2 Sonnet misses on `vpanic` where it checked `panic()` instead): after a
-  vorpal shell command the model reaches for `| grep` or `| head`, gets refused, and
-  retries.
-- **Cold-prefix runs.** The first ask of an hour also writes the prompt prefix to the
-  cache. Measured once per model, arm, and corpus, that run cost $0.17 to $0.20 on grep,
-  $0.08 to $0.11 on MCP, and $0.07 to $0.10 on MCP or CLI with Opus; $0.08 to $0.09,
-  $0.04 to $0.05, and $0.04 to $0.09 with Sonnet. Grep's first runs also write the file
-  contents they read at the cache-write price.
+- **160/160 (100 %) accuracy across every Vorpal arm — both v0.11.0 call-graph gaps are
+  resolved.** In v0.11.0, Vorpal missed two graph questions (`47/80` combined) because
+  `run_install → claude_desktop_config` (inside a struct literal) and `vfs_read`'s three
+  inline header callees (`fsnotify_access`, `add_rchar`, `inc_syscr`) were missing from the
+  graph. In v0.12.0 both edges are resolved (`claude_desktop_config` `exact` at depth 2;
+  all three inline helpers `constrained`), so **every single Vorpal arm scored 20/20 on
+  graph and 20/20 on text (160/160 overall)**. Conversely, on kernel `callers` of
+  `vfs_read`, **Sonnet with grep + read missed 3/5 runs** (omitting `read_code` in two runs
+  and all three callers in one), whereas Vorpal returned all three resolved callers in one
+  lookup (`5/5` on both MCP and CLI).
+- **2.5×–4.3× cheaper on graph questions, with half the tokens:** Opus pays **$0.015**
+  (CLI) and **$0.023** (MCP) against **$0.065** for grep + read (on `callers_vfs_read`:
+  $0.013 CLI / $0.019 MCP in 4.5–5.0 s vs $0.087 / 11.3 s grep); Sonnet pays **$0.007**
+  (CLI) and **$0.010** (MCP) against **$0.025** for grep + read (on `callers_vfs_read`:
+  $0.006 CLI / $0.009 MCP at 5/5 vs $0.054 at 2/5). One single-cell loss: on Opus
+  `reaches_run_install`, extra depth/snippet checks made Vorpal cost $0.049–0.056 vs $0.027
+  for grep (while Sonnet beat grep at $0.014 CLI / $0.018 MCP vs $0.036).
+- **1.4×–1.8× cheaper on text questions despite a conservative detached-index penalty:**
+  Because this run pointed at detached `--index` directories without an enrolled source
+  root, passing relative `--within` scopes (`fs/ext4` on `__GFP_NOFAIL` and `crates` on
+  `VORPAL_NO_AUTOWARM`) triggered +1 retry turn with an absolute path on all 40 runs of
+  those two questions (making grep cheaper on `__GFP_NOFAIL`: $0.011 Opus / $0.006 Sonnet
+  in 2 turns vs $0.022–0.028 / $0.009–0.011 on Vorpal). Even with that extra turn, both
+  Vorpal arms still beat grep + read on pooled tokens, cost, and wall time on both models
+  ($0.029 MCP / $0.031 CLI vs $0.041 grep on Opus; $0.011 MCP / $0.009 CLI vs $0.017 grep
+  on Sonnet).
+- **Cold-prefix runs.** The first ask of a corpus also writes the prompt prefix to the
+  cache. Measured once per model, arm, and corpus (note static prefix blocks were
+  server-warm on `t0`, so `t0` carried both `6.8–11.5 K` cache writes and `7.4–11.2 K`
+  cache reads), that run cost **$0.16–$0.20** on grep, **$0.08–$0.11** on MCP, and
+  **$0.08–$0.11** on MCP or CLI with Opus; **$0.08–$0.09**, **$0.04–$0.06**, and
+  **$0.04–$0.05** with Sonnet. Grep's first runs also write the file contents they read at
+  the cache-write price.
 
-Earlier versions of this table — including the 2026-11-26 v0.10.2 run (`evals/results/agent-e2e/2026-11-26/`)
-and the 2026-09-06 v0.8.3 ungraded run, back to the 27-tool surface that took 8 turns and
-161 K tokens on the kernel callers question — are in `docs/wip/BENCHMARKS.md`.
+Earlier versions of this table — including the 2026-11-28 v0.11.0 run
+(`evals/results/agent-e2e/2026-11-28/`), the 2026-11-26 v0.10.2 run
+(`evals/results/agent-e2e/2026-11-26/`), and the 2026-09-06 v0.8.3 ungraded run back to the
+27-tool surface that took 8 turns and 161 K tokens on the kernel callers question — are in
+`docs/wip/BENCHMARKS.md`.
 
 **Against tgrep.** [tgrep] (1.0.4) is a trigram-indexed grep with a server. You run
 `tgrep index .`, then `tgrep serve .`, and each `tgrep <pattern> .` connects to the
@@ -856,11 +885,12 @@ the quality table above includes) and the same NDCG@10 / MRR / recall@5 math; cb
 | Determinism | byte-identical generations, incremental = scratch (release-gated) | not claimed |
 
 cbm ships 162 grammars to vorpal's 49, and its BM25 ranked this repo's labels higher than
-vorpal's default tier on that checkout. On 2026-12-03 vorpal's default tier scores
-0.776 / 0.758 / 0.836 and its encoder tier 0.819 / 0.808 / 0.909 pre-fill
-(0.814 / 0.801 / 0.909 dense-filled) on the same labels (table above); cbm has not been
-re-run on that tree. On the kernel and CPython labels vorpal's default tier ranks higher.
-cbm's memory use reflects its RAM-first indexing design.
+vorpal's default tier on that checkout. On 2026-12-18 (**v0.12.1**, `fc361f6`) vorpal's
+default tier scores 0.775 / 0.756 / 0.855, its learned tier 0.781 / 0.767 / 0.873, and its
+encoder tier 0.816 / 0.808 / 0.909 pre-fill (0.815 / 0.803 / 0.900 dense-filled) on the
+same labels (table above); cbm has not been re-run on that tree. On the kernel and CPython
+labels vorpal's default tier ranks higher. cbm's memory use reflects its RAM-first
+indexing design.
 
 [codebase-memory-mcp]: https://github.com/DeusData/codebase-memory-mcp
 
