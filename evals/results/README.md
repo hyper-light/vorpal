@@ -44,7 +44,7 @@ them.
 
 - `2026-12-18/`: current README table (**v0.12.0**, `fc1fe41`), 240 interleaved runs on
   Claude Code 2.1.352 (Opus 5.5 + Sonnet 5.5, 5 runs/cell). Carries `summary.json` (exact
-  48-cell + 12-pool summary schema) and sanitized `runs.log` (all 240 individual run lines
+  48-cell + 12-pool summary schema) and sanitized `runs.txt` (all 240 individual run lines
   and summary tables; raw per-turn `results.json` was not retained after disk reclaim).
 - `2026-11-28/`: previous README table (**v0.11.0**, `25cb957`), 240 interleaved runs on
   Claude Code 2.1.332 (Opus 5.5 + Sonnet 5.5, 5 runs/cell).

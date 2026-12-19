@@ -7075,7 +7075,7 @@ Opus 5.5 (`claude-opus-5-5`) and Sonnet 5.5 (`claude-sonnet-5-5`), 5 runs/cell, 
 arms interleaved run by run on both models** at balanced machine load (`grep` median `load_1m`
 `8.90 [6.1–14.4]`, `mcp` `9.05 [6.3–14.7]`, `cli` `9.10 [6.1–13.5]`, `n=80` each). Zero
 errored runs, zero non-zero exit codes, total API spend `$8.5170`, wall `27m18s`. Artifacts:
-`evals/results/agent-e2e/2026-12-18/{summary.json,runs.log}`.
+`evals/results/agent-e2e/2026-12-18/{summary.json,runs.txt}`.
 
 Pooled by question shape (correct over all 20 runs; turns, tokens, cost, wall, and load are
 warm medians):
